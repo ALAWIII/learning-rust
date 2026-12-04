@@ -1,0 +1,504 @@
+---
+title: rustup, rustc, and Cargo
+description: The three tools and the system linker — who does what, how to install a working stable toolchain, and how channels, components, and overrides decide which Rust you actually run.
+page_id: 01.02.01
+location: Part 1 · Getting Started → 2 · Toolchain
+tier: Core
+Prerequisites: 01.01.02 — Where Rust Fits
+time: "~40 min lesson + ~35 min exercises (includes installing your toolchain)"
+format: Guided setup + conceptual — terminal work, no Rust crates yet
+---
+
+# rustup, rustc, and Cargo
+
+Rust newcomers meet three names in their first hour — rustup, rustc, cargo — and most
+confusion for the next month comes from not knowing which one does what. This page fixes
+that permanently, and it is the page where you **actually install a working toolchain**.
+From the next chapter onward, every page assumes you can run `cargo`.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Explain the distinct roles of rustup, rustc, Cargo, and the system linker.
+2. Install a stable toolchain on your operating system and verify it.
+3. Explain channels, toolchain names, components, and targets — and tell them apart.
+4. Predict which toolchain rustup selects when overrides compete.
+5. Diagnose the common installation failures: PATH, missing linker, distro packages.
+6. Choose a toolchain policy for a team: pinning, components, updates.
+
+## 1. Why this page exists
+
+You already know the trade Rust makes (pages 01.01.01–02). None of it is usable until a
+compiler exists on your machine. But "install Rust" is not one action — it is a small
+ecosystem of tools with a clean division of labor:
+
+- one tool **manages compilers** (rustup),
+- one tool **is the compiler** (rustc),
+- one tool **orchestrates builds** (Cargo),
+- and one tool you already have, or must install, **links the final binary** (your system
+  linker).
+
+Getting this model right now prevents a whole genre of later mystery: "why does `cargo
+--version` disagree with my teammate's?", "why did my build fail with a *linker* error when
+Rust is installed?", "which Rust is my editor using?" Every one of those is a toolchain
+question, not a language question.
+
+:::note Version baseline
+
+This book teaches current stable Rust, edition 2024. At the time of writing, stable is
+**1.100.1** (verified 2026-12-04 against the official release announcements). The book's
+repository pins exactly that version; your own fresh install will show 1.100.1 or newer.
+
+:::
+
+## 2. Mental model: four roles, one pipeline
+
+```mermaid
+flowchart TD
+    YOU["You run cargo build"] --> SHIM["rustup shim on your PATH"]
+    SHIM --> SELECT["rustup selects the active toolchain"]
+    SELECT --> CARGO["cargo from that toolchain"]
+    CARGO --> RESOLVE["resolve dependencies from crates.io"]
+    RESOLVE --> RUSTC["rustc compiles each crate"]
+    RUSTC --> LINK["system linker produces the binary"]
+    LINK --> OUT["artifacts under target/"]
+```
+
+**rustup — the toolchain manager.** It installs, updates, and selects *toolchains*. A
+toolchain is one complete bundle: a `rustc`, a `cargo`, the standard library for your
+platform, plus optional components. rustup is to Rust toolchains what pyenv is to Python
+versions or nvm to Node versions — a manager, **not** a compiler. It never compiles anything.
+
+**rustc — the compiler.** It takes one crate's source and produces machine code. It knows
+nothing about downloading dependencies, running tests as a workflow, or managing projects.
+You will almost never invoke it directly; Cargo invokes it for you, once per crate, with the
+right flags.
+
+**Cargo — the build system and package manager.** It reads your manifest (`Cargo.toml`),
+resolves dependencies from crates.io, pins them in a lockfile (`Cargo.lock`), calls rustc in
+the right order, and wraps testing, documentation, and formatting workflows. Cargo is the
+tool you type; rustc is the tool that does the compiling.
+
+**The system linker — the quiet fourth role.** rustc produces object code but relies on your
+platform's linker (`cc`/`ld` on Linux, `clang` on macOS, `link.exe` on Windows MSVC) to
+produce the final executable. This is why a fresh Rust install can fail with a *C toolchain*
+error: Rust needs the platform's linking machinery. §3 handles the prerequisites per OS.
+
+:::tip The one-sentence version
+
+rustup chooses *which* Rust; Cargo decides *what* to build; rustc *builds* it; the system
+linker *finishes* it.
+
+:::
+
+### What lives where on disk
+
+- **Cargo home** (default `~/.cargo`): the `bin/` directory of shims that sits on your PATH,
+  plus the registry cache of downloaded crates.
+- **Rustup home** (default `~/.rustup`): the installed toolchains themselves — this is where
+  the gigabytes live.
+- **`target/`** inside each project: build artifacts. Safe to delete; regenerated on build.
+
+When you type `cargo`, you are running a **shim** in Cargo home. The shim asks rustup which
+toolchain is active *here*, then dispatches to that toolchain's real `cargo`. This is how
+different directories can use different Rust versions without any PATH changes.
+
+## 3. Install a working toolchain
+
+The official installer is **rustup**, from [rustup.rs](https://rustup.rs/). It installs
+rustup itself plus the current stable toolchain, and configures your PATH.
+
+### Prerequisites: the linker
+
+| OS | What rustc needs for linking | How to get it |
+|---|---|---|
+| Windows (MSVC, default) | `link.exe` from MSVC | Visual Studio Build Tools, "Desktop development with C++" workload |
+| Windows (GNU alternative) | MinGW-w64 toolchain | Choose the `x86_64-pc-windows-gnu` toolchain instead |
+| macOS | `clang` from Xcode Command Line Tools | `xcode-select --install` |
+| Linux | a C linker (`cc`) | Distro build tools, e.g. `build-essential` on Debian/Ubuntu |
+
+:::warning The most common first-build failure
+
+"linker `cc` not found" / "link.exe not found" is **not** a Rust problem. rustc is installed;
+the platform linker is missing. Install the row for your OS above. Rust does not ship a
+linker for your platform.
+
+:::
+
+### Linux and macOS
+
+The documented one-liner:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+If piping a script to a shell makes you uncomfortable — a reasonable instinct — download,
+inspect, then run:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o rustup-init.sh
+less rustup-init.sh
+sh rustup-init.sh
+```
+
+Accept the default installation. The installer adds `~/.cargo/bin` to your shell profile;
+open a new terminal (or source the profile) afterwards.
+
+### Windows
+
+Download and run `rustup-init.exe` from rustup.rs. If you have Visual Studio Build Tools
+with the C++ workload, accept the default (MSVC) toolchain. Otherwise install the Build
+Tools first, or deliberately choose the GNU toolchain. The installer handles PATH.
+
+### Verify
+
+```bash
+rustup --version
+rustc --version
+cargo --version
+rustup show
+```
+
+You should see three version lines and a toolchain report. The `rustc` line should read
+1.100.1 or newer *(output shape described, not captured from a run in this book's
+environment — you are the one running it)*. `rustup show` also tells you *why* a toolchain
+is active, which becomes important in §5.
+
+:::tip If cargo is "not found"
+
+The install worked; your PATH did not refresh. Open a new terminal, or source the profile
+the installer edited. Then check that `~/.cargo/bin` (Windows: `%USERPROFILE%\.cargo\bin`)
+is on PATH. Exercise 5 walks the full diagnosis.
+
+:::
+
+### Updating and uninstalling
+
+```bash
+rustup update          # update installed toolchains
+rustup self update     # update rustup itself
+rustup check           # report available updates without installing
+rustup self uninstall  # remove rustup, toolchains, and Cargo home
+```
+
+:::warning Uninstall is thorough
+
+`rustup self uninstall` removes `~/.rustup` **and** `~/.cargo` — including any tools you
+installed with `cargo install`. Know what lives in Cargo home before you run it.
+
+:::
+
+### Why not the distro package manager?
+
+`apt install rustc cargo` (and equivalents) typically gives you an older compiler, no
+channel management, no component management, and no overrides — and it can shadow or
+conflict with rustup's shims on PATH. You lose exactly the machinery this page teaches.
+Use rustup; if you prefer a package manager, install *rustup* through it, not a bare rustc.
+
+## 4. Channels, toolchains, components, targets
+
+### Channels
+
+Rust ships on a release train: a new **stable** release roughly every six weeks.
+
+| Channel | What it is | Who uses it |
+|---|---|---|
+| stable | the released, supported language | production; this book |
+| beta | preview of the next stable | testing upcoming releases |
+| nightly | daily build; gated unstable features exist here | feature developers, some nightly-only tools |
+
+The stability guarantee matters: code that compiles on stable keeps compiling on future
+stable releases (with rare, documented exceptions such as soundness fixes). That is why
+"update Rust" is normally a non-event — and why this book uses stable only. Unstable
+features are excluded from the main text.
+
+### Toolchain names and targets
+
+A toolchain name is *channel + target triple*, e.g. `stable-x86_64-unknown-linux-gnu`.
+The triple encodes architecture, vendor, OS, and environment. Your **host** triple is what
+runs on your machine; a **target** is what you compile *for*. Cross-compilation is Part 14;
+here you only need to read the names.
+
+```bash
+rustup toolchain list            # what is installed
+rustup toolchain install beta    # add a toolchain
+rustup default stable            # set the default
+cargo +beta build                # one-off: use beta for this command
+```
+
+### Components vs targets — do not confuse them
+
+A **component** is an optional piece *of a toolchain* (a tool or library). A **target** is
+an additional compilation platform's standard library. Different commands, different
+concepts:
+
+```bash
+rustup component add clippy          # a tool
+rustup component list --installed
+rustup target add wasm32-unknown-unknown   # a platform (used in Part 15)
+rustup target list --installed
+```
+
+Common components:
+
+| Component | Purpose | Availability |
+|---|---|---|
+| rustc, cargo, rust-std | compiler, build tool, standard library | every toolchain |
+| rustfmt | formatter (`cargo fmt`) | stable |
+| clippy | lint collection (`cargo clippy`) | stable |
+| rust-analyzer | editor language server | stable |
+| rust-docs | offline docs (`rustup doc`) | stable |
+| rust-src | standard library source, for editors | stable |
+| miri | undefined-behavior interpreter (Parts 13–14) | nightly only |
+
+**Profiles** are component presets chosen at install: `minimal` (rustc, cargo, rust-std),
+`default` (adds rustfmt, clippy, rust-docs), `complete` (everything). The book's repository
+uses `minimal` plus explicit components — you will see why in §5.
+
+## 5. Which Rust runs here? Overrides and pinning
+
+rustup selects a toolchain every time a shim runs. The selection rules, in order of
+precedence (first match wins):
+
+1. The `+toolchain` shorthand on the command line (`cargo +beta build`).
+2. The `RUSTUP_TOOLCHAIN` environment variable.
+3. A directory override set with `rustup override set`.
+4. A `rust-toolchain.toml` file in the current directory or any parent.
+5. The default toolchain (`rustup default`).
+
+```mermaid
+flowchart TD
+    A["cargo or rustc invoked"] --> B{"+toolchain shorthand?"}
+    B -->|yes| U1["use that toolchain"]
+    B -->|no| C{"RUSTUP_TOOLCHAIN set?"}
+    C -->|yes| U2["use the env toolchain"]
+    C -->|no| D{"directory override?"}
+    D -->|yes| U3["use the override toolchain"]
+    D -->|no| E{"rust-toolchain.toml found?"}
+    E -->|yes| U4["use the pinned toolchain"]
+    E -->|no| F["use the default toolchain"]
+```
+
+The book's repository contains this file at its root:
+
+```toml
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+```
+
+Three things to notice:
+
+- **It pins an exact version**, not `stable`. Every reader and CI job compiles the book's
+  exercises with the same compiler, so diagnostics and behavior match the text. Your own
+  projects may reasonably pin `stable` instead and update regularly.
+- **It is rustup's file, not Cargo's.** Cargo never reads it; rustup does, before Cargo
+  even starts. Different tool, different job.
+- **rustup auto-installs the pinned toolchain** if it is missing. The first `cargo` command
+  you run inside the book repository downloads 1.100.1 automatically.
+
+To see the decision live:
+
+```bash
+rustup show active-toolchain   # which toolchain, and why
+rustup override set beta       # directory override (rule 3)
+rustup override unset          # remove it
+```
+
+:::tip Reproducibility is a team feature
+
+When a teammate reports "works on my machine", the first question is `rustup show
+active-toolchain` in the project directory. A committed `rust-toolchain.toml` makes that
+question boring — which is the point.
+
+:::
+
+## 6. Cargo's job, in one table
+
+You will use these constantly from the next chapter; here is the division of labor, not
+the tutorial:
+
+| Command | What it does | Who does the work |
+|---|---|---|
+| `cargo new` | create a project skeleton | cargo |
+| `cargo build` | compile the project and dependencies | cargo orchestrates, rustc compiles |
+| `cargo run` | build, then execute | cargo + your binary |
+| `cargo check` | type-check without producing binaries | rustc (fast path) |
+| `cargo test` | build and run tests | cargo + rustc's test harness |
+| `cargo fmt` | format code | rustfmt component |
+| `cargo clippy` | lint | clippy component |
+| `cargo doc` | generate documentation | rustdoc |
+| `rustup doc` | open the offline standard docs | rust-docs component |
+
+Two flags worth knowing early because they encode *policy*, not convenience:
+
+- `--locked`: refuse to update `Cargo.lock`; fail if it is out of date. CI uses this so
+  builds are reproducible.
+- `--offline`: use only cached crates; no network. Useful on restricted machines.
+
+Dependency semantics, lockfiles, and workspaces get their full treatment in Part 5.
+For now, hold the boundary: **Cargo manages; rustc compiles.**
+
+## 7. Engineering notes and troubleshooting
+
+:::note Restricted networks
+
+rustup honors `RUSTUP_DIST_SERVER` and `RUSTUP_UPDATE_ROOT` for mirrors, and Cargo supports
+registry mirrors and proxies. If your organization mirrors toolchains, set these rather
+than fighting the installer. Downloads use HTTPS and are checksum-verified.
+
+:::
+
+:::note Disk usage
+
+Each toolchain is substantial. `rustup toolchain list` plus `rustup toolchain uninstall
+NAME` is the honest way to reclaim space. Deleting `target/` directories reclaims build
+artifacts, not toolchains.
+
+:::
+
+:::warning "cargo --version lies"
+
+It cannot lie, but it can answer a different question than you think: the shim reports the
+*active* toolchain's cargo. If two terminals disagree, one has an override, an env var, or
+a different working directory. Diagnose with `rustup show`, not by reinstalling.
+
+:::
+
+## 8. Common misconceptions
+
+:::warning rustup is the compiler
+
+No. rustup installs and selects toolchains; rustc compiles. You can use rustc and Cargo
+without rustup (a distro install proves it) — you just lose management.
+
+:::
+
+:::warning Cargo and rustc are alternatives
+
+They are layers. Cargo calls rustc. Choosing "rustc instead of Cargo" means doing
+dependency resolution, build ordering, and test orchestration by hand.
+
+:::
+
+:::warning Nightly is a faster, better Rust
+
+Nightly is the *same language* plus gated experiments, with no stability guarantee. It is
+not more optimized. This book stays on stable; nightly appears only where a tool requires
+it (e.g. miri), clearly labeled.
+
+:::
+
+:::warning Updating Rust will break my project
+
+The stability guarantee says otherwise for stable code. And when you need certainty,
+`rust-toolchain.toml` pins the exact compiler — updates become a deliberate act.
+
+:::
+
+:::warning rust-toolchain.toml is a Cargo configuration file
+
+It is rustup's file. Cargo has `Cargo.toml`; rustup has `rust-toolchain.toml`. Confusing
+them leads to editing the wrong file and wondering why nothing changed.
+
+:::
+
+:::warning The distro package is the same thing, older
+
+It is not the same thing: no channels, no components, no overrides, possible PATH
+conflicts. The management machinery is the product, not just the compiler binary.
+
+:::
+
+## 9. Summary
+
+- Four roles: rustup selects the toolchain, Cargo orchestrates the build, rustc compiles
+  each crate, the system linker finishes the binary.
+- Install via rustup.rs; install your platform's linker prerequisites; verify with version
+  commands and `rustup show`.
+- Channels (stable/beta/nightly) are release streams; components are toolchain pieces;
+  targets are platforms. Different concepts, different commands.
+- Toolchain selection follows five precedence rules; `rust-toolchain.toml` pins projects
+  reproducibly and auto-installs what it names.
+- Most early failures are PATH or linker problems, not Rust problems — diagnose with the
+  model, not by reinstalling.
+
+### Self-check
+
+**1.** Which tool actually compiles your code, and which one do you usually type?
+
+:::details Solution
+
+1. rustc compiles.
+2. You type cargo, which orchestrates rustc invocations.
+3. The `cargo` on your PATH is a rustup shim that dispatches to the active toolchain's cargo.
+
+:::
+
+**2.** Name the five override rules in precedence order.
+
+:::details Solution
+
+1. `+toolchain` shorthand.
+2. `RUSTUP_TOOLCHAIN` environment variable.
+3. Directory override (`rustup override`).
+4. `rust-toolchain.toml` file.
+5. Default toolchain.
+
+:::
+
+**3.** Component or target: clippy, `wasm32-unknown-unknown`, rust-analyzer, rust-src?
+
+:::details Solution
+
+1. clippy — component.
+2. wasm32-unknown-unknown — target.
+3. rust-analyzer — component.
+4. rust-src — component.
+
+Components are pieces of a toolchain; targets are platforms you compile for.
+
+:::
+
+**4.** Why can a correct Rust install fail with "linker not found"?
+
+:::details Solution
+
+1. rustc produces object code but uses the platform linker to finish the binary.
+2. The linker is not shipped by rustup.
+3. Fix: install the platform prerequisites (MSVC Build Tools / Xcode CLT / distro build tools).
+
+:::
+
+**5.** Whose file is `rust-toolchain.toml`, and what happens on first use if the pinned
+toolchain is missing?
+
+:::details Solution
+
+1. It is rustup's file; Cargo never reads it.
+2. rustup downloads and installs the pinned toolchain automatically on first use.
+
+:::
+
+**6.** Give two reasons to pin an exact version in a textbook repository rather than `stable`.
+
+:::details Solution
+
+1. Reproducibility: every reader and CI job sees identical compiler behavior and diagnostics.
+2. The text can reference specific output and behavior without drift between releases.
+
+(For an application project, pinning `stable` and updating deliberately is also defensible.)
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page. The override-precedence order follows the rustup book's
+documented order; all prose and diagrams are original.
+
+- [rustup.rs](https://rustup.rs/) — the official installer.
+- [The rustup book](https://rust-lang.github.io/rustup/) — concepts, overrides, environment variables.
+- [The Rust Programming Language, ch. 1.1 — Installation](https://doc.rust-lang.org/book/ch01-01-installation.html) — the official installation walkthrough.
+- [The Cargo Book](https://doc.rust-lang.org/cargo/) — the build system and package manager in full.
+- [The rustc book](https://doc.rust-lang.org/rustc/) — compiler flags and targets, when you need the layer below Cargo.

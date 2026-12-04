@@ -1,0 +1,278 @@
+---
+title: "Exercises: rustup, rustc, and Cargo"
+description: Six exercises on tool roles, channels, installation verification, override prediction, failure diagnosis, and team toolchain policy — with full solutions.
+page_id: 01.02.01 · exercises
+location: Part 1 · Getting Started → 2 · Toolchain
+tier: Core
+Prerequisites: 01.02.01 lesson — rustup, rustc, and Cargo
+time: "~35 min (Exercise 3 includes a real installation)"
+format: Conceptual + terminal verification — no Rust crates
+---
+
+# Exercises: rustup, rustc, and Cargo
+
+Six problems, rising difficulty: comprehension → classification → hands-on verification →
+prediction → diagnosis → design judgment. Exercise 3 is real terminal work on your machine;
+the rest are paper problems.
+
+:::note Honesty flag
+
+Command outputs in this book are described, not captured from runs in the authoring
+environment. Exercise 3 is where *you* produce real output and check it against the
+described expectations.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Who does the work? (comprehension)
+
+For each task, name the tool that actually performs it: **rustup**, **rustc**, **cargo**,
+or the **system linker**.
+
+| # | Task |
+|---|---|
+| a | Downloading and installing compiler version 1.100.1 |
+| b | Resolving which version of a dependency to fetch |
+| c | Turning one crate's source into object code |
+| d | Producing the final executable from object code |
+| e | Deciding that `cargo` in this directory means 1.100.1 |
+| f | Running your test functions and reporting results |
+
+:::details Hint
+
+Two of these are the quiet roles people forget: the manager and the linker. And "running
+tests" is orchestration plus a harness — name the orchestrator.
+
+:::
+
+:::details Solution
+
+1. (a) **rustup** — toolchain installation is management, not compilation.
+2. (b) **cargo** — dependency resolution is Cargo's job (rustc knows nothing about crates.io).
+3. (c) **rustc** — the compiler, one crate at a time.
+4. (d) **system linker** — rustc delegates final linking to the platform tool.
+5. (e) **rustup** — the shim consults rustup's override rules before dispatching.
+6. (f) **cargo** — it builds test binaries (via rustc's harness) and runs them.
+
+**Why it matters:** every troubleshooting question in this chapter reduces to "which role
+failed?" Manager, orchestrator, compiler, linker — four different fixes.
+:::
+
+## Exercise 2 ★★ — Channels, components, targets (classification)
+
+Classify each statement as **true** or **false**, and correct the false ones in one sentence:
+
+(a) Nightly is a more optimized build of the same compiler, so production should use it.
+
+(b) `rustup component add clippy` and `rustup target add wasm32-unknown-unknown` add the
+same kind of thing.
+
+(c) A toolchain name like `stable-x86_64-pc-windows-msvc` encodes a channel and a target triple.
+
+(d) `cargo +beta test` permanently switches your project to beta.
+
+(e) Code that compiles on stable is guaranteed by policy to keep compiling on future stable
+releases, with rare documented exceptions.
+
+:::details Hint
+
+One statement confuses a release stream with an optimization level; one confuses a tool
+with a platform; one confuses a one-off override with a permanent change.
+
+:::
+
+:::details Solution
+
+1. (a) **False.** Nightly is the same language plus gated unstable features, with no
+   stability guarantee — not a "faster" build. Production uses stable.
+2. (b) **False.** clippy is a component (a tool in the toolchain); wasm32-unknown-unknown is
+   a target (a platform's standard library). Different concepts, different commands.
+3. (c) **True.** Channel `stable`, triple `x86_64-pc-windows-msvc` (arch-vendor-os-env).
+4. (d) **False.** The `+beta` shorthand is a one-command override (precedence rule 1); the
+   next plain `cargo test` uses the normally selected toolchain again.
+5. (e) **True.** That is the stability guarantee; soundness fixes are the documented
+   exception class. Pinning via rust-toolchain.toml removes even that residual risk.
+
+**Why it matters:** the vocabulary is the diagnostic toolkit. "Channel vs component vs
+target" is the difference between fixing a version problem and fixing a platform problem.
+
+:::
+
+## Exercise 3 ★★ — Install and prove it (hands-on verification)
+
+On your own machine:
+
+(a) Install the linker prerequisites for your OS (lesson §3 table).
+
+(b) Install stable via rustup.rs.
+
+(c) Run the four verification commands and record what you observe.
+
+(d) Locate the cargo shim and the toolchain storage directory.
+
+Acceptance — you can show:
+
+1. Three version lines; `rustc` reports 1.100.1 or newer.
+2. `rustup show` names an active toolchain and a reason (e.g. default).
+3. The `cargo` you run lives under Cargo home's `bin/` (a shim), not under a distro path.
+4. You can state where toolchains are stored (rustup home).
+
+:::details Hint
+
+`which cargo` (macOS/Linux) or `where cargo` (Windows) reveals the shim. If the command is
+not found at all, do not reinstall — refresh PATH first (Exercise 5).
+
+:::
+
+:::details Solution
+
+Expected observations (shapes described; your run is the evidence):
+
+1. `rustup --version`, `rustc --version`, `cargo --version` each print a version line;
+   rustc's is 1.100.1 or newer at the time of writing.
+2. `rustup show` lists installed toolchains and the active one with its cause — on a fresh
+   install, "default host triple" or similar.
+3. `which cargo` / `where cargo` points into `~/.cargo/bin` (Windows:
+   `%USERPROFILE%\.cargo\bin`) — the shim. A path like `/usr/bin/cargo` means a distro
+   install is shadowing rustup; remove it or fix PATH order.
+4. Toolchains live in `~/.rustup/toolchains/` (Windows: `%USERPROFILE%\.rustup\...`).
+
+**Why it matters:** you now have first-hand evidence of the shim model from lesson §2 —
+the binary you type is not the binary that compiles. Every later version mystery starts
+with this check.
+
+:::
+
+## Exercise 4 ★★★ — Predict the winner (prediction)
+
+A machine has: default toolchain `stable`; a project directory containing the book's
+`rust-toolchain.toml` (pinning 1.100.1). Predict which toolchain runs in each case, and name
+the precedence rule that decides it:
+
+(a) `cargo build` inside the project, nothing else configured.
+
+(b) The developer previously ran `rustup override set beta` inside the project; now runs
+`cargo build`.
+
+(c) Same as (b), but the shell also exports `RUSTUP_TOOLCHAIN=nightly`.
+
+(d) Same as (c), but the command is `cargo +stable build`.
+
+:::details Hint
+
+The five rules, first match wins: shorthand, env var, directory override, file, default.
+Walk them top to bottom for each case.
+
+:::
+
+:::details Solution
+
+1. (a) **1.100.1** — no shorthand, no env, no directory override; the rust-toolchain.toml
+   file wins (rule 4).
+2. (b) **beta** — the directory override (rule 3) outranks the file (rule 4). This surprises
+   people who forget they set an override months ago; `rustup show` reports it.
+3. (c) **nightly** — the environment variable (rule 2) outranks the directory override.
+4. (d) **stable** — the `+stable` shorthand (rule 1) outranks everything.
+
+**Why it matters:** "which Rust is running?" is never a guess — it is a five-step lookup.
+When a teammate's build differs from yours, one of these five layers differs.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose the failures (diagnosis)
+
+For each report, give the cause, the fix, and *which role* from lesson §2 failed:
+
+(a) "I ran the installer, it said success, but `cargo: command not found`."
+
+(b) Windows: "rustc is installed, but building fails with `link.exe not found`."
+
+(c) Linux: "error: linker `cc` not found."
+
+(d) "My project builds with 1.100.1 on my machine but CI uses a different version, even
+though rust-toolchain.toml is committed."
+
+:::details Hint
+
+Three of these are not compiler problems at all. For (d), think about what CI images
+sometimes set globally.
+
+:::
+
+:::details Solution
+
+1. (a) **PATH, not installation.** Cargo home's `bin/` is not on the current shell's PATH
+   (profile not reloaded). Fix: new terminal / source the profile / verify PATH. Role:
+   the shim never got a chance to run — dispatch failed before rustup.
+2. (b) **Missing MSVC linker.** The default Windows toolchain is MSVC; `link.exe` comes from
+   Visual Studio Build Tools (C++ workload). Fix: install Build Tools, or switch to the GNU
+   toolchain. Role: system linker.
+3. (c) **Missing C linker on Linux.** rustc needs `cc`. Fix: distro build tools
+   (e.g. build-essential). Role: system linker.
+4. (d) **A higher-precedence override in CI.** Most likely `RUSTUP_TOOLCHAIN` is exported in
+   the CI image (rule 2 beats the file, rule 4), or the job invokes `cargo +something`.
+   Fix: unset the env var / remove the shorthand so the committed pin applies; verify with
+   `rustup show active-toolchain` in the CI log. Role: toolchain selection.
+
+**Why it matters:** none of these are fixed by reinstalling Rust. The model tells you which
+layer to touch — that is the whole point of learning the four roles.
+
+:::
+
+## Exercise 6 ★★★★ — Design a team policy (design judgment)
+
+A five-person team ships a library to crates.io. Mixed OSes, CI on Linux, one contributor
+uses nightly for miri experiments. Design the toolchain policy:
+
+(a) What goes in `rust-toolchain.toml`, and why that channel choice?
+
+(b) Which components, and how are they guaranteed present?
+
+(c) How does CI stay aligned with developers?
+
+(d) How are updates handled, and how does the miri user fit without dragging the team to
+nightly?
+
+:::details Hint
+
+A published library has two version questions, not one: the toolchain you develop with,
+and the oldest compiler you promise to support (MSRV — next page). Keep them separate.
+
+:::
+
+:::details Solution
+
+A defensible policy:
+
+1. (a) Pin `channel = "stable"` (or an exact version during release stabilization) in a
+   committed `rust-toolchain.toml`. Rationale: reproducible diagnostics for the team while
+   tracking the release train; exact pins when byte-for-byte reproducibility matters.
+   The library's *MSRV* is a separate promise declared in Cargo.toml and tested separately
+   (covered in the next page, 01.02.02).
+2. (b) `components = ["rustfmt", "clippy"]` in the same file, `profile = "minimal"` plus
+   those components. rustup auto-installs them with the toolchain, so "works on my machine"
+   cannot hide a missing formatter.
+3. (c) CI runs plain `cargo` commands inside the repo so the file pin applies; audit the CI
+   image for `RUSTUP_TOOLCHAIN` exports and `+toolchain` shorthands that would outrank it
+   (Exercise 5d); use `--locked` so the lockfile is honored.
+4. (d) Updates are a deliberate PR: bump the pin (or let stable move), run the suite, review
+   new lints. The miri contributor uses `cargo +nightly miri ...` locally — a rule-1
+   one-off that never changes the team's selection. Nightly is a personal tool, not a team
+   policy.
+
+**Why it matters:** toolchain policy is engineering policy: reproducibility, onboarding,
+and CI alignment in one small file. Teams that skip it pay in "works on my machine" hours.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the four roles (rustup, cargo, rustc, linker) and route any task to the right one;
+- [ ] distinguish channels, components, and targets, and correct common confusions;
+- [ ] install a stable toolchain and prove it with version commands, `rustup show`, and the shim path;
+- [ ] predict the winning toolchain under competing overrides using the five precedence rules;
+- [ ] diagnose PATH, linker, and CI-override failures without reinstalling anything; and
+- [ ] design a team toolchain policy with pinning, components, CI alignment, and an update path.
