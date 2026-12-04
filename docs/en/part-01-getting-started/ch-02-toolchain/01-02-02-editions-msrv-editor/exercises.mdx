@@ -1,0 +1,287 @@
+---
+title: "Exercises: Editions, MSRV, and Editor Setup"
+description: Six exercises on the three version concepts, edition mechanics, MSRV-aware resolution, editor setup, and policy design — with full solutions.
+page_id: 01.02.02 · exercises
+location: Part 1 · Getting Started → 2 · Toolchain
+tier: Core
+Prerequisites: 01.02.02 lesson — Editions, MSRV, and Editor Setup
+time: "~30 min (Exercise 3 includes editor setup)"
+format: Conceptual + editor verification — no Rust crates
+---
+
+# Exercises: Editions, MSRV, and Editor Setup
+
+Six problems, rising difficulty: comprehension → classification → hands-on setup →
+prediction → diagnosis → design judgment. Exercise 3 is real setup work on your machine;
+the rest are paper problems.
+
+:::note Honesty flag
+
+Command and diagnostic behavior is described from documented semantics, not captured from
+runs in the authoring environment. Version-sensitive claims (resolver 3 behavior, the
+edition-2024 compiler floor) are high-confidence but were not re-verified live this
+session; your own runs are the evidence.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which concept is it? (comprehension)
+
+For each statement, name the concept it describes: **compiler version**, **edition**, or
+**MSRV**.
+
+| # | Statement |
+|---|---|
+| a | "This crate follows the 2024 language rules." |
+| b | "The oldest compiler we promise to build with is 1.85." |
+| c | "rustup selected 1.100.1 for this directory." |
+| d | "Set in Cargo.toml and inherited from the workspace." (two concepts fit — name both) |
+| e | "Managed by rustup, not declared in Cargo.toml." |
+| f | "Opt-in per crate, and mixed values interoperate in one build." |
+
+:::details Hint
+
+Environment versus declaration is the dividing line. Two of these live in Cargo.toml;
+one lives in the toolchain.
+
+:::
+
+:::details Solution
+
+1. (a) **Edition** — which language rules apply.
+2. (b) **MSRV** — the compatibility promise (`rust-version`).
+3. (c) **Compiler version** — which rustc is active here.
+4. (d) **Edition and MSRV** — both are Cargo.toml fields and both support workspace
+   inheritance.
+5. (e) **Compiler version** — rustup manages toolchains; Cargo.toml does not select them.
+6. (f) **Edition** — per-crate opt-in with seamless interop is the edition mechanism.
+
+**Why it matters:** every version-related failure routes to one of these three concepts.
+Naming it correctly is half the diagnosis.
+
+:::
+
+## Exercise 2 ★★ — Mechanism true/false (classification)
+
+Classify each statement as **true** or **false**, and correct the false ones in one
+sentence:
+
+(a) Installing edition 2024 requires installing a special edition-2024 compiler.
+
+(b) A crate on edition 2024 cannot depend on a crate on an older edition.
+
+(c) `rust-version` tells Cargo which compiler you develop with.
+
+(d) With edition 2024's resolver, declaring `rust-version` influences which dependency
+versions Cargo selects.
+
+(e) An edition-2024 crate may declare `rust-version = "1.70"`.
+
+:::details Hint
+
+One statement reverses the meaning of MSRV; one ignores the edition floor; two deny the
+interop mechanism.
+
+:::
+
+:::details Solution
+
+1. (a) **False.** One compiler supports every edition; the `edition` field selects rules
+   per crate.
+2. (b) **False.** Editions are per-crate source rules; mixed-edition dependency graphs
+   build normally.
+3. (c) **False.** `rust-version` is the *oldest* compiler you promise to support, not the
+   one you develop with.
+4. (d) **True.** Resolver 3 prefers the newest dependency versions compatible with your
+   declared MSRV.
+5. (e) **False.** Edition 2024 requires Rust 1.85 or newer, so an honest MSRV cannot be
+   below 1.85.
+
+**Why it matters:** these five statements are the exact misconceptions that cause real
+build failures and broken promises downstream.
+
+:::
+
+## Exercise 3 ★★ — Set up the editor (hands-on verification)
+
+On your own machine:
+
+(a) Install the rust-analyzer component and verify it.
+
+(b) Install the editor integration for your editor (VS Code: the `rust-lang`
+rust-analyzer extension).
+
+(c) Enable inlay hints and set the save-time check command to `clippy`.
+
+(d) Confirm the server is running in your editor's status output.
+
+Acceptance — you can show:
+
+1. `rustup component list --installed` includes `rust-analyzer`.
+2. The editor reports the server active (status bar / server info).
+3. Your settings show inlay hints enabled and check command `clippy`.
+
+Full project-level verification (completion, go-to-definition, hover types inside a real
+crate) happens in 01.03.01, when you create your first Cargo project — rust-analyzer needs
+a project root to show its full power.
+
+:::details Hint
+
+If the extension cannot find the server, point it at the rustup component or let it
+download its own bundled binary — both are valid; just know which one you are running.
+
+:::
+
+:::details Solution
+
+Expected observations (shapes described; your run is the evidence):
+
+1. The installed-components list contains a `rust-analyzer` entry for your active
+   toolchain (remember: components are per-toolchain).
+2. The editor's rust-analyzer status shows the server running; on first launch it may
+   report indexing or "no Cargo projects" — expected until you open a project root.
+3. Settings: inlay hints on; `rust-analyzer.check.command` set to `clippy`. From your
+   first project onward, saving will surface lints alongside type errors.
+
+**Why it matters:** you now have the tool that will show inferred types and lints while
+you learn — and you know it is a separate engine from rustc, so its verdicts are
+preview, not law.
+
+:::
+
+## Exercise 4 ★★★ — Predict the outcome (prediction)
+
+A library declares `edition = "2024"` and `rust-version = "1.85"`, with resolver 3.
+Predict what happens in each case and explain why:
+
+(a) A dependency publishes a new version within your declared version range, but that
+version requires Rust 1.90. You run `cargo update`.
+
+(b) A teammate builds the library with toolchain 1.84.
+
+(c) Your crate depends on a crate written in an older edition.
+
+(d) A colleague proposes `rust-version = "1.80"` "to support more users". What is wrong
+with the proposal?
+
+:::details Hint
+
+Walk the enforcement points: resolver preference, toolchain-vs-MSRV check, per-crate
+edition interop, and the edition floor.
+
+:::
+
+:::details Solution
+
+1. (a) Cargo prefers the newest version **compatible with your MSRV (1.85)**, so it keeps
+   or selects the older compatible release rather than the one requiring 1.90. The
+   declared promise drives resolution.
+2. (b) The build fails: 1.84 predates edition 2024 support, and it is also below the
+   crate's declared MSRV. Expect an error naming the edition/MSRV requirement
+   *(wording paraphrased, not captured)*. Fix: upgrade the toolchain — the promise is
+   1.85+.
+3. (c) It compiles normally. Editions are per-crate source rules; the compiled interface
+   is shared. Mixed editions are the mechanism working.
+4. (d) The promise would be dishonest: edition 2024 cannot compile below 1.85. To support
+   1.80 you would need an older edition — a different language rule set, which this book
+   does not teach. The floor is not negotiable.
+
+**Why it matters:** the three concepts interact in exactly these ways. Predicting the
+interaction is what turns the model into a debugging tool.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose the reports (diagnosis)
+
+For each report, give the likely cause and the fix:
+
+(a) "I opened a single `.rs` file from my downloads folder. Completion barely works and
+there are no type hints."
+
+(b) "rust-analyzer underlines code in red, but `cargo check` passes cleanly."
+
+(c) "Our MSRV CI job started failing after a routine `cargo update`, even though we never
+changed our own code. We don't declare `rust-version`."
+
+:::details Hint
+
+(a) is about project context, (b) about two analysis engines, (c) about resolver behavior
+when no promise is declared.
+
+:::
+
+:::details Solution
+
+1. (a) **No Cargo project.** rust-analyzer needs a project root to resolve dependencies
+   and build the crate graph; a detached file gets limited analysis. Fix: open the
+   project root (your first one arrives in 01.03.01).
+2. (b) **Engine disagreement.** Stale analysis, a proc-macro expansion issue, or an
+   edge case in the editor engine. `cargo check` is the authority. Fix: restart
+   rust-analyzer, check proc-macro/feature settings, and trust the compiler; do not
+   rewrite correct code to appease the editor.
+3. (c) **Undeclared MSRV + newest-version resolution.** Without `rust-version`, the
+   resolver takes the newest dependencies; one of them raised its own compiler
+   requirement, and your MSRV job's older toolchain now fails the dependency's check.
+   Fix: declare `rust-version`, let resolver 3 prefer compatible versions, regenerate
+   the lockfile, and keep the MSRV CI job as the alarm.
+
+**Why it matters:** none of these are language bugs. They are context, engine, and policy
+problems — the three layers this chapter separates.
+
+:::
+
+## Exercise 6 ★★★★ — Design the policy (design judgment)
+
+A team maintains a published library with a broad user base and a separate internal
+application. Design the version policy for both:
+
+(a) Edition choice and why.
+
+(b) MSRV choice and how it is kept honest.
+
+(c) What CI must contain.
+
+(d) How updates (compiler, edition, MSRV, dependencies) are handled as deliberate acts.
+
+:::details Hint
+
+The library's promise is to strangers; the application's promise is to its own team.
+Different audiences, different policies — but the same three concepts.
+
+:::
+
+:::details Solution
+
+A defensible policy:
+
+1. (a) **Edition 2024 for both**, via workspace inheritance where possible. One rule set
+   for the team; new code starts current. Edition migration, if ever needed for older
+   branches, is a planned project with `cargo fix --edition`, not a drive-by change.
+2. (b) **Library:** a conservative MSRV (at least 1.85, the edition floor; higher only
+   when a needed API justifies it), documented in the README, with a stated policy on
+   whether MSRV bumps land in minor or major releases. **Application:** track recent
+   stable; the MSRV is effectively the deployment toolchain, pinned for reproducibility.
+3. (c) CI for the library: a stable job *and* a job pinned to the declared MSRV, both
+   using `--locked`; the MSRV job is what keeps the promise honest. Application CI: the
+   pinned toolchain from rust-toolchain.toml, `--locked`, fmt/clippy gates.
+4. (d) Updates are PRs, not accidents: dependency updates go through resolver 3 with the
+   declared MSRV in force; compiler bumps update the pin and run the suite; edition
+   bumps are explicit migrations; MSRV bumps follow the written release policy and are
+   announced to downstream users.
+
+**Why it matters:** version policy is compatibility engineering. The three concepts give
+you the levers; the policy decides who you are promising what, and CI proves you keep it.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate compiler version, edition, and MSRV and locate each one's home;
+- [ ] explain the edition mechanism (opt-in, per-crate, interoperable) without history notes;
+- [ ] declare an MSRV, state the edition-2024 floor, and explain MSRV-aware resolution;
+- [ ] install rust-analyzer and configure the settings that matter for learning;
+- [ ] predict outcomes when editions, MSRVs, and toolchains disagree; and
+- [ ] design edition/MSRV/CI policies for a library versus an application.
