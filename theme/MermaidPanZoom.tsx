@@ -18,6 +18,20 @@ export default function MermaidPanZoom() {
       svg.style.height = `${Math.max(rect.height, 360)}px`;
       svg.style.border = '1px solid var(--rp-c-divider-light, #e2e8f0)';
       svg.style.borderRadius = '8px';
+      svg.style.cursor = 'grab';
+
+      // Allow text selection inside nodes & edge labels without triggering diagram panning
+      const labels = svg.querySelectorAll<HTMLElement>(
+        '.nodeLabel, .edgeLabel, foreignObject div, foreignObject span, foreignObject p'
+      );
+      labels.forEach((el) => {
+        el.style.userSelect = 'text';
+        el.style.webkitUserSelect = 'text';
+        el.style.cursor = 'text';
+        el.addEventListener('mousedown', (e) => {
+          e.stopPropagation();
+        });
+      });
 
       try {
         const instance = svgPanZoom(svg, {
@@ -37,14 +51,12 @@ export default function MermaidPanZoom() {
     };
 
     const scanDiagrams = () => {
-      // Match any Mermaid-generated SVG (by class, data attribute, or id)
       const svgs = document.querySelectorAll<SVGSVGElement>(
         'svg.flowchart, svg[id^="mermaid"], .mermaid svg, [class*="mermaid"] svg'
       );
       svgs.forEach(attachToSvg);
     };
 
-    // Initial scan + watch DOM for Mermaid async renders & client-side route navigation
     scanDiagrams();
     const observer = new MutationObserver(() => {
       scanDiagrams();
