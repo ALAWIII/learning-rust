@@ -1,0 +1,350 @@
+---
+title: "Exercises: What Rust Is and Why It Exists"
+description: Eight conceptual exercises on memory-management strategies, bug classes, and ownership previews — with full solutions.
+page_id: 01.01.01 · exercises
+tier: Core · conceptual (no crates — paper/reading work)
+time: ~35 min
+categories: comprehension · code reading · prediction · error diagnosis · design judgment
+
+---
+
+# Exercises: What Rust Is and Why It Exists
+
+
+:::note Honesty flag
+C snippets are illustrative traces (undefined behavior means *no* output is guaranteed).
+Rust compiler behavior is described from the language rules; error text is paraphrased,
+not captured from a real run in this environment. You will run everything for real from
+chapter 2 onward.
+:::
+
+Difficulty: ★ recall → ★★★★ analyze. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Classify the strategy (comprehension)
+
+For each scenario, name the strategy (manual / GC / ownership), who frees the memory, and
+when a mistake would be caught.
+
+| # | Scenario |
+|---|---|
+| a | C: `malloc` a buffer, `free` it at the end of the function |
+| b | Python: a list's last reference disappears; CPython reclaims it |
+| c | Rust: a `String` binding goes out of scope |
+| d | C: you forget to `free` and lose the last pointer |
+| e | Python: two dicts reference each other; both names are deleted |
+| f | Rust: you pass a `String` to a function, then use the old binding |
+
+:::details Hint
+The discriminator is *who decides* and *when the error surfaces* — not whether the language
+is "modern".
+:::
+
+:::details Solution
+| # | Strategy | Who frees | When mistakes surface |
+|---|---|---|---|
+| a | Manual | You, at `free` | Runtime, if ever (UB may hide) |
+| b | GC (reference counting) | Runtime, at count zero | Mostly prevented; timing is runtime's |
+| c | Ownership | Compiler-inserted drop at scope end | Compile time (misuse rejected earlier) |
+| d | Manual | Nobody — leak | Possibly never; tooling (leak detectors) needed |
+| e | GC (cyclic collector) | Runtime, on a later GC pass | Prevented, but timing non-deterministic |
+| f | Ownership | — (program rejected) | Compile time: E0382, use after move |
+
+**Why it matters:** the three strategies are not "old vs new" — they are three different
+answers to *who decides*, with three different error-detection points. Rust's answer is
+"the compiler decides, once, before shipping".
+:::
+
+## Exercise 2 ★★ — Name the bug (comprehension)
+
+Match each definition to a term: *use-after-free, double free, dangling pointer, buffer
+over-read, data race, memory leak*.
+
+1. A pointer still refers to memory that has been freed.
+2. The same allocation is returned to the allocator twice.
+3. Two threads write/read the same location with no synchronization, at least one writing.
+4. Memory is unreachable but never reclaimed.
+5. Reading past the end of an allocation (Heartbleed's mechanism).
+6. Dereferencing a pointer whose target's lifetime has ended.
+
+Then: which of these does **safe Rust not prevent**?
+
+:::details Hint
+One term is the *state*, another is the *act* of using that state. And "waste" is not
+"unsafety".
+:::
+
+:::details Solution
+
+1. dangling pointer (the state).
+2. double free.
+3. data race.
+4. memory leak.
+5. buffer over-read.
+6. use-after-free (the act).
+
+Safe Rust prevents 1, 2, 3, 5, 6. It does **not** prevent 4: a leak performs no forbidden
+access, so it is *safe* — legal even in `#![forbid(unsafe_code)]` code (`Rc` cycles,
+`mem::forget`).
+
+**Why it matters:** precision here is the difference between understanding Rust's contract
+and believing marketing. The contract is about *access rules*, not about resource efficiency.
+:::
+
+## Exercise 3 ★★ — Trace the alias (code reading, C)
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    int *a = malloc(sizeof(int));
+    *a = 10;
+    int *b = a;      /* alias */
+    free(a);
+    printf("%d\n", *b);
+    return 0;
+}
+```
+
+What does this print? Give the *most precise* correct answer, and draw the timeline of
+states for the allocation.
+
+:::details Hint
+"It prints 10" is a trap. What does the C standard promise after `free`?
+:::
+
+:::details Solution
+The most precise answer: **the behavior is undefined — no output is guaranteed.** It may
+print 10 (freed memory often still holds old bits), print garbage (allocator reused it),
+crash, or be optimized into something unexpected, because the compiler may assume UB never
+happens.
+
+Timeline: `malloc` → allocated, owned by `a`; `*a = 10` → initialized; `b = a` → two aliases,
+still one allocation; `free(a)` → **freed**, both `a` and `b` now dangling; `*b` →
+use-after-free (UB).
+
+**Why it matters:** the bug is not "reading a stale value" — it is that the language stops
+making promises. In Rust, the analogous situation (two owners) is unrepresentable: ownership
+is singular, and lending is checked (Part 3).
+:::
+
+## Exercise 4 ★★★ — Double free and the allocator (code reading, C)
+
+```c
+int *p = malloc(16);
+free(p);
+int *q = malloc(16);   /* allocator may hand back the same block */
+free(p);               /* double free — p and q may alias the same block */
+```
+
+Explain:
+
+(a) why this can corrupt the allocator,
+
+(b) why "it ran fine on my machine" is not evidence of correctness,
+
+(c) one C discipline that reduces the risk — and its limit.
+
+:::details Hint
+Allocators keep metadata (free lists) *inside or alongside* freed blocks.
+:::
+
+:::details Solution
+(a) `free` links the block into the allocator's free list. Freeing it twice can insert it
+twice, so two future `malloc` calls may return the *same* block to different owners —
+manufacturing aliasing and corruption far from the original bug. Historically this is an
+exploitation primitive.
+
+(b) UB is timing- and allocator-dependent: the same binary can behave differently under
+another allocator, load, or compiler version. Absence of a crash is not a proof.
+
+(c) Discipline: set `p = NULL;` after `free` (then `free(p)` again is a harmless no-op,
+since `free(NULL)` is defined). Limit: it fixes only *this* pointer — aliases like `q`
+still dangle. Discipline does not compose; that is exactly why Rust moves the rule into
+the type system.
+
+**Why it matters:** this is the concrete reason "be careful" is not a memory-safety strategy
+at scale — and why the ~70% industry figures persist despite expert teams.
+:::
+
+## Exercise 5 ★★★ — Predict the cleanup (prediction, Python)
+
+```python
+# Snippet A
+def f():
+    x = {"big": [0] * 10_000_000}
+    return None
+f()
+
+# Snippet B
+def g():
+    a, b = {}, {}
+    a["b"] = b
+    b["a"] = a
+    return None
+g()
+
+# Snippet C
+def h():
+    fh = open("data.txt")
+    return fh.read()
+```
+
+Predict, for CPython:
+
+1. when is A's dict reclaimed?
+2. when is B's pair reclaimed?
+3. when is C's file closed, and what makes it deterministic? Then: how does Rust's answer differ for all three?
+
+:::details Hint
+CPython = reference counting **plus** a cyclic collector. Count the references that
+survive each function's return.
+:::
+
+:::details Solution
+
+1. A: at `f`'s return, the dict's reference count hits zero → reclaimed immediately (CPython's counting is prompt for acyclic garbage).
+2. B: `a` and `b` reference each other; deleting the names drops external counts but the cycle keeps internal counts ≥ 1. Reclamation waits for the **cyclic GC**, on its own
+schedule — non-deterministic timing, and a potential latency source.
+3. C: the file closes when the handle's count reaches zero — usually at return, but the code never *states* that; an exception path or a lingering reference delays it. The
+deterministic form is `with open(...) as fh:`, which guarantees closure at block exit.
+
+Rust: all three cleanups happen **at scope end, deterministically, by construction** —
+`Drop` runs for the dict-equivalent, the cycle-equivalent (if expressible safely at all —
+`Rc` cycles are a known leak pattern, Part 8), and the file handle. No collector, no
+`with`-discipline required: the language default is the safe pattern.
+
+**Why it matters:** GC gives safety with *non-deterministic timing*; Rust gives safety with
+*deterministic timing*. For files, locks, and sockets, timing is a correctness property,
+not just a performance one.
+:::
+
+## Exercise 6 ★★★ — Predict the compiler (prediction, Rust preview)
+
+```rust
+fn main() {
+    let s = String::from("ownership");
+    let t = s;
+    println!("{s}");
+    println!("{t}");
+}
+```
+
+Before reading on: does this compile? If not, which line fails, which ownership rule is
+involved, and what are **two** distinct fixes with different costs?
+
+:::details Hint
+Rule 2: after a move, the old binding is statically dead.
+
+Fixes can either duplicate the data or avoid needing the old binding.
+:::
+
+:::details Solution
+It does **not** compile. Line 4 (`println!("{s}")`) fails: `let t = s;` moved ownership
+into `t`, so `s` is unusable — error E0382, "borrow of moved value" *(paraphrased)*.
+Line 5 is fine.
+
+Fix 1 — clone: `let t = s.clone();` duplicates the heap data; `s` stays valid. Cost: an
+allocation + copy. Correct when you truly need two independent strings.
+
+Fix 2 — restructure: use `s` before the move, or print `t` only. Cost: zero; you change the
+program's shape instead of paying for data.
+
+(A third option, borrowing — `let t = &s;` — keeps one owner and lends access; it is the
+subject of Part 3 and the idiomatic default.)
+
+**Why it matters:** the compiler forces you to *choose* a sharing strategy explicitly —
+copy, move, or lend — instead of discovering the wrong choice in production.
+:::
+
+## Exercise 7 ★★★★ — Diagnose across a function boundary (error diagnosis, Rust preview)
+
+A colleague writes:
+
+```rust
+fn greet(name: String) {
+    println!("Hello, {name}!");
+}
+
+fn main() {
+    let user = String::from("ferris");
+    greet(user);
+    println!("logged in: {user}");
+}
+```
+
+and reports: *"error: borrow of moved value: `user`"* *(paraphrased)*. Diagnose the cause
+precisely, then give **three** fixes ranked by idiomatic quality, with the trade-off of each.
+
+:::details Hint
+Moves happen at *call sites* too: passing by value transfers ownership into the parameter.
+:::
+
+:::details Solution
+Cause: `greet` takes `String` **by value**, so `greet(user)` moves ownership into the
+parameter `name`; `name` is dropped at `greet`'s exit. Back in `main`, `user` is dead, and
+line 8 uses it → E0382. The function *consumed* the string when it only needed to *read* it.
+
+Fixes, best first:
+1. **Borrow** (idiomatic; Part 3): `fn greet(name: &str)` and call `greet(&user)`. No move,
+   no copy; the function reads without owning. This is the API-design lesson of Part 3.10.
+2. **Return it back**: `fn greet(name: String) -> String` and `let user = greet(user);`.
+   Works, but threading ownership through return values is clumsy and doesn't scale.
+3. **Clone at the call**: `greet(user.clone())`. Correct, but pays an allocation + copy to
+   work around an API that shouldn't have demanded ownership.
+
+**Why it matters:** most early borrow-checker fights are *API design* fights in disguise:
+a function that takes ownership when it only needs access. Recognizing this pattern is
+half of mastering Rust.
+:::
+
+## Exercise 8 ★★★★ — Choose and defend (design judgment)
+
+For each system, recommend a memory-management strategy (manual C / GC Python / Rust) and
+**argue the opposite side fairly**:
+
+1. A latency-critical audio processing engine (dropouts are unacceptable).
+2. A one-off internal script joining two CSVs for tomorrow's meeting.
+3. A long-lived network service handling untrusted input, maintained for a decade.
+
+:::details Hint
+Weigh: cost of a memory bug, cost of runtime pauses, cost of development time, and how
+long the code will live.
+:::
+
+:::details Solution
+Strong answers include:
+
+1. **Rust** (or C with heavy discipline): no GC pauses, deterministic cleanup, memory safety
+   under real-time constraints. *Opposite case:* an expert C team with sanitizers and a
+   mature code base may ship faster initially; Rust's ramp-up is real. The decade-long
+   safety argument usually wins for new code.
+2. **Python**: development speed dominates; the code dies tomorrow; a memory bug's blast
+   radius is one meeting. *Opposite case:* if the script silently becomes permanent
+   infrastructure (they do), the GC/safety trade was fine but the *maintainability* trade
+   may not be — rewrite triggers should be explicit.
+3. **Rust**: untrusted input + decade of maintenance is exactly where the ~70% figure
+   bites; compile-time safety compounds over years of changes by rotating maintainers.
+   *Opposite case:* a GC language (Go, Java, Python) also eliminates memory-safety bugs and
+   may have a deeper ecosystem for the domain; you pay runtime overhead and pauses instead
+   of compile-time friction. That is a legitimate choice — Rust's edge is *no GC + safety +
+   control*, not safety alone.
+
+**Why it matters:** engineering judgment means choosing the trade, not the tribe. Rust is
+the right answer for a large, well-defined region of the design space — and the wrong
+answer outside it. The next page (01.01.02) maps that region concretely.
+:::
+
+---
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] classify any cleanup scenario by strategy and detection point;
+- [ ] name six bug classes and spot them in C traces;
+- [ ] predict move/scope outcomes in preview Rust;
+- [ ] diagnose E0382 across function boundaries; and defend a strategy choice with its counterargument.
+
+If any of these felt shaky, re-read the matching lesson section before moving on — Part 3
+builds directly on this vocabulary.

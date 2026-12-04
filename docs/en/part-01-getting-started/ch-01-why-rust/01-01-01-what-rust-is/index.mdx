@@ -1,0 +1,404 @@
+---
+title: What Rust Is and Why It Exists
+description: The memory-safety problem, the three ways languages manage memory, and what Rust's ownership model guarantees — and what it does not.
+page_id: Part 1 · Getting Started → 1 · Why Rust
+location: Part 1 · Getting Started → 1 · Why Rust
+tier: Core
+Prerequisites: None — this is the first page of the book
+time: ~40 min lesson + ~35 min
+format: Conceptual — no coding environment needed yet
+---
+
+# What Rust Is and Why It Exists
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Explain why memory safety is a security problem at industrial scale, citing real data.
+2. Name the three memory-management strategies and say *when* each one catches mistakes.
+3. Define six memory-bug classes and recognize them in short C traces.
+4. State the three ownership rules and predict the outcome of simple move/scope examples.
+5. List what safe Rust guarantees — and at least three things it does **not** guarantee.
+6. Argue honestly about when a garbage-collected or manual approach is the better choice.
+
+## 1. Why this page exists
+
+Somewhere right now, a program is reading memory it no longer owns. Maybe it crashes. Maybe it
+silently reads a stale value and computes a wrong number. Maybe an attacker controls what sits
+in that freed memory, and the "wrong number" becomes a leaked password.
+
+This is not a hypothetical. In 2019, Microsoft's security response center reported that roughly
+**70% of the serious security vulnerabilities they patch were memory-safety issues** — bugs in
+C and C++ code where the program used memory incorrectly. The Chromium project reports a similar
+share (~70%) for its own serious security bugs. These are two of the most heavily reviewed code
+bases on Earth, written by experts, with fuzzers and audits — and the *language itself* kept
+letting the same class of bug through.
+
+The classic public example is **Heartbleed (CVE-2014-0160, 2014)**: OpenSSL's "heartbeat" feature
+trusted a length field from the network without checking it against the actual buffer size. A
+missing bounds check — a few lines of C — let anyone on the internet read up to 64 KB of the
+server's memory per request: private keys, session cookies, passwords. Not a logic error in the
+protocol. A *memory* error.
+
+Rust exists to make this entire category of bug a **compile-time error** instead of a
+production incident — without paying the runtime cost of a garbage collector. That single
+sentence is the "why" of the whole language. Everything else — ownership, borrowing, lifetimes,
+the sometimes-maddening compiler — is machinery in service of it.
+
+:::note What "memory safety" means here
+A program is memory-safe if it never accesses memory in a way the language's rules forbid:
+no reading freed memory, no writing past a buffer, no two threads racing on the same location
+without synchronization. It is a property of *how memory is used*, not of whether the program's
+logic is correct.
+:::
+
+## 2. Mental model: three ways to manage memory
+
+Every program that allocates memory must answer one question: **who decides when this memory
+is freed, and when?** There are exactly three mainstream answers.
+
+```mermaid
+flowchart TD
+    Q["Who decides when memory is freed?"]
+    Q --> M["Manual — the programmer<br/>C: malloc / free"]
+    Q --> G["Garbage collector — the runtime<br/>Python: automatic reclamation"]
+    Q --> O["Ownership — the compiler<br/>Rust: scope + move + borrow rules"]
+    M --> MR["Full control, no runtime cost<br/>Mistakes surface in production"]
+    G --> GR["Safe by default<br/>Runtime cost, less control over timing"]
+    O --> OR["Safe by default, no GC<br/>Mistakes surface at compile time"]
+```
+
+| | Manual (C) | Garbage collection (Python) | Ownership (Rust) |
+|---|---|---|---|
+| Who frees memory | You, explicitly (`free`) | The runtime, when it decides | The compiler inserts cleanup at scope end |
+| When mistakes are caught | At runtime — maybe never | Mostly prevented; some at runtime | At compile time |
+| Runtime bookkeeping | None | Reference counts / tracing, pauses | None for ownership itself |
+| Cleanup timing | Exactly when you say | Non-deterministic (cycles, tracing) | Deterministic: end of scope |
+| Typical failure | Use-after-free, double free, leaks | Latency spikes, cycles, finalizer surprises | Compiler rejects your program (until you fix it) |
+| Cost you pay | Discipline, audits, CVEs | CPU/memory overhead, pauses | Learning curve, compile time |
+
+Read the last row carefully. **Every strategy has a cost.** Rust does not remove the cost of
+memory management; it *moves* it — from your production users (crashes, CVEs) and from your
+runtime (GC pauses) to your compile step and your learning curve. That trade is the whole
+pitch, and it is a genuinely good trade for many systems — but it is a trade, not magic.
+
+:::tip The key insight
+Manual management checks nothing. GC checks at runtime, continuously, forever. Ownership checks
+**once, at compile time** — and then the compiled program carries no memory-management
+bookkeeping at all. That is what "zero-cost abstraction" means here: the safety work is done
+before the program ships.
+:::
+
+## 3. The bug classes ownership eliminates
+
+Here is the taxonomy you will meet throughout the book. Learn the names now; Part 3 shows the
+exact mechanism that stops each one.
+
+```mermaid
+flowchart TD
+    B["Memory bugs"] --> L["Lifetime bugs"]
+    B --> S["Spatial bugs"]
+    B --> C["Concurrency bugs"]
+    B --> W["Waste"]
+    L --> L1["Use-after-free"]
+    L --> L2["Double free"]
+    L --> L3["Dangling pointer"]
+    S --> S1["Buffer overflow / over-read"]
+    C --> C1["Data race"]
+    W --> W1["Memory leak — wasteful, but NOT a safety violation"]
+```
+
+**Lifetime bugs** — the memory is gone, but a pointer to it remains.
+
+```c
+#include <stdlib.h>
+
+int main(void) {
+    int *p = malloc(sizeof(int));
+    *p = 42;
+    free(p);      /* the memory is returned to the allocator */
+    *p = 7;       /* USE-AFTER-FREE: p still points there. Undefined behavior. */
+    return 0;
+}
+```
+
+This compiles without complaint. It may appear to work. It may corrupt the allocator's internal
+bookkeeping and crash *somewhere else, later* — the worst kind of bug to debug. Freeing twice
+(`free(p); free(p);`) is the related **double free**, which attackers have historically turned
+into code execution. A pointer that outlives its target is a **dangling pointer**; use-after-free
+is what happens when you *use* one.
+
+**Spatial bugs** — the memory exists, but you access outside it. Heartbleed was a buffer
+**over-read**; the writing version is a buffer **overflow**. In C, `arr[10]` on a 10-element
+array (valid indices 0–9) is undefined behavior. In safe Rust, the same access is bounds-checked:
+it **panics** — a controlled, immediate crash with a message — instead of silently corrupting
+neighboring memory. A panic is a bug; silent corruption is a vulnerability.
+
+**Concurrency bugs** — two threads access the same location, at least one writes, and nothing
+synchronizes them: a **data race**. The result depends on timing; it is undefined behavior in
+C/C++ and a endless source of "works on my machine" failures. Safe Rust rejects data races at
+compile time (Part 10 shows how).
+
+**Waste** — a **memory leak** is memory you can no longer reach but never freed. Note the
+diagram's honest caveat: leaks are *wasteful but safe* — no forbidden access occurs. **Safe Rust
+does not prevent leaks**, and you will meet legal, safe ways to leak (Part 8: `Rc` cycles,
+`mem::forget`). Anyone who tells you "Rust prevents all memory bugs" is overselling.
+
+:::warning Undefined behavior is not "a wrong answer"
+In C, use-after-free does not mean "you read a stale value". It means the language makes **no
+promises at all**: the optimizer may assume it cannot happen and delete code around it. The
+program may print 42, print garbage, crash, or appear fine until the day it doesn't.
+:::
+
+## 4. What ownership actually is
+
+Rust's answer is a small set of rules, enforced by the compiler, about who owns each value.
+You will spend all of Part 3 on them; here is the shape of the idea:
+
+1. **Every value has exactly one owner** — the variable it is bound to.
+2. **Ownership can be moved** (assigned elsewhere, passed to a function). After a move, the old
+   variable may no longer be used — the compiler checks this.
+3. **When the owner goes out of scope, the value is cleaned up automatically, exactly once.**
+   This cleanup is called `drop`.
+
+A preview, so the rules are not abstract:
+
+```rust
+fn main() {
+    let a = String::from("hello");
+    let b = a;          // ownership MOVES from a to b
+    println!("{a}");    // compile error: a no longer owns the string
+}
+```
+
+The compiler rejects this with error **E0382**, "borrow of moved value: `a`" *(message
+paraphrased — this book's environment did not run the compiler; you will reproduce the real
+diagnostic yourself once your toolchain is installed in chapter 2)*. The program never ships,
+so the bug never reaches a user. Compare with the C version in §3: same *shape* of mistake
+(using something whose ownership ended), opposite *time of discovery*.
+
+Two more ideas complete the picture, both developed later:
+
+- **Borrowing** (Part 3): you can lend temporary access to a value without giving up ownership —
+  either any number of read-only loans, or exactly one writable loan, never both at once.
+  "Aliasing XOR mutability" is the slogan; it is also what kills data races.
+- **Deterministic cleanup**: because cleanup happens at scope end, Rust frees not just memory
+  but *any* resource — files, sockets, locks — at a predictable moment, with no collector.
+  Python gives you this only when you remember `with open(...)`; in Rust it is the default
+  for every resource type (Part 8).
+
+### What "zero-cost" does and does not mean
+
+Ownership enforcement happens entirely at compile time: no reference counting, no tracing, no
+GC pauses in the compiled program. But "zero-cost" does not mean "zero checks anywhere": safe
+indexing is bounds-checked at runtime (cheap, often optimized away), and panics have machinery.
+The precise claim is: **the abstractions compile down to code you could have written by hand** —
+the safety *model* adds no runtime layer.
+
+## 5. Guarantees — and honest non-guarantees
+
+For **safe Rust** (code with no `unsafe` blocks, using the standard library as shipped):
+
+**Guaranteed:**
+- No use-after-free, double free, or dangling-pointer access.
+- No buffer overflow/over-read via safe indexing (out-of-bounds panics instead).
+- No data races.
+- No null-pointer dereference in the everyday type system (`Option` replaces null — Part 4).
+- Deterministic resource cleanup at scope end.
+
+**Not guaranteed:**
+- **No logic bugs.** The compiler cannot know your tax formula is wrong.
+- **No leak freedom.** Leaks are safe; `Rc` cycles and `mem::forget` are legal.
+- **No deadlock freedom.** Two threads waiting on each other's locks is a logic error Rust
+  allows (Part 10 teaches patterns to avoid it).
+- **No panic freedom.** Bounds checks, `unwrap`, and explicit `panic!` all abort the current
+  thread in a controlled way.
+- **Nothing about `unsafe` code.** `unsafe` is an escape hatch where *you* take over the proof
+  obligations (Part 13). The guarantees above are conditional on it being used correctly.
+
+This table is the honest contract. Rust shifts a large, well-defined class of bugs to compile
+time. It does not make you a better algorithm designer, and it does not abolish debugging.
+
+## 6. The trade-offs, stated plainly
+
+A textbook that only sells is propaganda. Here is what Rust costs:
+
+- **Learning curve.** Ownership is a genuinely new concept for most programmers, including
+  experienced ones. Expect weeks of friction, not hours. This book is structured around that fact.
+- **Compile times.** Rust compiles slower than C or Go for comparable projects. The check that
+  saves you in production is paid for at every build.
+- **The borrow checker is conservative.** It rejects some programs that are actually correct,
+  because proving them correct is beyond its rules. You will sometimes restructure working
+  logic to satisfy it (Part 3 teaches the standard patterns; Part 8 shows escape hatches).
+- **Ecosystem maturity varies.** For systems tools, CLIs, and network services, Rust's ecosystem
+  is strong. For numerical computing, ML, or quick GUI mockups, Python's ecosystem is deeper
+  and iteration is faster.
+- **Prototyping speed.** "Make it compile" is real overhead when you are still figuring out
+  *what* to build. A Python spike followed by a Rust implementation is a legitimate workflow.
+
+When is the trade worth it? When the software is **long-lived, correctness-critical, or
+performance-critical** — and when the cost of a memory bug is high. The next page
+(01.01.02, *Where Rust Fits*) works through concrete use cases and a fair comparison with
+C and Python.
+
+## 7. Guided walkthrough: one bug, three languages
+
+**The scenario.** A function builds a greeting, hands it to another part of the program, and
+the original binding tries to use it afterwards.
+
+**C — manual.** You `malloc` a buffer, `free` it when you believe you are done, and a second
+pointer (an *alias*) still refers to it. Reading through the alias is use-after-free. Nothing
+in the language tracks the alias; discipline and tooling (sanitizers, audits) are your only
+defense, and they are probabilistic.
+
+**Python — GC.** You cannot use-after-free: the runtime keeps the object alive while any
+reference exists. The cost is continuous bookkeeping, and cleanup *timing* is not yours:
+objects in reference cycles wait for the cyclic collector, which runs on its own schedule.
+For a web script this is irrelevant; for a latency-critical audio thread it can be disqualifying.
+
+**Rust — ownership.** The moment you hand the greeting to another binding, ownership moves.
+The original binding is statically dead; any later use is a compile error (E0382). If you
+*genuinely* need shared access, you must say so explicitly — borrow it (Part 3), clone it
+(pay for a copy), or share it via `Rc` (Part 8). The language forces the design decision you
+would otherwise make implicitly and get wrong.
+
+Trace the C version line by line in [Exercise 3](./exercises); predict the Rust outcome in
+Exercise 6 before reading its solution.
+
+## 8. Common misconceptions
+
+:::warning Rust prevents all bugs
+It prevents a specific, large class: memory-safety and data-race bugs in safe code.
+
+Logic bugs, leaks, deadlocks, and panics remain your responsibility.
+
+:::
+
+:::warning Ownership is a garbage collector
+There is no runtime collector.
+
+Rules are checked at compile time;
+
+cleanup is inserted at scope end.
+
+A running Rust program does no ownership bookkeeping.
+
+:::
+
+:::warning Safe Rust can't leak memory
+It can. Leaks violate no access rule, so they are safe.
+
+Rust prevents *unsafety*, not *waste*.
+:::
+
+:::warning Rust has no runtime at all
+It has a small one: allocator, panic/unwinding machinery, std initialization.
+
+The claim is "no GC, no green-thread scheduler, no heavy managed runtime" — not literally zero.
+:::
+
+:::warning The borrow checker is arbitrary
+It enforces one coherent rule — aliasing XOR mutability — conservatively.
+
+When it rejects you, there is almost always a standard restructuring (Parts 3 and 8 catalog them).
+:::
+
+:::warning Rust is C++ with nicer syntax
+The default semantics differ fundamentally: values move instead of copy,
+bindings are immutable by default, there is no inheritance, and the safety model is enforced rather than conventional.
+
+Syntax is the smallest difference.
+
+:::
+
+:::note Historical note
+Rust began in 2006 as Graydon Hoare's personal project, was sponsored by Mozilla from 2009,
+and reached 1.0 on 15 May 2015. This book teaches the current edition (2024) and current
+stable toolchain only.
+:::
+
+## 9. Summary
+
+- Memory-safety bugs are ~70% of serious security bugs in major C/C++ code bases; Heartbleed
+  is the canonical example.
+- Three strategies exist: manual (C), garbage collection (Python), ownership (Rust). They
+  differ in *who frees*, *when errors are caught*, and *what you pay*.
+- Ownership = one owner, moves are checked, cleanup at scope end — enforced at compile time,
+  with no runtime collector.
+- Safe Rust guarantees memory safety and data-race freedom; it does **not** guarantee freedom
+  from logic bugs, leaks, deadlocks, or panics.
+- The costs are real: learning curve, compile times, a conservative checker. The trade pays
+  off for long-lived, correctness- or performance-critical software.
+
+### Self-check
+
+Answer before opening each solution.
+
+**1.** In one sentence: what does Rust move from runtime/production to compile time?
+
+:::details Solution
+The detection of memory-safety and data-race bugs: manual management finds them in production
+(or never), GC prevents them with continuous runtime work, Rust rejects them once, at compile
+time, with no runtime bookkeeping.
+:::
+
+**2.** Name the three ownership rules.
+
+:::details Solution
+
+1. Every value has exactly one owner.
+2. Ownership can be moved; the old binding becomes
+unusable.
+3. When the owner leaves scope, the value is dropped automatically, exactly once.
+
+:::
+
+**3.** Is a memory leak a memory-safety violation? Does safe Rust prevent it?
+
+:::details Solution
+
+No — no forbidden access occurs, so it is safe.
+
+No — safe Rust permits leaks (`Rc` cycles,`mem::forget`).
+
+Rust prevents unsafety, not waste.
+
+:::
+
+**4.** Why is a Rust out-of-bounds panic better than a C buffer over-read, if both are bugs?
+
+:::details Solution
+
+The panic is controlled, immediate, and diagnosable;
+
+it cannot leak neighboring memory or corrupt state.
+
+The C over-read is undefined behavior: silent data exposure (Heartbleed) or corruption with no promise about what happens next.
+
+:::
+
+**5.** Give two costs of Rust's approach that a GC language does not pay.
+
+:::details Solution
+Any two of: the ownership learning curve; slower compile times; a conservative borrow checker
+that rejects some correct programs; slower early prototyping.
+
+(GC languages pay runtime overhead and pause timing instead.)
+:::
+
+**6.** True or false: "A running Rust program continuously checks ownership rules."
+
+:::details Solution
+False. Checks happen at compile time. The compiled program carries no ownership bookkeeping;
+only ordinary runtime checks like bounds checks remain.
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Programming Language, ch. 4 — Understanding Ownership](https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html) — the official treatment of what Part 3 covers here in depth. Read ahead if curious.
+- [Microsoft MSRC (2019): We need a safer systems programming language](https://msrc.microsoft.com/blog/2019/07/we-need-a-safer-systems-programming-language/) — source of the ~70% figure.
+- [Chromium: Memory safety](https://www.chromium.org/Home/chromium-security/memory-safety/) — Chromium's ~70% figure and approach.
+- [CVE-2014-0160 (Heartbleed)](https://www.cve.org/CVERecord?id=CVE-2014-0160) — the canonical record.
+- [Announcing Rust 1.0](https://blog.rust-lang.org/2015/05/15/Rust-1.0.html) — historical anchor.
+- [rust-lang.org](https://www.rust-lang.org/) — the project home.
