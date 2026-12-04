@@ -1,0 +1,434 @@
+---
+title: Where Rust Fits
+description: Where Rust earns its keep, where it does not, and a fair three-way comparison with C and Python — judged on control, safety, iteration speed, and total cost.
+page_id: 01.01.02
+location: Part 1 · Getting Started → 1 · Why Rust
+tier: Core
+Prerequisites: 01.01.01 — What Rust Is and Why It Exists
+time: "~35 min lesson + ~30 min exercises"
+format: Conceptual — no coding environment needed yet
+---
+
+# Where Rust Fits
+
+The previous page established Rust's contract: memory safety and data-race freedom, checked
+at compile time, with no garbage collector — paid for with a learning curve and compile time.
+This page answers the only question that matters next: **should your project pay that price?**
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Judge a project against five decision axes instead of language loyalty.
+2. Compare C, Python, and Rust fairly on safety, timing, iteration, deployment, and ecosystem.
+3. Name concrete domains where Rust earns its keep, and explain why in one sentence each.
+4. Name concrete situations where C or Python is the better engineering choice.
+5. Design a Python-surface / Rust-core split and state what crossing the boundary costs.
+6. Construct the strongest honest argument *against* your own choice before committing.
+
+## 1. Why this page exists
+
+Language arguments fail because they compare vibes. "Rust is fast." "Python is productive."
+"C is simple." All true, all useless without a project attached.
+
+The honest framing is **cost allocation**. Every software project pays for memory management,
+correctness, and performance somewhere. The only choice is *where*:
+
+- **C** makes you pay in discipline, audits, and — when discipline fails — incidents.
+- **Python** makes you pay in runtime overhead and in the speed of the hot path, but refunds
+  you enormous development speed.
+- **Rust** makes you pay in learning curve and compile time, and refunds you safety without a
+  collector.
+
+None of these is universally better. They are different points in the same trade space.
+A one-off script and a decade-long public-facing service sit at opposite ends of that space,
+and the right language differs accordingly. This page gives you the axes to locate any
+project in that space — and the discipline to argue the other side.
+
+:::note Scope of the comparison
+Per this book's curriculum, the comparison here is deliberately limited to **C and Python**:
+the manual-management anchor and the garbage-collected anchor. They bracket the design space
+cleanly, and most readers arrive from one of them.
+:::
+
+## 2. Mental model: five decision axes
+
+Before comparing languages, locate your project on these axes:
+
+1. **Blast radius of a memory or concurrency bug.**
+   One wrong number in tomorrow's meeting, or leaked private keys for a million users?
+   The higher the blast radius, the more compile-time safety is worth.
+
+2. **Lifetime and maintainer churn.**
+   Code that dies Friday needs no decade of safety. Code maintained for ten years by
+   rotating engineers accumulates exactly the kind of subtle memory bugs that expert
+   teams keep shipping — the ~70% industry figure from the previous page is a *maintenance*
+   statistic, not a rookie statistic.
+
+3. **Timing and control.**
+   Are GC pauses acceptable? Do you need deterministic cleanup of files, locks, and sockets?
+   Direct hardware access, a freestanding binary, no runtime at all? Control pushes toward
+   C and Rust; tolerance pushes toward Python.
+
+4. **Iteration speed.**
+   How fast must you discover *what* to build? When requirements change daily, the
+   edit-run-see loop dominates everything else, and Python's loop is the shortest.
+
+5. **Ecosystem depth.**
+   Does the domain already have mature libraries, tooling, and examples? Rewriting a
+   solved problem in a new language is a cost, not a feature.
+
+One modifier cuts across all five: **team ramp-up budget**. A team with six months and a
+mandate can absorb Rust's curve; a team shipping next month cannot. Be honest about which
+team you actually have.
+
+## 3. The three-way comparison
+
+| Axis | C | Python | Rust |
+|---|---|---|---|
+| Memory safety | None enforced; misuse is undefined behavior | Safe by construction, at runtime | Safe code checked at compile time |
+| When memory bugs surface | In production, or never | Mostly prevented; errors raise at runtime | Rejected before the program ships |
+| Runtime model | No managed runtime | Interpreter + reference counting + cyclic GC | No GC; small runtime; deterministic drop |
+| CPU performance | Native code; the reference ceiling | Pure-Python loops far slower; native libraries close the gap | Native code; same class as C |
+| Latency predictability | Full control | Interpreter and GC jitter | No GC pauses; cleanup at scope end |
+| Iteration speed | Slow: compile + manual memory | Fastest: edit, run, see | Middle: compile + borrow checker |
+| Learning curve | Small language, hard mastery (UB) | Gentle | Steep upfront, then flattens |
+| Deployment | Binary + platform toolchain | Interpreter + environment + dependencies | Single self-contained binary in most cases |
+| Concurrency | Threads + manual synchronization; data races possible | CPython's GIL traditionally serializes CPU-bound threads | Data-race-free threads in safe code |
+| Ecosystem sweet spots | OS, embedded, legacy, the universal ABI | Data, ML, scripting, glue, notebooks | Systems, CLIs, services, Wasm, Python tooling |
+| Interop | The C ABI is the lingua franca | C extensions, ctypes/cffi | Speaks the C ABI both ways; PyO3 for Python |
+
+Three honesty notes on this table:
+
+:::note Performance claims here are qualitative
+C and Rust occupy the **same performance class**. Which one wins depends on the code, the
+allocator, and the workload; neither has a blanket advantage, and this book will not quote
+benchmark numbers it has not measured. Pure-Python compute loops are typically far slower
+than native code — but the gap shrinks or vanishes when the hot path already runs in native
+libraries such as NumPy, polars, or PyTorch. "Python is slow" is a statement about loops,
+not about pipelines.
+:::
+
+:::note The GIL is changing
+CPython's global interpreter lock traditionally prevents parallel execution of Python
+bytecode across threads. Optional free-threaded builds (3.13 and later) are removing that
+limit, but the ecosystem is still adapting. Treat "Python threads can't use multiple cores"
+as a statement about the *traditional* build, not a law of nature.
+:::
+
+:::note Deployment is a real axis
+A Rust CLI ships as one binary a user downloads and runs. A Python CLI ships an interpreter
+version, a virtual environment, and a dependency resolution step. For tools distributed to
+strangers, this difference alone has driven many teams to Rust — it is about *distribution
+cost*, not raw speed.
+:::
+
+## 4. Where Rust earns its keep
+
+Concrete domains, each with the axis that decides it:
+
+1. **Public-facing network services.**
+   Untrusted input plus years of maintenance is exactly where memory bugs become CVEs.
+   Compile-time safety compounds across every future change. *(Axes 1, 2.)*
+
+2. **CLIs and developer tools.**
+   Instant startup, one binary, no runtime to install, identical behavior across platforms.
+   ripgrep, fd, and bat are the canonical examples. *(Axes 3, 5 — distribution.)*
+
+3. **The engine inside Python tooling.**
+   ruff (linting), uv (package management), polars (dataframes), Hugging Face tokenizers:
+   Python's surface, Rust's core. This is not Rust *replacing* Python — it is Rust making
+   Python's ecosystem faster from underneath. *(Axes 3, 4.)*
+
+4. **Systems and embedded software.**
+   No GC, `no_std`, direct hardware control, deterministic cleanup. The Linux kernel accepts
+   Rust; AWS's Firecracker microVM monitor is written in it. *(Axis 3.)*
+
+5. **WebAssembly.**
+   Near-native compute in the browser, small binaries, no runtime to ship. The wasmtime
+   runtime itself is Rust. *(Axes 3, 5.)*
+
+6. **Latency-critical software.**
+   Audio engines, game loops, trading gateways: a GC pause is a dropped frame or a missed
+   deadline. Deterministic cleanup is a correctness property here, not a nicety. *(Axis 3.)*
+
+7. **Long-lived correctness-critical infrastructure.**
+   Anything maintained for a decade by people who did not write it. Safety that survives
+   maintainer turnover is the quiet superpower. *(Axis 2.)*
+
+Real projects you can inspect:
+
+| Project | What it is | Why Rust there |
+|---|---|---|
+| ripgrep | Code search CLI | Speed + single-binary distribution |
+| ruff | Python linter | Native-speed analysis under a Python workflow |
+| uv | Python package manager | Fast resolution/install; replaces slow tooling |
+| polars | Dataframe library | Parallel native engine, Python API |
+| tokenizers | NLP tokenization | Hot path for ML pipelines, Python API |
+| Firecracker | microVM monitor | Small, safe, fast virtualization boundary |
+| wasmtime | Wasm runtime | Systems-level safety for untrusted bytecode |
+
+## 5. Where Rust is the wrong tool
+
+The same honesty that recommends Rust must also rule it out:
+
+1. **One-off scripts and glue.**
+   Joining two CSVs for tomorrow's meeting: Python finishes before Rust compiles. The blast
+   radius is one meeting; iteration speed is the only axis that matters.
+
+2. **Exploratory data science and ML research.**
+   Notebooks, PyTorch, the scientific stack, and the edit-run-see loop dominate. Rust's ML
+   ecosystem exists but is thinner; choosing it here pays a tax for little return.
+
+3. **Short-lived prototypes with churning requirements.**
+   When you do not yet know *what* to build, "make it compile" is overhead on every
+   iteration. Prototype in Python; plan the rewrite path explicitly.
+
+4. **Teams without ramp-up budget.**
+   A steep curve is a real cost even when the destination is worth it. If the team cannot
+   absorb it, the honest answer is the language they already ship safely in.
+
+5. **Targets and toolchains that only speak C.**
+   Deep embedded targets with vendor C compilers only, certified toolchains in regulated
+   industries, platforms where a C compiler exists and nothing else does. C's portability
+   is unmatched, and Rust does not erase it.
+
+6. **Massive existing C codebases.**
+   Rewriting a million lines of working, audited C is a risk project, not a safety project.
+   The mature move is incremental: Rust at the edges, speaking the C ABI (Part 13).
+
+### C's durable strengths, stated fairly
+
+- A C compiler exists for essentially every platform that runs code.
+- The C ABI is the universal meeting point between languages; Rust interops with it rather
+  than replacing it.
+- The object model is small and transparent; compile times are fast.
+- Decades of hardened tooling, certification paths, and existing code.
+
+### Python's durable strengths, stated fairly
+
+- The shortest edit-run-see loop in mainstream programming.
+- An unmatched data/ML/scientific ecosystem, with hot paths already native.
+- Notebooks, glue, readability, and a vast hiring pool.
+- "Slow" is often irrelevant: total cost is development time **plus** run time, and for
+  most scripts the run time is rounding error.
+
+:::tip The rewrite-trigger discipline
+Choosing Python today is not a failure. Failing to define *when you would rewrite* is.
+Write the trigger down: "if this becomes permanent infrastructure", "if p99 latency exceeds
+the budget", "if the hot path dominates the profile". A planned migration is engineering;
+an accidental permanent prototype is debt.
+:::
+
+## 6. The hybrid pattern: Python surface, Rust core
+
+The most important practical pattern in this comparison is not "choose one" — it is **split
+the system**:
+
+```mermaid
+flowchart LR
+    P["Python surface APIs, notebooks, iteration"] -->|"PyO3 / maturin"| R["Rust core hot paths, safety"]
+    R -->|"C ABI"| C["C libraries existing systems"]
+    P -->|"ctypes / cffi"| C
+```
+
+Python keeps what it is best at — orchestration, APIs, exploration. Rust takes the hot core
+and the safety-critical boundary. PyO3 and maturin make the bridge routine; the C ABI keeps
+existing C libraries reachable from both sides.
+
+Rules for the split, in order:
+
+1. **Profile first.**
+   Find the actual hot path. Guessing which 5% of the code is slow is how rewrite projects
+   fail.
+
+2. **Keep the dynamic surface.**
+   Do not move orchestration, configuration, or notebook-facing APIs into Rust. You would
+   pay Rust's iteration cost where Python's speed matters most.
+
+3. **Move only the hot core.**
+   A tokenizer, a parser, a numeric kernel — a small, stable, well-defined boundary.
+
+4. **Batch across the boundary.**
+   Per-item calls and data copies between Python and Rust can eat the entire win. Cross
+   rarely, cross in bulk.
+
+5. **Measure end to end.**
+   The microbenchmark of the Rust kernel is not the result; the pipeline's wall-clock time
+   is the result.
+
+6. **Plan distribution.**
+   Native extensions mean wheels per platform and a CI build matrix. maturin handles the
+   mechanics; you still own the decision.
+
+This pattern explains the table in §4: ruff, uv, polars, and tokenizers are all exactly this
+shape. Rust's fastest-growing role is not replacing dynamic languages — it is being their
+engine.
+
+## 7. A decision procedure
+
+Run the questions in order; stop at the first decisive answer:
+
+```mermaid
+
+flowchart TD
+    A["Long-lived code or untrusted input?"] -->|"no"| B["One-off script or fast exploration?"]
+    A -->|"yes"| C["Need no-GC timing or hardware control?"]
+    B -->|"yes"| PY["Python ship the insight"]
+    B -->|"no"| D["Prototype in Python write the rewrite trigger"]
+    C -->|"yes"| E["C-only target or large audited C base?"]
+    C -->|"no"| F["Rust core Python surface"]
+    E -->|"yes"| G["Stay in C add Rust at the edges"]
+    E -->|"no"| RS["Rust safety without GC"]
+```
+
+Then do the part most teams skip:
+
+1. State your choice in one sentence with the axis that decided it.
+2. Construct the **strongest honest argument against it** — not a strawman.
+3. Write down what evidence would change your mind (a profile, a latency budget, a
+   maintenance horizon, a hiring constraint).
+4. Define the rewrite trigger if you chose the fast path.
+
+A choice you cannot argue against is a preference, not a decision.
+
+## 8. Common misconceptions
+
+:::warning Rust replaces Python
+
+The evidence says symbiosis: ruff, uv, polars, tokenizers. Rust is increasingly what Python
+runs on top of, not what Python gets replaced by.
+
+:::
+
+:::warning Rust is always faster than C
+
+Same performance class. The winner depends on code, allocator, and workload. Blanket
+claims in either direction are marketing, not measurement.
+
+:::
+
+:::warning Rust is only for systems programmers
+
+CLIs, network services, WebAssembly, and Python tooling are mainstream Rust today. The
+systems roots are real; the ceiling is not.
+
+:::
+
+:::warning Python is slow, therefore bad
+
+Total cost is development time plus run time. For most scripts the run time is irrelevant,
+and for most data pipelines the hot path is already native. Judge the pipeline, not the loop.
+
+:::
+
+:::warning Rewrite everything in Rust
+
+Rewrites are risk projects: they re-introduce bugs the old code already survived. Interop
+first, incremental boundaries, measured wins. The C ABI exists precisely so you do not have
+to start over.
+
+:::
+
+:::warning If it compiles, it's correct
+
+The previous page's contract still holds: Rust eliminates memory-safety and data-race bugs
+in safe code. Logic bugs, leaks, deadlocks, and panics remain yours.
+
+:::
+
+## 9. Summary
+
+- Choose by five axes: blast radius, lifetime/churn, timing/control, iteration speed,
+  ecosystem depth — modified by team ramp-up budget.
+- C and Rust share the native performance class; Python trades loop speed for iteration
+  speed, and its native libraries erase much of the gap.
+- Rust earns its keep in public-facing services, CLIs, Python tooling engines, systems and
+  embedded, Wasm, latency-critical software, and long-lived infrastructure.
+- C and Python remain the right answers for scripts, exploration, C-only targets, audited
+  C codebases, and teams without ramp-up budget.
+- The hybrid pattern — Python surface, Rust core, profiled and batched across the boundary —
+  is the most common winning shape in practice.
+- Every decision deserves its strongest counterargument and a written rewrite trigger.
+
+### Self-check
+
+**1.** Name the five decision axes.
+
+:::details Solution
+
+1. Blast radius of a memory/concurrency bug.
+2. Lifetime and maintainer churn.
+3. Timing and control (GC pauses, deterministic cleanup, hardware).
+4. Iteration speed.
+5. Ecosystem depth.
+
+Modifier: team ramp-up budget.
+
+:::
+
+**2.** Which two axes most favor Rust for a public-facing parser service maintained for a decade?
+
+:::details Solution
+
+1. Blast radius: untrusted input means memory bugs become security incidents.
+2. Lifetime/churn: ten years of rotating maintainers is where compile-time safety compounds.
+
+Timing may also matter, but these two are decisive on the stated facts.
+
+:::
+
+**3.** Why does "Python is slow" often not matter in a data pipeline?
+
+:::details Solution
+
+1. The hot path usually runs in native libraries (NumPy, polars, PyTorch), not Python loops.
+2. Total cost is development time plus run time; iteration speed often dominates.
+3. The correct unit of judgment is the pipeline's wall-clock time, not the language of its glue.
+
+:::
+
+**4.** Give two durable C strengths that Rust does not erase.
+
+:::details Solution
+
+1. Ubiquitous portability: a C compiler exists for essentially every target.
+2. The C ABI as the universal interop point — Rust speaks it, not replaces it.
+
+Also acceptable: certified toolchains in regulated industries; fast compiles; the enormous
+existing audited code base.
+
+:::
+
+**5.** What is the first step before moving a Python hot path to Rust?
+
+:::details Solution
+
+1. Profile the real workload.
+2. Identify the actual hot path and its share of wall-clock time.
+3. Estimate the boundary cost (calls, copies) before writing any Rust.
+
+Guessing the hot path is the classic way rewrite projects fail.
+
+:::
+
+**6.** True or false: "Rust guarantees lower latency than C."
+
+:::details Solution
+
+1. False.
+2. Both are native, no-GC languages in the same performance class.
+3. Latency depends on the code, allocator, and workload; Rust's guarantee is about *safety*,
+   not about beating C.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Programming Language, ch. 1 — Getting Started](https://doc.rust-lang.org/book/ch01-00-getting-started.html) — official installation and first steps (covered in chapter 2 of this book).
+- [rust-lang.org](https://www.rust-lang.org/) — the project home; production use cases.
+- [PyO3](https://pyo3.rs/) — the Rust–Python bridge used by the hybrid pattern.
+- [maturin](https://www.maturin.rs/) — build and publish Python wheels with Rust cores.
+- [Astral (ruff, uv)](https://docs.astral.sh/) — the Python-surface / Rust-core pattern in production.
+- [polars](https://pola.rs/) — a Rust dataframe engine with a Python API.
+- [Firecracker](https://firecracker-microvm.github.io/) — a Rust microVM monitor; systems-grade safety case study.

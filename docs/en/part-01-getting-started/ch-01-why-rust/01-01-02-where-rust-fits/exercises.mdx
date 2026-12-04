@@ -1,0 +1,275 @@
+---
+title: "Exercises: Where Rust Fits"
+description: Six conceptual exercises on choosing between C, Python, and Rust — with full solutions.
+page_id: 01.01.02 · exercises
+location: Part 1 · Getting Started → 1 · Why Rust
+tier: Core
+Prerequisites: 01.01.02 lesson — Where Rust Fits
+time: "~30 min"
+format: Conceptual — paper/reading work, no crates
+---
+
+# Exercises: Where Rust Fits
+
+Six problems, rising difficulty: comprehension → classification → prediction → design
+judgment → steelman analysis. These are judgment exercises; where trade-offs are genuine,
+the solution shows the *reasoning*, not a single sanctioned answer.
+
+:::note Honesty flag
+No code was compiled or run in this environment. The Python snippets are illustrative
+workload shapes, not measured benchmarks. Performance statements are qualitative.
+:::
+
+Difficulty: ★ recall → ★★★★ analyze. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Locate the axes (comprehension)
+
+Name the five decision axes from memory. Then, for each mini-scenario, name the **one axis
+that dominates** the choice:
+
+| # | Scenario |
+|---|---|
+| a | A script joining two CSVs for tomorrow's meeting |
+| b | A parser for untrusted network input, maintained for ten years |
+| c | An audio engine where a 10 ms pause is a dropped frame |
+| d | ML research where the model architecture changes daily |
+
+:::details Hint
+
+Ask: what is the most expensive thing that can go wrong here — an incident, a pause,
+a slow discovery, or a wasted week?
+:::
+
+:::details Solution
+
+The five axes:
+
+1. Blast radius of a memory/concurrency bug.
+2. Lifetime and maintainer churn.
+3. Timing and control.
+4. Iteration speed.
+5. Ecosystem depth.
+
+Dominant axis per scenario:
+
+1. (a) Iteration speed — the code dies tomorrow; minutes-to-answer is everything.
+2. (b) Blast radius (with lifetime a close second) — untrusted input turns memory bugs into CVEs.
+3. (c) Timing and control — GC pauses are a correctness failure, not an inconvenience.
+4. (d) Iteration speed (with ecosystem depth) — discovery rate dominates; the scientific stack lives in Python.
+
+**Why it matters:** naming the dominant axis converts a language argument into an
+engineering observation two people can check.
+:::
+
+## Exercise 2 ★★ — Three-way classification (classification)
+
+For each system, choose C, Python, or Rust as the *primary* language and give a one-line
+reason. Where a hybrid is the honest answer, say which part goes where.
+
+| # | System |
+|---|---|
+| a | A CLI search tool distributed to strangers on three platforms |
+| b | A notebook exploring a new dataset with plots and models |
+| c | A public API service parsing untrusted payloads, expected to live a decade |
+| d | Firmware for a target whose vendor ships only a C compiler |
+| e | A Python dataframe library whose groupby is the bottleneck |
+| f | A million-line audited C codebase needing one new safe module |
+
+:::details Hint
+
+Two of these are hybrids, and one is a trap for "rewrite everything".
+:::
+
+:::details Solution
+
+1. (a) **Rust** — single binary, instant startup, no runtime for strangers to install.
+2. (b) **Python** — notebooks, plotting, models; iteration speed and ecosystem dominate.
+3. (c) **Rust** — blast radius plus lifetime; compile-time safety compounds over ten years.
+4. (d) **C** — the toolchain constraint is decisive; no Rust target exists.
+5. (e) **Hybrid: Python surface, Rust core** — keep the API Pythonic, move groupby to Rust (the polars pattern).
+6. (f) **C base, Rust at the edge** — one new module speaking the C ABI; a rewrite would re-introduce survived bugs.
+
+**Why it matters:** the classification is not loyalty. Each answer names the axis that
+decided it, and two answers refuse the false binary of "pick one language".
+:::
+
+## Exercise 3 ★★★ — Where the rewrite pays (prediction)
+
+A team wants to "make Python faster with Rust". Two workloads:
+
+```python
+# Workload A: pure-Python loop over 50 million rows
+def total(rows):
+    s = 0
+    for r in rows:
+        s += r["amount"]
+    return s
+
+# Workload B: hot path already native
+import numpy as np
+def total_np(amounts):
+    return amounts.sum()
+```
+
+Predict:
+
+(a) which workload a Rust rewrite helps substantially,
+
+(b) which it barely helps,
+
+(c) what could make even the "good" rewrite disappoint end to end,
+
+(d) what to measure before and after.
+
+:::details Hint
+
+Where does the time actually go — Python bytecode, or native code already?
+And what does crossing the Python–Rust boundary cost?
+:::
+
+:::details Solution
+
+1. (a) **Workload A** benefits substantially: 50M iterations of Python bytecode (dict lookups,
+   boxing, interpreter dispatch) become a tight native loop. This is the classic win.
+2. (b) **Workload B** barely benefits: `amounts.sum()` already runs in native code. A Rust
+   reimplementation competes with a tuned native kernel, not with Python.
+3. (c) Even A can disappoint if the boundary is chatty: converting 50M Python dicts into
+   Rust types per row, or copying data both ways, can consume the entire win. Batch the
+   data (e.g., columnar buffers) and cross once.
+4. (d) Measure **pipeline wall-clock time** before and after, plus a profile showing the hot
+   path's share. The kernel microbenchmark is not the result.
+
+**Why it matters:** "rewrite it in Rust" is a hypothesis, not a plan. The profile decides
+whether the hypothesis is even about the right code.
+:::
+
+## Exercise 4 ★★★ — Total-cost judgment (design judgment)
+
+A four-person startup must choose the stack for a new public-facing ingestion service.
+Facts: untrusted input; expected life 5+ years; two engineers know Python deeply, one knows
+C, none know Rust; runway is 12 months; latency budget is generous.
+
+Recommend a stack, argue the opposite side fairly, and write the rewrite trigger.
+
+:::details Hint
+
+Blast radius says Rust. Ramp-up budget and runway say something else. Weigh them honestly —
+and remember the hybrid option exists.
+:::
+
+:::details Solution
+
+A defensible answer:
+
+1. **Recommendation:** Python for the service now, with an explicit boundary plan. The team
+   ships safely in Python; the latency budget is generous; runway forbids a six-month ramp.
+   Memory-safety risk is real but mitigated by Python's runtime safety, input validation,
+   and a small trusted surface.
+2. **The honest opposite:** untrusted input plus 5+ years is precisely Rust's case; a GC
+   language still leaves logic-level parsing bugs, and the team will pay maintenance cost
+   later. If the service becomes core infrastructure, the Rust argument strengthens every year.
+3. **Rewrite trigger (written down):** "if the ingestion parser becomes a sustained hot path
+   in profiles, or if p99 latency approaches budget, or if the service crosses into
+   multi-tenant core infrastructure — move the parser core to Rust via PyO3, keeping the
+   Python surface."
+4. **What would change the recommendation:** a hired Rust engineer, a longer runway, or a
+   compliance requirement that demands memory-safety guarantees.
+
+**Why it matters:** the right answer is the one the *actual* team can execute, with the
+migration path defined. Choosing Rust here would be correct in the abstract and wrong in
+the budget.
+:::
+
+## Exercise 5 ★★★★ — Design the split (design judgment)
+
+A Python log-analytics product must tokenize and aggregate 50 GB of logs per run. Profiling
+shows tokenization is 80% of wall-clock time; aggregation is 15%; I/O is 5%. The team knows
+Python well and Rust not at all, but has one quarter of slack.
+
+Design the Python-surface / Rust-core split:
+
+(a) what moves to Rust and what stays in Python,
+
+(b) what crosses the boundary and in what shape,
+
+(c) the three biggest risks and one mitigation each,
+
+(d) how you would prove the win before committing the quarter.
+
+:::details Hint
+
+The profile already told you where the win is. The boundary design is where projects
+like this actually fail.
+:::
+
+:::details Solution
+
+1. (a) **Move:** the tokenizer (80% of time, small stable interface: bytes in, tokens out).
+   **Keep:** orchestration, configuration, aggregation API, reporting, notebooks — everything
+   where iteration speed matters. Aggregation *may* move later if profiles justify it; do not
+   move it preemptively.
+2. (b) **Boundary shape:** cross rarely and in bulk — memory-mapped or chunked byte buffers
+   in, columnar token arrays out (Arrow-style), not per-line Python objects. Per-row FFI
+   chatter is the failure mode.
+3. (c) Risks and mitigations:
+   1. **Boundary copies eat the win** → benchmark end-to-end with realistic chunk sizes before building the full product.
+   2. **Team ramp-up overruns the quarter** → timebox a two-week spike on the real tokenizer; kill criteria defined up front.
+   3. **Distribution complexity (wheels per platform)** → maturin + CI matrix from day one; keep a pure-Python fallback path for unsupported platforms.
+4. (d) **Proof before commitment:** a spike implementing the tokenizer core on a representative
+   1 GB sample, measured end to end against the current pipeline, with the boundary included.
+   If the projected win on 50 GB does not clear a pre-agreed threshold (say, 2× wall-clock),
+   stop. The quarter is spent on evidence, not faith.
+
+**Why it matters:** this is exactly the ruff/polars/tokenizers shape. The engineering is in
+the boundary and the proof, not in the rewrite itself.
+:::
+
+## Exercise 6 ★★★★ — Steelman the opposite (analysis)
+
+For each pro-Rust decision below, construct the **strongest honest counterargument** — not a
+strawman — and state what evidence would settle the disagreement:
+
+(a) "New public-facing service: choose Rust."
+
+(b) "Our CLI is slow to distribute: rewrite in Rust."
+
+(c) "Our ML training pipeline is slow: rewrite it in Rust."
+
+:::details Hint
+
+A steelman uses the opponent's best facts: C's ubiquity, Python's ecosystem, the team's
+actual skills, and the cost of rewrites.
+:::
+
+:::details Solution
+
+1. (a) **Service → Rust.** Steelman: the team ships Python safely today; a GC language
+   already eliminates memory-safety bugs; Rust's ramp-up delays every feature for a year,
+   and the service's real risk may be *business* risk, not memory risk. Settling evidence:
+   maintenance horizon, untrusted-input surface size, team ramp-up budget, and whether
+   latency/control constraints actually bind.
+2. (b) **CLI → Rust.** Steelman: distribution pain may be solved by packaging (a frozen
+   binary, an installer) without a rewrite; the CLI's logic is stable and its bugs are
+   logic bugs, which Rust does not prevent. Settling evidence: how much of the pain is
+   *distribution* vs *runtime*, and the cost of packaging vs the cost of a rewrite.
+3. (c) **ML pipeline → Rust.** Steelman: the hot path is almost certainly already native
+   (kernels, dataloaders in C/C++-backed libraries — here: native code); the pipeline's glue
+   is Python where iteration dominates; Rust's ML ecosystem is thinner, so the rewrite
+   rebuilds solved problems. Settling evidence: a profile showing what fraction of time is
+   actually Python bytecode, and whether existing native libraries already cover it.
+
+**Why it matters:** if you cannot state the opposite case better than its advocates, you
+have not made a decision — you have joined a tribe. The axes exist to keep the argument
+about the project.
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the five decision axes and the dominant axis for a given project;
+- [ ] classify systems into C / Python / Rust / hybrid with a one-line reason each;
+- [ ] predict where a Rust rewrite of Python pays and where it does not;
+- [ ] make a total-cost stack recommendation with its counterargument and rewrite trigger;
+- [ ] design a Python-surface / Rust-core split with boundary shape, risks, and proof; and
+- [ ] steelman the opposite of any language decision and name the settling evidence.
