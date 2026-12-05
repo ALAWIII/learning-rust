@@ -1,0 +1,455 @@
+---
+title: "Exercises: Hello World and the Cargo Workflow"
+description: Eight self-contained exercises on the Cargo workflow, project layout, printing, escapes, placeholders, and a first compile-error repair — you write the code in your own project and check the output by running it.
+page_id: 01.03.01 · exercises
+location: Part 1 · Getting Started → 3 · First Programs
+tier: Core
+Prerequisites: 01.03.01 lesson — Hello World and the Cargo Workflow
+time: "~50 min"
+format: Code exercises — your own local project, output compared by running it
+---
+
+# Exercises: Hello World and the Cargo Workflow
+
+Eight problems, rising difficulty. Exercises 1, 2 and 8 are workflow and reading problems;
+exercises 3–7 are small programs you write yourself and run.
+
+:::note Set up your practice project once
+
+Create a project of your own — nothing from this book's repository is needed:
+
+```bash
+cargo new rust-lab
+cd rust-lab
+cargo run
+```
+
+You should see `Hello, world!`. Keep this project for the whole of Parts 1 and 2.
+
+Each program exercise below asks for a new file in `src/bin/`. Every file there is a separate
+program, so your exercises never interfere with each other:
+
+```bash
+cargo run --bin hello
+```
+
+Verification is simple: run the program and compare your terminal output with the expected
+output shown in the exercise, character for character.
+
+:::
+
+:::tip Seeing whitespace clearly
+
+Blank lines and trailing spaces are easy to miss by eye. When an exercise is fussy about
+layout, send the output to a file and open it in your editor:
+
+```bash
+cargo run --bin lines > out.txt
+```
+
+Your editor will show the exact lines, including empty ones. Delete `out.txt` when you are
+done — it is scratch, not source.
+
+:::
+
+:::note Honesty flag
+
+Nothing in this book was compiled in the authoring environment. The expected outputs below
+are what the code should print; your own run is the evidence. If your output differs, treat
+it as a real signal and find the cause before moving on.
+
+:::
+
+Difficulty: ★ recall → ★★★★ integrated. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Create, run, inspect (workflow)
+
+Using the `rust-lab` project you just created:
+
+(a) Run it and confirm the default output.
+
+(b) Open every generated file and say in one sentence what it is for.
+
+(c) Run `cargo check`, then `cargo build`, and find the executable on disk.
+
+(d) Delete the build output with `cargo clean`, then confirm the program still builds and
+runs afterwards.
+
+Acceptance: you can point at the executable's path, and you can state which files you would
+commit to version control.
+
+:::details Hint
+
+The executable lives under `target/debug/`. On Windows it has an `.exe` suffix. `cargo check`
+alone will not create it.
+
+:::
+
+:::details Solution
+
+1. (a) `cargo run` prints `Hello, world!`.
+2. (b) The generated files:
+   1. `Cargo.toml` — the manifest: package name, version, edition, dependencies.
+   2. `src/main.rs` — the program's source.
+   3. `.gitignore` — keeps `/target` out of version control.
+   4. `.git/` — repository metadata (not created if you were already inside a repository).
+3. (c) `cargo check` reports success but produces no executable; `cargo build` creates
+   `target/debug/rust-lab` (`rust-lab.exe` on Windows).
+4. (d) `cargo clean` removes `target/`; `cargo run` rebuilds and prints again — proof that
+   `target/` is disposable output, not source.
+
+Commit `Cargo.toml`, `Cargo.lock` (created by the first build), `src/` and `.gitignore`.
+Never commit `target/`.
+
+**Why it matters:** knowing which files are yours and which belong to the build prevents
+both lost work and bloated repositories.
+
+:::
+
+## Exercise 2 ★★ — Read the layout (comprehension)
+
+For each item, state its purpose and whether it belongs in version control:
+
+| # | Item |
+|---|---|
+| a | `Cargo.toml` |
+| b | `Cargo.lock` (for an application) |
+| c | `target/debug/rust-lab` |
+| d | `src/main.rs` |
+| e | `src/bin/report.rs` |
+| f | `.gitignore` containing `/target` |
+
+:::details Hint
+
+One of these is a *record of a decision* rather than source or output.
+
+:::
+
+:::details Solution
+
+1. (a) Manifest: package identity and dependencies. **Commit.**
+2. (b) Lockfile: the exact dependency versions Cargo resolved. **Commit** for applications,
+   so builds are reproducible.
+3. (c) Build artifact: a machine-specific executable. **Do not commit.**
+4. (d) The default program's source. **Commit.**
+5. (e) An additional program named `report`, run with `cargo run --bin report`. **Commit.**
+6. (f) The ignore rule that keeps generated output out of Git. **Commit.**
+
+**Why it matters:** "source, record, or artifact?" is the question behind every clean
+repository policy.
+
+:::
+
+## Exercise 3 ★★ — Hello, exactly (implementation)
+
+Create `src/bin/hello.rs` in your project.
+
+Make it print exactly one line:
+
+```text
+Hello, world!
+```
+
+Requirements: use `println!`; no extra output before or after.
+
+Run it:
+
+```bash
+cargo run --bin hello
+```
+
+:::details Hint
+
+A complete program needs `fn main()`. Double quotes for the string, and remember the `!`
+on the macro.
+
+:::
+
+:::details Solution
+
+Reasoning: the output is a byte stream. `println!` writes the text and adds the newline for
+you, so one call produces exactly one line.
+
+```rust
+fn main() {
+    println!("Hello, world!");
+}
+```
+
+Alternatives: `print!("Hello, world!\n");` produces identical output but is less idiomatic —
+use `println!` when you mean "a line".
+
+**Why it matters:** this is the smallest complete Rust program, and it already uses the
+entry point, a macro, a string literal and a statement terminator.
+
+:::
+
+## Exercise 4 ★★ — Three lines with a gap (implementation)
+
+Create `src/bin/lines.rs`.
+
+Produce exactly:
+
+```text
+First line
+
+Third line
+```
+
+Requirements: the middle line is empty, there is a newline after `Third line`, and the blank
+line is produced by a `println!` call with no arguments.
+
+Run it:
+
+```bash
+cargo run --bin lines
+```
+
+:::details Hint
+
+`println!()` is a complete call: it prints just a newline. You need three calls in total.
+
+:::
+
+:::details Solution
+
+Reasoning: three lines means three newlines, and the empty line is itself one newline.
+
+```rust
+fn main() {
+    println!("First line");
+    println!();
+    println!("Third line");
+}
+```
+
+Alternatives: `println!("First line\n\nThird line");` prints the same bytes. Prefer separate
+calls when the lines are separate thoughts; prefer escapes when the text is one unit.
+
+Extension: print a four-line box around a word using only `println!` calls, then redo it with
+a single call containing `\n` escapes. Compare which version you would rather maintain.
+
+**Why it matters:** precise output control is the foundation of every command-line tool you
+will build later.
+
+:::
+
+## Exercise 5 ★★★ — Quotes, backslashes, braces (implementation)
+
+Create `src/bin/escapes.rs`.
+
+Produce exactly these two lines:
+
+```text
+She said "hi" and left C:\tmp
+{not a placeholder}
+```
+
+Requirements: use escape sequences for the quotes and the backslash, and print the literal
+braces using the format-string escaping rule.
+
+Run it:
+
+```bash
+cargo run --bin escapes
+```
+
+:::details Hint
+
+Two different escaping mechanisms are involved: string-literal escapes (`\"`, `\\`) and
+format-string escaping for braces. They are not the same rule.
+
+:::
+
+:::details Solution
+
+Reasoning: inside a string literal a double quote is written `\"` and one backslash is
+written `\\`. Braces are special to the *format string*, so they are doubled rather than
+backslash-escaped.
+
+```rust
+fn main() {
+    println!("She said \"hi\" and left C:\\tmp");
+    println!("{{not a placeholder}}");
+}
+```
+
+Notes on the two traps:
+
+1. Writing `C:\tmp` with a single backslash is a compile error — `\t` is the tab escape, and
+   the sequence is wrong anyway.
+2. Writing single braces makes the compiler expect a placeholder argument, and it will say
+   so. Both errors point at the string, which is why this exercise exists.
+
+Alternatives: raw strings such as `r"C:\tmp"` avoid backslash escaping (covered with string
+types in 06.02), but they do **not** remove the brace-doubling rule inside a format string.
+
+**Why it matters:** two escaping layers with different rules is a genuinely Rust-specific
+trap. Meet it deliberately now instead of at 2 a.m. later.
+
+:::
+
+## Exercise 6 ★★★ — Placeholders and computed values (implementation)
+
+Create `src/bin/placeholders.rs`.
+
+Produce exactly:
+
+```text
+6 * 7 = 42
+area = 96
+```
+
+Requirements:
+
+(a) The first line uses three placeholders, and the result is computed in the argument list
+rather than typed as a literal.
+
+(b) The second line uses one placeholder whose argument is the product `12 * 8`.
+
+Run it:
+
+```bash
+cargo run --bin placeholders
+```
+
+:::details Hint
+
+Arguments are expressions: `6 * 7` is a value you can pass directly. No variables are needed
+here — bindings arrive in 02.01.
+
+:::
+
+:::details Solution
+
+Reasoning: each `{}` consumes one argument in order, and an argument may be any expression,
+including arithmetic. The computation therefore lives in the call, not in a hard-coded
+result.
+
+```rust
+fn main() {
+    println!("{} * {} = {}", 6, 7, 6 * 7);
+    println!("area = {}", 12 * 8);
+}
+```
+
+Notes: the compiler checks the number of placeholders against the arguments. Removing an
+argument, or adding a stray `{}`, is a compile error — not a runtime formatting surprise.
+Widths, precision and `Debug` output come in 02.06.
+
+Extension: try deleting one argument and read the compiler's message. Then restore it. You
+will read diagnostics systematically on the next page.
+
+**Why it matters:** this is the difference between a checked format string and the
+"printf and pray" model you may know from other languages.
+
+:::
+
+## Exercise 7 ★★★ — Repair the program (error diagnosis)
+
+A colleague sends you this program and says it will not build:
+
+```rust
+fn Main() {
+    println("Fixed and running!")
+}
+```
+
+(a) Identify the two distinct mistakes.
+
+(b) Create `src/bin/fix.rs` with the corrected program so it prints exactly:
+
+```text
+Fixed and running!
+```
+
+Run it:
+
+```bash
+cargo run --bin fix
+```
+
+:::details Hint
+
+One mistake is about the entry point's name; the other is about what kind of thing `println`
+is. Try building the broken version first and read what the compiler actually says.
+
+:::
+
+:::details Solution
+
+1. (a) The two mistakes:
+   1. `Main` is not the entry point. A program needs a function named exactly `main`;
+      otherwise the crate has no entry point and linking fails.
+   2. `println` without `!` calls an ordinary function that does not exist. The macro is
+      `println!`.
+2. (b) The corrected program:
+
+```rust
+fn main() {
+    println!("Fixed and running!");
+}
+```
+
+Notes: the missing semicolon in the original was **not** an error here — a final expression
+of type `()` is allowed — but adding it is idiomatic. Do not "fix" things that were never
+broken; that habit wastes time and hides real causes.
+
+**Why it matters:** two of the most common first-week errors, and a first taste of separating
+"what the compiler said" from "what I assume is wrong".
+
+:::
+
+## Exercise 8 ★★★★ — Prove the pipeline (integrated)
+
+Using your own `rust-lab` project, gather evidence for the build model in the lesson:
+
+(a) Show that `cargo check` produces no executable, while `cargo build` does.
+
+(b) Show which tool actually compiles, using one Cargo flag.
+
+(c) Build both profiles and confirm the two executables live in different directories and
+print the same output.
+
+(d) Explain in two sentences why `check` is faster, and when you would still choose `build`.
+
+Acceptance: you can show the commands and the paths, and your explanation names the stages
+that `check` skips.
+
+:::details Hint
+
+Run `cargo clean` between steps so the evidence is unambiguous. The verbose flag makes Cargo
+print the underlying compiler invocations.
+
+:::
+
+:::details Solution
+
+1. (a) `cargo clean`, then `cargo check`: no `target/debug/rust-lab` exists. Then
+   `cargo build`: the executable appears.
+2. (b) `cargo build -v` prints the actual `rustc` commands — direct evidence that Cargo
+   orchestrates and rustc compiles.
+3. (c) `cargo build` and `cargo build --release` produce `target/debug/rust-lab` and
+   `target/release/rust-lab`. Running both prints identical text: profiles change the
+   trade-off, not the program's meaning.
+4. (d) `cargo check` stops after analysis and type checking, skipping code generation and
+   linking — the expensive stages. Choose `build` when you need the artifact itself: to run
+   it, ship it, or measure it.
+
+**Why it matters:** you have verified the toolchain model with your own eyes rather than
+trusting a diagram. Making the tool show its work is a habit worth more than any single
+command.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] create a project and explain every generated file, including what to commit;
+- [ ] choose between check, build, run and release deliberately, and say what each produces;
+- [ ] write `main` and print exact output with `println!`, `print!` and empty `println!`;
+- [ ] escape quotes and backslashes, and double literal braces in a format string;
+- [ ] use placeholders with computed arguments and explain compile-time format checking;
+- [ ] repair an entry-point/macro mistake without "fixing" what was not broken; and
+- [ ] demonstrate the build pipeline with `clean`, `check`, `build -v` and both profiles.

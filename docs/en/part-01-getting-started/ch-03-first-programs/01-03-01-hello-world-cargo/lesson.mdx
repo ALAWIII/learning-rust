@@ -1,0 +1,384 @@
+---
+title: Hello World and the Cargo Workflow
+description: From source file to running program — cargo new, build, run and check, what lands on disk, and the printing basics you need for your first Rust programs.
+page_id: 01.03.01
+location: Part 1 · Getting Started → 3 · First Programs
+tier: Core
+Prerequisites: 01.02.02 — Editions, MSRV, and Editor Setup
+time: "~45 min lesson + ~50 min exercises"
+format: Code page — exercise/ starter crate and solution/ reference crate beside this lesson
+---
+
+# Hello World and the Cargo Workflow
+
+You have a toolchain, an editor, and a model of who does what. Now you write code and run
+it. This page is small in Rust and large in workflow: by the end you will know exactly what
+happens between saving a file and seeing output, which command to reach for at each moment,
+and what every file in a Rust project is for.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Create a project with `cargo new` and explain every file it produces.
+2. Explain the path from source to executable, and where `cargo check` shortcuts it.
+3. Choose between `check`, `build`, `run`, and `run --release` deliberately.
+4. Explain what `target/` and `Cargo.lock` are, and what belongs in version control.
+5. Write `main`, print text with `println!`, and use escapes and placeholders correctly.
+6. Run a crate's tests and interpret a failing output comparison.
+
+## 1. Why this page exists
+
+Two things kill early momentum: not knowing what your tools actually did, and not having a
+fast feedback loop. Rust gives you an unusually good loop — `cargo check` answers "is this
+program even valid?" in a fraction of a build's time — but only if you know it exists and
+what it skips.
+
+So this page teaches the loop before it teaches the language. The Rust you write here is
+deliberately tiny: an entry point and some printing. Variables, types, and functions with
+parameters arrive in Part 2; ownership in Part 3. Everything on this page works with string
+literals and numbers alone.
+
+## 2. Mental model: source to running program
+
+```mermaid
+flowchart TD
+    S["src/main.rs"] --> B["cargo build"]
+    B --> R["rustc compiles the crate"]
+    R --> O["object code"]
+    O --> L["system linker"]
+    L --> E["executable in target/debug"]
+    S --> C["cargo check"]
+    C --> T["rustc analyzes and type-checks"]
+    T --> N["errors reported, no executable produced"]
+```
+
+`cargo build` walks the whole road: compile, produce object code, link an executable.
+`cargo check` walks only the analysis part — parsing, name resolution, type checking, borrow
+checking — and stops before code generation and linking. That is why it is much faster and
+why it produces **no program you can run**.
+
+:::tip The loop worth building
+
+Edit, then `cargo check`. When it is clean, `cargo run`. Reach for `cargo build` when you
+actually want the binary file. Most of your day is check, not build.
+
+:::
+
+## 3. Create your first project
+
+```bash
+cargo new hello
+cd hello
+cargo run
+```
+
+`cargo new` creates a directory with this shape:
+
+```text
+hello/
+├── .git/            (version control, if not already inside a repo)
+├── .gitignore       (ignores /target)
+├── Cargo.toml       (the manifest: who this package is)
+└── src/
+    └── main.rs      (the source of the program)
+```
+
+The manifest:
+
+```toml
+[package]
+name = "hello"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+```
+
+The source:
+
+```rust
+fn main() {
+    println!("Hello, world!");
+}
+```
+
+Four things to notice, each with its own later chapter:
+
+1. **`fn main()` is the entry point.** The operating system starts your program here. The
+   name is fixed; a function called `Main` is just an ordinary function, and a binary crate
+   without `main` does not link.
+2. **`println!` ends with `!`, which means it is a macro**, not a function. Macros are
+   expanded into ordinary code at compile time; that is how `println!` can check your
+   format string against your arguments. Printing is revisited in 02.06, macros in Part 12.
+3. **The text is a string literal** in double quotes. Single quotes are for a different
+   type (`char`, in 02.02) — this is a real difference from scripting languages.
+4. **The statement ends with a semicolon.** Rust is expression-oriented, and the semicolon
+   matters more than in most languages; 02.04 explains why.
+
+:::note Git behavior
+
+`cargo new` initializes a Git repository and writes a `.gitignore` containing `/target`.
+If you run it inside an existing repository, Cargo does not nest a new one. Use
+`cargo new --vcs none` if you want no version control at all.
+
+:::
+
+### More than one program in a crate
+
+Every file in `src/bin/` is a **separate binary target**, named after the file:
+
+```text
+src/
+├── main.rs          → the default program
+└── bin/
+    ├── hello.rs     → cargo run --bin hello
+    └── lines.rs     → cargo run --bin lines
+```
+
+The exercise crate beside this lesson uses exactly this layout, so each exercise is its own
+small program with its own test. Package and target details are covered in 05.07.
+
+## 4. The commands you will use every day
+
+| Command | What it does | Produces a binary? |
+|---|---|---|
+| `cargo new NAME` | create a package skeleton | no |
+| `cargo check` | analyze and type-check the crate | no |
+| `cargo build` | compile and link | yes, in `target/debug` |
+| `cargo run` | build if needed, then execute | yes, then runs it |
+| `cargo build --release` | compile with optimizations | yes, in `target/release` |
+| `cargo run --release` | build optimized, then execute | yes |
+| `cargo test` | build and run the crate's tests | test binaries |
+| `cargo clean` | delete `target/` | no |
+
+Two habits that pay off immediately:
+
+- **`cargo run` is incremental.** If nothing changed, it does not recompile; it runs the
+  existing binary. Change one line and only the affected work is redone.
+- **`cargo build -v` shows the truth.** It prints the actual `rustc` invocations, which is
+  the fastest way to *see* the layering from 01.02.01: Cargo orchestrates, rustc compiles.
+
+## 5. What lands on disk
+
+After your first build:
+
+```text
+hello/
+├── Cargo.lock       (exact dependency versions used)
+├── Cargo.toml
+├── src/
+└── target/
+    ├── debug/
+    │   ├── hello    (your executable; hello.exe on Windows)
+    │   └── …        (object files, fingerprints, incremental cache)
+    └── release/     (only after a --release build)
+```
+
+- **`target/`** is generated output. It is large, machine-specific, and disposable. It is
+  ignored by Git and safe to delete (`cargo clean`); the next build recreates it.
+- **`Cargo.lock`** records the exact versions Cargo resolved. For applications — and for
+  this book's exercise workspace — commit it, so every reader and CI job builds the same
+  thing. Dependency semantics get their full treatment in 05.07.
+- **debug vs release** are two *profiles*. The debug profile compiles fast and keeps
+  debugging information; the release profile optimizes and takes longer. Same source,
+  different trade-off. Profiles are covered in 09.08.
+
+:::warning Debug speed is not Rust speed
+
+A debug build can be dramatically slower than a release build for compute-heavy code.
+Never judge Rust's performance from `cargo run`; use `cargo run --release`.
+
+:::
+
+## 6. Printing: the minimum you need now
+
+`println!` writes a line to standard output. `print!` writes without a newline.
+`println!()` with no arguments writes an empty line.
+
+```rust
+fn main() {
+    print!("no newline yet");
+    println!(" — now there is one");
+    println!();
+    println!("after a blank line");
+}
+```
+
+### Escapes
+
+Inside a string literal, a backslash starts an escape:
+
+| Write | Meaning |
+|---|---|
+| `\n` | newline |
+| `\t` | tab |
+| `\"` | a double quote character |
+| `\\` | one backslash character |
+
+```rust
+println!("She said \"hi\" and left C:\\tmp");
+```
+
+### Placeholders
+
+`{}` is a placeholder filled by an argument:
+
+```rust
+println!("{} * {} = {}", 6, 7, 6 * 7);
+println!("area = {}", 12 * 8);
+```
+
+The arguments are values — here, plain numbers and arithmetic. The compiler checks that
+every placeholder has a matching argument; a mismatch is a compile error, not a runtime
+surprise. Formatting options, `Debug` output, and named arguments come in 02.06.
+
+:::important Literal braces must be doubled
+
+Because `{}` is a placeholder, a literal brace in the format string is written `{{` or `}}`:
+
+```rust
+println!("{{not a placeholder}}");
+```
+
+This prints `{not a placeholder}`. Forgetting this is one of the most common first-week
+errors, and the compiler message points straight at it.
+
+:::
+
+## 7. Working like an engineer from day one
+
+- **Keep the loop tight.** Save, `cargo check`, read the first error, fix, repeat. The next
+  page (01.03.02) is entirely about reading those diagnostics well.
+- **Commit source, not artifacts.** `Cargo.toml`, `Cargo.lock`, `src/`, tests. Never
+  `target/`.
+- **Reproducibility is already configured.** The book repository pins the toolchain
+  (01.02.01) and shares edition and MSRV through the workspace (01.02.02), so your build and
+  everyone else's agree.
+- **Tests are provided for now.** The exercise crate ships with tests that run your programs
+  and compare their output. Run them with `cargo test`; you will learn to *write* tests in
+  Part 5.
+
+## 8. Common misconceptions
+
+:::warning cargo check produced a program
+
+It did not. `check` stops before code generation and linking. If you want to run something,
+use `cargo run` or `cargo build`.
+
+:::
+
+:::warning cargo run recompiles everything each time
+
+Builds are incremental and cached. Unchanged code is not recompiled; that is what the
+fingerprints in `target/` are for.
+
+:::
+
+:::warning println! is just a function
+
+The `!` marks a macro. It is expanded at compile time, which is why the format string is
+checked against the arguments before your program ever runs.
+
+:::
+
+:::warning Committing target/ makes builds reproducible
+
+It does the opposite: it commits machine-specific artifacts and bloats the repository.
+Reproducibility comes from `Cargo.lock` plus a pinned toolchain.
+
+:::
+
+:::warning Deleting Cargo.lock fixes dependency problems
+
+Deleting it *changes* which versions you get — sometimes introducing the very breakage you
+were chasing. Treat the lockfile as a record to be updated deliberately, not as a cache to
+be cleared.
+
+:::
+
+:::warning A slow debug build means Rust is slow
+
+Debug and release are different profiles with different goals. Measure with `--release`
+before drawing any conclusion.
+
+:::
+
+## 9. Summary
+
+- `cargo new` gives you a manifest, a source file, Git metadata, and an ignore rule for
+  `target/`.
+- `cargo check` analyzes without producing a binary; `build` compiles and links; `run`
+  builds if needed and executes; `--release` switches to the optimized profile.
+- `target/` is disposable output; `Cargo.lock` is a committed record of resolved versions.
+- `fn main()` is the fixed entry point; `println!` is a macro; escapes and doubled braces
+  let you print exactly what you mean.
+- Each file in `src/bin/` is its own program — the layout the exercises use.
+
+### Self-check
+
+**1.** Which command tells you fastest whether your code type-checks, and what does it not
+produce?
+
+:::details Solution
+
+1. `cargo check`.
+2. It skips code generation and linking, so it produces no executable.
+
+:::
+
+**2.** Where is the debug executable, and why is that directory ignored by Git?
+
+:::details Solution
+
+1. `target/debug/NAME` (`NAME.exe` on Windows).
+2. It is generated, machine-specific output; the build recreates it, so committing it adds
+   noise and no information.
+
+:::
+
+**3.** What does the `!` in `println!` signify, and what practical benefit does it give?
+
+:::details Solution
+
+1. It marks a macro, expanded at compile time.
+2. The format string and arguments are checked during compilation, so mismatches are caught
+   before the program runs.
+
+:::
+
+**4.** What does `println!("{{ok}}");` print, and why the doubled braces?
+
+:::details Solution
+
+1. `{ok}`.
+2. Single braces denote placeholders, so literal braces are escaped by doubling them.
+
+:::
+
+**5.** A colleague says `cargo run` is slow because it rebuilds everything. Correct them.
+
+:::details Solution
+
+1. Builds are incremental; unchanged code is reused.
+2. If the program itself is slow, they may be running a debug build — suggest
+   `cargo run --release` for performance questions.
+
+:::
+
+**6.** How do you run the program defined in `src/bin/lines.rs`?
+
+:::details Solution
+
+1. `cargo run --bin lines`.
+2. Each file in `src/bin/` is a separate binary target named after the file.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Programming Language — Hello, World!](https://doc.rust-lang.org/book/ch01-02-hello-world.html) — the official first program.
+- [The Rust Programming Language — Hello, Cargo!](https://doc.rust-lang.org/book/ch01-03-hello-cargo.html) — the official Cargo walkthrough.
+- [The Cargo Book — project layout](https://doc.rust-lang.org/cargo/guide/project-layout.html) — packages, targets, and file conventions.
+- [The Cargo Book — cargo build](https://doc.rust-lang.org/cargo/commands/cargo-build.html) — build options and profiles.
+- [std — the println! macro](https://doc.rust-lang.org/std/macro.println.html) — formatting behavior and examples.
