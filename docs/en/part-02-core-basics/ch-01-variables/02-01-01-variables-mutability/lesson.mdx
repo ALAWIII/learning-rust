@@ -1,0 +1,422 @@
+---
+title: Variables and Mutability
+id: 02.01.01
+location: Part 2 · Core Language Basics → 1 · Variables
+rust: 1.100.1
+edition: 2024
+---
+
+# Variables and Mutability
+
+A program spends most of its time naming things: a counter, a price, a flag. In Rust you name a value with `let`, and that name is immutable unless you ask otherwise. The default is not a restriction bolted onto the language — it changes how you read code. When you see `let total = ...` with no `mut`, you know nothing will reassign that name for the rest of its scope.
+
+This page covers bindings, `mut`, inference, shadowing, constants, and delayed initialization. Every snippet marked as a full program can be pasted into `src/main.rs` of a scratch project and run with `cargo run`.
+
+## A binding is a name for a value
+
+```rust
+fn main() {
+    let temperature = 21;
+    println!("{temperature}");
+}
+```
+
+```text
+21
+```
+
+Four things happen in that one line:
+
+- `let` introduces a new binding.
+- `temperature` is the name; `21` is the value bound to it.
+- No type is written, so the compiler infers one. An unconstrained integer literal defaults to `i32`.
+- The binding is immutable.
+
+Rust documentation often says *variable*, and the more precise word is *binding*: `let` binds a name to a value. The left side of `let` is actually a pattern, and a plain name is the simplest pattern there is. Destructuring patterns come later in the book.
+
+## Immutable by default
+
+Try to change it:
+
+```rust
+fn main() {
+    let temperature = 21;
+    temperature = 22;
+    println!("{temperature}");
+}
+```
+
+The compiler refuses. Trimmed to the lines that matter:
+
+```sh
+error[E0384]: cannot assign twice to immutable variable `temperature`
+help: consider making this binding mutable: `mut`
+```
+
+Note what the error is about: the *binding*, not the number 21. Immutability in Rust is a property of the name you declared, and the compiler tracks it for you.
+
+Why make this the default?
+
+- **Reading.** A name without `mut` has one value. You do not have to scan the rest of the function to know what it holds.
+- **Sharing.** Immutable data is safe to share between threads. Mutation needs coordination, and Rust makes you state that intent explicitly.
+- **Intent.** Change is visible in the declaration, so a reviewer sees it immediately.
+
+## mut opts in to change
+
+```rust
+fn main() {
+    let mut score = 0;
+    score = score + 10;
+    score += 5;
+    println!("{score}");
+}
+```
+
+```text
+15
+```
+
+`mut` sits between `let` and the name. It permits assignment (`=`) and compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`). Without it, every one of those is an error.
+
+The reverse also holds: if you declare `mut` and never change the value, the compiler warns.
+
+```rust
+fn main() {
+    let mut answer = 42;
+    println!("{answer}");
+}
+```
+
+```sh
+warning: variable does not need to be mutable
+```
+
+That warning is lint `unused_mut`, and it is on by default. It is not an error — the program still runs and prints `42`.
+
+:::tip Add mut only when you need it
+
+Write bindings without `mut` first. When the compiler reports E0384, decide whether you genuinely want a changing value or a second, related value. The first case wants `mut`; the second usually wants shadowing, which is a few sections away.
+
+:::
+
+## The type is fixed, even when the value is not
+
+`mut` allows a new value of the *same* type. It does not make the binding loosely typed.
+
+```rust
+fn main() {
+    let mut count = 3;
+    count = 4;
+    println!("{count}");
+}
+```
+
+```text
+4
+```
+
+Now try a different type:
+
+```rust
+fn main() {
+    let mut count = 3;
+    count = "four";
+    println!("{count}");
+}
+```
+
+```sh
+error[E0308]: mismatched types
+expected integer, found `&str`
+```
+
+Inference happens once, at compile time. After that the type is settled, and `mut` only lets the value move within it.
+
+You can state the type yourself:
+
+```rust
+fn main() {
+    let count: u32 = 7;
+    let ratio: f64 = 0.5;
+    let ready: bool = true;
+    let small = 7u8;
+    println!("{count} {ratio} {ready} {small}");
+}
+```
+
+```text
+7 0.5 true 7
+```
+
+Two syntaxes: an annotation after the name (`: u32`) or a suffix on the literal (`7u8`). Unconstrained integers default to `i32` and unconstrained floats to `f64`; the scalar pages cover the full set.
+
+Inference also flows *backwards* from later use, which surprises people:
+
+```rust
+fn main() {
+    let mut total = 0;
+    let price: u16 = 250;
+    total += price;
+    println!("{total}");
+}
+```
+
+```text
+250
+```
+
+`total` is `u16` here, not `i32`. The literal `0` carries no fixed type until something constrains it, and `total += price` is that constraint. Annotate a binding when it makes the code clearer or when nothing else pins the type down.
+
+## Shadowing: a new binding with the same name
+
+Writing `let` again with an existing name does not assign to the old binding. It creates a new one that hides it.
+
+```rust
+fn main() {
+    let spaces = "   ";
+    let spaces = spaces.len();
+    println!("{spaces}");
+}
+```
+
+```text
+3
+```
+
+The first `spaces` is a string slice; the second is a `usize` holding its byte length. Both are called `spaces`, and after the second `let` the name refers to the number. This compiles precisely because a *new* binding may have a new type.
+
+The same idea with `mut` fails:
+
+```rust
+fn main() {
+    let mut spaces = "   ";
+    spaces = spaces.len();
+    println!("{spaces}");
+}
+```
+
+```sh
+error[E0308]: mismatched types
+expected `&str`, found `usize`
+```
+
+Here is the difference side by side:
+
+```mermaid
+flowchart TD
+    subgraph Mutation
+        A["let mut n = 5"] --> B["n = 6"]
+        B --> C["One binding, one type, new value"]
+    end
+    subgraph Shadowing
+        D["let n = 5"] --> E["let n = n + 1"]
+        E --> F["Two bindings, types may differ"]
+    end
+```
+
+| | Mutation | Shadowing |
+| --- | --- | --- |
+| Keyword at each change | none | `let` every time |
+| Type | must stay the same | may change |
+| Bindings created | one | one per `let` |
+| Old value | overwritten | still alive until its scope ends |
+| Typical use | counters, accumulators | staged transformations under one name |
+
+Shadowing is scoped. A `let` inside a block hides the outer name only inside that block:
+
+```rust
+fn main() {
+    let x = 1;
+    {
+        let x = x + 10;
+        println!("inner: {x}");
+    }
+    println!("outer: {x}");
+}
+```
+
+```text
+inner: 11
+outer: 1
+```
+
+The inner `x` starts from the outer value, adds ten, and disappears at the closing brace. The outer binding was never touched.
+
+:::warning Shadowing is not assignment
+
+`let x = x + 1;` and `x = x + 1;` look similar and do different things. The first declares a second binding and needs no `mut`. The second writes to the existing binding and needs `mut`. If you change the type, only the first can work.
+
+:::
+
+The practical payoff is naming a value once while it moves through stages:
+
+```rust
+fn main() {
+    let raw = "  42  ";
+    let raw = raw.trim();
+    let raw = raw.len();
+    println!("{raw}");
+}
+```
+
+```text
+2
+```
+
+Without shadowing you would invent `raw_input`, `trimmed_input`, and `trimmed_length`, and every later line would have to remember which stage it wants.
+
+:::details Does shadowing destroy the old value?
+
+No.
+
+The old binding still exists; only its *name* is hidden.
+
+Its value is dropped at the end of the enclosing scope, exactly as it would have been without the shadowing.
+
+For numbers and other simple values there is nothing to observe, but for types that own resources the distinction matters.
+
+Ownership and drop get their own part later.
+
+:::
+
+## Constants
+
+A constant is a named compile-time value, declared with `const`:
+
+```rust
+const MAX_POINTS: u32 = 100_000;
+
+fn main() {
+    let earned = 250;
+    println!("{earned} of {MAX_POINTS}");
+}
+```
+
+```text
+250 of 100000
+```
+
+The rules differ from an immutable binding:
+
+- The type annotation is **required**.
+- The value must be computable at compile time. Underscores in literals (`100_000`) are decoration only.
+- `const mut` does not exist. Constants are never mutable.
+- Constants may be declared in any scope, including at module level, where `let` is not allowed.
+- The naming convention is `SCREAMING_SNAKE_CASE`, and the compiler warns if you deviate.
+
+A runtime value cannot become a constant:
+
+```rust
+fn runtime_limit() -> u32 {
+    10
+}
+
+const BAD: u32 = runtime_limit();
+```
+
+```sh
+error[E0015]: cannot call non-const function `runtime_limit` in constants
+```
+
+Functions marked `const fn` *can* be called here; you will write your own later. Conceptually a `const` is substituted wherever it is used rather than living in one place. When you need a single fixed memory location, Rust offers `static`, which comes later in the book.
+
+Use a constant for a fixed rule of the program (a limit, a rate, a capacity). Use an immutable binding for a value that just happens not to change during this run.
+
+## Declare now, initialize later
+
+A binding does not have to receive its value on the `let` line:
+
+```rust
+fn main() {
+    let greeting;
+    greeting = "hello";
+    println!("{greeting}");
+}
+```
+
+```text
+hello
+```
+
+This compiles even without `mut`. Immutability means *at most one assignment*, not *initialized immediately*. The type is inferred from that single assignment.
+
+Initialization may depend on a branch, as long as every path assigns exactly once:
+
+```rust
+fn main() {
+    let ready = true;
+    let label;
+    if ready {
+        label = "ready";
+    } else {
+        label = "waiting";
+    }
+    println!("{label}");
+}
+```
+
+```text
+ready
+```
+
+Leave a path unassigned and the compiler catches it before the program can run:
+
+```rust
+fn main() {
+    let value: i32;
+    println!("{value}");
+}
+```
+
+```sh
+error[E0381]: used binding `value` isn't initialized
+```
+
+There is no undefined value to read at runtime. Rust checks initialization at compile time,
+so this class of bug simply does not reach your users.
+Assigning twice to that deferred immutable binding is `E0384` again — the same rule as before.
+
+## Unused variables and naming
+
+An unused binding draws a warning:
+
+```rust
+fn main() {
+    let count = 3;
+}
+```
+
+```sh
+warning: unused variable: `count`
+help: if this is intentional, prefix it with an underscore: `_count`
+```
+
+Three ways out, in order of preference:
+
+1. Delete the binding if it is leftover.
+2. Rename it to `_count` if you want to keep it for later. The underscore prefix silences the warning, and the value still lives to the end of the scope.
+3. Write `let _ = 3;` to discard a value without creating a binding at all. `_` is not a name you can read back.
+
+Names use `snake_case`: `user_name`, `total_cents`, `is_ready`. Writing `let userName = 1;` triggers the `non_snake_case` lint. Types and constants follow different conventions, covered as they appear.
+
+## Common mistakes
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| E0384, cannot assign twice | binding is immutable | add `mut`, or use a new `let` |
+| E0308 on assignment | new value has a different type | shadow with `let` instead of assigning |
+| E0308 on `+=` | the two operands have different types | make the types match; integers do not mix implicitly |
+| E0381, used binding isn't initialized | some path never assigns | assign on every path, or initialize at the `let` |
+| warning: unused variable | binding never read | remove it or prefix with `_` |
+| warning: does not need to be mutable | `mut` with no assignment | drop the `mut` |
+| missing type for `const` item | `const` without annotation | write `const NAME: Type = ...` |
+
+## Recap
+
+- `let` binds a name to a value; the binding is immutable unless you write `mut`.
+- `mut` allows reassignment, but the type is fixed once inferred.
+- Shadowing is a second `let` with the same name. It may change the type, and it ends at the end of its block.
+- The old binding is not destroyed by shadowing; it lasts to the end of its scope.
+- `const` needs a type, needs a compile-time value, and is never mutable.
+- A binding may be declared first and assigned later, once, on every path.
+- Warnings about unused variables and unnecessary `mut` are free feedback. Read them.

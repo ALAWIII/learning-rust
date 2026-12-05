@@ -1,0 +1,400 @@
+---
+title: Exercises — Variables and Mutability
+id: 02.01.01
+location: Part 2 · Core Language Basics → 1 · Variables
+rust: 1.100.1
+edition: 2024
+---
+
+# Exercises — Variables and Mutability
+
+Ten exercises on bindings, `mut`, shadowing, constants, and initialization. Paste each snippet into `src/main.rs` of a scratch project and run it with `cargo run`. For prediction exercises, write your answer down before you run anything — the gap between your guess and the output is the useful part.
+
+## 1. Predict the chain
+
+What does this print, and how many bindings named `n` exist by the last line?
+
+```rust
+fn main() {
+    let n = 2;
+    let n = n * 3;
+    let n = n + 1;
+    println!("{n}");
+}
+```
+
+:::details Solution
+
+**It prints `7`, and three bindings named `n` exist.**
+
+Each `let` creates a new binding initialized from the previous one: `2`, then `2 * 3 = 6`, then `6 + 1 = 7`.
+
+Only the last is reachable by name at the `println!`.
+
+```rust
+fn main() {
+    let n = 2;
+    let n = n * 3;
+    let n = n + 1;
+    println!("{n}");
+}
+```
+
+All three are immutable, so no `mut` is needed. The earlier two still exist until the end of `main`.
+
+:::
+
+
+## 2. Fix the counter
+
+This does not compile. Make the smallest change that fixes it, and state the output.
+
+```rust
+fn main() {
+    let total = 10;
+    total += 5;
+    println!("{total}");
+}
+```
+
+:::details Solution
+
+**Add `mut`; the output is `15`.**
+
+`total += 5` is an assignment, and assignment requires a mutable binding.
+
+```rust
+fn main() {
+    let mut total = 10;
+    total += 5;
+    println!("{total}");
+}
+```
+
+Shadowing (`let total = total + 5;`) also compiles and prints 15, but `mut` is the honest choice for a running total.
+
+:::
+
+## 3. Two ways to change a type
+
+Explain why this fails, then write two separate programs: one that keeps the binding a string slice and updates it, and one that ends with an integer under the same name.
+
+```rust
+fn main() {
+    let mut label = "draft";
+    label = 3;
+    println!("{label}");
+}
+```
+
+:::details Solution
+
+**`label` is inferred as `&str`, and `3` is an integer, so assignment is E0308.**
+
+`mut` permits a new value of the same type, never a new type.
+
+```rust
+fn main() {
+    let mut label = "draft";
+    label = "final";
+    println!("{label}");
+}
+```
+
+```rust
+fn main() {
+    let label = "draft";
+    let label = 3;
+    println!("{label}");
+}
+```
+
+The first prints `final`, the second prints `3`. Only the shadowing version can change the type.
+
+:::
+
+## 4. Scope puzzle
+
+Predict both lines of output before running.
+
+```rust
+fn main() {
+    let value = 1;
+    {
+        let value = value + 1;
+        println!("{value}");
+    }
+    let value = value + 10;
+    println!("{value}");
+}
+```
+
+:::details Solution
+
+**It prints `2`, then `11`.**
+
+The inner `let` shadows within the block only, so the outer binding is still `1` after the brace. The final `let` shadows at the outer level: `1 + 10 = 11`.
+
+```rust
+fn main() {
+    let value = 1;
+    {
+        let value = value + 1;
+        println!("{value}");
+    }
+    let value = value + 10;
+    println!("{value}");
+}
+```
+
+Remove the inner braces and both lines print from the same chain instead: `2`, then `12`.
+
+:::
+
+
+## 5. Initialize on every path
+
+This fails with E0381. Explain which path is the problem, fix it so the program prints `idle`, and then say what it prints if `ready` is `true`.
+
+```rust
+fn main() {
+    let ready = false;
+    let status;
+    if ready {
+        status = "ready";
+    }
+    println!("{status}");
+}
+```
+
+:::details Solution
+
+**The `false` path never assigns `status`, so reading it is E0381.**
+
+Add an `else` branch.
+
+```rust
+fn main() {
+    let ready = false;
+    let status;
+    if ready {
+        status = "ready";
+    } else {
+        status = "idle";
+    }
+    println!("{status}");
+}
+```
+
+It prints `idle`, and `ready` when the flag is `true`. Every path assigns exactly once, so the binding stays immutable.
+
+:::
+
+
+## 6. Constant practice
+
+Declare a constant for the number of seconds in a minute, use it to convert 90 minutes to seconds, and print the result. Then explain why `const mut SECONDS_PER_MINUTE: u32 = 60;` is rejected.
+
+
+:::details Solution
+
+**The constant needs a type and a compile-time value; the result is `5400`.**
+
+```rust
+const SECONDS_PER_MINUTE: u32 = 60;
+
+fn main() {
+    let minutes: u32 = 90;
+    let seconds = minutes * SECONDS_PER_MINUTE;
+    println!("{seconds}");
+}
+```
+
+`const mut` is rejected because constants are compile-time values substituted at each use; there is no storage to mutate. The `minutes` annotation keeps both operands `u32`.
+
+:::
+
+## 7. Inference detective
+
+```rust
+fn main() {
+    let mut total = 0;
+    let step: u8 = 7;
+    total += step;
+    total += step;
+    println!("{total}");
+}
+```
+
+Answer three questions:
+
+1. What type does `total` have, and what prints?
+2. What changes if `step` is annotated `u16`?
+3. What happens if you keep `step: u8` and write `let mut total: u32 = 0;`?
+
+:::details Solution
+
+1. `total` is `u8` and prints `14`.
+2. `step: u16` it becomes `u16` and still prints `14`.
+3. `total: u32` and `step: u8` it fails to compile.
+
+```rust
+fn main() {
+    let mut total = 0;
+    let step: u8 = 7;
+    total += step;
+    total += step;
+    println!("{total}");
+}
+```
+
+The literal `0` is unconstrained until `total += step` pins it to `u8`. In the third case the annotation wins, and `+=` then reports mismatched types: expected `u32`, found `u8`.
+
+Rust never converts between numeric types implicitly.
+
+:::
+
+
+## 8. Silence two warnings
+
+This compiles and runs, but produces two warnings. Remove both without changing the output.
+
+```rust
+fn main() {
+    let mut spare = 5;
+    let mut used = 1;
+    used += 1;
+    println!("{used}");
+}
+```
+
+:::details Solution
+
+**Delete the unused binding, or prefix it with an underscore and drop its `mut`.**
+
+The warnings are `unused variable: spare` and `variable does not need to be mutable`.
+
+```rust
+fn main() {
+    let mut used = 1;
+    used += 1;
+    println!("{used}");
+}
+```
+
+Output stays `2`.
+
+If you want to keep the value for later, `let _spare = 5;`
+
+also clears both warnings — the underscore silences the unused lint, and removing `mut` silences the other.
+
+:::
+
+
+## 9. Write a receipt program
+
+Start from `let mut cents = 0;` and add three prices with `+=`: 125, 340, and 99. Declare a constant `TAX_PERCENT` of type `i32` with value 10, compute the tax with integer arithmetic, and print:
+
+```text
+subtotal: 564
+tax: 56
+total: 620
+```
+
+Explain why the constant is annotated `i32` rather than `u32` here.
+
+:::details Solution
+
+**Accumulate with `mut`, then derive immutable bindings for the totals.**
+
+```rust
+const TAX_PERCENT: i32 = 10;
+
+fn main() {
+    let mut cents = 0;
+    cents += 125;
+    cents += 340;
+    cents += 99;
+
+    let subtotal = cents;
+    let tax = subtotal * TAX_PERCENT / 100;
+    let total = subtotal + tax;
+
+    println!("subtotal: {subtotal}");
+    println!("tax: {tax}");
+    println!("total: {total}");
+}
+```
+
+`cents` is inferred `i32`, so the constant must be `i32` too.
+
+A `u32` constant would make `subtotal * TAX_PERCENT` a type error.
+
+Integer division truncates: `5640 / 100` is `56`, not `56.4`.
+
+:::
+
+## 10. Compile or not
+
+For each fragment placed inside `fn main()`, decide whether it compiles. If it does, give the output; if it does not, name the reason.
+
+```rust
+// a
+let mut a = 1;
+a = 2;
+println!("{a}");
+
+// b
+let b = 1;
+let b = "two";
+println!("{b}");
+
+// c
+const LIMIT = 3;
+println!("{LIMIT}");
+
+// d
+let d;
+d = 1;
+d = 2;
+println!("{d}");
+```
+
+:::details Solution
+
+**a and b compile; c and d do not.**
+
+```rust
+fn main() {
+    let mut a = 1;
+    a = 2;
+    println!("{a}");
+
+    let b = 1;
+    let b = "two";
+    println!("{b}");
+}
+```
+
+`a` prints `2` (mutable binding, same type).
+
+`b` prints `two` (shadowing may change the type).
+
+`c` fails because a `const` item requires a type annotation: write `const LIMIT: i32 = 3;`.
+
+`d` fails with E0384 — a deferred immutable binding may be assigned only once, so `d = 2;` is a second assignment.
+
+Adding `mut` to `let mut d;` makes d print `2`.
+
+:::
+
+## Done? Check yourself
+
+- [ ] I can explain what `let` does and why bindings are immutable by default.
+- [ ] I know when to reach for `mut` and when to reach for a second `let`.
+- [ ] I can predict whether a type change needs shadowing or fails to compile.
+- [ ] I ran the shadowing example from the lesson and saw `3`.
+- [ ] I can declare a constant with a type and say how it differs from an immutable binding.
+- [ ] I can initialize a binding on every path and read E0381 without guessing.
+- [ ] I cleared both warnings in exercise 8 without changing the output.
+- [ ] My receipt program prints `564`, `56`, and `620`.
