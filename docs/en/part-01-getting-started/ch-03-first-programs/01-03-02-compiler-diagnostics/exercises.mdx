@@ -1,0 +1,447 @@
+---
+title: "Exercises: Reading Compiler Diagnostics"
+description: Seven exercises on diagnostic anatomy, prediction, format-string repair, cascading errors, warning policy, type-mismatch diagnosis, and building a personal fix loop.
+page_id: 01.03.02 · exercises
+location: Part 1 · Getting Started → 3 · First Programs
+tier: Core
+Prerequisites: 01.03.02 lesson — Reading Compiler Diagnostics
+time: "~40 min"
+format: Code reading and diagnosis — write the snippets in your own project
+---
+
+# Exercises: Reading Compiler Diagnostics
+
+Seven problems, rising difficulty: anatomy → prediction → repair → cascade → policy →
+diagnosis → your own working method.
+
+:::note How to work
+
+Put each snippet in your own project — `src/main.rs` is fine — and run it with `cargo run`.
+When you only want to know whether it compiles, `cargo check` is faster. Expected output is
+given where it matters; compare by eye.
+
+:::
+
+:::important Diagnostic blocks here are paraphrases
+
+They sketch the shape of real messages. Your compiler will produce the genuine text, with
+colors, precise spans and extra help lines. Reading both and noticing the difference is part
+of the training.
+
+:::
+
+Difficulty: ★ recall → ★★★★ method-building. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Label the anatomy (comprehension)
+
+Here is a paraphrased report for this program:
+
+```rust
+fn main() {
+    println("Hello");
+}
+```
+
+```sh
+error[E0423]: expected function, found macro `println`
+ --> src/main.rs:2:5
+  |
+2 |     println("Hello");
+  |     ^^^^^^^ not a function
+  |
+help: use `!` to invoke the macro
+  |
+2 |     println!("Hello");
+  |            +
+```
+
+Identify:
+
+(a) the severity and the code,
+
+(b) the headline claim,
+
+(c) the location,
+
+(d) the span and what it marks,
+
+(e) the suggested action,
+
+(f) what the `+` in the help diff means.
+
+:::details Hint
+
+The carets are the most informative characters in the whole block. And the help section is a
+diff, not just prose.
+
+:::
+
+:::details Solution
+
+(a) Severity `error` (the build stops); code `E0425`.
+
+(b) The compiler cannot find a **function** named `println` in this scope.
+
+(c) `src/main.rs`, line 2, column 5.
+
+(d) The span underlines `println` — the exact identifier the claim is about. It does not
+underline the arguments, because the arguments are not the problem.
+
+(e) Use the macro of a similar name: `println!`.
+
+(f) The `+` marks a character to insert at that position — the missing `!`.
+
+**Why it matters:** once you can name the fields, you stop reading diagnostics as prose and
+start reading them as data.
+
+:::
+
+## Exercise 2 ★★ — Compile or not? (prediction)
+
+For each snippet, predict: does it compile? If not, what is the cause? If yes, what does it
+print?
+
+(a)
+```rust
+fn main() { println!("ok"); }
+```
+
+(b)
+```rust
+fn main() { println("ok"); }
+```
+
+(c)
+```rust
+fn Main() { println!("ok"); }
+```
+
+(d)
+```rust
+fn main() { println!("ok") }
+```
+
+(e)
+```rust
+fn main() { println!("{}"); }
+```
+
+(f)
+```rust
+fn main() { println!("{{ok}}"); }
+```
+
+:::details Hint
+
+Two of these look suspicious but are perfectly legal. One is a naming problem the compiler
+reports at crate level rather than at a line.
+
+:::
+
+:::details Solution
+
+(a) Compiles; prints `ok`.
+
+(b) Error: `println` without `!` is a call to a nonexistent function (`E0425`).
+
+(c) Error: no `main` function in the crate (`E0601`). `Main` is an ordinary function.
+
+(d) Compiles; prints `ok`. A final expression of type `()` needs no semicolon.
+
+(e) Error: the format string has a placeholder but no argument was given.
+
+(f) Compiles; prints `{ok}` — doubled braces are literal braces.
+
+**Why it matters:** prediction before running is how you find the gaps in your model. Being
+wrong here is cheap; being wrong in a build at work is not.
+
+:::
+
+## Exercise 3 ★★★ — Repair the format strings (implementation)
+
+This program does not compile:
+
+```rust
+fn main() {
+    println!("total: {} + {} = {}", 2, 3);
+    println!("status: {ok}");
+}
+```
+
+(a) Identify the two distinct problems.
+
+(b) Fix it so it prints exactly:
+
+```text
+total: 2 + 3 = 5
+status: {ok}
+```
+
+The result must be computed, not typed as a literal.
+
+:::details Hint
+
+Count placeholders against arguments on the first line. On the second line, ask what the
+compiler thinks `{ok}` refers to.
+
+:::
+
+:::details Solution
+
+Reasoning: the first line has three placeholders but only two arguments, so the third has no
+value. The second line uses `{ok}`, which the macro reads as a *named* argument; no such
+argument exists. Literal braces must be doubled.
+
+(a) Problems:
+  1. Missing third argument for the third placeholder.
+  2. `{ok}` is interpreted as a named argument instead of literal text.
+
+(b) Fixed program:
+
+```rust
+fn main() {
+    println!("total: {} + {} = {}", 2, 3, 2 + 3);
+    println!("status: {{ok}}");
+}
+```
+
+Notes: these errors usually have no `E`-code because they are produced by the macro during
+expansion. The reading method is unchanged: headline, span, hypothesis, smallest fix.
+
+**Why it matters:** format-string errors are checked at compile time — a genuine improvement
+over languages where the same mistake surfaces at runtime, in production.
+
+:::
+
+## Exercise 4 ★★★ — One cause, many messages (debugging)
+
+```rust
+fn main() {
+    println!("one);
+    println!("two");
+}
+```
+
+(a) Predict what kind of problem the compiler hits first, and where.
+
+(b) Explain why additional confusing messages may appear after it.
+
+(c) Fix the root cause, re-check, and record what happened to the other messages.
+
+:::details Hint
+
+The lexer reads a string literal until its closing quote. What happens to the rest of the
+line when that quote never arrives?
+
+:::
+
+:::details Solution
+
+(a) A lexical problem: an unterminated string literal starting on line 2. The reported
+location may be at the end of the line or later, because that is where the compiler
+noticed the damage.
+
+(b) Everything after the opening quote is consumed as string content, so the parser sees
+a program with missing delimiters and broken structure. Those later messages are
+consequences, not independent bugs.
+
+(c) Fixed program:
+
+```rust
+fn main() {
+    println!("one");
+    println!("two");
+}
+```
+
+Expected observation: after the fix, the later messages disappear and the program prints
+`one` and `two`. The exact number of before-messages varies — record what *your* compiler
+produced rather than trusting a sketch.
+
+**Why it matters:** this is the cascade rule in its purest form. Fixing the first error is
+not politeness; it is the fastest path through the wall of text.
+
+:::
+
+## Exercise 5 ★★★ — Decide the warning policy (judgment)
+
+```rust
+fn main() {
+    let answer = 42;
+    println!("ready");
+}
+```
+
+The compiler warns that `answer` is unused. (`let` bindings are covered in 02.01; here you
+only decide policy.)
+
+For each context, decide: fix the code, rename to `_answer`, or add an `allow` attribute —
+and justify it:
+
+(a) A throwaway script you are still sketching.
+
+(b) A library whose CI denies warnings.
+
+(c) A teaching example where the binding exists to be looked at.
+
+:::details Hint
+
+Three legitimate answers exist. The question is which one communicates your intent to the
+next reader — including future you.
+
+:::
+
+:::details Solution
+
+(a) **Sketch:** either delete the binding or prefix it with `_`. Deleting is best if it is
+truly dead; `_answer` says "intentionally unused, will use later". An `allow` here is
+over-engineering.
+
+(b) **Library with denied warnings:** fix the cause. Either use the value or remove it.
+If it is genuinely needed later, `_answer` documents intent and keeps CI green without
+weakening the policy for the whole crate.
+
+(c) **Teaching example:** a narrowly scoped `#[allow(unused_variables)]` with a comment
+explaining that the binding is illustrative is honest and local:
+
+```rust
+#[allow(unused_variables)]
+fn main() {
+    let answer = 42; // shown for the reader; not used by the program
+    println!("ready");
+}
+```
+
+Notes: `deny` and `forbid` raise the level; `allow` lowers it. Prefer the narrowest scope that
+expresses your decision, and always leave the reason in a comment.
+
+**Why it matters:** lint policy is communication. The attribute is not a mute button; it is
+a statement that you read the message and decided.
+
+:::
+
+## Exercise 6 ★★★★ — Read the report, fix the code (diagnosis)
+
+```rust
+fn main() {
+    println!("{}", 1 + "x");
+}
+```
+
+A paraphrased report:
+
+```sh
+error[E0277]: cannot add `&str` to `{integer}`
+ --> src/main.rs:2:22
+  |
+2 |     println!("{}", 1 + "x");
+  |                      ^ no implementation for `{integer} + &str`
+  |
+```
+
+(Traits are covered in Part 7; types in Part 2. You do not need either to read this.)
+
+(a) Translate the headline into plain language.
+
+(b) Explain what the span is pointing at and why it is there rather than at `println`.
+
+(c) Give two different fixes, depending on what the author might have intended.
+
+(d) Say what you would look up with `rustc --explain` and what you expect to learn.
+
+:::details Hint
+
+The compiler is not complaining about printing. It is complaining about the `+` expression
+that appears *inside* the argument list.
+
+:::
+
+:::details Solution
+
+(a) Plain language: Rust does not define `+` between a number and a string. There is no
+automatic conversion of `"x"` into a number.
+
+(b) The span marks the `+` expression, because that is the operation whose types do not
+work. `println!` is fine — it would happily print any valid value. The error is in the
+argument, not the printing.
+
+(c) Two intents, two fixes:
+1. If arithmetic was meant, use two numbers: `println!("{}", 1 + 2);`
+2. If both values were meant to be shown, print them as separate values:
+   `println!("{} {}", 1, "x");`
+
+(d) `rustc --explain E0277` explains the general rule: an operation is only available when
+the type implements the corresponding trait. The lesson to take away is that Rust's
+   operators are defined by types, not by guesswork — the deep version arrives in Part 7.
+
+**Why it matters:** "expected versus found" and "the span is inside the argument" are two of
+the most transferable reading skills in the whole language.
+
+:::
+
+## Exercise 7 ★★★★ — Build your own error log (integrated, open-ended)
+
+Deliberately break a working program three different ways. For each break:
+
+(a) Record the code, the code/message you actually got, and the span.
+
+(b) Write the cause in one sentence, in your own words.
+
+(c) Write the fix, and note whether the compiler's suggestion matched your intent.
+
+(d) Run `rustc --explain` for any error that has a code, and summarize the general rule in
+one sentence.
+
+Then write a five-line personal checklist you will follow the next time a build fails.
+
+Acceptance: three log entries with real (not paraphrased) messages from your machine, and a
+checklist you would actually use.
+
+:::details Hint
+
+Choose breaks from different families: a naming/macro error, a format-string error, and a
+lexical or delimiter error. Different families produce different message shapes.
+
+:::
+
+:::details Solution
+
+There is no single correct log; here is a model entry and a model checklist.
+
+Model entry:
+
+1. Code:
+```rust
+fn main() { println("hi"); }
+```
+2. Message: `error[E0425]: cannot find function println in this scope` (plus the real span and
+   help text from your terminal).
+3. Cause: `println` is a macro; without `!` it names a function that does not exist.
+4. Fix: add `!`. The compiler's suggestion matched my intent exactly.
+5. General rule from `--explain E0425`: a name must resolve to something in scope; the
+   compiler will suggest similarly named items, including macros.
+
+Model checklist:
+
+1. Run `cargo check`, read only the first error.
+2. Find the span; look upward if the location seems impossible.
+3. State the cause in one sentence before touching the code.
+4. Make one small change; re-check.
+5. If the rule is unclear, `rustc --explain CODE`, then log the entry.
+
+**Why it matters:** this converts today's page into a permanent personal tool. The log grows
+into your own reference; the checklist becomes the habit that makes you fast.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the parts of a diagnostic and explain what the span tells you;
+- [ ] predict compile success or failure for small programs and justify the cause;
+- [ ] repair format-string errors, including literal braces and argument counts;
+- [ ] identify a root cause behind a cascade and verify that later messages disappear;
+- [ ] choose a lint policy deliberately and scope an allow attribute with a reason;
+- [ ] read a type-mismatch report and produce fixes for different intents; and
+- [ ] run a disciplined fix loop and keep your own error log.

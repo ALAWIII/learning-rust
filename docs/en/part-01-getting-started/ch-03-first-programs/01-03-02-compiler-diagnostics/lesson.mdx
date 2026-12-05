@@ -1,0 +1,571 @@
+---
+title: Reading Compiler Diagnostics
+description: The anatomy of a Rust error, what warnings and lint levels mean, how error codes and rustc --explain work, and a fix loop that stops you guessing.
+page_id: 01.03.02
+location: Part 1 · Getting Started → 3 · First Programs
+tier: Core
+Prerequisites: 01.03.01 — Hello World and the Cargo Workflow
+time: "~40 min lesson + ~40 min exercises"
+format: Code reading and diagnosis — write the snippets in your own project
+---
+
+# Reading Compiler Diagnostics
+
+Rust's compiler talks to you more than most. That is only an advantage if you can read what
+it says. This page teaches the structure of a diagnostic, the difference between an error and
+a warning, what the codes mean, and a loop for fixing problems that replaces guessing with
+evidence.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Identify every part of a Rust diagnostic and say what each part tells you.
+2. Distinguish errors from warnings, and explain lint levels.
+3. Use error codes and `rustc --explain` to get the long-form explanation.
+4. Run a disciplined fix loop: first error, span, hypothesis, smallest change, re-check.
+5. Recognize the common first-week errors and their causes on sight.
+6. Judge when to accept a compiler suggestion and when to think first.
+
+:::important Every diagnostic block on this page is a paraphrase
+
+Nothing here was compiled in the authoring environment. The blocks below are **sketches of
+the shape** of real messages, not captured output. Real diagnostics include colors, more
+precise spans, and extra help lines. Run the snippets yourself to see the genuine text —
+that difference is itself part of the lesson.
+
+:::
+
+## 1. Why this page exists
+
+Most early Rust frustration is not the language; it is the reading. A beginner sees a wall
+of text, panics, changes something random, and re-runs. That loop is slow and teaches
+nothing. An experienced reader does the opposite: reads one message, extracts the location
+and the claim, forms a hypothesis, and makes one small change.
+
+The compiler is not a gatekeeper. It is the only tool in your stack that has read your entire
+program and can tell you exactly where your mental model diverges from the rules. Learning
+to read it is the highest-leverage skill in your first month.
+
+## 2. Mental model: a diagnostic is a structured report
+
+A diagnostic is not a sentence — it is a small report with fields. Here is a sketch for a
+program that calls `println` without the `!`:
+
+```rust
+fn main() {
+    println("Hello");
+}
+```
+
+```text
+error[E0425]: cannot find function `println` in this scope
+ --> src/main.rs:2:5
+  |
+2 |     println("Hello");
+  |     ^^^^^^^ not found in this scope
+  |
+help: a macro with a similar name exists
+  |
+2 |     println!("Hello");
+  |            +
+```
+
+Read it as six fields:
+
+1. **Severity and code** — `error` means the build stops; `E0425` is a stable identifier for
+   this class of problem.
+2. **Headline** — the compiler's claim in one line: it cannot find a *function* named
+   `println`.
+3. **Location** — `file:line:column` of the primary span. This is where to look, not
+   necessarily where the mistake originated.
+4. **Source quote and span** — the offending line, with carets marking the exact characters
+   the claim is about. The span is the most underused part of the message.
+5. **Notes** — extra reasoning: what was expected, what was found, why the rule applies.
+6. **Help** — a suggested action, sometimes with a diff showing exactly what to insert.
+
+:::tip Read the span before the headline
+
+The headline tells you *what* the compiler believes; the span tells you *which characters*
+it believes it about. When a message seems absurd, the span usually reveals that the
+compiler is looking at something different from what you think you wrote.
+
+:::
+
+## 3. Errors, warnings, and lint levels
+
+- An **error** stops compilation. No binary is produced.
+- A **warning** does not stop compilation. The program builds and runs; the compiler is
+  telling you something looks wrong or useless.
+
+Warnings come from **lints** — named checks. A typical first warning:
+
+```rust
+fn main() {
+    let answer = 42;
+    println!("ready");
+}
+```
+
+```text
+warning: unused variable: `answer`
+ --> src/main.rs:2:9
+  |
+2 |     let answer = 42;
+  |         ^^^^^^ help: if this is intentional, prefix it with an underscore: `_answer`
+  |
+  = note: `#[warn(unused_variables)]` on by default
+```
+
+(`let` bindings are covered in 02.01; here you only need to read the warning.)
+
+Every lint has a **level**, and you can change it:
+
+| Level | Effect |
+|---|---|
+| `allow` | do not report |
+| `warn` | report a warning (default for most lints) |
+| `deny` | report an error — the build fails |
+| `forbid` | like deny, and cannot be overridden further inside |
+
+You set levels with attributes in the source, or with flags on the command line:
+
+```rust
+#[allow(unused_variables)]
+fn main() {
+    let answer = 42;
+    println!("ready");
+}
+```
+
+Attributes are covered later in the book; for now, recognize the shape and the intent.
+
+:::warning Silencing is not fixing
+
+`allow` is a decision that a lint does not apply here — not a way to make an inconvenient
+truth go away. Prefer fixing the cause; when you deliberately keep the code, leave a comment
+saying why. Teams commonly run CI with warnings denied (`-D warnings`) so that "it warned"
+never quietly becomes "it shipped".
+
+:::
+
+**Clippy** is a separate, larger lint collection that runs on top of the compiler's own
+checks (`cargo clippy`). Its lints have the same levels and the same reading rules; you will
+use it regularly from Part 2 onward.
+
+## 4. Error codes and the long explanation
+
+Codes like `E0308`, `E0425`, `E0601` are stable identifiers. They exist so you can look up
+the *general* rule behind your *specific* mistake:
+
+```bash
+rustc --explain E0425
+```
+
+This prints a prose explanation with examples — the same text as the official error index.
+Use it when the headline is technically clear but you do not understand the rule being
+applied. It is the difference between fixing this instance and understanding the class.
+
+Not every diagnostic has a code. Errors produced inside macros (for example, a bad format
+string) and lexical errors (an unterminated string) often have a message without an
+`E`-number. That is normal; the reading method is identical.
+
+## 5. The fix loop
+
+```mermaid
+flowchart TD
+    A["Run cargo check"] --> B{"Any errors?"}
+    B -->|no| C["Run the program and check its behavior"]
+    B -->|yes| D["Read the first error only"]
+    D --> E["Locate the span: file, line, column"]
+    E --> F["Form one hypothesis about the cause"]
+    F --> G["Make the smallest change that tests it"]
+    G --> A
+```
+
+Four rules make this loop fast:
+
+1. **Start at the top.** Later errors are often consequences of the first one. A single
+   missing delimiter can produce a cascade of confusing messages that all vanish when you
+   fix the root.
+2. **One change at a time.** If you change three things and it compiles, you learned nothing
+   about which one mattered.
+3. **`cargo check` between iterations.** It skips code generation and linking, so the loop
+   is short.
+4. **Re-read after fixing.** The message you get next is new information, not a repeat.
+
+:::note Errors point at symptoms, not always at causes
+
+The span marks where the compiler *noticed* the problem. An unterminated string on line 2
+may be reported at the end of the file. When the location looks impossible, look upward for
+the real mistake.
+
+:::
+
+## 6. A catalog of first-week errors
+
+Each entry: the code, the shape of the message, the cause, the fix.
+
+### Missing the macro bang
+
+```rust
+fn main() {
+    println("Hello");
+}
+```
+
+:::details Output Error
+
+```sh
+error[E0423]: expected function, found macro `println`
+ --> src/main.rs:2:5
+  |
+2 |     println("Hello");
+  |     ^^^^^^^ not a function
+  |
+help: use `!` to invoke the macro
+  |
+2 |     println!("Hello");
+  |            +
+```
+
+:::
+
+:::details Fix
+
+```rust
+fn main() {
+    println!("Hello");
+}
+```
+
+:::
+
+### The entry point is misspelled
+
+```rust
+fn Main() {
+    println!("Hello");
+}
+```
+
+:::details Output Error
+
+```sh
+error[E0601]: `main` function not found in crate `rustbook_lab`
+ --> src/main.rs:3:2
+  |
+3 | }
+  |  ^ consider adding a `main` function to `src/main.rs`
+```
+
+:::
+
+:::details Fix
+
+Just add an entry point `main` function.
+
+```rust
+fn main() {
+    println!("Hello");
+}
+```
+
+:::
+
+### Format string trouble
+
+```rust
+fn main() {
+    println!("total: {}", 1, 2);
+    println!("status: {ok}");
+}
+```
+
+Two distinct problems, usually reported without an `E`-code because they come from the macro:
+
+1. An argument that no placeholder consumes ("argument never used").
+2. `{ok}` is read as a *named* argument, and no argument named `ok` exists.
+
+:::details Output Error
+
+```sh
+error: argument never used
+ --> src/main.rs:2:30
+  |
+2 |     println!("total: {}", 1, 2);
+  |              -----------     ^ argument never used
+  |              |
+  |              formatting specifier missing
+
+error[E0425]: cannot find value `ok` in this scope
+   --> src/main.rs:3:24
+    |
+  3 |     println!("status: {ok}");
+    |                        ^^
+    |
+```
+
+:::
+
+:::details Fix
+
+match placeholders to arguments, and double literal braces: `{{ok}}`.
+
+```rust
+fn main() {
+    println!("total: {} + {} = {}", 1, 2, 1+2);
+    println!("status: {{ok}}");
+}
+```
+
+:::
+
+### String literal trouble
+
+```rust
+fn main() {
+    println!("Hello);
+}
+```
+
+:::details Output Error
+
+```sh
+error[E0765]: unterminated double quote string
+ --> src/main.rs:2:14
+  |
+2 |       println!("Hello);
+  |  ______________^
+3 | | }
+  | |__^
+```
+
+:::
+
+:::details Fix
+
+Cause: the closing quote is missing
+```rust
+fn main() {
+    println!("Hello");
+}
+```
+
+:::
+
+### A missing semicolon between statements
+
+```rust
+fn main() {
+    println!("one")
+    println!("two");
+}
+```
+
+:::details Output Error
+
+```sh
+error: expected `;`, found `println`
+ --> src/main.rs:2:20
+  |
+2 |     println!("one")
+  |                    ^ help: add `;` here
+3 |     println!("two");
+  |     ------- unexpected token
+```
+
+:::
+
+:::details Fix
+
+```rust
+fn main() {
+    println!("one");
+    println!("two");
+}
+```
+
+:::
+
+
+### Mismatched types
+
+```rust
+fn main() {
+    println!("{}", 1 + "x");
+}
+```
+
+:::details Output Error
+
+```sh
+error[E0277]: cannot add `&str` to `{integer}`
+ --> src/main.rs:2:22
+  |
+2 |     println!("{}", 1 + "x");
+  |                      ^ no implementation for `{integer} + &str`
+  |
+```
+
+:::
+
+:::details Fix
+
+Cause: Rust does not silently convert a string into a number for arithmetic.
+
+Fix: decide what you meant — add numbers, or print the values separately.
+
+:::
+
+
+## 7. Suggestions: useful, not authoritative
+
+Many diagnostics include a `help:` line, sometimes with a precise diff. Some suggestions are
+**machine-applicable**, meaning tools can apply them automatically:
+
+```bash
+cargo fix            # applies machine-applicable compiler suggestions
+cargo clippy --fix   # applies machine-applicable clippy suggestions
+```
+
+:::tip Accept a suggestion only after you understand it
+
+A suggestion makes the *compiler* happy. It does not know your intent. "Consider borrowing
+here" or "prefix with an underscore" may be exactly right, or may hide a design mistake.
+Read it as a hypothesis from a very well-informed colleague — then decide.
+
+:::
+
+Two habits worth keeping: run automatic fixes on a clean working tree so you can review the
+diff, and never let a tool "fix" code you have not read.
+
+## 8. Common misconceptions
+
+:::warning The first error is the most important one, always
+
+Usually, not always. It is the best *starting point* because later errors may be consequences.
+Occasionally the real cause is above the reported span — the catalog's unterminated string is
+exactly that case.
+
+:::
+
+:::warning Warnings mean the code is broken
+
+Warnings mean the code is suspicious or unused, not invalid. The program still builds. But
+ignoring them routinely is how real defects survive; treat them as work, not noise.
+
+:::
+
+:::warning A long error output means a big problem
+
+Length is not severity. One missing character can produce many messages. Fix the root, re-run,
+and watch the wall of text collapse.
+
+:::
+
+:::warning The compiler's suggestion is the correct fix
+
+It is a suggestion that satisfies the rule being checked. Your intent may require a different
+change. Understanding beats accepting.
+
+:::
+
+:::warning Error codes are version-specific trivia
+
+They are stable identifiers for classes of mistakes, backed by long-form explanations. Learning
+a code is learning a rule you will meet again.
+
+:::
+
+:::warning Adding allow attributes is how you finish faster
+
+It is how you stop receiving information. Use it deliberately, scoped narrowly, with a reason
+recorded — not as a way to silence a warning you have not read.
+
+:::
+
+## 9. Summary
+
+- A diagnostic is a structured report: severity and code, headline, location, span, notes,
+  help. The span tells you which characters the claim is about.
+- Errors stop the build; warnings do not. Lints have levels: allow, warn, deny, forbid.
+- Error codes are stable identifiers; `rustc --explain CODE` gives the general rule.
+- The loop: first error, locate the span, one hypothesis, smallest change, `cargo check`,
+  repeat. Cascades collapse when the root is fixed.
+- Suggestions are hypotheses. Automatic fixes are convenient, reviewable, and not a
+  substitute for understanding.
+
+### Self-check
+
+**1.** Name the six parts of a diagnostic.
+
+:::details Solution
+
+1. Severity and error code.
+2. Headline message.
+3. Location (file:line:column).
+4. Source quote with the span.
+5. Notes explaining the reasoning.
+6. Help with a suggested action.
+
+:::
+
+**2.** Why should you read the span before arguing with the headline?
+
+:::details Solution
+
+1. The span shows exactly which characters the compiler is talking about.
+2. When the claim seems wrong, the span often reveals you and the compiler are looking at
+   different things — for example, a string that swallowed the rest of the line.
+
+:::
+
+**3.** An error and a warning differ how, in terms of the build?
+
+:::details Solution
+
+1. An error stops compilation; no binary is produced.
+2. A warning does not stop compilation; the program builds and runs.
+3. Lint levels can turn a warning into an error (`deny`), which is what CI often does.
+
+:::
+
+**4.** You see five errors at once. What is the disciplined first move?
+
+:::details Solution
+
+1. Read only the first error.
+2. Locate its span and form one hypothesis.
+3. Make the smallest change and re-run `cargo check`.
+4. Later errors are often consequences and may disappear on their own.
+
+:::
+
+**5.** What does `rustc --explain E0308` give you that the terminal message does not?
+
+:::details Solution
+
+1. The long-form explanation of the general rule, with examples.
+2. It teaches the class of mistake, not just this instance.
+
+:::
+
+**6.** When is `#[allow(some_lint)]` the right answer?
+
+:::details Solution
+
+1. When you have read the warning, understood it, and decided the lint genuinely does not
+   apply to this specific code.
+2. Scope it narrowly and record the reason.
+3. Never as a way to avoid reading a message you do not understand.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The rustc book — lints](https://doc.rust-lang.org/rustc/lints/) — the compiler's own lint list.
+- [The rustc book — lint levels](https://doc.rust-lang.org/rustc/lints/levels.html) — allow, warn, deny, forbid and how they are set.
+- [The Rust error index](https://doc.rust-lang.org/error_codes/error-index.html) — the long-form text behind every `E`-code.
+- [Clippy documentation](https://doc.rust-lang.org/clippy/) — the extended lint collection.
+- [The Cargo Book — cargo fix](https://doc.rust-lang.org/cargo/commands/cargo-fix.html) — applying machine-applicable suggestions.
