@@ -1,0 +1,466 @@
+---
+title: "Exercises: Navigating Rust Documentation"
+description: Eight exercises on choosing the right document, reading signatures, using Panics sections, judging crates, and answering questions from primary sources.
+page_id: 01.04.01 · exercises
+location: Part 1 · Getting Started → 4 · Documentation Habits
+tier: Core
+Prerequisites: 01.04.01 lesson — Navigating Rust Documentation
+time: "~45 min"
+format: Navigation and reading — most work happens in the docs, some snippets to run
+---
+
+# Exercises: Navigating Rust Documentation
+
+Eight problems, rising difficulty: choosing documents → reading signatures → real lookups →
+prediction → failure contracts → judging a crate → answering from primary sources → building
+your own workflow.
+
+:::note How to work
+
+Most of these exercises happen in the documentation, not the editor. When a snippet appears,
+put it in your own project and run it with `cargo run`. Expected output is given where it
+matters; compare by eye.
+
+:::
+
+:::note Syntax you have not learned yet
+
+A few snippets use `let` bindings, mutability, type annotations and method calls. Those are
+covered in 02.01, 02.02 and Part 3. Here you are practicing *reading and looking up*, so it
+is fine to run code whose every symbol you cannot yet explain.
+
+:::
+
+:::important The live documentation is authoritative
+
+Nothing here was compiled or browsed in the authoring environment. Signatures below are
+shapes as documented; where a page and this text differ, the page wins — and noticing that
+is part of the exercise.
+
+:::
+
+Difficulty: ★ recall → ★★★★ method-building. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Choose the document (comprehension)
+
+For each question, name the document you would open first:
+
+| # | Question |
+|---|---|
+| a | "What does `str::trim` remove, exactly?" |
+| b | "Is `match` required to cover every variant?" |
+| c | "How do I add a dependency with a specific feature?" |
+| d | "What does error E0308 mean in general?" |
+| e | "What does the `-C opt-level` flag do?" |
+| f | "How do I write a doc comment that becomes a test?" |
+
+:::details Hint
+
+Sort each question into: behavior, rules, tooling, or diagnostics. The genre decides the
+document.
+
+:::
+
+:::details Solution
+
+(a) **std API docs**, `str` page, `trim` method — behavior.
+
+(b) **The Reference**, pattern matching / exhaustiveness — language rules.
+
+(c) **The Cargo Book**, dependencies and features — tooling.
+
+(d) **The error index**, or `rustc --explain E0308` — diagnostics.
+
+(e) **The rustc book**, codegen options — compiler tooling.
+
+(f) **The rustdoc book**, doc tests — documentation tooling.
+
+**Why it matters:** picking the wrong genre is the most common cause of "I searched for ten
+minutes and found nothing".
+
+:::
+
+## Exercise 2 ★★ — Read the shape (signature reading)
+
+For each signature, answer: do you call it on the type or on a value? Does it need mutable
+access? Does it consume the value? What comes back?
+
+(a)
+```rust
+pub fn new() -> String
+```
+
+(b)
+```rust
+pub fn len(&self) -> usize
+```
+
+(c)
+```rust
+pub fn push_str(&mut self, string: &str)
+```
+
+(d)
+```rust
+pub fn unwrap(self) -> T
+```
+
+:::details Hint
+
+The first parameter is the receiver. No receiver means an associated function. `self`
+without `&` means ownership moves.
+
+:::
+
+:::details Solution
+
+
+(a) On the **type**: `String::new()`. No receiver, no mutability needed, nothing consumed; returns a new `String`.
+
+(b) On a **value**, read-only. No mutation, not consumed; returns a `usize` count.
+
+(c) On a **value** that must be **mutable**. It modifies in place, is not consumed, and returns nothing useful (`()`).
+
+(d) On a **value** that is **consumed**. The binding is unusable afterwards; returns the inner `T`.
+
+**Why it matters:** these four answers predict most method-call compile errors before you
+make them — and they explain the ownership rules you will meet formally in Part 3.
+
+:::
+
+## Exercise 3 ★★ — Find three items yourself (navigation)
+
+In the standard library documentation (online or `rustup doc --std`), locate:
+
+(a) `str::trim`
+
+(b) `Vec::push`
+
+(c) `Option::unwrap`
+
+For each, record: the exact signature, the receiver, the return type, and whether a Panics
+section exists. Then do two more things:
+
+(d) Perform one type-based search, for example `-> usize`, and note one result you did not
+expect.
+
+(e) Press `?` on a docs page and write down one keyboard shortcut you will actually use.
+
+Acceptance: three recorded entries taken from the real pages, not from memory.
+
+:::details Hint
+
+Search the type name first, then scan its method list. The signature is at the top of the
+method's own section, with the source link beside it.
+
+:::
+
+:::details Solution
+
+What you should find (shapes; your recorded text from the live page is the deliverable):
+
+(a) `trim` takes `&self` and returns `&str` — a read-only view into the same text, with whitespace removed from both ends. No Panics section.
+
+(b) `push` takes `&mut self` and a value of the element type, returning nothing useful.
+It mutates the vector in place.
+
+(c) `unwrap` takes `self` and returns the inner value; it **does** document a panic — for the `None` case.
+
+(d) A type-based search returns items whose signature matches the shape, which is how you discover APIs whose names you would never have guessed.
+
+(e) Any shortcut from the help panel; focusing the search bar is the one most people keep.
+
+**Why it matters:** you have now used the three navigation moves — type search, method scan,
+shape search — that will serve you for every crate in the ecosystem.
+
+:::
+
+## Exercise 4 ★★★ — Predict from the signatures (prediction)
+
+Read these three shapes first:
+
+```rust
+pub fn trim(&self) -> &str
+pub fn push_str(&mut self, string: &str)
+pub fn to_uppercase(&self) -> String
+```
+
+Then predict the output of:
+
+```rust
+fn main() {
+    let mut s = String::from("  hello  ");
+    let trimmed = s.trim();
+    println!("[{trimmed}]");
+    s.push_str("!");
+    println!("[{s}]");
+    let upper = s.to_uppercase();
+    println!("[{upper}]");
+}
+```
+
+(a) Which call changes `s` itself?
+
+(b) Which calls produce a new value while leaving `s` alone?
+
+(c) What exactly is printed, including spaces?
+
+:::details Hint
+
+Two of these return a value derived from `s`; one modifies `s`. The receiver tells you which
+is which. Brackets are in the format string so you can see the spaces.
+
+:::
+
+:::details Solution
+
+(a) `push_str` changes `s` — it takes `&mut self`.
+
+(b) `trim` returns a borrowed view and `to_uppercase` returns a new `String`; neither modifies `s`.
+
+(c) Output:
+
+```text
+[hello]
+[  hello  !]
+[  HELLO  !]
+```
+
+Reasoning: `trim` removes the surrounding whitespace in the *view*, not in `s`, so `s` still
+has its spaces when `push_str` appends `!`. Uppercasing then applies to the whole string,
+spaces included.
+
+**Why it matters:** the receiver predicted the entire behavior before you ran anything. That
+is what reading signatures buys you.
+
+:::
+
+## Exercise 5 ★★★ — Read the failure contract (prediction and repair)
+
+```rust
+fn main() {
+    let n: i32 = "42".parse().unwrap();
+    println!("{n}");
+    let bad: i32 = "abc".parse().unwrap();
+    println!("{bad}");
+}
+```
+
+(a) Look up `str::parse` and `Result::unwrap`. What does each return, and which one documents
+a panic?
+
+(b) Predict what this program prints and what it does afterwards.
+
+(c) Rewrite it so that invalid input produces `0` instead of a panic, using a method you
+find in the docs.
+
+(d) Name the documentation section that told you the panic was possible.
+
+:::details Hint
+
+`parse` reports failure as a value; `unwrap` converts that failure into a panic. Look for a
+method on `Result` whose name suggests a fallback.
+
+:::
+
+:::details Solution
+
+
+(a) `parse` returns a `Result`: success carries the parsed value, failure carries an
+error. `unwrap` returns the inner value and documents that it **panics** on the error case.
+
+(b) It prints `42`, then panics on the second line; the final `println!` never runs.
+
+(c) Using `unwrap_or`:
+
+```rust
+fn main() {
+    let n: i32 = "42".parse().unwrap_or(0);
+    println!("{n}");
+    let bad: i32 = "abc".parse().unwrap_or(0);
+    println!("{bad}");
+}
+```
+
+Expected output:
+
+```text
+42
+0
+```
+
+(d) The **Panics** section on `unwrap`'s page.
+
+Notes: a default of `0` is a policy choice, not always the right one. Real error handling —
+propagating failures instead of hiding them — is Part 5. The point here is that the docs told
+you the failure mode before you ran the code.
+
+**Why it matters:** "read Panics before calling" turns a runtime surprise into a design
+decision.
+
+:::
+
+## Exercise 6 ★★★★ — Judge two crates (evaluation)
+
+Two **invented** crates solve the same problem. Decide which you would adopt for a
+long-lived production service, and steelman the other choice.
+
+| Signal | Crate A | Crate B |
+|---|---|---|
+| Downloads | very high | modest |
+| Last release | 3 years ago | 3 weeks ago |
+| Issue responses | none in 2 years | usually within days |
+| License | unclear / missing | explicit and permissive |
+| MSRV | not declared | declared and tested in CI |
+| Dependencies | many | few |
+| Docs | sparse, no examples | thorough, with examples |
+
+(a) Which do you choose, and which signals decided it?
+
+(b) Which single signal is the strongest disqualifier, and why?
+
+(c) Construct the honest case for the crate you rejected.
+
+(d) What would you check next before committing?
+
+:::details Hint
+
+Downloads measure adoption. Everything else on this table measures whether someone will
+still be maintaining this when your service is three years old.
+
+:::
+
+:::details Solution
+
+(a) **Crate B.** Decisive signals: active maintenance, responsive issues, declared and
+tested MSRV, few dependencies, usable documentation.
+
+(b) The **missing license** is the strongest disqualifier: without a grant you have no
+legal right to use it, regardless of technical quality. Everything else is risk; this is
+a blocker.
+
+(c) The case for A: high adoption means battle-testing, many answered questions in the
+wild, and possibly a stable, finished feature set — "no releases" can mean "done". If the
+code is small, vendoring or forking it may be viable. That argument fails here mainly on
+the license and the unanswered issues.
+
+(d) Next checks: read the repository's recent commits, look for a security advisory
+history, verify the API actually fits your use case, and try it in a spike. Supply-chain tooling is covered in 09.06.
+
+**Why it matters:** dependency choice is a maintenance decision made years in advance.
+Popularity is the least informative number on the page.
+
+:::
+
+## Exercise 7 ★★★★ — Answer from primary sources (integrated)
+
+Question: **does `String::len` return the number of characters?**
+
+(a) Find the sentence in the standard library docs that answers it, and quote it.
+
+(b) Predict the output of this program before running it:
+
+```rust
+fn main() {
+    let s = String::from("héllo");
+    println!("{}", s.len());
+    println!("{}", s.chars().count());
+}
+```
+
+(c) Explain the difference in one sentence.
+
+(d) Explain why this makes "give me the third character" a non-trivial operation, and name
+the page of this book where strings are treated in full.
+
+:::details Hint
+
+The `len` page states the unit explicitly. Then think about how many bytes `é` occupies in
+UTF-8.
+
+:::
+
+:::details Solution
+
+(a) The `String::len` documentation states that it returns the length **in bytes**, not
+in chars or graphemes. Quote the exact sentence from the live page.
+
+(b) Output:
+
+```text
+6
+5
+```
+
+(c) `len` counts bytes; `chars().count()` counts Unicode scalar values. `é` occupies two
+bytes in UTF-8, so five characters occupy six bytes.
+
+(d) Because byte offsets and character boundaries do not coincide, "the third character"
+requires walking the text rather than indexing a byte array — and slicing at a
+non-boundary is rejected. Strings in depth: 06.02; slices and UTF-8 boundaries: 03.07.
+
+**Why it matters:** this is the canonical example of a question the tutorial will not answer
+precisely, the API docs answer in one sentence, and a search engine answers inconsistently.
+
+:::
+
+## Exercise 8 ★★★★ — Build your lookup workflow (open-ended)
+
+Design the documentation habit you will actually use:
+
+(a) Create a bookmark set covering the four genres you need most.
+
+(b) Install the offline docs component and confirm `rustup doc --std` opens the docs for
+your pinned toolchain.
+
+(c) Write a five-step lookup procedure in your own words.
+
+(d) Log three real lookups you perform this week: question, document, page, answer.
+
+Acceptance: a bookmark set, a working offline docs command, a written procedure, and three
+log entries with links.
+
+:::details Hint
+
+Optimize for the question types you actually hit, not for completeness. A workflow you use
+beats a bookmark list you do not.
+
+:::
+
+:::details Solution
+
+A model answer:
+
+(a) Bookmarks: std API docs, The Reference, The Cargo Book, the error index — plus
+docs.rs for third-party crates.
+
+(b) `rustup component add rust-docs`, then `rustup doc --std`. Confirm the version shown
+matches `rustc --version` in that directory.
+
+(c) Procedure:
+1. Name the type I have (hover in the editor).
+2. Open that type's page and scan for the verb.
+3. Read the receiver and return type.
+4. Read Panics / Errors / Safety if present.
+5. Adapt the example, run it, and log the answer if it surprised me.
+
+(d) Log format: question · document · page link · one-sentence answer · date. Three
+entries minimum; the log becomes your personal reference.
+
+**Why it matters:** Part 1 ends here. You can install a toolchain, write and run a program,
+read a diagnostic, and find authoritative answers alone. Every later part of this book
+assumes those four skills — and nothing else.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose the right document for behavior, rules, tooling and diagnostics questions;
+- [ ] identify the parts of an API page and locate the contract quickly;
+- [ ] read a signature's receiver and return type and predict how a call behaves;
+- [ ] use the Panics / Errors / Safety sections to avoid predictable failures;
+- [ ] find and judge a crate using maintenance, license, MSRV and dependency signals;
+- [ ] answer a behavioral question from primary sources and cite the page; and
+- [ ] use offline docs that match your toolchain, and keep your own lookup log.

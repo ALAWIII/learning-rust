@@ -1,0 +1,431 @@
+---
+title: Navigating Rust Documentation
+description: Which official document answers which question, the anatomy of an API page, how to read a signature before you understand every symbol, and how to judge a crate on docs.rs.
+page_id: 01.04.01
+location: Part 1 · Getting Started → 4 · Documentation Habits
+tier: Core
+Prerequisites: 01.03.02 — Reading Compiler Diagnostics
+time: "~40 min lesson + ~45 min exercises"
+format: Navigation and reading — you look things up in the real documentation
+---
+
+# Navigating Rust Documentation
+
+You can now write a program, run it, and read what the compiler tells you. The last skill of
+Part 1 is the one that makes you independent: **finding authoritative answers yourself**.
+Rust's documentation is unusually good, unusually consistent, and generated from the source
+itself — but only if you know which document to open and how to read a page.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Choose the right official document for a given question.
+2. Identify the parts of an API page and find the information that matters.
+3. Read a signature in four passes and defer the symbols you have not learned yet.
+4. Use the Panics, Errors and Safety sections to avoid predictable failures.
+5. Find and judge a third-party crate on docs.rs and crates.io.
+6. Use offline documentation that matches your pinned toolchain.
+
+:::note What this page asks you to do
+
+This is a navigation page: most of the work happens in your browser or in the offline docs,
+not in your editor. Where a snippet appears, run it as usual with `cargo run`. Several
+examples show signatures containing generics, lifetimes and receivers that later parts
+explain in full — that is deliberate. Reading a shape you do not yet fully understand is the
+skill being taught.
+
+:::
+
+## 1. Why this page exists
+
+Every programmer gets stuck. The difference between a beginner and a productive engineer is
+not knowing more — it is the time between "I don't know" and "I found the authoritative
+answer". Search engines give you blog posts of unknown age; the primary documentation gives
+you the rules as they are for the version you are using.
+
+Rust makes this unusually reliable for three reasons:
+
+1. **The API docs are generated from the source** by a tool called rustdoc, so they cannot
+   drift from the code the way hand-written documentation does.
+2. **The examples in the docs are compiled and tested** as part of the crate's test suite.
+   An example you find in the standard library docs is not illustrative pseudocode; it is
+   code that runs.
+3. **The documents are separated by purpose.** A tutorial, an API reference and a language
+   specification are different genres, and Rust keeps them in different places.
+
+## 2. The map: which document answers which question
+
+| Your question | Where to go |
+|---|---|
+| "How do I learn this from scratch?" | The Book (tutorial) |
+| "What does this method do, exactly?" | std API docs, or docs.rs for a crate |
+| "What are the language rules here?" | The Reference |
+| "How do I build, configure, add a dependency?" | The Cargo Book |
+| "What does this compiler flag or lint mean?" | The rustc book |
+| "Why did the compiler reject this?" | Error index, or `rustc --explain CODE` |
+| "How should I design this API?" | The Rust API Guidelines |
+| "How do I write documentation?" | The rustdoc book |
+
+```mermaid
+flowchart TD
+    Q["What kind of question is it?"] --> A["What does this method do?"]
+    Q --> B["What are the language rules?"]
+    Q --> C["How do I build or configure?"]
+    Q --> D["Why did the compiler reject this?"]
+    A --> A1["std API docs or docs.rs"]
+    B --> B1["The Reference"]
+    C --> C1["The Cargo Book or the rustc book"]
+    D --> D1["Error index or rustc --explain"]
+```
+
+:::important The Book is not the reference
+
+The Book teaches; the API docs specify behavior; the Reference states language rules. When
+you need to know whether `String::len` counts bytes or characters, the tutorial is the wrong
+place to look — the type's API page answers it in one sentence.
+
+:::
+
+## 3. Anatomy of an API page
+
+Here is a sketch of a standard-library method page. It is a sketch, not a screenshot; the
+live page is authoritative.
+
+```rust
+In std::string
+Struct String
+
+pub fn push_str(&mut self, string: &str)          [−]  1.0.0 · source
+
+Appends a given string slice onto the end of this String.
+
+Examples
+
+    let mut s = String::from("foo");
+    s.push_str("bar");
+    assert_eq!(s, "foobar");
+
+(when relevant: Panics · Errors · Safety sections)
+```
+
+Seven things to notice:
+
+1. **Where the item lives** — the module path (`std::string`). It tells you how to refer to
+   the item in code.
+2. **The owning type** — methods are listed on their type's page. Start from the type you
+   have, not from the operation you want.
+3. **The signature** — the complete contract in one line: name, inputs, output.
+4. **Version badge and source link** — when the item was stabilized, and a jump to the actual
+   implementation. The source link is the ultimate authority when prose is ambiguous.
+5. **The prose** — usually one or two sentences stating exactly what happens.
+6. **Examples** — runnable, tested code you can adapt directly.
+7. **Panics / Errors / Safety** — conditional sections that tell you how the operation can
+   fail. §5 explains why these are the most valuable paragraphs on the page.
+
+Two navigation habits that pay off immediately:
+
+- **Search from the type.** Type `String` in the search bar and scan its method list for the
+  verb you want (`push`, `insert`, `replace`, `trim`).
+- **Search by shape.** rustdoc understands type-based queries: searching `-> bool` or
+  `str -> String` finds items by signature. Press `?` on any docs page to see the keyboard
+  shortcuts and search syntax.
+
+## 4. Reading a signature in four passes
+
+You will meet signatures containing symbols you have not learned. Read them in passes and
+stop when you have what you need.
+
+**Pass 1 — the name and its home.** `String::push_str` means "the `push_str` method on
+`String`".
+
+**Pass 2 — the inputs, starting with the receiver.** The first parameter tells you what the
+method needs from your value:
+
+| Receiver | What it means | Full treatment |
+|---|---|---|
+| none | associated function; call it on the type, e.g. `String::new()` | 04.01 |
+| `&self` | reads the value; does not modify or consume it | 03.05 |
+| `&mut self` | modifies the value in place; needs mutable access | 03.05 |
+| `self` | takes ownership; your original binding becomes unusable | 03.03 |
+
+**Pass 3 — the output.** The return type tells you what you get back:
+
+- `()` — nothing useful; the method was called for its effect.
+- `&str`, `String`, `usize`, `bool` — a value of that type.
+- `Option<T>` — the answer may be absent (04.03).
+- `Result<T, E>` — the operation may fail (04.03, Part 5).
+
+**Pass 4 — the extras, which you may defer.** Generics (`<T>`), bounds (`where T: Trait`),
+lifetimes (`'a`) and `impl Trait` refine the contract. They matter deeply later; they rarely
+stop you from *using* an API correctly today.
+
+Four real shapes, read with this method:
+
+```rust
+pub fn new() -> String                      String::new
+pub fn len(&self) -> usize                  String::len
+pub fn push_str(&mut self, string: &str)    String::push_str
+pub fn unwrap(self) -> T                    Option::unwrap
+```
+
+1. `new` has no receiver: call `String::new()`, get an empty `String`.
+2. `len` reads (`&self`) and returns a `usize` — a count.
+3. `push_str` needs `&mut self`: your string must be mutable, and it is changed in place.
+4. `unwrap` takes `self`: it **consumes** the option. That single symbol explains why you
+   cannot use the option afterwards — a fact you would otherwise discover as a compiler
+   error in Part 3.
+
+:::tip Read the receiver first
+
+Most "why won't this compile" questions about a method call are answered by the receiver:
+does it need `&mut`, and does it consume the value? Check that before anything else.
+
+:::
+
+## 5. Panics, Errors, Safety — and why examples are trustworthy
+
+Three conditional sections deserve your attention every time they appear:
+
+- **Panics** — the conditions under which the call aborts the current thread. If a method
+  documents a panic, that is a *contract*, not a footnote.
+- **Errors** — for `Result`-returning functions, what the error variants mean.
+- **Safety** — for `unsafe` functions, the conditions the caller must uphold. You will meet
+  these in Part 13; the habit of reading them starts now.
+
+And the examples: in Rust, code blocks inside documentation comments are **doc tests**. They
+are compiled and executed when the crate's tests run. That is why standard-library examples
+are dependable, and why you can paste one into your program and expect it to behave as
+shown. Writing your own doc tests is covered in 05.05 and 09.02.
+
+## 6. The crate ecosystem: docs.rs and crates.io
+
+- **crates.io** is the registry: versions, release dates, download counts, license,
+  repository link, dependency list.
+- **docs.rs** builds and hosts the API documentation for published crates. The URL patterns
+  are predictable: `docs.rs/CRATE` for the latest version, `docs.rs/CRATE/VERSION` for a
+  specific one. Crate pages also show feature flags and links to the source.
+- **lib.rs** is an alternative browser over the same registry, with a different emphasis on
+  curation and categorization.
+
+Because docs.rs uses the same rustdoc tool as the standard library, **every crate's docs look
+the same**. The reading skills from §3 and §4 transfer to the entire ecosystem.
+
+### Judging a crate quickly
+
+Signals worth checking before you depend on something:
+
+1. **Last release date and cadence** — is it maintained?
+2. **Repository activity** — are issues and pull requests being answered?
+3. **License** — can you legally use it in your context?
+4. **MSRV** — does it support the compiler you promise to support (01.02.02)?
+5. **Dependency count** — everything you add, you inherit.
+6. **Documentation and examples** — a crate that documents its behavior is a crate whose
+   author thinks about users.
+
+:::warning Download counts are not quality
+
+Popularity measures adoption, not correctness, maintenance or fit. A widely used crate can
+be unmaintained; a niche crate can be excellent. Judge the signals above, and treat supply
+chain tooling (advisories, auditing) as its own topic — covered in 09.06.
+
+:::
+
+## 7. Offline docs and your own docs
+
+The web shows the newest published version. Your machine can show **the version you are
+actually using**:
+
+```bash
+rustup doc            # open the local documentation index
+rustup doc --std      # the standard library docs for your active toolchain
+rustup doc --book     # the Book, offline
+rustup doc --help     # list the available document flags
+```
+
+:::note The rust-docs component is required
+
+Offline docs come from the `rust-docs` component. If you installed with the `minimal`
+profile — as this book's repository does — add it first:
+
+```bash
+rustup component add rust-docs
+```
+
+This is the component model from 01.02.01 showing up in daily life.
+
+:::
+
+For your own project and its dependencies:
+
+```bash
+cargo doc --open          # build docs for your package and dependencies, then open
+cargo doc --no-deps       # your package only
+```
+
+And writing docs is a habit, not a chore. A `///` comment above an item becomes its API page;
+`//!` documents the enclosing module or crate; code blocks inside become tests:
+
+```rust
+/// Returns the sum of two numbers.
+///
+/// # Examples
+///
+/// ```rust
+/// assert_eq!(add(2, 3), 5);
+/// ```
+fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+```
+
+Functions, types and doc-test mechanics are covered in 02.04, 05.05 and 09.02. The habit to
+build now: when you write something someone else will call, document it in the same commit.
+
+## 8. The 60-second lookup
+
+A procedure you can run whenever you are stuck on an API:
+
+1. **Name the type you have.** Hover in your editor; rust-analyzer shows it.
+2. **Open that type's page** — search the type name in the std docs, or `rustup doc --std`.
+3. **Scan the method list for your verb**, then read the signature's receiver and return
+   type.
+4. **Read Panics / Errors / Safety** if those sections exist.
+5. **Adapt the example** and run it.
+6. **If the question is about rules rather than behavior**, switch documents: the Reference
+   for language semantics, the Cargo Book for tooling, the error index for diagnostics.
+
+:::tip Primary source first, and note the version
+
+When a blog post and the API docs disagree, the docs win — and check which version each is
+describing. Your local docs match your toolchain; a web page may describe a newer or older
+release.
+
+:::
+
+## 9. Common misconceptions
+
+:::warning The Book is the reference manual
+
+It is a tutorial. Behavior lives in the API docs; language rules live in the Reference.
+Using the wrong genre wastes more time than reading slowly.
+
+:::
+
+:::warning docs.rs shows the version I have installed
+
+It shows published crate versions, defaulting to the latest. Your dependency version is
+pinned in Cargo.lock, and your local `cargo doc` output matches what you actually build.
+
+:::
+
+:::warning If I understand the name, I understand the call
+
+The receiver decides whether you need mutable access and whether your value survives the
+call. Names are hints; signatures are contracts.
+
+:::
+
+:::warning Doc examples are illustrative pseudocode
+
+They are compiled and run as tests. That is exactly why they are trustworthy, and why you
+should prefer them over remembered snippets.
+
+:::
+
+:::warning A popular crate is a safe crate
+
+Downloads measure adoption. Maintenance, license, MSRV and dependency weight measure fit.
+Check them separately.
+
+:::
+
+:::warning Searching the web is the fastest route
+
+For API behavior it usually is not. A type-name search inside the docs is faster and
+version-correct, and it works offline.
+
+:::
+
+## 10. Summary
+
+- Different documents serve different questions: Book to learn, API docs for behavior,
+  Reference for rules, Cargo/rustc books for tooling, error index for diagnostics.
+- An API page has a predictable anatomy; the signature, the prose and the Panics/Errors/
+  Safety sections carry the contract, and the examples are tested code.
+- Read signatures in four passes: name, receiver and inputs, return type, then defer the
+  generics and lifetimes you have not learned.
+- docs.rs uses the same tooling as std, so one reading skill covers the whole ecosystem;
+  judge crates by maintenance, license, MSRV and dependencies rather than downloads.
+- Offline docs match your toolchain; `cargo doc --open` documents your own project; `///`
+  comments and doc tests make your own code part of that ecosystem.
+
+### Self-check
+
+**1.** Which document answers "does `String::len` count bytes or characters?"
+
+:::details Solution
+
+1. The standard library API docs, on `String`'s page (the `len` method).
+2. Not the Book: that is a tutorial, not a behavioral specification.
+
+:::
+
+**2.** What does a `&mut self` receiver tell you before you write the call?
+
+:::details Solution
+
+1. The method modifies the value in place.
+2. Your binding must be mutable, and you need exclusive access at that moment.
+3. The value is not consumed, so it remains yours afterwards.
+
+:::
+
+**3.** What does `pub fn unwrap(self) -> T` tell you about the option afterwards?
+
+:::details Solution
+
+1. `self` means the method takes ownership.
+2. The option is consumed; you cannot use that binding again.
+3. You get the inner `T` back.
+
+:::
+
+**4.** Why can you trust an example in the standard library docs?
+
+:::details Solution
+
+1. Doc-comment code blocks are doc tests: compiled and executed with the crate's tests.
+2. An example that stopped being true would fail the test suite.
+
+:::
+
+**5.** Which sections must you read before calling an unfamiliar function that can fail?
+
+:::details Solution
+
+1. Panics — conditions that abort the thread.
+2. Errors — meaning of the error variants for `Result`-returning functions.
+3. Safety — caller obligations, for `unsafe` functions.
+
+:::
+
+**6.** Your team is offline and needs the docs for the exact toolchain in use. What do you
+run?
+
+:::details Solution
+
+1. `rustup doc --std` (requires the `rust-docs` component).
+2. `cargo doc --open` for your own project and its dependencies.
+3. Both reflect the versions you actually build, unlike a web page.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The standard library API docs](https://doc.rust-lang.org/std/) — the primary source for behavior.
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — the tutorial.
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — language semantics.
+- [docs.rs](https://docs.rs/) — documentation for every published crate.
+- [crates.io](https://crates.io/) — the registry: versions, licenses, dependencies.
+- [The rustdoc book](https://doc.rust-lang.org/rustdoc/) — writing and generating documentation.
