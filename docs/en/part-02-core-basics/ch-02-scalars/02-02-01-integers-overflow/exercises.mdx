@@ -1,0 +1,305 @@
+---
+title: Exercises — Integers and Overflow
+id: 02.02.01
+location: Part 2 · Core Language Basics → 2 · Scalars
+rust: 1.100.1
+edition: 2024
+---
+
+# Exercises — Integers and Overflow
+
+Eight exercises on widths, literals, overflow, and casts. Paste each program into `src/main.rs` of a scratch project and run it with `cargo run`. Write your prediction down before running anything.
+
+## 1. Widths and choices
+
+Without running anything: how many distinct values does `u8` hold, how many does `i16` hold, and what is `i8::MIN`? Then pick a type for each of these and justify it in one line: a person's age in years, one raw byte from a file, the length of a collection, a bank balance in cents that may go negative.
+
+:::details Solution
+
+1. **`u8` holds 256 values, `i16` holds 65_536, and `i8::MIN` is -128.** The count is `2^n` regardless of signedness; signed types spend half the range on negatives, and the negative side reaches one further than the positive side.
+
+2. **The types:** age `u8` (never negative, never above 255), raw byte `u8` (that is exactly what a byte is), collection length `usize` (every length and index API uses it), balance `i64` (must go negative, and 64 bits leaves room for large sums).
+
+   ```rust
+   fn main() {
+       println!("u8 values: {}", u8::MAX as u32 + 1);
+       println!("i16 values: {}", u16::MAX as u32 + 1);
+       println!("i8::MIN: {}", i8::MIN);
+   }
+   ```
+
+   The widening casts keep the `+ 1` from overflowing the very type being measured. Output: `256`, `65536`, `-128`.
+
+:::
+
+## 2. Decode the literals
+
+Give the decimal value and the type of every binding, then check yourself.
+
+```rust
+fn main() {
+    let a = 0xff;
+    let b = 0o77;
+    let c = 0b1010;
+    let d = b'Z';
+    let e = 1_000_000;
+    println!("{a} {b} {c} {d} {e}");
+}
+```
+
+:::details Solution
+
+**Values are 255, 63, 10, 90, 1000000. Everything is `i32` except `d`, which is `u8`.**
+
+```rust
+fn main() {
+    let a = 0xff;
+    let b = 0o77;
+    let c = 0b1010;
+    let d = b'Z';
+    let e = 1_000_000;
+    println!("{a} {b} {c} {d} {e}");
+}
+```
+
+```text
+255 63 10 90 1000000
+```
+
+`0x` is base 16 (`15 * 16 + 15`), `0o` is base 8 (`7 * 8 + 7`), `0b` is base 2 (`8 + 2`).
+
+A byte literal is the ASCII code of an ASCII character, and its type is `u8` rather than the integer default.
+
+Underscores are decoration.
+
+:::
+
+## 3. Division and remainder signs
+
+Predict all four values, then state the two rules that produce them.
+
+```rust
+fn main() {
+    println!("{}", -17 / 5);
+    println!("{}", 17 / -5);
+    println!("{}", -17 % 5);
+    println!("{}", 17 % -5);
+}
+```
+
+:::details Solution
+
+**Output is `-3`, `-3`, `-2`, `2`.**
+
+```rust
+fn main() {
+    println!("{}", -17 / 5);
+    println!("{}", 17 / -5);
+    println!("{}", -17 % 5);
+    println!("{}", 17 % -5);
+}
+```
+
+Rule one: integer division truncates toward zero, so `-3.4` becomes `-3`, not `-4`.
+
+Rule two: the remainder takes the sign of the left operand, because `a == (a / b) * b + (a % b)` must hold: `-17 == (-3) * 5 + (-2)`.
+
+If you need a true modulo that is always non-negative for a positive divisor, use `((a % b) + b) % b`.
+
+:::
+
+## 4. Four answers to one overflow
+
+`200u8 * 2` is 400, which does not fit. Give the result of each of the four families, then verify.
+
+:::details Solution
+
+1. **Wrapping gives 144, checked gives `None`, saturating gives 255, overflowing gives `(144, true)`.** 400 mod 256 is 144; saturating clamps to `u8::MAX`.
+
+2. **Verify:**
+
+   ```rust
+   fn main() {
+       let value = 200u8;
+       println!("{}", value.wrapping_mul(2));
+       println!("{:?}", value.checked_mul(2));
+       println!("{}", value.saturating_mul(2));
+       println!("{:?}", value.overflowing_mul(2));
+   }
+   ```
+
+   ```text
+   144
+   None
+   255
+   (144, true)
+   ```
+
+The plain `value * 2` would panic in a debug build and print 144 in release. The four methods give the same answer in every profile, which is the point of naming them.
+
+:::
+
+## 5. Two profiles, one program
+
+What does this print under `cargo run`, and what does it print under `cargo run --release`? Then rewrite one line so both profiles print `4`, and a different line so both report failure.
+
+```rust
+fn sensor() -> u8 {
+    250
+}
+
+fn main() {
+    let reading = sensor();
+    println!("{}", reading + 10);
+}
+```
+
+:::details Solution
+
+1. **Debug panics with `attempt to add with overflow`; release prints `4`.** Overflow checks default to on in dev and off in release, and the wrapped result keeps only the low 8 bits: 260 - 256 = 4.
+
+2. **Make it wrap everywhere:**
+
+   ```rust
+   fn sensor() -> u8 {
+       250
+   }
+
+   fn main() {
+       let reading = sensor();
+       println!("{}", reading.wrapping_add(10));
+   }
+   ```
+
+3. **Make it report failure everywhere:**
+
+   ```rust
+   fn sensor() -> u8 {
+       250
+   }
+
+   fn main() {
+       let reading = sensor();
+       println!("{:?}", reading.checked_add(10));
+   }
+   ```
+
+   The first prints `4` in both profiles, the second prints `None` in both. The helper function matters: if the compiler can fold the arithmetic at compile time, it rejects the overflow before any profile is involved.
+
+:::
+
+## 6. Fix two compile-time failures
+
+Both lines below are rejected before the program runs.
+
+Explain the difference between the two errors and fix them so the program prints `300` twice.
+
+```rust
+const TOTAL: u8 = 200 + 100;
+
+fn main() {
+    let level: u8 = 300;
+    println!("{level} {TOTAL}");
+}
+```
+
+:::details Solution
+
+**The literal does not fit the annotated type; the constant expression overflows during compile-time evaluation. Both are fixed by widening the type.**
+
+```rust
+const TOTAL: u16 = 200 + 100;
+
+fn main() {
+    let level: u16 = 300;
+    println!("{level} {TOTAL}");
+}
+```
+
+```text
+300 300
+```
+
+`let level: u8 = 300` trips the `overflowing_literals` lint: 300 is outside `0..=255`.
+
+`const TOTAL: u8 = 200 + 100` trips E0080, because constant evaluation always checks overflow regardless of profile.
+
+Widening to `u16` (or `i32`) fixes both; no runtime method can help here, since neither program ever runs.
+
+:::
+
+## 7. Cast puzzle
+
+Predict all five values before running.
+
+```rust
+fn main() {
+    println!("{}", 300i32 as u8);
+    println!("{}", 255u8 as i8);
+    println!("{}", -1i8 as u8);
+    println!("{}", -130i32 as i8);
+    println!("{}", 200u8 as u32);
+}
+```
+
+:::details Solution
+
+**Output is `44`, `-1`, `255`, `126`, `200`.**
+
+```rust
+fn main() {
+    println!("{}", 300i32 as u8);
+    println!("{}", 255u8 as i8);
+    println!("{}", -1i8 as u8);
+    println!("{}", -130i32 as i8);
+    println!("{}", 200u8 as u32);
+}
+```
+
+Integer `as` keeps the low bits of the target width and reads them in the target type: 300 mod 256 is 44; the bit pattern `1111_1111` is 255 unsigned and -1 signed; -130 has low byte `0111_1110`, which is 126. Widening 200 to `u32` loses nothing.
+
+None of these casts warn or panic. That is why `u32::from(x)` is preferable when the conversion is lossless, and a checked conversion is preferable when the value must fit.
+
+:::
+
+## 8. Write a safe addition
+
+Start from `let reading = 240u8;` and add 30. Print `overflow` when the result does not fit, otherwise print the sum. Use a method that cannot panic. Then say what changes when `reading` is 200.
+
+:::details Solution
+
+**Use `checked_add` and branch on whether a value came back.**
+
+```rust
+fn main() {
+    let reading = 240u8;
+    let sum = reading.checked_add(30);
+
+    if sum.is_none() {
+        println!("overflow");
+    } else {
+        println!("{}", sum.unwrap());
+    }
+}
+```
+
+```text
+overflow
+```
+
+240 + 30 is 270, above `u8::MAX`, so `checked_add` returns `None`. With `reading = 200` the sum is 230, which fits, and the program prints `230`.
+
+`unwrap` takes the value out of the `Option`; it would panic on `None`, which the branch has just ruled out. `overflowing_add` is an equally valid answer here — it gives `(14, true)` for 240 and `(230, false)` for 200 — but `checked_add` is the better fit when the wrapped number is meaningless to you.
+
+:::
+
+## Done? Check yourself
+
+- [ ] I can compute the range of any integer type from its bit width.
+- [ ] I know why `usize` exists and why it is not always 64 bits.
+- [ ] I can decode hex, octal, binary, and byte literals and say which type each one gets.
+- [ ] I can predict `-17 / 5` and `-17 % 5` and explain both rules.
+- [ ] I can say what `250u8 + 10` does in debug, in release, and in a `const`.
+- [ ] I can choose between wrapping, checked, saturating, and overflowing for a given situation.
+- [ ] I can predict `300i32 as u8` and explain why `as` never complains.
+- [ ] My exercise 8 program prints `overflow` for 240 and `230` for 200.

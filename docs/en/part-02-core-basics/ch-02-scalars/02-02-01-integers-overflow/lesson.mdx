@@ -1,0 +1,392 @@
+---
+title: Integers and Overflow
+id: 02.02.01
+location: Part 2 · Core Language Basics → 2 · Scalars
+rust: 1.100.1
+edition: 2024
+---
+
+# Integers and Overflow
+
+An integer type is a fixed number of bits with a rule for reading them. That is the whole story, and every surprising integer behaviour in Rust follows from it: the bits run out, and something has to give. Rust's contribution is that it tells you when that happens instead of letting the wrong number flow quietly into the rest of your program.
+
+This page covers the integer types, literals, arithmetic, the four ways to handle overflow, and conversion between widths. Each full program goes into `src/main.rs` of a scratch project; run it with `cargo run`.
+
+## The integer types
+
+Every integer type is either signed (`i`, holds negatives) or unsigned (`u`, zero and up), followed by its bit width.
+
+| Type | Bits | Minimum | Maximum |
+| --- | --- | --- | --- |
+| `i8` | 8 | -128 | 127 |
+| `u8` | 8 | 0 | 255 |
+| `i16` | 16 | -32_768 | 32_767 |
+| `u16` | 16 | 0 | 65_535 |
+| `i32` | 32 | -2_147_483_648 | 2_147_483_647 |
+| `u32` | 32 | 0 | 4_294_967_295 |
+| `i64` | 64 | -9_223_372_036_854_775_808 | 9_223_372_036_854_775_807 |
+| `u64` | 64 | 0 | 18_446_744_073_709_551_615 |
+| `i128` | 128 | -2^127 | 2^127 - 1 |
+| `u128` | 128 | 0 | 2^128 - 1 |
+| `isize` | pointer width | -2^(w-1) | 2^(w-1) - 1 |
+| `usize` | pointer width | 0 | 2^w - 1 |
+
+The pattern behind the table:
+
+- An `n`-bit unsigned type holds `0 ..= 2^n - 1`.
+- An `n`-bit signed type holds `-2^(n-1) ..= 2^(n-1) - 1`.
+- Both hold exactly `2^n` distinct values. Signed types spend half of them on negatives, which is why the negative side reaches one further than the positive side.
+
+You never need to memorise these. Every type carries them as associated constants:
+
+```rust
+fn main() {
+    println!("u8:    {} ..= {}", u8::MIN, u8::MAX);
+    println!("i8:    {} ..= {}", i8::MIN, i8::MAX);
+    println!("i32:   {} ..= {}", i32::MIN, i32::MAX);
+    println!("usize: {} ..= {}", usize::MIN, usize::MAX);
+    println!("u32 has {} bits", u32::BITS);
+}
+```
+
+On a 64-bit target:
+
+```text
+u8:    0 ..= 255
+i8:    -128 ..= 127
+i32:   -2147483648 ..= 2147483647
+usize: 0 ..= 18446744073709551615
+u32 has 32 bits
+```
+
+`isize` and `usize` are pointer-sized: 64 bits on a 64-bit target, 32 bits on a 32-bit target. They exist because lengths and indices describe memory, so they follow the platform. Every collection length and every index in Rust is a `usize`. Do not assume `usize` is `u64` in code that might run elsewhere.
+
+## Writing integer literals
+
+```rust
+fn main() {
+    let decimal = 98_222;
+    let hex = 0xff;
+    let octal = 0o77;
+    let binary = 0b1111_0000;
+    let byte = b'A';
+    println!("{decimal} {hex} {octal} {binary} {byte}");
+}
+```
+
+```text
+98222 255 63 240 65
+```
+
+- Underscores are visual separators only. `1_000_000` and `1000000` are the same value.
+- `0x`, `0o`, and `0b` select base 16, 8, and 2.
+- `b'A'` is a byte literal: the ASCII value 65, of type `u8`. It only accepts ASCII characters.
+- A suffix fixes the type: `255u8`, `-1i64`, `7usize`.
+- With no suffix and no other constraint, an integer literal is inferred as `i32`.
+
+All five bindings above are `i32` except `byte`, which is `u8`.
+
+## Arithmetic
+
+The operators are `+`, `-`, `*`, `/`, and `%`, with the usual precedence (`*`, `/`, `%` bind tighter than `+`, `-`). Both operands must have the same type; Rust does not mix widths implicitly.
+
+Two operators deserve attention:
+
+```rust
+fn main() {
+    println!("{}", 7 / 2);
+    println!("{}", -7 / 2);
+    println!("{}", 7 % 3);
+    println!("{}", -7 % 3);
+    println!("{}", 7 % -3);
+}
+```
+
+```text
+3
+-3
+1
+-1
+1
+```
+
+- `/` on integers is **integer division**: it truncates toward zero, discarding the fraction. `7 / 2` is `3`, and `-7 / 2` is `-3`, not `-4`.
+- `%` is the **remainder**, not a mathematical modulo. Its sign follows the left operand. `-7 % 3` is `-1`, while a modulo operation would give `2`.
+
+Dividing by zero panics with `attempt to divide by zero`, and `%` by zero panics too. When the compiler can see the zero at compile time it rejects the program before it runs; when the zero only appears at runtime you get a panic. There is no wrapping or saturating escape for this one — a zero divisor is always a bug or a case you must check.
+
+## What overflow is
+
+`u8` stops at 255. So what is `250u8 + 10`?
+
+Mathematically 260, which needs nine bits. The result does not fit, and that is **overflow**. Rust has exactly two answers, and which one you get is a build setting:
+
+| Profile | Typical command | Overflow checks | `250u8 + 10` |
+| --- | --- | --- | --- |
+| dev (debug) | `cargo run` | on | panic |
+| release | `cargo run --release` | off | wraps to `4` |
+
+Watch both. The helper function keeps the value from being known at compile time, which matters in a moment:
+
+```rust
+fn reading() -> u8 {
+    250
+}
+
+fn main() {
+    let count = reading();
+    println!("{}", count + 10);
+}
+```
+
+In debug, trimmed:
+
+```sh
+thread 'main' panicked at src/main.rs:7:20:
+attempt to add with overflow
+```
+
+Build the same program in release mode (`cargo run --release`) and it prints:
+
+```text
+4
+```
+
+Wrapping means the result keeps only the low 8 bits: 260 minus 256 is 4. For a signed type the same bits are read back in the signed range, so `127i8 + 1` wraps to `-128`.
+
+:::warning Never rely on either default
+
+Checks follow the profile's `overflow-checks` setting, which defaults to on for dev and test and off for release. You can flip it in `Cargo.toml`. So "it wraps" is not a property of your code, it is a property of how someone built it. If you want wrapping, ask for wrapping by name. If you want a check, ask for a check by name. The next section is how.
+
+:::
+
+When both operands are known at compile time, the compiler decides immediately, in every profile:
+
+```rust
+fn main() {
+    let level: u8 = 300;
+    println!("{level}");
+}
+```
+
+```sh
+error: literal out of range for `u8`
+note: the literal `300` does not fit into the type `u8` whose range is `0..=255`
+```
+
+```rust
+const TOTAL: u8 = 200 + 100;
+```
+
+```sh
+error[E0080]: evaluation of constant value failed
+attempt to compute `200_u8 + 100_u8`, which would overflow
+```
+
+Constant evaluation always checks. A `const` that overflows never reaches a runtime profile at all.
+
+## Four ways to say what you want
+
+The standard library gives every arithmetic operation four explicit variants. Here is `250u8 + 10` under each:
+
+```mermaid
+flowchart TD
+    A["250u8 + 10 needs 260, u8 stops at 255"] --> B["wrapping_add"]
+    A --> C["checked_add"]
+    A --> D["saturating_add"]
+    A --> E["overflowing_add"]
+    B --> B1["4"]
+    C --> C1["None"]
+    D --> D1["255"]
+    E --> E1["(4, true)"]
+```
+
+| Family | Method | On overflow | Returns |
+| --- | --- | --- | --- |
+| Wrapping | `wrapping_add` | wraps around | the integer type |
+| Checked | `checked_add` | reports failure | `Option<T>` |
+| Saturating | `saturating_add` | clamps to `MIN` or `MAX` | the integer type |
+| Overflowing | `overflowing_add` | wraps and reports | `(T, bool)` |
+
+```rust
+fn main() {
+    let big = 250u8;
+    println!("{}", big.wrapping_add(10));
+    println!("{:?}", big.checked_add(10));
+    println!("{}", big.saturating_add(10));
+    println!("{:?}", big.overflowing_add(10));
+}
+```
+
+```text
+4
+None
+255
+(4, true)
+```
+
+Two formats are new here. `{:?}` is the debug format, which can print shapes like `None` and `(4, true)` that `{}` cannot. `checked_add` returns `Option<u8>`: `Some(value)` when the result fits, `None` when it does not. Options get a full treatment later; for now read them as "maybe a value". The pair from `overflowing_add` is a tuple, which arrives on the next page.
+
+Each family also has `_sub` and `_mul`, plus `_pow` for exponentiation. Underflow is the same story at the bottom end:
+
+```rust
+fn main() {
+    let zero = 0u8;
+    println!("{}", zero.wrapping_sub(1));
+    println!("{:?}", zero.checked_sub(1));
+    println!("{}", zero.saturating_sub(1));
+}
+```
+
+```text
+255
+None
+0
+```
+
+How to choose:
+
+- **Wrapping** when the wrap is the intent: hashes, checksums, counters modulo 2^n, ring-buffer arithmetic.
+- **Checked** when overflow means the input was invalid and you must react.
+- **Saturating** when clamping is the honest answer: a volume that cannot exceed its maximum, a countdown that stops at zero.
+- **Overflowing** when you want the wrapped value *and* the flag, such as implementing multi-word arithmetic.
+- **Plain operators** when the values obviously fit, or when a panic in debug is exactly the bug report you want.
+
+## Division, remainder, and negation edge cases
+
+Division and remainder do not overflow by magnitude, but they have their own failure mode, so their checked variants test the divisor:
+
+```rust
+fn main() {
+    println!("{:?}", 10i32.checked_div(0));
+    println!("{:?}", 10i32.checked_rem(0));
+    println!("{:?}", i8::MIN.checked_neg());
+}
+```
+
+```text
+None
+None
+None
+```
+
+The third line is the one that catches people. `-128` is `i8::MIN`, and `128` is not representable in `i8`, so negating it overflows. Plain `-i8::MIN` panics in debug and wraps back to `-128` in release. The same trap applies to `.abs()`.
+
+Two safe ways out: `x.wrapping_neg()` if you want the wrapped result, or `x.unsigned_abs()` which returns the magnitude in the unsigned type of the same width — `i8::MIN.unsigned_abs()` is `128u8`.
+
+Note that `wrapping_div` and `wrapping_rem` still panic on a zero divisor. "Wrapping" describes overflow behaviour, not division by zero.
+
+## Shifts
+
+`<<` and `>>` shift bits left and right. The overflow rule here is about the **shift amount**, not the value:
+
+```rust
+fn main() {
+    println!("{}", 1u8 << 3);
+    println!("{:?}", 1u8.checked_shl(8));
+    println!("{}", 1u8.wrapping_shl(8));
+}
+```
+
+```text
+8
+None
+1
+```
+
+Shifting a `u8` by 8 is out of range because the width is 8, so `1u8 << 8` panics in debug with `attempt to shift left with overflow`. With checks off the shift amount is masked to the width, which is why `wrapping_shl(8)` shifts by 0 and returns `1`. Use `checked_shl` / `checked_shr` when the amount comes from outside your code, and `u8::BITS` rather than a hardcoded 8.
+
+Right-shifting a signed integer is an arithmetic shift: it copies the sign bit, so `-8i8 >> 1` is `-4`.
+
+## Casting with as
+
+Rust never converts between numeric types for you. This fails:
+
+```rust
+fn main() {
+    let small = 200u8;
+    let wide: u32 = small;
+    println!("{wide}");
+}
+```
+
+```sh
+error[E0308]: mismatched types
+expected `u32`, found `u8`
+```
+
+Even though the conversion is lossless, you must write it. Two ways:
+
+- `u32::from(small)` — a lossless conversion, available whenever the target can hold every value of the source. Prefer this when it applies; it cannot lose data.
+- `small as u32` — the general cast, which works between any two numeric types and follows fixed rules.
+
+Between integers, `as` truncates to the target width and reinterprets those bits in the target type:
+
+```rust
+fn main() {
+    println!("{}", 300i32 as u8);
+    println!("{}", 255u8 as i8);
+    println!("{}", -1i8 as u8);
+    println!("{}", -130i32 as i8);
+    println!("{}", 200u8 as u32);
+}
+```
+
+```text
+44
+-1
+255
+126
+200
+```
+
+| Cast | Result | Reason |
+| --- | --- | --- |
+| `300i32 as u8` | 44 | 300 mod 256 |
+| `255u8 as i8` | -1 | same bits, read as signed |
+| `-1i8 as u8` | 255 | same bits, read as unsigned |
+| `-130i32 as i8` | 126 | low 8 bits of -130 |
+| `200u8 as u32` | 200 | widening loses nothing |
+
+:::tip as never complains
+
+`as` between integers is silent by design: no panic, no warning, no `Option`. That makes it right for deliberate bit reinterpretation and wrong for validating input. When a value must fit, the standard library has checked conversions such as `u8::try_from(300i32)`, which return a `Result`; those arrive with traits and error handling.
+
+:::
+
+## Which type should I use?
+
+- No other constraint: `i32`. It is the inference default and is fast on essentially every target.
+- A length or an index: `usize`, because that is what the collection APIs use.
+- A byte, a pixel channel, a small protocol field: `u8`.
+- Data with a fixed external format — file headers, network packets, register values: the exact width the format specifies, usually unsigned.
+- Money: an integer in minor units (cents), typically `i64`. Never a float.
+- Timestamps and durations that can go negative: `i64`.
+- Values beyond 64 bits: `i128` / `u128`, accepting that they are slower on most hardware.
+
+Reach for unsigned when negative values are meaningless *and* you will never subtract below zero. A counter that can be decremented past zero wants a signed type or a checked subtraction, not a `usize` that wraps to a huge number.
+
+## Common mistakes
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| panic: attempt to add with overflow | result exceeds the type in a checked build | widen the type or name the behaviour you want |
+| fine in release, panics in debug | overflow checks differ per profile | use an explicit method so both profiles agree |
+| literal out of range for `u8` | value does not fit the annotation | choose a wider type |
+| E0080 in a `const` | compile-time overflow | fix the arithmetic or widen the type |
+| mismatched types on `+` or `+=` | operands have different integer types | convert explicitly with `as` or `From` |
+| a negative number after `as` | bits reinterpreted, not value converted | use a checked conversion when the value must fit |
+| panic: attempt to divide by zero | zero divisor | guard it or use `checked_div` |
+| panic: attempt to shift left with overflow | shift amount at or above the bit width | `checked_shl`, or bound the amount by `BITS` |
+| `-7 % 3` gave `-1`, expected `2` | `%` is remainder, not modulo | add the divisor and take `%` again if you need modulo |
+
+## Recap
+
+- Integer types are signed or unsigned at a fixed bit width; `MIN`, `MAX`, and `BITS` are on the type.
+- `n` bits means `2^n` values, split evenly for signed types.
+- `usize` and `isize` follow the target's pointer width and are what lengths and indices use.
+- `/` truncates toward zero; `%` takes the sign of the left operand.
+- Overflow panics when checks are on and wraps when they are off, so the profile is not a specification.
+- `wrapping_*`, `checked_*`, `saturating_*`, and `overflowing_*` state your intent in the code.
+- Compile-time overflow is always an error, in every profile.
+- `as` truncates and reinterprets silently; `From` is lossless; checked conversions come later.
