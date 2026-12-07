@@ -1,0 +1,404 @@
+---
+title: Style and Tools
+description: Comments and doc comments, Rust naming conventions, rustfmt as the formatting authority, clippy as an idiom and bug reviewer, lint levels and scoped suppressions, and a repeatable format-and-lint workflow.
+page_id: 02.07.01
+location: Part 2 · Core Language Basics → 7 · Style
+tier: Core
+Prerequisites: 02.06.01 — Printing and Formatting
+time: "~35 min lesson + ~40 min exercises"
+format: Tooling and review — you format, lint, and refactor for clarity
+---
+
+# Style and Tools
+
+You can now write programs that compile, run, and print the right values. Style is how you make those programs readable to other people and to your future self. Rust is unusually well equipped here: `rustfmt` removes most formatting debates, and Clippy catches many common idiom and correctness problems. Your job is not to memorize a style manual. Your job is to use the tools, write names that carry intent, and write comments that explain what the code cannot say for itself.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between line comments, doc comments, and module comments.
+2. Apply Rust naming conventions and predict the compiler lints that enforce them.
+3. Use `rustfmt` to format and check formatting without changing behavior.
+4. Use Clippy to find idiom and correctness issues, then fix or scoped-suppress them.
+5. Explain lint levels and why crate-wide suppression is dangerous.
+6. Run a repeatable write, format, lint, review workflow.
+
+:::note What you will run
+
+This page is tooling-heavy. Snippets are complete programs; put them in your own project and run them with `cargo run`. The formatter and linter commands are introduced below as part of the material, not as per-exercise setup.
+
+:::
+
+## 1. Why style is part of correctness
+
+Style is not decoration. It changes how quickly a reader can answer the questions that matter:
+
+- What does this value represent, and in what unit?
+- Which values are valid?
+- Why does this branch exist?
+- Is this code following the ecosystem's conventions, or fighting them?
+
+Rust's tools help with the mechanical part. `rustfmt` makes layout consistent. Clippy flags many common mistakes and unidiomatic shapes. The compiler enforces naming conventions with lints. But none of these tools can design your API or explain your domain. That part remains your responsibility.
+
+## 2. Comments: explain why, not what
+
+Rust has three comment forms you will use constantly:
+
+| Form | Applies to | Use |
+| --- | --- | --- |
+| `//` | the following line or block | ordinary explanatory comments |
+| `///` | the following item | API documentation for a function, type, module, or other item |
+| `//!` | the enclosing item | module-level or crate-level documentation |
+
+Ordinary comments are for the reader of the source. Doc comments are for the reader of the generated documentation, and they become part of the API surface (09.02). Code blocks inside doc comments can become doc tests (05.05).
+
+```rust
+/// Converts Celsius to Fahrenheit.
+///
+/// The input is a temperature, not a temperature difference.
+fn celsius_to_fahrenheit(celsius: f64) -> f64 {
+    celsius * 9.0 / 5.0 + 32.0
+}
+
+fn main() {
+    println!("{}", celsius_to_fahrenheit(21.5));
+}
+```
+
+```text
+70.7
+```
+
+A comment that repeats the code is noise:
+
+```rust
+// Add 1 to n.
+n += 1;
+```
+
+A comment that explains intent is valuable:
+
+```rust
+// The sensor reports one sample late; discard the first reading.
+count = bump(count);
+```
+
+:::tip Comment the reason, not the mechanics
+
+The code already says what happens. Comments should say why it happens, what invariant it preserves, or what external constraint forced this shape. If a comment merely restates the next line, delete it.
+
+:::
+
+Avoid commented-out code. It rots, and version control already remembers it. `TODO` and `FIXME` comments are useful markers, but they are not enforced by the compiler; if the work matters, track it where your team tracks work.
+
+## 3. Naming conventions
+
+Rust's conventions are enforced by compiler lints, not just by taste:
+
+| Item | Convention | Example |
+| --- | --- | --- |
+| Variables, functions, modules | `snake_case` | `total_cents`, `parse_reading` |
+| Types and traits | `CamelCase` | `Reading`, `Display` |
+| Constants and statics | `SCREAMING_SNAKE_CASE` | `MAX_READINGS` |
+| Lifetimes | short lowercase | `'a` |
+| Type parameters | uppercase, often one letter | `T`, `E` |
+| Macros | `snake_case` with `!` | `println!` |
+
+The corresponding lints are `non_snake_case`, `non_camel_case_types`, and `non_upper_case_globals`. They warn by default.
+
+Good names carry meaning:
+
+- Functions are verbs: `parse_reading`, `send_report`.
+- Types are nouns: `Reading`, `Report`.
+- Booleans read like predicates: `is_valid`, `has_samples`, `can_retry`.
+- Units belong in the name when they are not obvious: `timeout_ms`, `len_bytes`, `offset_cents`.
+
+:::important Names are part of the contract
+
+A function called `process` tells the reader almost nothing. A function called `parse_celsius_reading` tells them the input domain, the operation, and the expected unit. Renaming for clarity is a real improvement, not a cosmetic one.
+
+:::
+
+## 4. rustfmt: the formatting authority
+
+`rustfmt` is Rust's formatter. In a Cargo project, the usual command is:
+
+```sh
+cargo fmt
+```
+
+It formats the project's source files. To check formatting without changing files, use:
+
+```sh
+cargo fmt --check
+```
+
+That check is what CI should run. It exits unsuccessfully when formatting differs.
+
+Before:
+
+```rust
+fn add(left:i32,right:i32)->i32{left+right}
+fn main(){let total=add(1,2);println!("{}",total);}
+```
+
+After:
+
+```rust
+fn add(left: i32, right: i32) -> i32 {
+    left + right
+}
+
+fn main() {
+    let total = add(1, 2);
+    println!("{}", total);
+}
+```
+
+`rustfmt` changes layout: indentation, spacing, line breaks, and similar mechanical details. It does not rename variables, refactor logic, or fix type errors. It uses the crate's edition, so an edition-2024 project is formatted with edition-2024 rules.
+
+A project can carry a `rustfmt.toml` for team-wide deviations, but the default style is the ecosystem's shared baseline. Fight it only with a reason.
+
+:::tip Format before review
+
+Run the formatter before asking someone to read your code. A review spent on indentation is a review not spent on correctness.
+
+:::
+
+## 5. Clippy: the idiom reviewer
+
+Clippy is a collection of lints that run alongside the compiler. In a Cargo project:
+
+```sh
+cargo clippy
+```
+
+It catches many common problems: unidiomatic expressions, suspicious comparisons, unnecessary allocations, and some likely bugs. It is not a proof of correctness, and it is not a substitute for tests.
+
+A classic example:
+
+```rust
+fn square(n: i32) -> i32 {
+    return n * n;
+}
+
+fn main() {
+    println!("{}", square(5));
+}
+```
+
+Trimmed Clippy shape:
+
+```sh
+warning: unneeded `return` statement
+help: remove `return` and the semicolon
+```
+
+The idiomatic form uses the tail expression:
+
+```rust
+fn square(n: i32) -> i32 {
+    n * n
+}
+
+fn main() {
+    println!("{}", square(5));
+}
+```
+
+```text
+25
+```
+
+Common lints you will meet early:
+
+| Lint | Smell | Usually better |
+| --- | --- | --- |
+| `needless_return` | trailing `return` | tail expression |
+| `len_zero` | `.len() == 0` | `.is_empty()` |
+| `uninlined_format_args` | `println!("{}", x)` | `println!("{x}")` |
+| `clone_on_copy` | `.clone()` on a `Copy` type | copy the value |
+| `bool_comparison` | `flag == true` | `flag` |
+| `manual_range_contains` | `x >= 0 && x < 10` | `(0..10).contains(&x)` |
+
+Clippy groups lints by purpose: correctness, suspicious, style, complexity, performance, pedantic, nursery, and restriction. Some groups are allow-by-default; `pedantic` is opt-in and intentionally noisy. Enable more lints deliberately, not because a blog post said to.
+
+To treat warnings as errors in a check:
+
+```sh
+cargo clippy -- -D warnings
+```
+
+To apply machine-applicable suggestions:
+
+```sh
+cargo clippy --fix
+```
+
+Review the result. A suggestion can be mechanically applicable and still wrong for your intent.
+
+Sometimes a lint is intentional. Suppress it narrowly, on the item that needs it:
+
+```rust
+#[allow(clippy::needless_return)]
+fn generated_shape() -> i32 {
+    return 1;
+}
+
+fn main() {
+    println!("{}", generated_shape());
+}
+```
+
+```text
+1
+```
+
+That example is a shape, not a recommendation: generated code you cannot edit may need a scoped allowance. Prefer fixing the source when you can.
+
+:::warning Crate-wide suppression hides problems
+
+`#![allow(warnings)]` or a blanket Clippy allowance makes CI green by blinding it. New compiler lints, future Clippy lints, and real mistakes all disappear. Suppress narrowly, document why, and remove the suppression when the reason goes away.
+
+:::
+
+## 6. A practical workflow
+
+A small, repeatable loop beats a heroic cleanup at the end:
+
+1. Write a small change.
+2. Run `cargo check` for fast type checking, or `cargo run` when you need output.
+3. Run `cargo fmt`.
+4. Run `cargo clippy`.
+5. Fix warnings, or add a scoped allowance with a reason.
+6. Re-run the checks and commit.
+
+For CI, the usual gates are:
+
+```sh
+cargo fmt --check
+cargo clippy -- -D warnings
+```
+
+Tests join this workflow in Part 05. For now, the habit is: compile, format, lint, review.
+
+## 7. Engineering notes
+
+- **Put units in names.** `delay_ms` is better than `delay`.
+- **Document public items.** A `///` comment on a public function is part of the API.
+- **Keep comments close to the code they explain.** A comment three screens away is a comment nobody reads.
+- **Use the formatter as the baseline.** Team style discussions should be about exceptions, not defaults.
+- **Treat Clippy as a reviewer.** It is often right, sometimes noisy, and never the final authority.
+- **Keep suppressions rare.** Every `allow` should have a reason and, ideally, a removal condition.
+- **Separate formatting commits.** A large mechanical formatting change is easier to review apart from logic changes.
+
+## 8. Common misconceptions
+
+:::warning rustfmt changes program behavior
+
+It changes layout, not semantics. If formatting appears to change behavior, the real problem is elsewhere.
+
+:::
+
+:::warning Clippy is the compiler
+
+Clippy adds lints. Code can compile while Clippy warns. Warnings become errors only when you configure lint levels that way.
+
+:::
+
+:::warning All comments become documentation
+
+Only doc comments (`///` and `//!`) become rustdoc output. Ordinary `//` comments are source-only.
+
+:::
+
+:::warning Naming conventions are optional
+
+The compiler warns when you break them, and the ecosystem expects them. Fighting the conventions makes your code harder to read for every Rust programmer.
+
+:::
+
+:::warning A crate-wide allow is good hygiene
+
+It is the opposite: it hides future warnings and real mistakes. Prefer scoped, documented suppressions.
+
+:::
+
+:::warning clippy --fix can be applied blindly
+
+Machine-applicable does not always mean intent-preserving. Review the diff, especially around numeric conversions, borrows, and public APIs.
+
+:::
+
+## 9. Summary
+
+- Use `//` for source comments, `///` for item documentation, and `//!` for module or crate documentation.
+- Comments should explain why, not restate what.
+- Rust naming conventions are enforced by lints: `snake_case`, `CamelCase`, and `SCREAMING_SNAKE_CASE`.
+- `cargo fmt` formats; `cargo fmt --check` verifies formatting without writing.
+- `cargo clippy` adds idiom and correctness lints; fix warnings or suppress them narrowly with a reason.
+- Lint levels are `allow`, `warn`, `deny`, and `forbid`; crate-wide suppression is dangerous.
+- A practical loop is: write, check/run, format, lint, review, commit.
+
+### Self-check
+
+1. Which comment form documents the module itself?
+
+:::details Solution
+
+1. `//!` at the top of the module or crate.
+2. `///` documents the item that follows it.
+3. `//` is an ordinary source comment and does not become rustdoc output.
+
+:::
+
+2. What is wrong with `fn CalculateTotal()` and `const max_readings: usize = 3;`?
+
+:::details Solution
+
+1. Functions use `snake_case`: `calculate_total`.
+2. Constants use `SCREAMING_SNAKE_CASE`: `MAX_READINGS`.
+3. The compiler lints `non_snake_case` and `non_upper_case_globals` warn about these shapes.
+
+:::
+
+3. What does `cargo fmt --check` do?
+
+:::details Solution
+
+1. It checks formatting without rewriting files.
+2. It exits unsuccessfully when formatting differs.
+3. It is the form CI should use.
+
+:::
+
+4. When is `#[allow(clippy::some_lint)]` acceptable?
+
+:::details Solution
+
+1. When the lint is intentional for a specific item and the reason is documented.
+2. It should be scoped narrowly, not applied crate-wide.
+3. It should be removed when the reason no longer applies.
+
+:::
+
+5. Why is `#![allow(warnings)]` a bad way to make CI green?
+
+:::details Solution
+
+1. It hides real problems, not just the warning you wanted to silence.
+2. It also hides new lints from future compiler or Clippy versions.
+3. CI should fail on unexpected warnings; suppressions should be narrow and justified.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: comments](https://doc.rust-lang.org/reference/comments.html) — comment forms and doc-comment semantics.
+- [The rustdoc book](https://doc.rust-lang.org/rustdoc/) — writing and generating documentation.
+- [Rust API Guidelines: naming](https://rust-lang.github.io/api-guidelines/naming.html) — ecosystem naming conventions.
+- [rustfmt](https://github.com/rust-lang/rustfmt) — the formatter and its configuration.
+- [Clippy](https://github.com/rust-lang/rust-clippy) — the lint collection.
+- [Clippy lint list](https://rust-lang.github.io/rust-clippy/) — searchable lint documentation.
+- [`cargo fmt`](https://doc.rust-lang.org/cargo/commands/cargo-fmt.html) and [`cargo clippy`](https://doc.rust-lang.org/cargo/commands/cargo-clippy.html) — Cargo command documentation.

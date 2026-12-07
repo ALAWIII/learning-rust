@@ -1,0 +1,526 @@
+---
+title: "Exercises: Style and Tools"
+description: Eight exercises on comment placement, naming conventions, formatting prediction, Clippy fixes, comment auditing, lint-suppression policy, integrated cleanup, and writing a style policy for a small CLI project.
+page_id: 02.07.01 · exercises
+location: Part 2 · Core Language Basics → 7 · Style
+tier: Core
+Prerequisites: 02.07.01 lesson — Style and Tools
+time: "~40 min"
+format: Tooling and review — format, lint, refactor, and justify style decisions
+---
+
+# Exercises: Style and Tools
+
+Eight problems, rising difficulty: comment placement → naming repair → formatting prediction → Clippy fixes → comment audit → suppression policy → integrated cleanup → project style policy.
+
+:::note How to work
+
+Use your own project and the workflow from the lesson. Where output is given, compare by eye. For formatting and lint exercises, the acceptance criterion is the tool's result, not just your opinion.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Place the comment (comprehension)
+
+For each numbered need, choose the comment form you would use: `//`, `///`, or `//!`.
+
+1. Explain why a sensor offset is subtracted inside a function body.
+2. Describe a public function's contract for API documentation.
+3. Describe the purpose of the whole module at the top of a file.
+4. Leave a temporary note while debugging.
+5. Write a code example that should become a doc test.
+6. Mark a workaround that should be removed after an upstream fix.
+
+:::details Hint
+
+Ask whether the reader is looking at the source, the generated API docs, or the module overview.
+
+:::
+
+:::details Solution
+
+1. `//` — an ordinary source comment explaining why.
+2. `///` — an outer doc comment on the function.
+3. `//!` — an inner doc comment for the enclosing module.
+4. `//` — temporary, and removed before commit.
+5. `///` with a fenced code block; doc tests are covered in 05.05.
+6. `// TODO` or `// FIXME`, ideally with an issue link. The compiler does not track it for you.
+
+Notes: doc comments are part of the API surface. Ordinary comments are not. Choose the audience first.
+
+:::
+
+## Exercise 2 ★★ — Repair the names (syntax)
+
+This compiles with warnings. Predict the naming lints, rewrite it with idiomatic names, and give the output.
+
+```rust
+const max_readings: usize = 3;
+
+struct reading_record {
+    Value: f64,
+    is_valid: bool,
+}
+
+fn CalculateTotal(record: reading_record) -> f64 {
+    if record.is_valid {
+        record.Value
+    } else {
+        0.0
+    }
+}
+
+fn main() {
+    let Record = reading_record {
+        Value: 21.5,
+        is_valid: true,
+    };
+    println!("{}", CalculateTotal(Record));
+    println!("capacity: {max_readings}");
+}
+```
+
+:::details Hint
+
+Types are `CamelCase`, functions and variables are `snake_case`, constants are `SCREAMING_SNAKE_CASE`, and fields follow variable naming.
+
+:::
+
+:::details Solution
+
+1. Expected lints include `non_upper_case_globals`, `non_camel_case_types`, and `non_snake_case`.
+
+2. Repaired:
+
+   ```rust
+   const MAX_READINGS: usize = 3;
+
+   struct ReadingRecord {
+       value: f64,
+       is_valid: bool,
+   }
+
+   fn calculate_total(record: ReadingRecord) -> f64 {
+       if record.is_valid {
+           record.value
+       } else {
+           0.0
+       }
+   }
+
+   fn main() {
+       let record = ReadingRecord {
+           value: 21.5,
+           is_valid: true,
+       };
+       println!("{}", calculate_total(record));
+       println!("capacity: {MAX_READINGS}");
+   }
+   ```
+
+3. Output:
+
+   ```text
+   21.5
+   capacity: 3
+   ```
+
+Notes: the name `calculate_total` is still not ideal because the function returns one reading's value, not a total. Naming conventions are the floor; clarity is the goal.
+
+:::
+
+## Exercise 3 ★★ — Predict the formatter (prediction)
+
+Predict the shape `rustfmt` will produce for this file, and name two things it will not change.
+
+```rust
+fn add(left:i32,right:i32)->i32{left+right}
+fn main(){let total=add(1,2);println!("{}",total);}
+```
+
+:::details Hint
+
+The formatter changes layout. It does not choose better names or rewrite expressions.
+
+:::
+
+:::details Solution
+
+1. Formatted shape:
+
+   ```rust
+   fn add(left: i32, right: i32) -> i32 {
+       left + right
+   }
+
+   fn main() {
+       let total = add(1, 2);
+       println!("{}", total);
+   }
+   ```
+
+2. It will not rename `left`, `right`, or `total`, and it will not replace `println!("{}", total)` with `println!("{total}")`. That second change is a Clippy suggestion, not a formatting rule.
+
+3. Acceptance: `cargo fmt --check` reports no differences after formatting.
+
+Notes: formatting and idiom linting are separate tools. Keep their responsibilities separate in your workflow.
+
+:::
+
+## Exercise 4 ★★★ — Four Clippy fixes (diagnosis)
+
+For each numbered fragment, name the likely Clippy lint and give the idiomatic fix.
+
+1.
+   ```rust
+   fn square(n: i32) -> i32 {
+       return n * n;
+   }
+   ```
+
+2.
+   ```rust
+   let values = [1, 2, 3];
+   if values.len() == 0 {
+       println!("empty");
+   }
+   ```
+
+3.
+   ```rust
+   let total = 42;
+   println!("{}", total);
+   ```
+
+4.
+   ```rust
+   let number = 7;
+   let copy = number.clone();
+   println!("{copy}");
+   ```
+
+:::details Hint
+
+Think: tail expression, emptiness method, captured format argument, and `Copy`.
+
+:::
+
+:::details Solution
+
+1. `needless_return`: use the tail expression.
+
+   ```rust
+   fn square(n: i32) -> i32 {
+       n * n
+   }
+   ```
+
+2. `len_zero`: use `is_empty`.
+
+   ```rust
+   let values = [1, 2, 3];
+   if values.is_empty() {
+       println!("empty");
+   }
+   ```
+
+3. `uninlined_format_args`: capture the variable.
+
+   ```rust
+   let total = 42;
+   println!("{total}");
+   ```
+
+4. `clone_on_copy`: `i32` is `Copy`; copy it.
+
+   ```rust
+   let number = 7;
+   let copy = number;
+   println!("{copy}");
+   ```
+
+5. Combined program:
+
+   ```rust
+   fn square(n: i32) -> i32 {
+       n * n
+   }
+
+   fn main() {
+       let values = [1, 2, 3];
+       if values.is_empty() {
+           println!("empty");
+       }
+
+       let total = 42;
+       println!("{total}");
+
+       let number = 7;
+       let copy = number;
+       println!("{copy}");
+
+       println!("{}", square(5));
+   }
+   ```
+
+   Output:
+
+   ```text
+   42
+   7
+   25
+   ```
+
+Notes: Clippy suggestions are usually improvements, but read them. A lint name is a search key into the Clippy documentation, not a command to obey blindly.
+
+:::
+
+## Exercise 5 ★★★ — Audit the comments (refactoring)
+
+This code works, but its comments are noise. Rewrite the comments so they carry information.
+
+```rust
+// This function adds 1 to n.
+fn bump(n: i32) -> i32 {
+    n + 1 // return n plus 1
+}
+
+fn main() {
+    let mut count = 0; // set count to 0
+    count = bump(count); // call bump
+    println!("{count}");
+}
+```
+
+Requirements:
+
+1. Remove comments that restate the code.
+2. Add a doc comment to `bump` that states its contract.
+3. Add one ordinary comment only if it explains a reason the code cannot show.
+4. Keep the output `1`.
+
+:::details Hint
+
+A doc comment says what the function promises. An ordinary comment says why this call site uses it.
+
+:::
+
+:::details Solution
+
+1. One reasonable rewrite:
+
+   ```rust
+   /// Returns the next counter value.
+   ///
+   /// The counter is signed because the sensor can report a negative offset.
+   fn bump(n: i32) -> i32 {
+       n + 1
+   }
+
+   fn main() {
+       let mut count = 0;
+       // The first sample is discarded, so start from the next value.
+       count = bump(count);
+       println!("{count}");
+   }
+   ```
+
+2. Output:
+
+   ```text
+   1
+   ```
+
+3. The doc comment states the contract and the reason for the signed type. The ordinary comment explains why the call exists. Neither restates the arithmetic.
+
+Notes: several rewrites are valid. The test is whether a reader learns something the code itself does not say.
+
+:::
+
+## Exercise 6 ★★★ — Decide the suppression (evaluation)
+
+Your CI runs `cargo clippy -- -D warnings`. A function triggers `clippy::too_many_arguments`. A teammate proposes adding `#![allow(clippy::all)]` at the crate root to make CI green.
+
+1. Is the crate-wide allowance acceptable?
+2. Give two better options.
+3. When is a scoped allowance justified?
+4. What should accompany a scoped allowance?
+
+:::details Hint
+
+The goal is not a green CI badge. The goal is a check that still catches the next mistake.
+
+:::
+
+:::details Solution
+
+1. No. A crate-wide allowance hides unrelated lints and future lints, not just this one.
+
+2. Better options:
+
+   1. Refactor the function to take a configuration struct or builder.
+   2. Add a scoped `#[allow(clippy::too_many_arguments)]` on that function with a reason, if the shape is genuinely constrained.
+
+3. A scoped allowance is justified when the lint is intentional and the alternative is worse: generated code, an external interface you cannot change, or a temporary migration step.
+
+4. It should carry a comment explaining why, and ideally a removal condition or issue link. Example shape:
+
+   ```rust
+   // Kept flat to mirror the C ABI; refactor tracked in issue 123.
+   #[allow(clippy::too_many_arguments)]
+   fn configure_many_options() {
+       // implementation
+   }
+   ```
+
+Notes: the example is a shape, not a complete program. The policy is the deliverable: narrow scope, documented reason, and a path to removal.
+
+:::
+
+## Exercise 7 ★★★★ — Clean a small module (integrated)
+
+Clean this module. Keep the output `21.5`.
+
+```rust
+// reading struct
+struct reading {
+    value: f64,
+    ok: bool,
+}
+
+// make report
+fn MakeReport(r: reading) -> String {
+    // check ok
+    if r.ok == true {
+        return format!("{}", r.value);
+    } else {
+        return String::from("invalid");
+    }
+}
+
+fn main() {
+    let r = reading {
+        value: 21.5,
+        ok: true,
+    };
+    println!("{}", MakeReport(r));
+}
+```
+
+Requirements:
+
+1. Rename items to Rust conventions.
+2. Replace noise comments with useful doc comments.
+3. Remove Clippy smells: boolean comparison, needless returns, and redundant `else` after return.
+4. Format consistently.
+5. Keep the output unchanged.
+
+:::details Hint
+
+Fix naming first, then comments, then control flow. Run the formatter last.
+
+:::
+
+:::details Solution
+
+1. One cleaned version:
+
+   ```rust
+   /// A single sensor reading.
+   struct Reading {
+       value: f64,
+       is_valid: bool,
+   }
+
+   /// Renders a reading for display.
+   fn make_report(reading: Reading) -> String {
+       if reading.is_valid {
+           reading.value.to_string()
+       } else {
+           String::from("invalid")
+       }
+   }
+
+   fn main() {
+       let reading = Reading {
+           value: 21.5,
+           is_valid: true,
+       };
+       println!("{}", make_report(reading));
+   }
+   ```
+
+2. Output:
+
+   ```text
+   21.5
+   ```
+
+3. Changes: `reading` became `Reading`, `MakeReport` became `make_report`, `ok` became `is_valid`, noise comments became doc comments, `r.ok == true` became `reading.is_valid`, and the returns became tail expressions.
+
+Notes: `make_report` takes the reading by value. For this small `Copy`-like data that is cheap; ownership and moves are Part 03. The style point is that the cleaned version says what it means without extra punctuation.
+
+:::
+
+## Exercise 8 ★★★★ — Write a style policy for P1 (open-ended)
+
+You are about to build the number-tools CLI of project P1. Write a short style policy covering:
+
+1. Comments: what belongs in `//`, `///`, and `//!`.
+2. Naming: types, functions, constants, and units.
+3. Formatting: formatter defaults and CI check.
+4. Clippy: default lints, opt-in groups, and suppression rules.
+5. Workflow: the order of checks before a commit.
+
+Acceptance: a written policy, one example of a justified scoped allowance, and the CI commands you would run.
+
+:::details Hint
+
+A policy is useful only if it tells someone what to do when the tool complains.
+
+:::
+
+:::details Solution
+
+1. Model policy:
+
+   1. Comments: `//` explains why inside a body; `///` documents every public item; `//!` describes the module's purpose. No commented-out code.
+   2. Naming: types `CamelCase`, functions and variables `snake_case`, constants `SCREAMING_SNAKE_CASE`. Put units in names when they are not obvious.
+   3. Formatting: use `rustfmt` defaults; CI runs `cargo fmt --check`.
+   4. Clippy: run default lints; consider `pedantic` only as a team decision. Suppress narrowly with `#[allow(clippy::lint_name)]`, never crate-wide, and always with a reason.
+   5. Workflow: `cargo check` or `cargo run`, then `cargo fmt`, then `cargo clippy`, then review the diff before committing.
+
+2. Example scoped allowance:
+
+   ```rust
+   // Generated table layout; do not hand-edit until the generator is fixed.
+   #[allow(clippy::needless_return)]
+   fn generated_shape() -> i32 {
+       return 1;
+   }
+   ```
+
+3. CI commands:
+
+   ```sh
+   cargo fmt --check
+   cargo clippy -- -D warnings
+   ```
+
+Notes: tests join this policy in Part 05. The point now is that style is a workflow, not a list of opinions.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose the right comment form for source notes, item docs, and module docs;
+- [ ] apply Rust naming conventions and predict the lints that enforce them;
+- [ ] use `cargo fmt` and `cargo fmt --check` correctly;
+- [ ] recognize common Clippy lints and apply the idiomatic fix;
+- [ ] suppress a lint narrowly and justify it;
+- [ ] explain why crate-wide suppression is dangerous;
+- [ ] run a write, format, lint, review workflow; and
+- [ ] write a small style policy for a project before it grows.
