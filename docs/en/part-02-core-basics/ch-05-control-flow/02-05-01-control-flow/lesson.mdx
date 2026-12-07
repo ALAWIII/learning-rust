@@ -1,0 +1,434 @@
+---
+title: Control Flow
+description: Rust control flow as expressions and effects — if branches, loop with break values, while conditions, for over ranges and arrays, range forms, break and continue, loop labels, and choosing the right loop shape.
+page_id: 02.05.01
+location: Part 2 · Core Language Basics → 5 · Control Flow
+tier: Core
+Prerequisites: 02.04.01 — Expressions and Functions
+time: "~45 min lesson + ~50 min exercises"
+format: Tracing and design — you predict loop transfer, then choose the right loop form
+---
+
+# Control Flow
+
+You can already bind values, call functions, and return results. Control flow is how a program decides which of those things happens, and how often. Rust's version is familiar in outline — `if`, `loop`, `while`, `for` — but it keeps the expression orientation from the previous page: some control-flow forms produce values, some perform effects, and the type system tracks the difference.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between `if`, `loop`, `while`, and `for` for a given repetition or decision.
+2. Predict the value and type of a control-flow expression, including `break` with a value.
+3. Use exclusive and inclusive ranges correctly, and know which range forms are iterable.
+4. Trace `break` and `continue`, with and without loop labels.
+5. Avoid the common scope and transfer mistakes that make loop code fail to compile or behave unexpectedly.
+
+:::note What you will run
+
+Every snippet is a complete program; put it in your own project and run it with `cargo run`. A few forms are borrowed from later: borrowing with `&` and `&mut` (Part 03), iterator adaptors such as `rev` and `enumerate` (Part 06), and `match` (Part 04). This page stays with the control-flow forms themselves.
+
+:::
+
+## 1. Why control flow is expressions too
+
+The previous page said most Rust constructs produce values. Control flow is where that becomes visibly useful:
+
+```rust
+fn main() {
+    let n = 7;
+    let parity = if n % 2 == 0 { "even" } else { "odd" };
+    println!("{parity}");
+}
+```
+
+```text
+odd
+```
+
+No mutable variable, no assignment from each branch, no ternary operator. The `if` chooses a value, and the binding receives it once.
+
+Loops split into two families:
+
+- `loop` can produce a value, because you can write `break value`.
+- `while` and `for` perform repetition and evaluate to `()`. They can stop early with `break`, but not hand a value back through the loop expression.
+
+That distinction is not arbitrary. A `loop` runs until you explicitly break it, so the break is the natural place to say what the loop computed. A `while` or `for` may finish because its condition or iterator ended, and there is no single computed result to return.
+
+## 2. if revisited
+
+`if` is a decision, not a loop. The condition must be `bool`; there is no truthiness. Parentheses around the condition are not required, and the usual Rust style omits them.
+
+```rust
+fn main() {
+    let temperature = 21.5;
+    let label = if temperature < 0.0 {
+        "freezing"
+    } else if temperature < 15.0 {
+        "cold"
+    } else {
+        "mild"
+    };
+    println!("{label}");
+}
+```
+
+```text
+mild
+```
+
+When `if` is used as a value, every arm must produce the same type, and an `else` is required. When it is used as a statement, an `if` without `else` is fine and evaluates to `()`. The full typing rules were in 02.04.01; the habit here is to ask whether you are choosing a value or performing an effect.
+
+## 3. loop: explicit infinite repetition
+
+`loop` repeats until you stop it with `break`. It is the right form when the exit condition lives inside the body, or when the loop should produce a value.
+
+```rust
+fn main() {
+    let mut count = 0;
+    let found = loop {
+        count += 1;
+        if count * count > 50 {
+            break count;
+        }
+    };
+    println!("{found}");
+}
+```
+
+```text
+8
+```
+
+The loop tries 1, 2, 3, and so on. At 8 the square is 64, the condition holds, and `break count` both exits the loop and supplies its value. The binding `found` receives 8.
+
+Rules for `break` with a value:
+
+- It is allowed in `loop`, not in `while` or `for`.
+- Every `break value` in the same loop must produce the same type.
+- `break;` without a value makes the loop evaluate to `()`.
+- A `loop` that never breaks never produces a value; its type is `!`, the never type from 02.04.01.
+
+:::tip Prefer loop over while true
+
+`while true` is a condition that happens to be true. `loop` says "this repeats until I break it", and it can return a value through `break`. Use `loop` for infinite repetition and value-producing searches; use `while` for a condition checked before each iteration.
+
+:::
+
+## 4. while: condition-driven repetition
+
+`while` checks a `bool` condition before each iteration. If the condition is false initially, the body runs zero times.
+
+```rust
+fn main() {
+    let mut n = 1;
+    let mut sum = 0;
+    while n <= 5 {
+        sum += n;
+        n += 1;
+    }
+    println!("{sum}");
+}
+```
+
+```text
+15
+```
+
+The body is a block and evaluates to `()`. The whole `while` expression also evaluates to `()`. You can `break` out early and `continue` to the next condition check, but you cannot `break value`.
+
+`while` is the right shape when the number of iterations is not known in advance and the exit test is naturally a condition: retry until a flag changes, consume input while a cursor is in range, drain a counter while it is positive. When the test is "forever, until something inside happens", reach for `loop` instead.
+
+## 5. for and ranges
+
+`for` iterates over a value that can produce a sequence. The most common source is a range:
+
+```rust
+fn main() {
+    for i in 0..3 {
+        println!("{i}");
+    }
+    for i in 0..=3 {
+        println!("{i}");
+    }
+}
+```
+
+```text
+0
+1
+2
+0
+1
+2
+3
+```
+
+`0..3` is exclusive of the end; `0..=3` includes it. The loop variable is scoped to the body. After the loop, `i` does not exist.
+
+`for` also iterates over arrays:
+
+```rust
+fn main() {
+    let values = [10, 20, 30];
+    for value in values {
+        println!("{value}");
+    }
+}
+```
+
+```text
+10
+20
+30
+```
+
+This is a by-value loop: it takes the array. For `Copy` element types that is a copy; for non-`Copy` types it moves, and the source becomes unusable (Part 03). Later you will write `for value in &values` to borrow, or `for value in &mut values` to mutate in place. The control-flow rule is the same; what changes is what the iterator yields.
+
+When you need the index as well as the value, an index loop is honest:
+
+```rust
+fn main() {
+    let values = [10, 20, 30];
+    for i in 0..values.len() {
+        println!("{i}: {}", values[i]);
+    }
+}
+```
+
+```text
+0: 10
+1: 20
+2: 30
+```
+
+When you do not need the index, prefer iterating the values directly. Every manual index is a chance to be off by one; later, `enumerate` will give you pairs without the indexing (Part 06).
+
+The body of a `for` is `()`, and the whole expression is `()`. `break` exits early; `continue` skips to the next item. Neither carries a value.
+
+## 6. Ranges as values
+
+Ranges are ordinary values, not just loop syntax. The forms differ in two ways: whether the end is included, and whether they can be iterated.
+
+| Form | Name | End | Iterable in for |
+| --- | --- | --- | --- |
+| `start..end` | `Range` | excluded | yes |
+| `start..=end` | `RangeInclusive` | included | yes |
+| `start..` | `RangeFrom` | unbounded | yes, infinite |
+| `..end` | `RangeTo` | excluded | no |
+| `..=end` | `RangeToInclusive` | included | no |
+| `..` | `RangeFull` | unbounded both sides | no |
+
+The last three are primarily slicing bounds (03.07), not sequences to iterate. You cannot write `for i in ..5` and get 0 through 4; there is no start.
+
+```rust
+fn main() {
+    let exclusive = 0..3;
+    let inclusive = 0..=3;
+    for i in exclusive {
+        println!("{i}");
+    }
+    for i in inclusive {
+        println!("{i}");
+    }
+}
+```
+
+```text
+0
+1
+2
+0
+1
+2
+3
+```
+
+Important range behaviour:
+
+- If `start >= end`, an exclusive range is empty. `3..0` does not count down; it yields nothing.
+- Inclusive ranges handle the maximum value correctly: `0..=u8::MAX` iterates all 256 values.
+- Integer and `char` ranges are iterable; float ranges are not.
+- Descending iteration is an iterator adaptor (`rev`, Part 06), not a reversed range literal.
+
+:::important Half-open ranges match Rust's indexing
+
+`0..len` covers exactly the valid indices of a collection of length `len`. That is not a convention you have to remember per API; it is the same half-open shape used by slices and most range-taking methods. When you want the last item included, say so with `..=`.
+
+:::
+
+## 7. break, continue, and labels
+
+Unlabelled `break` exits the innermost loop. Unlabelled `continue` skips to the next iteration of the innermost loop. In nested loops, that is often not what you mean.
+
+A label names a loop:
+
+```rust
+fn main() {
+    let mut found = 0;
+    'outer: for row in 1..=3 {
+        for col in 1..=3 {
+            if row * col > 4 {
+                found = row * col;
+                break 'outer;
+            }
+        }
+    }
+    println!("{found}");
+}
+```
+
+```text
+6
+```
+
+Without the label, `break` would leave only the inner loop and the search would continue. `break 'outer` leaves the named loop entirely. `continue 'outer` would skip the rest of the outer body and start the next outer iteration.
+
+```mermaid
+flowchart TD
+    A["inside inner loop"] --> B["break"]
+    A --> C["continue"]
+    A --> D["break 'outer"]
+    A --> E["continue 'outer"]
+    B --> B1["exit inner loop only"]
+    C --> C1["next inner iteration"]
+    D --> D1["exit outer loop"]
+    E --> E1["next outer iteration"]
+```
+
+Labels work on `loop`, `while`, and `for`. `break 'label value` is still restricted to `loop`: the value-carrying form belongs to the loop that can produce a value, not to the label.
+
+:::tip A label is a signal, not a default
+
+Reach for a label when nested loops genuinely share one exit condition. If the labelled block is doing a search, an early `return` from a function is often clearer (02.04.01). If you find yourself labelling three levels deep, the shape probably wants to be a function.
+
+:::
+
+## 8. Choosing a loop form
+
+| Situation | Prefer |
+| --- | --- |
+| Known count or range of values | `for` over a range |
+| Iterate items of a collection | `for` over the collection |
+| Condition checked before each iteration | `while` |
+| Repeat until an internal exit, or produce a value | `loop` with `break` |
+| Need both index and value | index loop now, `enumerate` later |
+| Nested search with one exit | label, or early return from a function |
+| Skip invalid items | `continue` guard |
+| Infinite service or retry loop | `loop`, not `while true` |
+
+Engineering habits that keep loop code readable:
+
+- Put the exit condition where it is easiest to see. A guard with `continue` at the top of the body often flattens the rest.
+- Keep the loop variable's scope in mind. It exists only inside the body.
+- Prefer half-open ranges for indices; use inclusive only when the end is genuinely part of the domain.
+- Do not mutate the collection you are iterating by value without understanding ownership; that is Part 03.
+- When a loop computes one result, consider whether a function with an early return says it better.
+
+## 9. Common misconceptions
+
+:::warning for includes the end value
+
+`0..5` yields 0 through 4. Only `0..=5` includes 5. The exclusive form is the default because it matches length-based indexing; the inclusive form is explicit when you need it.
+
+:::
+
+:::warning while and for can break with a value
+
+Only `loop` can. `while` and `for` evaluate to `()`, and `break value` inside them is rejected. If you need a value from a search, use `loop`, or return from a function.
+
+:::
+
+:::warning The loop variable is available after the loop
+
+It is not. `for i in 0..3 { ... }` scopes `i` to the body. If you need the final value outside, bind a mutable variable before the loop and update it inside.
+
+:::
+
+:::warning break exits all enclosing loops
+
+Unlabelled `break` exits only the innermost loop. To leave an outer loop, name it with a label and write `break 'label`. Otherwise the outer loop continues as if nothing happened.
+
+:::
+
+:::warning A reversed range counts down
+
+`5..0` is empty, not descending. Rust ranges do not infer direction. Descending iteration is an adaptor you will meet in Part 06; for now, a `while` with a decrementing counter is explicit.
+
+:::
+
+:::warning Every range form can be used in for
+
+`start..end`, `start..=end`, and `start..` are iterable. `..end`, `..=end`, and `..` are slicing bounds, not sequences. The missing start is the reason.
+
+:::
+
+## 10. Summary
+
+- `if` chooses a value when both arms agree; as a statement it may omit `else` and evaluates to `()`.
+- `loop` repeats until `break`, and `break value` makes the loop expression produce that value.
+- `while` checks a `bool` condition before each iteration and evaluates to `()`.
+- `for` iterates a range or collection; the loop variable is scoped to the body.
+- Exclusive ranges exclude the end; inclusive ranges include it; reversed or open-start forms are not descending iterators.
+- Unlabelled `break` and `continue` affect the innermost loop; labels name the loop you mean.
+- Choose the loop form by the shape of the repetition: known sequence, condition, or internal exit.
+
+### Self-check
+
+1. Which loop form can produce a value, and how?
+
+:::details Solution
+
+1. `loop`, through `break value`.
+2. All value-carrying breaks in that loop must have the same type.
+3. `while` and `for` evaluate to `()` and cannot carry a break value.
+
+:::
+
+2. How many values does `3..0` yield, and why?
+
+:::details Solution
+
+1. Zero.
+2. The start is already past the end, so the range is empty.
+3. Rust ranges do not count down; descending iteration is a separate adaptor.
+
+:::
+
+3. After `for i in 0..3 { ... }`, can you print `i`?
+
+:::details Solution
+
+1. No.
+2. The loop variable is scoped to the body.
+3. If you need a value afterwards, bind a mutable variable outside the loop and update it inside.
+
+:::
+
+4. In nested loops, what does unlabelled `break` do, and how do you leave the outer loop?
+
+:::details Solution
+
+1. It exits the innermost loop only.
+2. Label the outer loop, for example `'outer: for ...`.
+3. Write `break 'outer` to exit that named loop.
+
+:::
+
+5. When should you prefer `loop` over `while true`?
+
+:::details Solution
+
+1. When the repetition is genuinely infinite until an internal exit.
+2. When the loop should produce a value through `break value`.
+3. `while true` is a condition that happens to be true; `loop` states the intent directly.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: loop expressions](https://doc.rust-lang.org/reference/expressions/loop-expr.html) — `loop`, `while`, `for`, break values, and labels.
+- [The Rust Reference: if expressions](https://doc.rust-lang.org/reference/expressions/if-expr.html) — branch typing rules.
+- [The Rust Book: control flow](https://doc.rust-lang.org/book/ch03-05-control-flow.html) — the introductory treatment.
+- [`std::ops::Range`](https://doc.rust-lang.org/std/ops/struct.Range.html) — exclusive ranges.
+- [`std::ops::RangeInclusive`](https://doc.rust-lang.org/std/ops/struct.RangeInclusive.html) — inclusive ranges and their iteration behaviour.
+- [`std::iter::IntoIterator`](https://doc.rust-lang.org/std/iter/trait.IntoIterator.html) — what `for` uses, treated fully in Part 06.

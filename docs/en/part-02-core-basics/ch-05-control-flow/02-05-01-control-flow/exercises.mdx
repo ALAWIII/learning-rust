@@ -1,0 +1,720 @@
+---
+title: "Exercises: Control Flow"
+description: Ten exercises on choosing loop forms, predicting ranges and loop values, diagnosing control-flow errors, tracing labels, refactoring index loops, implementing a prime check, repairing a labelled search, filtering sensor readings, and designing a loop policy.
+page_id: 02.05.01 · exercises
+location: Part 2 · Core Language Basics → 5 · Control Flow
+tier: Core
+Prerequisites: 02.05.01 lesson — Control Flow
+time: "~50 min"
+format: Tracing, diagnosis and design — snippets to run and loop forms to justify
+---
+
+# Exercises: Control Flow
+
+Ten problems, rising difficulty: choosing forms → predicting ranges → predicting loop values → diagnosing errors → tracing labels → refactoring → algorithmic implementation → repairing a search → filtering readings → designing a loop policy.
+
+:::note How to work
+
+Put each snippet in your own project and run it with `cargo run`. Where output is given, compare by eye. For prediction exercises, write the answer down before running; for error exercises, predict the message before compiling.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Choose the loop form (comprehension)
+
+For each numbered situation, name the control-flow form you would reach for first, and justify it in one line.
+
+1. Print the numbers 0 through 9.
+2. Keep reading a counter while it is positive.
+3. Run a service forever until an internal shutdown signal.
+4. Search for the first value that satisfies a test and return that value from the loop expression.
+5. Leave two nested loops when a match is found.
+6. Visit every element of a fixed array.
+
+:::details Hint
+
+Ask whether the repetition is a known sequence, a condition checked before each iteration, or an internal exit. Then ask whether a value must come back.
+
+:::
+
+:::details Solution
+
+1. `for i in 0..10` — a known range, exclusive end, no manual counter.
+2. `while counter > 0` — the exit test is a condition checked before each iteration.
+3. `loop` — infinite until an internal break; clearer than `while true`.
+4. `loop` with `break value` — only `loop` can produce a value through the loop expression.
+5. A labelled outer loop with `break 'outer`, or an early return from a function.
+6. `for value in values` — direct iteration avoids manual indexing.
+
+Notes: several situations have more than one valid answer. The point is to match the form to the shape of the repetition, not to memorise a single rule.
+
+:::
+
+## Exercise 2 ★★ — Predict the ranges (prediction)
+
+Predict the full output, and say how many lines the third loop prints.
+
+```rust
+fn main() {
+    for i in 0..3 {
+        println!("{i}");
+    }
+    for i in 0..=3 {
+        println!("{i}");
+    }
+    for i in 3..0 {
+        println!("{i}");
+    }
+}
+```
+
+:::details Hint
+
+Exclusive end, inclusive end, and a start that is already past the end.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   0
+   1
+   2
+   0
+   1
+   2
+   3
+   ```
+
+2. The third loop prints zero lines. `3..0` is empty because the start is not less than the end; Rust ranges do not count down.
+
+   ```rust
+   fn main() {
+       for i in 0..3 {
+           println!("{i}");
+       }
+       for i in 0..=3 {
+           println!("{i}");
+       }
+       for i in 3..0 {
+           println!("{i}");
+       }
+   }
+   ```
+
+Notes: if you need descending output, use a `while` with a decrementing counter for now, or the `rev` adaptor in Part 06.
+
+:::
+
+## Exercise 3 ★★ — Predict the loop values (prediction)
+
+Predict all three lines.
+
+```rust
+fn main() {
+    let mut n = 0;
+    let result = loop {
+        n += 1;
+        if n % 3 == 0 {
+            break n * 10;
+        }
+    };
+    println!("{result}");
+
+    let mut count = 0;
+    while count < 3 {
+        count += 1;
+    }
+    println!("{count}");
+
+    let mut total = 0;
+    for i in 1..=4 {
+        total += i;
+    }
+    println!("{total}");
+}
+```
+
+:::details Hint
+
+The first loop breaks with a value; the other two only update mutable bindings.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   30
+   3
+   10
+   ```
+
+2. Reasoning: the `loop` stops at the first multiple of 3, which is 3, and breaks with `3 * 10 = 30`. The `while` increments `count` until it reaches 3. The `for` sums 1 through 4 inclusive, which is 10.
+
+   ```rust
+   fn main() {
+       let mut n = 0;
+       let result = loop {
+           n += 1;
+           if n % 3 == 0 {
+               break n * 10;
+           }
+       };
+       println!("{result}");
+
+       let mut count = 0;
+       while count < 3 {
+           count += 1;
+       }
+       println!("{count}");
+
+       let mut total = 0;
+       for i in 1..=4 {
+           total += i;
+       }
+       println!("{total}");
+   }
+   ```
+
+Notes: `result` is bound once from the loop expression. `count` and `total` are mutable bindings updated by effect; the `while` and `for` expressions themselves evaluate to `()`.
+
+:::
+
+## Exercise 4 ★★★ — Four compile failures (error diagnosis)
+
+Each numbered fragment fails inside `fn main()`. Predict the reason, then give the smallest fix.
+
+1.
+   ```rust
+   let mut count = 3;
+   while count {
+       count -= 1;
+   }
+   ```
+
+2.
+   ```rust
+   let mut i = 0;
+   while i < 3 {
+       i += 1;
+       break i;
+   }
+   ```
+
+3.
+   ```rust
+   for i in 0..3 {
+       println!("{i}");
+   }
+   println!("{i}");
+   ```
+
+4.
+   ```rust
+   break;
+   ```
+
+:::details Hint
+
+One is a condition type, one is a value-carrying break in the wrong loop form, one is scope, and one is a transfer with no loop to leave.
+
+:::
+
+:::details Solution
+
+1. The condition must be `bool`; an integer is not truthy. Write `while count > 0`.
+
+   ```rust
+   fn main() {
+       let mut count = 3;
+       while count > 0 {
+           count -= 1;
+       }
+       println!("{count}");
+   }
+   ```
+
+2. `break value` is only allowed in `loop`. Either remove the value or change the form.
+
+   ```rust
+   fn main() {
+       let mut i = 0;
+       let result = loop {
+           i += 1;
+           if i >= 3 {
+               break i;
+           }
+       };
+       println!("{result}");
+   }
+   ```
+
+3. `i` is scoped to the `for` body. If you need a final value outside, bind a mutable variable before the loop.
+
+   ```rust
+   fn main() {
+       let mut last = 0;
+       for i in 0..3 {
+           println!("{i}");
+           last = i;
+       }
+       println!("{last}");
+   }
+   ```
+
+4. `break` must be inside a loop. Wrap it in one, or remove it if it was leftover.
+
+   ```rust
+   fn main() {
+       loop {
+           break;
+       }
+   }
+   ```
+
+Notes: the fixed programs print `0`, `3`, `0 1 2` then `2`, and nothing respectively. All four failures are caught before the program runs.
+
+:::
+
+## Exercise 5 ★★★ — Trace the labels (code reading)
+
+Predict the output, and explain what each `continue` and `break` does.
+
+```rust
+fn main() {
+    let mut log = 0;
+    'outer: for row in 1..=3 {
+        for col in 1..=3 {
+            if col == 2 {
+                continue;
+            }
+            if row == 2 && col == 3 {
+                continue 'outer;
+            }
+            if row * col > 6 {
+                break 'outer;
+            }
+            log += row * col;
+        }
+    }
+    println!("{log}");
+}
+```
+
+:::details Hint
+
+Unlabelled transfers affect the inner loop. Labelled transfers affect the named outer loop. Track the product that is added just before each transfer.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   9
+   ```
+
+2. Trace:
+
+(a) `row 1` adds 1 and 3, skipping column 2.
+
+(b) `Row 2` adds 2, skips column 2, then `continue 'outer` skips the rest of row 2.
+
+(c) `Row 3` adds 3, skips column 2, then the product 9 is greater than 6 and `break 'outer` leaves both loops.
+
+(d) The sum is `1 + 3 + 2 + 3 = 9`.
+
+   ```rust
+   fn main() {
+       let mut log = 0;
+       'outer: for row in 1..=3 {
+           for col in 1..=3 {
+               if col == 2 {
+                   continue;
+               }
+               if row == 2 && col == 3 {
+                   continue 'outer;
+               }
+               if row * col > 6 {
+                   break 'outer;
+               }
+               log += row * col;
+           }
+       }
+       println!("{log}");
+   }
+   ```
+
+Notes: removing the label from `break 'outer` would exit only the inner loop, and the outer loop would continue. Removing the label from `continue 'outer` would skip only the current inner iteration.
+
+:::
+
+## Exercise 6 ★★★ — Refactor an index loop (refactoring)
+
+This works:
+
+```rust
+fn main() {
+    let values = [2, 4, 6, 8];
+    let mut i = 0;
+    let mut sum = 0;
+    while i < values.len() {
+        sum += values[i];
+        i += 1;
+    }
+    println!("{sum}");
+}
+```
+
+1. Predict the output.
+2. Rewrite it as a `for` over an index range.
+3. Rewrite it again as a `for` over the values directly.
+4. Say when the index-range version is still the better choice.
+
+:::details Hint
+
+The index is only a means to reach the value. If nothing else uses it, remove it.
+
+:::
+
+:::details Solution
+
+1. Output is `20`.
+
+2. Index-range version:
+
+   ```rust
+   fn main() {
+       let values = [2, 4, 6, 8];
+       let mut sum = 0;
+       for i in 0..values.len() {
+           sum += values[i];
+       }
+       println!("{sum}");
+   }
+   ```
+
+3. Direct-value version:
+
+   ```rust
+   fn main() {
+       let values = [2, 4, 6, 8];
+       let mut sum = 0;
+       for value in values {
+           sum += value;
+       }
+       println!("{sum}");
+   }
+   ```
+
+4. Keep the index when you genuinely need it: printing positions, comparing neighbouring elements, or writing into another collection by index. When the index is only a way to fetch the value, direct iteration removes the bounds-check and off-by-one risk.
+
+Notes: the direct version takes the array by value. For this `Copy` array that is fine; for non-`Copy` elements it moves, and borrowing arrives in Part 03.
+
+:::
+
+## Exercise 7 ★★★★ — Implement a prime check (algorithmic)
+
+Write `fn is_prime(n: u32) -> bool` using control flow only:
+
+1. Return `false` for values below 2.
+2. Test divisors with a `for` over a range.
+3. Return `false` as soon as a divisor divides evenly.
+4. Return `true` if no divisor was found.
+
+Then print the results for 1, 2, 3, 4, and 97.
+
+Acceptance: the program prints `false`, `true`, `true`, `false`, `true`, one per line.
+
+:::details Hint
+
+A divisor search can stop at the first success. The range of divisors can be `2..n`; it is empty for 2, which is exactly right.
+
+:::
+
+:::details Solution
+
+1. Implementation:
+
+   ```rust
+   fn is_prime(n: u32) -> bool {
+       if n < 2 {
+           return false;
+       }
+       for divisor in 2..n {
+           if n % divisor == 0 {
+               return false;
+           }
+       }
+       true
+   }
+
+   fn main() {
+       println!("{}", is_prime(1));
+       println!("{}", is_prime(2));
+       println!("{}", is_prime(3));
+       println!("{}", is_prime(4));
+       println!("{}", is_prime(97));
+   }
+   ```
+
+2. Expected output:
+
+   ```text
+   false
+   true
+   true
+   false
+   true
+   ```
+
+3. Reasoning: the guard handles 0 and 1. For 2, the range `2..2` is empty, so the function reaches `true`. For 4, divisor 2 divides evenly and the function returns `false` early. For 97, no divisor in the range divides evenly.
+
+Notes: this is a correct first version, not an optimised one. You can stop at the square root later; the point here is the guard, the range, and the early return. A `loop` with `break value` could also express the search, but a function return is clearer.
+
+:::
+
+## Exercise 8 ★★★★ — Repair a labelled search (debugging)
+
+This program is intended to find the first product greater than 10 in a multiplication grid and stop immediately. It does not.
+
+```rust
+fn main() {
+    let mut found = 0;
+    for row in 1..=5 {
+        for col in 1..=5 {
+            if row * col > 10 {
+                found = row * col;
+                break;
+            }
+        }
+    }
+    println!("{found}");
+}
+```
+
+1. Predict the output of the buggy version.
+2. Explain why it does not stop at the first match.
+3. Repair it with a loop label.
+4. Give a second repair that returns from a function instead of using a label.
+
+:::details Hint
+
+Unlabelled `break` leaves the inner loop only. The outer loop keeps going, and `found` is overwritten by later rows.
+
+:::
+
+:::details Solution
+
+1. The buggy version prints `15`.
+
+2. The first match is row 3, column 4, product 12. But `break` exits only the inner loop, so row 4 and row 5 continue searching and overwrite `found`. The final value comes from row 5, column 3.
+
+3. Labelled repair:
+
+   ```rust
+   fn main() {
+       let mut found = 0;
+       'outer: for row in 1..=5 {
+           for col in 1..=5 {
+               if row * col > 10 {
+                   found = row * col;
+                   break 'outer;
+               }
+           }
+       }
+       println!("{found}");
+   }
+   ```
+
+   Expected output: `12`.
+
+4. Function-return repair:
+
+   ```rust
+   fn first_product_over(limit: i32) -> i32 {
+       for row in 1..=5 {
+           for col in 1..=5 {
+               if row * col > limit {
+                   return row * col;
+               }
+           }
+       }
+       0
+   }
+
+   fn main() {
+       println!("{}", first_product_over(10));
+   }
+   ```
+
+   Expected output: `12`.
+
+Notes: the function version is often the better design. A search with a result is a function; the label is useful when the loops are already inside a larger body and extracting a function would be premature.
+
+:::
+
+## Exercise 9 ★★★★ — Filter sensor readings (integrated)
+
+You have a fixed array of Celsius readings. Some are invalid (`NaN`), and a sentinel value marks the end of the useful data.
+
+```rust
+fn main() {
+    let readings = [3.0, -0.5, f64::NAN, 21.5, -999.0, 100.0];
+    let mut sum = 0.0;
+    let mut count = 0;
+
+    for reading in readings {
+        if !reading.is_finite() {
+            continue;
+        }
+        if reading == -999.0 {
+            break;
+        }
+        sum += reading;
+        count += 1;
+    }
+
+    println!("{sum}");
+    println!("{count}");
+    println!("{}", sum / count as f64);
+}
+```
+
+1. Predict the three lines.
+2. Explain why the `NaN` reading does not affect the sum.
+3. Explain why the final `100.0` is not included.
+4. Explain why the validity check comes before the sentinel check.
+
+:::details Hint
+
+`continue` skips the rest of the body. `break` leaves the loop. `NaN` comparisons are false, but `is_finite()` is not a comparison.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   24
+   3
+   8
+   ```
+
+2. The `NaN` reading fails `is_finite()`, so `continue` skips the accumulation. It never reaches `sum += reading`, and adding `NaN` would have poisoned the sum.
+
+3. The sentinel `-999.0` is finite, passes the first guard, matches the second, and `break` leaves the loop. The later `100.0` is never visited.
+
+4. The validity check comes first because an invalid reading should be skipped regardless of its value. The sentinel is a valid marker with a meaning; checking it after validity keeps the two policies separate.
+
+   ```rust
+   fn main() {
+       let readings = [3.0, -0.5, f64::NAN, 21.5, -999.0, 100.0];
+       let mut sum = 0.0;
+       let mut count = 0;
+
+       for reading in readings {
+           if !reading.is_finite() {
+               continue;
+           }
+           if reading == -999.0 {
+               break;
+           }
+           sum += reading;
+           count += 1;
+       }
+
+       println!("{sum}");
+       println!("{count}");
+       println!("{}", sum / count as f64);
+   }
+   ```
+
+Notes: the sum is `3.0 - 0.5 + 21.5 = 24.0`, the count is 3, and the average is 8.0. Display prints whole floats without a trailing `.0`. If no valid readings existed, `count` would be 0 and the division would produce `NaN`; a real tool should guard that case, which is a policy decision from 02.02.02.
+
+:::
+
+## Exercise 10 ★★★★ — Design a loop policy (open-ended)
+
+You are designing the number-tools CLI of project P1. For each numbered requirement, choose a control-flow form and justify it:
+
+1. Repeat a menu until the user chooses to quit.
+2. Retry an operation while a retry counter is below a limit.
+3. Visit a fixed list of sample numbers and classify each one.
+4. Search a small grid for the first pair whose product equals a target, and stop both loops.
+
+Then implement requirement 4 as a value-producing `loop` with a label, searching rows and columns 1 through 4 for product 12. Print the row and column.
+
+Acceptance: four justified choices, and a program that prints `3 4`. Several implementations are valid; yours must use a label and a break value.
+
+:::details Hint
+
+A value-producing search needs `loop`. You can keep row and column counters inside it, and break with a tuple when the product matches.
+
+:::
+
+:::details Solution
+
+1. Model choices:
+
+   1. Menu: `loop`, because it runs until an internal quit decision.
+   2. Retry: `while retries < limit`, because the condition is checked before each attempt.
+   3. Samples: `for` over the array or range, because the sequence is known.
+   4. Grid search: labelled `loop` with `break value`, or a function with early return. The label is appropriate when the search stays inside a larger body.
+
+2. One valid implementation:
+
+   ```rust
+   fn main() {
+       let mut row = 1;
+       let found = 'search: loop {
+           let mut col = 1;
+           loop {
+               if row * col == 12 {
+                   break 'search (row, col);
+               }
+               col += 1;
+               if col > 4 {
+                   break;
+               }
+           }
+           row += 1;
+           if row > 4 {
+               break 'search (0, 0);
+           }
+       };
+       println!("{} {}", found.0, found.1);
+   }
+   ```
+
+3. Expected output:
+
+   ```text
+   3 4
+   ```
+
+4. Reasoning: the outer loop advances rows, the inner loop advances columns, and the labelled break supplies the matching pair as the value of the whole search. The fallback `(0, 0)` is a sentinel; in a real tool you would return `Option<(i32, i32)>` (04.03) instead of inventing a pair that could be mistaken for data.
+
+Notes: a `for` over ranges with a labelled break is also a good search, but it cannot carry a break value. That is why this exercise asks for `loop`: the value must come from the loop expression itself.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose between `if`, `loop`, `while`, and `for` by the shape of the repetition;
+- [ ] predict the value of a `loop` with `break value`, and know why `while` and `for` cannot carry one;
+- [ ] use exclusive and inclusive ranges correctly, and recognise empty and non-iterable forms;
+- [ ] trace unlabelled and labelled `break` and `continue` through nested loops;
+- [ ] keep loop variables scoped and avoid transfer statements outside loops;
+- [ ] refactor a manual index loop into direct iteration when the index is not needed;
+- [ ] implement an early-exit search with a guard, a range, and a return or labelled break; and
+- [ ] filter invalid items with `continue` and stop at a sentinel with `break`.
