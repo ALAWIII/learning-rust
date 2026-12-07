@@ -1,0 +1,492 @@
+---
+title: "Exercises: Tuples, Arrays, and Unit"
+description: Eight exercises on naming compound types, predicting tuple and array operations, diagnosing arity and element-type errors, reasoning about bounds checks, observing array copy semantics, refactoring opaque tuples, and designing a fixed-size grid.
+page_id: 02.03.01 · exercises
+location: Part 2 · Core Language Basics → 3 · Compounds
+tier: Core
+Prerequisites: 02.03.01 lesson — Tuples, Arrays, and Unit
+time: "~45 min"
+format: Prediction, diagnosis and design — snippets to run and representations to justify
+---
+
+# Exercises: Tuples, Arrays, and Unit
+
+Eight problems, rising difficulty: naming types → predicting tuple operations → predicting array operations → diagnosing compile errors → bounds checks → copy semantics → refactoring for readability → designing a fixed-size grid.
+
+:::note How to work
+
+Put each snippet in your own project and run it with `cargo run`. Where output is given, compare by eye. Write your prediction down first — for the error exercises, predict the message before you compile.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`Option` shapes such as `Some(10)` and `None` (04.03), the `::<>` type argument on `size_of` (07.01), and slice methods reached through an array (03.07) appear below. You are practising compound types here, so running code whose every symbol you cannot yet explain is fine.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Name that type (comprehension)
+
+Give the full type of each expression, assuming no annotations and no other constraints.
+
+| # | Expression |
+| --- | --- |
+| a | `(1, 2)` |
+| b | `[1, 2]` |
+| c | `(1,)` |
+| d | `()` |
+| e | `[0; 3]` |
+| f | `[[0; 2]; 3]` |
+| g | `(1, "a", true)` |
+| h | `[1.0, 2.0]` |
+
+:::details Hint
+
+Two questions per row: are the element types the same, and is there a comma inside parentheses? Remember the scalar defaults from 02.02.
+
+:::
+
+:::details Solution
+
+1. Types:
+
+   | # | Type |
+   | --- | --- |
+   | a | `(i32, i32)` |
+   | b | `[i32; 2]` |
+   | c | `(i32,)` |
+   | d | `()` |
+   | e | `[i32; 3]` |
+   | f | `[[i32; 2]; 3]` |
+   | g | `(i32, &str, bool)` |
+   | h | `[f64; 2]` |
+
+2. Reasoning: unsuffixed integers default to `i32` and unsuffixed floats to `f64`. A string literal is `&str`. Parentheses with a trailing comma make a tuple; parentheses without one only group.
+
+   ```rust
+   fn main() {
+       let a = (1, 2);
+       let b = [1, 2];
+       let c = (1,);
+       let d = ();
+       let e = [0; 3];
+       let f = [[0; 2]; 3];
+       let g = (1, "a", true);
+       let h = [1.0, 2.0];
+       println!("{a:?} {b:?} {c:?} {d:?}");
+       println!("{e:?} {f:?} {g:?} {h:?}");
+   }
+   ```
+
+Notes: (f) reads inside-out — three rows, each an array of two integers. `[[i32; 2]; 3]` and `[[i32; 3]; 2]` are different types with different shapes, even though both hold six integers.
+
+:::
+
+## Exercise 2 ★★ — Predict the tuple operations (prediction)
+
+Predict all four lines.
+
+```rust
+fn main() {
+    let outer = ((1, 2), 3);
+    println!("{}", (outer.0).1);
+    println!("{outer:?}");
+
+    let (a, b) = outer;
+    println!("{a:?} {b}");
+
+    let mut t = (1, 2, 3);
+    t.2 = t.0 + t.1 * 10;
+    println!("{t:?}");
+}
+```
+
+:::details Hint
+
+Work out the type of `outer` first, then resolve one field at a time. Precedence applies inside the assignment on the last line.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   2
+   ((1, 2), 3)
+   (1, 2) 3
+   (1, 2, 21)
+   ```
+
+2. Reasoning: `outer` is `((i32, i32), i32)`. `outer.0` is the inner tuple `(1, 2)`, and its field `1` is `2`. Destructuring binds `a` to `(1, 2)` and `b` to `3`. In the last line `*` binds tighter than `+`, so `t.2` becomes `1 + 20 = 21`.
+
+   ```rust
+   fn main() {
+       let outer = ((1, 2), 3);
+       println!("{}", (outer.0).1);
+       println!("{outer:?}");
+
+       let (a, b) = outer;
+       println!("{a:?} {b}");
+
+       let mut t = (1, 2, 3);
+       t.2 = t.0 + t.1 * 10;
+       println!("{t:?}");
+   }
+   ```
+
+Notes: `mut` on `t` covers every field; you cannot mark only `t.2` mutable. Writing `let (a, b) = outer;` a second time would shadow rather than assign — that distinction is 02.01.01.
+
+:::
+
+## Exercise 3 ★★ — Predict the array toolkit (prediction)
+
+Predict all five lines.
+
+```rust
+fn main() {
+    let mut scores = [30, 10, 20];
+    scores.sort();
+    println!("{scores:?}");
+    scores.reverse();
+    println!("{scores:?}");
+    println!("{}", scores.contains(&20));
+    println!("{:?}", scores.first());
+    println!("{}", scores.len());
+}
+```
+
+:::details Hint
+
+`sort` and `reverse` change the array in place and return nothing. `first` does not remove anything.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   [10, 20, 30]
+   [30, 20, 10]
+   true
+   Some(30)
+   3
+   ```
+
+2. Reasoning: `sort` orders ascending in place, `reverse` flips that order in place, `contains` searches for the value, and `first` returns an `Option` holding a reference to the current first element — which is 30 after the reverse. `len` is unchanged by any of these.
+
+   ```rust
+   fn main() {
+       let mut scores = [30, 10, 20];
+       scores.sort();
+       println!("{scores:?}");
+       scores.reverse();
+       println!("{scores:?}");
+       println!("{}", scores.contains(&20));
+       println!("{:?}", scores.first());
+       println!("{}", scores.len());
+   }
+   ```
+
+Notes: `sort` and `reverse` return `()`, which is why they are written as statements rather than chained. These are slice methods reached through the array; the same calls work on a `Vec` (06.01). `contains` takes a reference, hence `&20`.
+
+:::
+
+## Exercise 4 ★★★ — Three compile failures (error diagnosis)
+
+Each fragment fails inside `fn main()`. Predict the reason for each, then give the smallest fix.
+
+```rust
+// a
+let pair: (i32, i32) = (1, 2, 3);
+println!("{pair:?}");
+
+// b
+let mixed = [1, 2, "three"];
+println!("{mixed:?}");
+
+// c
+let single = (5);
+println!("{}", single.0);
+```
+
+:::details Hint
+
+One is about arity, one about element types, and one about a comma that is missing.
+
+:::
+
+:::details Solution
+
+1. **Arity mismatch, E0308.** The annotation says two elements, the value has three. Either widen the annotation to `(i32, i32, i32)` or drop the third value.
+
+   ```rust
+   fn main() {
+       let pair: (i32, i32, i32) = (1, 2, 3);
+       println!("{pair:?}");
+   }
+   ```
+
+2. **Mixed element types, E0308.** An array requires one element type; `&str` is not an integer. Use a tuple if you want mixed types, or make every element the same type.
+
+   ```rust
+   fn main() {
+       let mixed = (1, 2, "three");
+       println!("{mixed:?}");
+   }
+   ```
+
+3. **No field `0`, E0609.** `(5)` is the integer `5`, so `single.0` asks for a tuple field on an `i32`. Add the trailing comma.
+
+   ```rust
+   fn main() {
+       let single = (5,);
+       println!("{}", single.0);
+   }
+   ```
+
+Notes: the outputs after fixing are `(1, 2, 3)`, `(1, 2, "three")` and `5`. All three errors are type errors caught before the program runs — none of them can produce a wrong value at runtime.
+
+:::
+
+## Exercise 5 ★★★ — Two kinds of bounds check (debugging)
+
+```rust
+fn index() -> usize {
+    3
+}
+
+fn main() {
+    let values = [10, 20, 30];
+    println!("{}", values[index()]);
+}
+```
+
+1. What happens when you run this, and what does the message say?
+2. Replace `index()` with the literal `3`. What changes, and why?
+3. Rewrite the program so it prints `None` instead of stopping, without removing the helper function.
+4. Explain why the helper function is there at all.
+
+:::details Hint
+
+The compiler can only check what it can compute. A call to an ordinary function is not something it evaluates while compiling.
+
+:::
+
+:::details Solution
+
+1. It compiles and panics at runtime:
+
+   ```sh
+   thread 'main' panicked at src/main.rs:7:20:
+   index out of bounds: the len is 3 but the index is 3
+   ```
+
+   Valid indices are 0, 1 and 2; 3 is one past the end.
+
+2. With the literal `3` the program no longer compiles. The index is a constant, so the check happens during compilation and the compiler rejects code that would certainly panic.
+
+3. Use the fallible accessor:
+
+   ```rust
+   fn index() -> usize {
+       3
+   }
+
+   fn main() {
+       let values = [10, 20, 30];
+       println!("{:?}", values.get(index()));
+   }
+   ```
+
+   Expected output:
+
+   ```text
+   None
+   ```
+
+4. The helper keeps the index opaque to the compiler. Without it, constant folding can turn the runtime case into the compile-time case, and you would never see the panic you were trying to study.
+
+Notes: `get` returns `Option<&T>`, so the success case prints `Some(10)` for index 0. A panic is a controlled stop with a location, not a read of adjacent memory — that is the guarantee bounds checking buys you.
+
+:::
+
+## Exercise 6 ★★★ — Copy, size, and independence (code reading)
+
+```rust
+fn main() {
+    let original = [1, 2, 3];
+    let mut copy = original;
+    copy[0] = 99;
+    println!("{original:?}");
+    println!("{copy:?}");
+    println!("{}", std::mem::size_of::<[i32; 4]>());
+    println!("{}", std::mem::size_of::<[u8; 4]>());
+    println!("{}", std::mem::size_of::<()>());
+}
+```
+
+1. Predict all five lines.
+2. Explain why `original` is still usable and unchanged.
+3. Explain the three sizes.
+4. Say what would change if the elements were `String` instead of `i32`, without writing the code.
+
+:::details Hint
+
+An array is a value, not a pointer to a buffer. Ask what `Copy` means for the element type.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   [1, 2, 3]
+   [99, 2, 3]
+   16
+   4
+   0
+   ```
+
+2. `i32` is `Copy`, so `let mut copy = original;` copies all three elements into separate storage. The two arrays are independent values, and mutating one cannot affect the other.
+
+3. Four `i32` elements at four bytes each is 16; four `u8` elements at one byte each is 4; unit has no data at all, so `()` is 0 bytes. Elements are contiguous, so the size is the element size times the length.
+
+   ```rust
+   fn main() {
+       let original = [1, 2, 3];
+       let mut copy = original;
+       copy[0] = 99;
+       println!("{original:?}");
+       println!("{copy:?}");
+       println!("{}", std::mem::size_of::<[i32; 4]>());
+       println!("{}", std::mem::size_of::<[u8; 4]>());
+       println!("{}", std::mem::size_of::<()>());
+   }
+   ```
+
+4. `String` is not `Copy`, so the assignment would move the array rather than copy it, and `original` would no longer be usable afterwards. The compiler would reject the second `println!`. Ownership and moves are Part 03; the point here is that "assignment copies" is a statement about the element type, not about arrays.
+
+Notes: the same distinction explains why `[0; 5]` works and `[String::new(); 5]` does not — a repeat expression needs to copy the value into every slot.
+
+:::
+
+## Exercise 7 ★★★★ — Refactor an opaque tuple (refactoring)
+
+A colleague wrote this:
+
+```rust
+fn main() {
+    let stats = (17, 5, 17 / 5, 17 % 5);
+    println!("{} {} {} {}", stats.0, stats.1, stats.2, stats.3);
+}
+```
+
+1. Predict the output.
+2. Explain what makes this hard to read, and why the compiler cannot help.
+3. Refactor it so every value has a name at the point of use, and the printed line reads `17 = 5 * 3 + 2`.
+4. The four values are two inputs and two derived results. Say which grouping you would keep as a tuple and which you would name, and what you would reach for if this value had to be passed between functions.
+
+:::details Hint
+
+`let` takes a pattern. You do not need a struct to give the parts of a tuple names.
+
+:::
+
+:::details Solution
+
+1. Output is `17 5 3 2`: integer division truncates toward zero, and the remainder takes the sign of the left operand (02.02.01).
+
+2. Nothing in the code says what position 2 means. The type is `(i32, i32, i32, i32)`, so the compiler sees four interchangeable integers and cannot catch a swapped `.2` and `.3`. The meaning lives only in the author's head.
+
+3. Name the inputs, then destructure the results:
+
+   ```rust
+   fn main() {
+       let dividend = 17;
+       let divisor = 5;
+       let (quotient, remainder) = (dividend / divisor, dividend % divisor);
+       println!("{dividend} = {divisor} * {quotient} + {remainder}");
+   }
+   ```
+
+   Expected output:
+
+   ```text
+   17 = 5 * 3 + 2
+   ```
+
+4. Keep the derived pair as a tuple — quotient and remainder are a natural two-value result, and destructuring names them immediately at the call site. Name the inputs as ordinary bindings. If the value had to travel between functions or sit in a collection, a struct with named fields (04.01) is the right move, because the names then travel with the type instead of being recreated at every use.
+
+Notes: a good rule of thumb is that a tuple may cross a function boundary if it is destructured immediately and has two, at most three, fields. Beyond that, the readability cost compounds at every call site.
+
+:::
+
+## Exercise 8 ★★★★ — Design a fixed-size grid (integrated, open-ended)
+
+You need to hold sensor readings arranged as three rows of four columns. Every reading starts at zero, readings are fractional, and one cell will be updated.
+
+1. Choose a representation and justify it against the alternatives: a flat array, a nested array, a tuple, and a `Vec`.
+2. Write a program that creates the grid, sets the cell in row 1, column 1 to `21.5`, prints the total number of cells, prints the whole grid, and prints its size in bytes.
+3. State what you would change if the row and column counts came from a configuration file.
+4. The `println!` calls in your program each produce a value. Name its type and say how many bytes it occupies.
+
+Acceptance: a justified choice, a program printing `12`, the grid, and `96`, plus one sentence each for `3` and `4` questions.
+Several representations are defensible; yours must be argued.
+
+:::details Hint
+
+Rows of equal length, one element type, fixed at compile time. Count bytes as rows times columns times the element size.
+
+:::
+
+:::details Solution
+
+1. `[[f64; 4]; 3]` is the natural fit: one element type, fixed dimensions known at compile time, and `grid[row][column]` matches how the data is described. A flat `[f64; 12]` also works and is equally contiguous, but every access becomes `grid[row * 4 + column]`, which reintroduces arithmetic you can get wrong. A tuple would need twelve fields with literal indices and no way to index by a computed row. A `Vec` is the right answer only if the dimensions can change at runtime.
+
+2. Program:
+
+   ```rust
+   fn main() {
+       let mut grid = [[0.0f64; 4]; 3];
+       grid[1][1] = 21.5;
+       println!("{}", grid.len() * grid[0].len());
+       println!("{grid:?}");
+       println!("{}", std::mem::size_of::<[[f64; 4]; 3]>());
+   }
+   ```
+
+   Expected output:
+
+   ```text
+   12
+   [[0.0, 0.0, 0.0, 0.0], [0.0, 21.5, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+   96
+   ```
+
+   The repeat expression fills each row, and the outer repeat copies that row three times — legal because `f64` is `Copy`. Twelve readings at eight bytes each is 96.
+
+3. With runtime dimensions the length can no longer live in the type, so use `Vec<Vec<f64>>` or a flat `Vec<f64>` with an explicit width; the flat version keeps the elements contiguous and is usually the better choice (06.01).
+
+4. Each `println!` evaluates to `()`, the unit type, which occupies zero bytes. It performs an effect and reports nothing, which is exactly what unit is for.
+
+Notes: indices are zero-based, so row 1 column 1 is the second cell of the second row. If you prefer one-based naming in the output, convert at the boundary rather than in the storage — mixing the two conventions inside the data structure is how off-by-one bugs survive review.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the type of any tuple, array, nested array or unit expression at a glance;
+- [ ] explain why `(5)` is not a tuple and why a tuple index must be a literal;
+- [ ] destructure a tuple, mutate its fields, and swap two bindings without a temporary;
+- [ ] declare arrays, fill them with a repeat expression, and say why the length must be constant;
+- [ ] predict which out-of-bounds indexes are compile errors and which are panics, and use `get` instead;
+- [ ] explain array contiguity, array copy semantics, and why tuple field order is unspecified;
+- [ ] refactor an opaque tuple into named bindings and say when a struct is the better answer; and
+- [ ] recognise `()` as a zero-sized value rather than a null.
