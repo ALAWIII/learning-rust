@@ -1,0 +1,375 @@
+---
+title: "Exercises: Floats, bool, and char"
+description: Six exercises on choosing scalar types, predicting IEEE-754 special values, locating the precision cliff, repairing a tolerance bug, separating bytes from characters, and writing a measurement policy.
+page_id: 02.02.02 · exercises
+location: Part 2 · Core Language Basics → 2 · Scalars
+tier: Core
+Prerequisites: 02.02.02 lesson — Floats, bool, and char
+time: "~35 min"
+format: Prediction, diagnosis and design — snippets to run and policies to justify
+---
+
+# Exercises: Floats, bool, and char
+
+Six problems, rising difficulty: choosing types → predicting special values → the precision cliff → repairing a comparison → bytes versus characters → designing a measurement policy.
+
+:::note How to work
+
+Put each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Write your prediction down before running — the gap between the two is the lesson.
+
+:::
+
+:::note Syntax you have not learned yet
+
+A few snippets use `{:?}` and `{:.20}` format specs (02.06), `Option` (04.03), `str::chars` (06.02), and the `::<>` type argument (07.01). You are practising scalar behaviour here, so running code whose every symbol you cannot yet explain is fine.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Pick the scalar (comprehension)
+
+For each quantity, name the type you would choose and justify it in one line.
+
+| # | Quantity |
+| --- | --- |
+| a | a temperature reading in degrees, with a fractional part |
+| b | whether a sensor has been calibrated |
+| c | one Unicode scalar value produced while scanning text |
+| d | one raw byte read from a file |
+| e | an account balance in cents, which may go negative |
+| f | the number of items currently in a collection |
+
+:::details Hint
+
+Ask three questions in order: can it be fractional, can it be negative, and is it a count of memory or a count of things?
+
+:::
+
+:::details Solution
+
+1. (a) `f64` — fractional measurement, and the default float; `f32` only if you are storing millions of them and bandwidth dominates.
+2. (b) `bool` — exactly two states, and no truthiness games.
+3. (c) `char` — that is precisely what `char` models: one Unicode scalar value.
+4. (d) `u8` — a byte is eight unsigned bits, not a character.
+5. (e) `i64` — money in minor units must be exact and must go negative; binary floats cannot represent `0.01`.
+6. (f) `usize` — every length and index API in the standard library uses it.
+
+Notes: (c) and (d) are the pair people confuse. `b'A'` is a `u8` byte literal; `'A'` is a four-byte `char`. They print the same and are different types.
+
+:::
+
+## Exercise 2 ★★ — Predict the special values (prediction)
+
+Predict all six lines, then say which of the operations would behave differently with integer operands.
+
+```rust
+fn main() {
+    println!("{}", 1.0 / 0.0);
+    println!("{}", 0.0 / 0.0);
+    println!("{}", -1.0 / 0.0);
+    println!("{}", f64::INFINITY - f64::INFINITY);
+    println!("{}", 1.0 / -0.0);
+    println!("{}", -0.0 == 0.0);
+}
+```
+
+:::details Hint
+
+IEEE-754 has an answer for every one of these. Ask separately: is the magnitude infinite, is the operation meaningless, and does the sign survive?
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   inf
+   NaN
+   -inf
+   NaN
+   -inf
+   true
+   ```
+
+2. Reasoning: division by zero with a non-zero numerator overflows to an infinity carrying the sign of the operands; `0.0 / 0.0` and `inf - inf` have no meaningful answer, so they are `NaN`. Signed zero compares equal to zero but still divides to `-inf`.
+
+   ```rust
+   fn main() {
+       println!("{}", 1.0 / 0.0);
+       println!("{}", 0.0 / 0.0);
+       println!("{}", -1.0 / 0.0);
+       println!("{}", f64::INFINITY - f64::INFINITY);
+       println!("{}", 1.0 / -0.0);
+       println!("{}", -0.0 == 0.0);
+   }
+   ```
+
+3. With integers, the three divisions by zero would panic — or be rejected at compile time if the zero were visible then. There is no integer infinity or `NaN` to produce instead.
+
+Notes: none of these float operations panic in any profile. If you want a failure you can react to, you must test for it with `is_finite()` or `is_nan()`.
+
+:::
+
+## Exercise 3 ★★ — Where the digits run out (prediction)
+
+Predict all four lines. For the third line, explain the answer without running it first.
+
+```rust
+fn main() {
+    let a = 16_777_216.0f32;
+    let b = 9_007_199_254_740_992.0f64;
+    println!("{}", a + 1.0);
+    println!("{}", b + 1.0);
+    println!("{}", a == a + 1.0);
+    println!("{:.20}", 0.1 + 0.2);
+}
+```
+
+:::details Hint
+
+`MANTISSA_DIGITS` is 24 for `f32` and 53 for `f64`. What is the gap between neighbouring values just above 2^24 and 2^53?
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   16777216
+   9007199254740992
+   true
+   0.30000000000000004441
+   ```
+
+2. Reasoning: above 2^24 an `f32` gap is 2, so `a + 1.0` lands exactly between two representable values and rounds back to `a` under ties-to-even. The same happens for `f64` above 2^53. Hence `a == a + 1.0` is true — a float can equal itself plus one.
+
+   ```rust
+   fn main() {
+       let a = 16_777_216.0f32;
+       let b = 9_007_199_254_740_992.0f64;
+       println!("{}", a + 1.0);
+       println!("{}", b + 1.0);
+       println!("{}", a == a + 1.0);
+       println!("{:.20}", 0.1 + 0.2);
+   }
+   ```
+
+3. The last line shows the stored sum to twenty places. The default display would print `0.30000000000000004`, the shortest decimal that round-trips to the same bits.
+
+Notes: this is the concrete reason identifiers, counters and money belong in integer types. A `f64` holding a large ID can silently collide with its neighbour.
+
+:::
+
+## Exercise 4 ★★★ — Repair a comparison (diagnosis and debugging)
+
+```rust
+fn main() {
+    let measured = 0.1 + 0.2;
+    let expected = 0.3;
+    println!("{}", measured == expected);
+
+    let big_measured = 1e20 + 16384.0;
+    let big_expected = 1e20;
+    println!("{}", (big_measured - big_expected).abs() < f64::EPSILON);
+}
+```
+
+1. Predict both lines.
+2. The two large values are neighbours — one representable step apart. Why does the `EPSILON` test still reject them?
+3. Rewrite both comparisons using a relative tolerance of `1e-12` so that both print `true`.
+4. State one situation where a purely relative tolerance is the wrong tool.
+
+:::details Hint
+
+`EPSILON` describes the spacing near 1.0. Spacing grows with the exponent. What fraction of 1e20 is 16_384?
+
+:::
+
+:::details Solution
+
+1. Both lines print `false`. The first compares two different rounded values; the second compares an absolute gap of 16_384 against about 2.22e-16.
+
+2. `f64::EPSILON` is the gap between 1.0 and its neighbour. At a magnitude of 1e20 the gap is 16_384, so a one-step difference is enormous in absolute terms while being the smallest difference the type can express there. The test is measuring in the wrong unit.
+
+3. Scale the tolerance by the larger magnitude:
+
+   ```rust
+   fn main() {
+       let tolerance = 1e-12;
+
+       let measured = 0.1 + 0.2;
+       let expected: f64 = 0.3;
+       let close = (measured - expected).abs() <=
+           tolerance * measured.abs().max(expected.abs());
+
+       println!("{close}");
+
+       let big_measured = 1e20 + 16384.0;
+       let big_expected: f64 = 1e20;
+       let big_close = (big_measured - big_expected).abs()
+           <= tolerance * big_measured.abs().max(big_expected.abs());
+       println!("{big_close}");
+   }
+   ```
+
+   Expected output:
+
+   ```text
+   true
+   true
+   ```
+
+4. Near zero. If both values are tiny, the relative bound shrinks toward zero and rejects everything; if one is exactly zero, the bound is zero and only exact equality passes.
+Combine an absolute floor with the relative term, for example `abs_floor.max(rel * scale)`.
+
+Notes: `1e-12` is a demonstration value, not a recommendation. For a physical instrument, the tolerance should come from its accuracy. A "few ulps" test — `k * f64::EPSILON * scale` with small `k` — is the right shape for verifying a numerical routine, not for accepting a sensor reading.
+
+:::
+
+## Exercise 5 ★★★ — Bytes, chars, and a wrong length (code reading and repair)
+
+A colleague wrote `label.len()` to report "how many characters" a label contains, and `'é' as u8` to get its byte value.
+
+```rust
+fn main() {
+    let composed = "é";
+    let decomposed = "e\u{301}";
+    println!("{}", composed.len());
+    println!("{}", decomposed.len());
+    println!("{}", composed.chars().count());
+    println!("{}", decomposed.chars().count());
+    println!("{}", composed == decomposed);
+    println!("{}", '🙂'.len_utf8());
+}
+```
+
+1. Predict all six lines.
+2. Explain why two strings that render identically have lengths 2 and 3.
+3. Explain why `==` is false, and what would have to happen before comparing user-perceived text.
+4. The cast `'é' as u8` is rejected. Give two correct ways to get a numeric value from a `char`, and say what each returns.
+
+:::details Hint
+
+Count in three units separately: UTF-8 bytes, scalar values, and perceived characters. U+0301 is a combining mark, not a letter.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   2
+   3
+   1
+   2
+   false
+   4
+   ```
+
+2. `len()` counts UTF-8 bytes. The composed form is one scalar value U+00E9, encoded in two bytes. The decomposed form is `e` (one byte) plus U+0301 (two bytes), so three bytes and two scalar values. Neither number is "characters" in the reader's sense — both forms are one grapheme cluster.
+
+3. `==` on strings compares bytes, and the byte sequences differ. To compare user-perceived text you normalise both sides to the same form (NFC or NFD) first; that is a Unicode operation provided by crates such as `unicode-normalization`, not by `==`. Counting perceived characters needs grapheme segmentation (`unicode-segmentation`).
+
+4. Two correct conversions:
+
+   ```rust
+   fn main() {
+       println!("{}", 'é' as u32);
+       println!("{:?}", char::from_u32(233));
+       println!("{}", 'é'.len_utf8());
+   }
+   ```
+
+   Expected output:
+
+   ```text
+   233
+   Some('é')
+   2
+   ```
+
+   `'é' as u32` gives the scalar value 233; `len_utf8()` gives 2, the number of bytes it occupies in a string. Neither is a single byte, which is why `char as u8` is rejected — most characters do not fit. To get the actual encoded bytes, use `s.as_bytes()` on the string.
+
+Notes: `u8 as char` is allowed and does a Latin-1 mapping, which is exactly the asymmetry that catches people. Bytes are for I/O and offsets, scalar values for scanning, grapheme clusters for anything a human reads.
+
+:::
+
+## Exercise 6 ★★★★ — Write a measurement policy (integrated, open-ended)
+
+You are designing the number tools of project P1. A sensor reports a Celsius reading; the program must decide whether it is at or below freezing and display it.
+
+1. Choose types for: the reading, the freezing threshold, a "sensor calibrated" flag, and a single-character unit marker. Justify each.
+2. Write the policy in four sentences: what an invalid reading means, how the comparison is performed, how the value is rounded for display, and what is printed for an invalid reading.
+3. Run this probe and explain the third line:
+
+```rust
+fn main() {
+    let a: f64 = 0.1 + 0.2;
+    let b: f64 = -0.5;
+    let c = f64::NAN;
+
+    println!("{a} {} {}", a.is_finite(), a <= 0.0);
+    println!("{b} {} {}", b.is_finite(), b <= 0.0);
+    println!("{c} {} {}", c.is_finite(), c <= 0.0);
+}
+```
+
+4. Explain why "not above freezing" and "at or below freezing" are not the same test when `NaN` is possible, and what your policy does about it.
+
+Acceptance: four justified type choices, a written four-sentence policy, the exact probe output, and a paragraph on (d). Several policies are defensible; the requirement is that yours is explicit.
+
+:::details Hint
+
+Run the probe first. For `NaN`, check what `<= 0.0` and `> 0.0` each return — then ask which branch of an `if`/`else` would receive it.
+
+:::
+
+:::details Solution
+
+1. A defensible set: reading `f64` (fractional measurement, default precision); threshold `f64` as a named `const FREEZING_C: f64 = 0.0;` (same type as the reading, so no cast at the comparison); calibrated flag `bool`; unit marker `char` (`'C'`, one scalar value, four bytes — a `u8` would only be right if you were writing raw bytes).
+
+2. A model policy: a reading that is not finite is invalid and is never compared; a finite reading is compared to the threshold with an absolute tolerance of 0.05 °C, taken from the instrument's accuracy; display rounds to one decimal place with `round_ties_even` so that reported values match the arithmetic's tie rule; an invalid reading prints `invalid` rather than a number, so no downstream code can mistake it for a measurement.
+
+3. Probe output:
+
+   ```text
+   0.30000000000000004 true false
+   -0.5 true true
+   NaN false false
+   ```
+
+   The third line shows `is_finite()` false and `NaN <= 0.0` false. `NaN > 0.0` is false as well.
+
+   ```rust
+   fn main() {
+       let a: f64 = 0.1 + 0.2;
+       let b: f64 = -0.5;
+       let c = f64::NAN;
+
+       println!("{a} {} {}", a.is_finite(), a <= 0.0);
+       println!("{b} {} {}", b.is_finite(), b <= 0.0);
+       println!("{c} {} {}", c.is_finite(), c <= 0.0);
+   }
+   ```
+
+4. With `NaN`, both `x <= 0.0` and `x > 0.0` are false, so the two tests are not complements. Code written as `if x > 0.0 { "above" } else { "at or below" }` classifies an invalid reading as freezing — a decision made by accident. The policy must therefore validate with `is_finite()` before any comparison and handle the invalid case on its own path.
+
+Notes: the first line is also worth a sentence in your policy. `0.1 + 0.2` displays as `0.30000000000000004`; if the tool prints raw readings, users will report that as a bug. Rounding for display is a presentation decision, and it should not change the value used for the comparison. Real error reporting — returning a `Result` instead of printing a sentinel — is Part 5; here the point is to make the policy explicit before the code exists.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain why most decimal fractions are inexact in `f32` and `f64`, and which fractions are exact;
+- [ ] predict `inf`, `-inf` and `NaN` results, and say how integer operations differ;
+- [ ] locate the precision cliff at 2^24 and 2^53 and explain why `a == a + 1.0` can be true;
+- [ ] compare computed floats with a tolerance that scales, and defend the tolerance you chose;
+- [ ] test for `NaN` correctly and order floats with `total_cmp` when an order is required;
+- [ ] write conditions as `bool` without truthiness, and know which `as` conversions exist; and
+- [ ] distinguish bytes, scalar values and grapheme clusters, and name the unit your code means.

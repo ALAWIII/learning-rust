@@ -1,0 +1,639 @@
+---
+title: Floats, bool, and char
+description: IEEE-754 binary floats and why 0.1 + 0.2 is not 0.3, infinity and NaN, tolerance-based comparison, bool as a real type without truthiness, and char as a four-byte Unicode scalar value that is neither a byte nor a user-perceived character.
+page_id: 02.02.02
+location: Part 2 · Core Language Basics → 2 · Scalars
+tier: Core
+Prerequisites: 02.02.01 — Integers and Overflow
+time: "~35 min lesson + ~35 min exercises"
+format: Prediction and measurement — you predict exact output, then run it
+---
+
+# Floats, bool, and char
+
+Integers count. These three types do the jobs integers cannot: measure, decide, and name a unit of text. Each looks familiar from other languages, and each carries one rule that will bite you if you assume the familiar behaviour. Floats are precise about their imprecision. `bool` refuses to be a number. `char` is neither a byte nor what a reader would call a character.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what `f32` and `f64` store, and why most decimal fractions are not representable.
+2. Predict the result of float arithmetic that overflows, divides by zero, or produces `NaN`.
+3. Compare floats with a tolerance that scales, and say when exact equality is the right tool.
+4. Use `bool` without truthiness, and know which conversions `as` permits.
+5. State what a `char` is, how much space it takes, and how it differs from a byte and from a grapheme cluster.
+6. Choose between byte, `char`, and string operations for a text task.
+
+:::note What you will run
+
+Every snippet is a complete program; put it in your own project and run it with `cargo run`. A few use shapes explained later: the `{:?}` and `{:.20}` format specs (02.06), `Option` (04.03), `str::chars` (06.02), and the `::<>` type argument on `size_of` (07.01). Reading a shape you cannot fully explain yet is the skill from 01.04.01 — use it here.
+
+:::
+
+## 1. Why these three share a page
+
+They are the rest of the scalar types, and each answers a different question:
+
+- `f32` / `f64` — *how much?* A measurement, approximated under documented rules.
+- `bool` — *yes or no?* A decision with exactly two values.
+- `char` — *which text unit?* One Unicode scalar value.
+
+The thread connecting them is the same one you saw with integers: the type carries a constraint imposed by hardware or by a standard, and Rust surfaces that constraint rather than papering over it. Integers made you name an overflow policy. Floats make you name a comparison policy. `bool` makes you write the condition. `char` makes you name the unit of text.
+
+## 2. What a float actually stores
+
+Rust's `f32` and `f64` are IEEE-754 binary32 and binary64. The bits are split three ways:
+
+| Type | Bits | Sign / exponent / mantissa | Significant decimal digits |
+| --- | --- | --- | --- |
+| `f32` | 32 | 1 / 8 / 23 | roughly 6–9 |
+| `f64` | 64 | 1 / 11 / 52 | roughly 15–17 |
+
+The value is a sign, times a mantissa, times a power of **two**. That last word is the whole problem. A fraction is exactly representable only when its denominator is a power of two and it fits in the mantissa. `0.5` is one half — exact. `0.25` is one quarter — exact. `0.1` is one tenth, and ten has a factor of five, so its binary expansion never terminates. It gets rounded to the nearest representable value, and that value is slightly *above* one tenth.
+
+```rust
+fn main() {
+    println!("{}", 0.5 + 0.25);
+    println!("{}", 0.1 + 0.2);
+    println!("{}", 0.1 + 0.2 == 0.3);
+}
+```
+
+```text
+0.75
+0.30000000000000004
+false
+```
+
+Nothing went wrong. Three roundings happened — one when `0.1` was stored, one for `0.2`, one for the sum — and the result is the closest `f64` to the true sum. The literal `0.3` is a *different* nearby value. Ask for more digits and you can see both:
+
+```rust
+fn main() {
+    println!("{:.20}", 0.1);
+    println!("{:.20}", 0.3);
+    println!("{:.20}", 0.1 + 0.2);
+}
+```
+
+```text
+0.10000000000000000555
+0.29999999999999998890
+0.30000000000000004441
+```
+
+`{:.20}` requests twenty digits after the decimal point (format specs: 02.06). The stored values were always these; the default display just prints the shortest decimal that round-trips back to the same bits.
+
+Mechanics worth fixing now:
+
+- An unsuffixed float literal defaults to `f64`. Pin the type with `let x: f32 = 0.5;` or a suffix `0.5f32`.
+- Both operands must have the same type. `1 + 1.0` is a type error, not a promotion; write `1.0 + 1.0` or convert explicitly.
+- The operators are `+`, `-`, `*`, `/`, and `%`. Float `%` is a remainder in the C `fmod` sense: the result takes the sign of the left operand.
+- Float arithmetic **never panics**, in any profile. There are no overflow checks to enable, because IEEE-754 defines what happens instead (§4).
+
+One display quirk that confuses people coming from other languages:
+
+```rust
+fn main() {
+    let whole = 1.0;
+    println!("{whole}");
+    println!("{whole:?}");
+}
+```
+
+```text
+1
+1.0
+```
+
+`Display` prints `1`; `Debug` prints `1.0`. Neither is a different number. When you want the type to be visible in output, use `{:?}` or an explicit precision.
+
+The type carries its own limits, as integers do: `f64::MAX`, `f64::MIN`, `f64::MIN_POSITIVE`, `f64::EPSILON`, `f64::DIGITS`, `f64::MANTISSA_DIGITS`, `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`.
+
+## 3. Precision: where the digits run out
+
+A float does not lose precision only after the decimal point. It loses the ability to represent *consecutive integers* once the mantissa is full.
+
+```rust
+fn main() {
+    let a = 16_777_216.0f32;             // 2^24
+    let b = 9_007_199_254_740_992.0f64;  // 2^53
+    println!("{}", a + 1.0);
+    println!("{}", b + 1.0);
+    println!("{}", a == a + 1.0);
+}
+```
+
+```text
+16777216
+9007199254740992
+true
+```
+
+`f32` has 24 bits of significand, so above 2^24 the gap between neighbours is 2. Adding one lands exactly halfway and rounds back to where it started. `f64` has 53 bits and behaves the same way above 2^53.
+
+:::important Integers stop being consecutive long before they stop being large
+
+`f64` can hold values around 1e308, but it cannot hold every integer above about 9e15. This is why identifiers, counters, file offsets and money in minor units belong in integer types, and why `i64 as f64` is a lossy operation for large values even though it is silent.
+
+:::
+
+Two constants describe this precisely. `MANTISSA_DIGITS` is the significand width in bits (24 and 53). `DIGITS` is the number of decimal digits you can round-trip through the type without change (6 and 15). `EPSILON` is something narrower still: the gap between `1.0` and the next representable value — about `2.22e-16` for `f64`. It is a fact about the neighbourhood of 1.0, not a universal error bound (§5).
+
+## 4. Infinity, NaN, and signed zero
+
+Integer division by zero panics. Float division by zero is defined:
+
+```rust
+fn main() {
+    println!("{}", 1.0 / 0.0);
+    println!("{}", -1.0 / 0.0);
+    println!("{}", 0.0 / 0.0);
+    println!("{}", f64::INFINITY * 0.0);
+    println!("{}", f64::MAX * 2.0);
+}
+```
+
+```text
+inf
+-inf
+NaN
+NaN
+inf
+```
+
+| Expression | Result | Reason |
+| --- | --- | --- |
+| `1.0 / 0.0` | `inf` | overflow of the division, sign preserved |
+| `0.0 / 0.0` | `NaN` | no meaningful answer |
+| `f64::MAX * 2.0` | `inf` | magnitude overflow |
+| `inf - inf` | `NaN` | no meaningful answer |
+| `inf * 0.0` | `NaN` | no meaningful answer |
+
+`NaN` means "not a number", and it obeys one rule that surprises everyone: it is unordered with respect to everything, including itself.
+
+```rust
+fn main() {
+    let nan = f64::NAN;
+    println!("{}", nan == nan);
+    println!("{}", nan != nan);
+    println!("{}", nan < 1.0);
+    println!("{}", nan > 1.0);
+    println!("{}", 1.0 < nan);
+}
+```
+
+```text
+false
+true
+false
+false
+false
+```
+
+Every comparison involving `NaN` is false except `!=`. `NaN` also propagates: feed it into arithmetic and it comes back out. Test for it with `x.is_nan()`, never with `x == f64::NAN`. Related predicates: `is_finite()`, `is_infinite()`, `is_normal()`, `is_sign_negative()`.
+
+This is why `f64` implements `PartialEq` and `PartialOrd` but **not** `Eq`, `Ord`, or `Hash`. The language is telling you that a total order does not exist. Two consequences you will meet later: sorting a collection of floats needs an explicit ordering, and a float cannot be a hash-map key (06.03, 06.06).
+
+When you need an order anyway, the standard library provides two:
+
+```rust
+fn main() {
+    println!("{:?}", 1.0f64.partial_cmp(&f64::NAN));
+    println!("{:?}", 1.0f64.total_cmp(&f64::NAN));
+    println!("{:?}", f64::NAN.total_cmp(&f64::NAN));
+}
+```
+
+```text
+None
+Less
+Equal
+```
+
+`partial_cmp` returns an `Option` and gives `None` when either side is `NaN` — honest, but awkward to sort with. `total_cmp` imposes a total order over all bit patterns, placing negative `NaN` below negative infinity and positive `NaN` above positive infinity. Use it for sorting, not for deciding whether two measurements agree.
+
+Finally, zero has a sign:
+
+```rust
+fn main() {
+    println!("{}", -0.0 == 0.0);
+    println!("{}", 1.0 / -0.0);
+    println!("{}", (-0.0f64).is_sign_negative());
+}
+```
+
+```text
+true
+-inf
+true
+```
+
+`-0.0` and `0.0` compare equal, yet they behave differently under division and carry different sign information. `==` cannot see the difference; `is_sign_negative()` and `to_bits()` can.
+
+:::warning NaN is not a value you can compare your way out of
+
+`if x <= limit` and `if x > limit` are both false when `x` is `NaN`, so an `else` branch silently treats an invalid reading as "above the limit". Validate with `is_finite()` at the boundary where the value enters your program, and decide explicitly what an invalid measurement means.
+
+:::
+
+## 5. Comparing and rounding floats
+
+Exact equality is not forbidden — it is *specific*. It is correct when the values are exactly representable (halves, quarters, small integers), when you compare a value against itself, or when you test a sentinel you assigned. It is wrong for the result of a computation that rounded along the way.
+
+The usual repair is a tolerance. The mistake is picking one that does not scale:
+
+```rust
+fn main() {
+    let tolerance: f64 = 1e-12;
+
+    let a: f64 = 0.1 + 0.2;
+    let b: f64 = 0.3;
+    println!("{}", (a - b).abs() <= tolerance * a.abs().max(b.abs()));
+
+    let big_a: f64 = 1e20;
+    let big_b: f64 = 1e20 + 16384.0;
+    println!(
+        "{}",
+        (big_a - big_b).abs() <= tolerance * big_a.abs().max(big_b.abs())
+    );
+
+    println!("{}", (1.0f64 - 2.0).abs() <= tolerance * 2.0);
+}
+```
+
+```text
+true
+true
+false
+```
+
+The second pair are neighbours: at a magnitude of 1e20 the gap between consecutive `f64` values is 16_384. An absolute test such as `(a - b).abs() < f64::EPSILON` rejects them, even though they differ by the smallest amount the type can express at that size. A **relative** tolerance — a fraction of the larger magnitude — accepts them, and still rejects genuinely different numbers.
+
+:::tip Choose the tolerance from the domain, not from a constant
+
+`f64::EPSILON` is the gap at 1.0. Multiplying it by the magnitude gives you a "few ulps" test, which is right for checking a numerical routine. For physical measurements, the right tolerance comes from the instrument: a thermometer accurate to 0.05 °C should be compared with 0.05, not with 1e-12. Near zero, a purely relative test degenerates, so combine an absolute floor with the relative term. Crates such as `approx` package these policies if you prefer not to hand-roll them.
+
+:::
+
+Rounding is explicit, and the tie rule matters:
+
+```rust
+fn main() {
+    println!("{}", 2.5f64.round());
+    println!("{}", (-2.5f64).round());
+    println!("{}", 2.5f64.round_ties_even());
+    println!("{}", (-2.5f64).round_ties_even());
+    println!("{}", 3.7f64.floor());
+    println!("{}", -3.7f64.floor());
+    println!("{}", (-3.7f64).floor());
+    println!("{}", -3.7f64.trunc());
+}
+```
+
+```text
+3
+-3
+2
+-2
+3
+-3
+-4
+-3
+```
+
+| Method | Behaviour |
+| --- | --- |
+| `round` | nearest; ties away from zero |
+| `round_ties_even` | nearest; ties to the even neighbour |
+| `floor` | toward negative infinity |
+| `ceil` | toward positive infinity |
+| `trunc` | toward zero |
+
+Note the mismatch: IEEE-754 *arithmetic* rounds ties to even, but the `round` method rounds ties away from zero, because that is what most callers expect. If you are reproducing a numerical result, `round_ties_even` is the one that matches the hardware.
+
+Conversions follow the rules from 02.02.01, with one addition:
+
+```rust
+fn main() {
+    println!("{}", 3.9f64 as i32);
+    println!("{}", -3.9f64 as i32);
+    println!("{}", 300.0f64 as u8);
+    println!("{}", -1.0f64 as u8);
+    println!("{}", f64::NAN as u8);
+    println!("{}", 9_007_199_254_740_993i64 as f64);
+}
+```
+
+```text
+3
+-3
+255
+0
+0
+9007199254740992
+```
+
+- Float to integer with `as` **truncates toward zero**, then **saturates** to the target's range. Out-of-range values clamp; `NaN` becomes 0. No panic, no warning.
+- Integer to float with `as` rounds to the nearest representable value, which is why 2^53 + 1 arrives as 2^53.
+- Lossless directions have `From`: `f64::from(7i32)` works and cannot lose information. There is no `f64::from(some_i64)`, because it could.
+
+## 6. bool: two values, no truthiness
+
+`bool` occupies one byte and holds exactly `true` or `false`. It is not an integer, and Rust has no truthiness: `0`, `""`, an empty collection, and a null-ish value are not "falsy", because the question cannot be asked.
+
+```rust
+fn main() {
+    let count = 3;
+    if count {
+        println!("non-empty");
+    }
+}
+```
+
+Trimmed:
+
+```sh
+error[E0308]: mismatched types
+expected `bool`, found integer
+```
+
+Write the condition you mean: `if count != 0`. Comparison operators produce `bool`, and that is the only ordinary way to get one from data.
+
+```rust
+fn main() {
+    let ready = true;
+    let count = 3;
+    let non_empty = count != 0;
+    println!("{ready} {non_empty}");
+    println!("{}", !ready);
+    println!("{}", ready && non_empty);
+    println!("{}", ready || false);
+    println!("{}", true as i32);
+    println!("{}", false as i32);
+}
+```
+
+```text
+true true
+false
+true
+true
+1
+0
+```
+
+The operators come in two families:
+
+- `!`, `&&`, `||` — logical, and **short-circuiting**. In `a && b`, `b` is not evaluated when `a` is false; in `a || b`, `b` is not evaluated when `a` is true. This is why `index < len && items[index] == target` is safe to write.
+- `&`, `|`, `^` — bitwise on `bool`, and **not** short-circuiting. Both sides are always evaluated. They exist for branch-free code and for combining flags; reach for them deliberately, not by typo.
+
+Conversions are one-way. `true as i32` is 1 and `false as i32` is 0, but the compiler rejects `1 as bool`; compare with zero instead. Arithmetic on `bool` is also rejected — `true + true` is not 2.
+
+```rust
+fn main() {
+    println!("{}", std::mem::size_of::<bool>());
+    println!("{}", std::mem::size_of::<Option<bool>>());
+    println!("{}", std::mem::size_of::<char>());
+    println!("{}", std::mem::size_of::<f64>());
+}
+```
+
+```text
+1
+1
+4
+8
+```
+
+`Option<bool>` fitting in one byte is a layout optimisation, not a language guarantee: because `bool` has only two valid bit patterns, the compiler can use a spare pattern to encode `None`. Treat it as an implementation detail you may observe, not a rule to build on. `Option` itself is 04.03; the `::<>` syntax that names the type argument is 07.01.
+
+## 7. char: one Unicode scalar value
+
+A `char` is a **Unicode scalar value**: a code point in `0..=0xD7FF` or `0xE000..=0x10FFFF`. The gap is the surrogate range, which UTF-16 uses internally and which is not a scalar value. Every `char` occupies four bytes, whatever the character.
+
+Char literals use single quotes; string literals use double quotes. `'a'` and `"a"` are different types.
+
+```rust
+fn main() {
+    let letter = 'a';
+    let accented = 'é';
+    let ideograph = '中';
+    let emoji = '🙂';
+    println!("{letter} {accented} {ideograph} {emoji}");
+    println!("{}", emoji.len_utf8());
+    println!("{}", '\u{1F642}');
+}
+```
+
+```text
+a é 中 🙂
+4
+🙂
+```
+
+The same characters as they live inside a string, which is UTF-8:
+
+| `char` | Scalar value | UTF-8 bytes | `len_utf8()` |
+| --- | --- | --- | --- |
+| `'a'` | U+0061 | `61` | 1 |
+| `'é'` | U+00E9 | `C3 A9` | 2 |
+| `'中'` | U+4E2D | `E4 B8 AD` | 3 |
+| `'🙂'` | U+1F642 | `F0 9F 99 82` | 4 |
+
+One `char`, one to four bytes once encoded:
+
+```mermaid
+flowchart LR
+    T["héllo"] --> A["h, 1 byte"]
+    T --> B["é, 2 bytes"]
+    T --> C["l, 1 byte"]
+    T --> D["l, 1 byte"]
+    T --> E["o, 1 byte"]
+```
+
+Five scalar values, six bytes. That single fact explains most string surprises in Rust: `len()` counts bytes, indexing by "character number" is not a constant-time operation, and a byte offset is not a character offset (03.07, 06.02).
+
+Conversions are explicit and checked where they must be:
+
+```rust
+fn main() {
+    println!("{}", 'é' as u32);
+    println!("{:?}", char::from_u32(233));
+    println!("{:?}", char::from_u32(0xD800));
+    println!("{:?}", char::from_u32(0x110000));
+    println!("{}", 65u8 as char);
+}
+```
+
+```text
+233
+Some('é')
+None
+None
+A
+```
+
+- `char as u32` always works and gives the scalar value.
+- `char::from_u32` returns `Option<char>`: `None` for surrogates and for anything above `0x10FFFF`.
+- `u8 as char` is allowed and maps that byte to the same-valued scalar (Latin-1). The reverse, `char as u8`, is rejected — most characters do not fit.
+- Useful predicates and helpers: `is_alphabetic`, `is_numeric`, `is_whitespace`, `is_ascii`, `to_ascii_uppercase`, `to_digit`, `char::from_digit`, `len_utf8`.
+
+`char` ordering is by scalar value. It is not alphabetical order in any language, and it is not a collation.
+
+:::warning A char is not what a reader calls a character
+
+`é` can be written as one scalar value (U+00E9) or as `e` followed by a combining acute accent (U+0301). They render identically and are different data:
+
+:::
+
+```rust
+fn main() {
+    let composed = "é";
+    let decomposed = "e\u{301}";
+    println!("{}", composed.len());
+    println!("{}", decomposed.len());
+    println!("{}", composed.chars().count());
+    println!("{}", decomposed.chars().count());
+    println!("{}", composed == decomposed);
+}
+```
+
+```text
+2
+3
+1
+2
+false
+```
+
+Three units are in play, and you must name the one you mean:
+
+| Unit | Rust type or method | What it counts |
+| --- | --- | --- |
+| Byte | `u8`, `str::len` | UTF-8 code units; what I/O and offsets use |
+| Scalar value | `char`, `str::chars` | Unicode code points, excluding surrogates |
+| Grapheme cluster | no built-in type | what a reader perceives as one character |
+
+Grapheme clusters — a base letter plus its accents, a flag made of two regional indicators, a family emoji joined with zero-width joiners — require segmentation rules from Unicode, not a simple count. The `unicode-segmentation` crate implements them. Comparing user-perceived text requires normalisation first, which is also a crate-level concern.
+
+## 8. Engineering notes
+
+- **`f32` or `f64`?** Default to `f64` for anything you compute. Choose `f32` when memory bandwidth or SIMD width dominates: graphics, audio buffers, large model tensors. Halving the storage is usually the win, not the arithmetic itself.
+- **Money is not a float.** `0.01` is not representable in binary any more than `0.1` is. Use integer minor units, or a decimal type from the ecosystem.
+- **Reproducibility has a boundary.** Addition, subtraction, multiplication, division and `sqrt` are correctly rounded by IEEE-754 and reproduce across conforming targets. Transcendental functions such as `sin`, `exp` and `powf` go through the platform math library and may differ in the last bits. `mul_add` may use a fused instruction and round once instead of twice. Rust does not reassociate your expressions, so `(a + b) + c` is evaluated in that order.
+- **Validate at the edge.** Parse, then check `is_finite()` before the value enters your domain logic. JSON has no `NaN` or infinity, so a serialisation boundary forces a policy decision anyway (09.04).
+- **Do not use floats as keys or identities.** `f64` is neither `Eq` nor `Hash`, and the reason is mathematical, not bureaucratic.
+- **Boolean parameters age badly.** `configure(true, false)` is unreadable at the call site. Enums with named variants (04.02) usually express the same choice better.
+- **Name your text unit in the API.** A function called `truncate(s, n)` is ambiguous; `truncate_bytes` and `truncate_chars` are not. Truncating at a non-boundary is rejected by the string APIs, which is a feature (03.07).
+
+## 9. Common misconceptions
+
+:::warning 0.1 + 0.2 != 0.3 is a Rust bug
+
+It is IEEE-754 binary floating point, and every language using binary64 gives the same answer. Rust differs only in printing the shortest decimal that round-trips, which makes the discrepancy visible instead of hiding it behind a rounded display.
+
+:::
+
+:::warning f64::EPSILON is a universal tolerance
+
+It is the gap between 1.0 and its neighbour. Used as an absolute bound it is far too strict for large values and far too loose for tiny ones. Scale it by magnitude, or pick a tolerance from the problem domain.
+
+:::
+
+:::warning Dividing a float by zero panics like an integer
+
+Float division by zero produces `inf`, `-inf` or `NaN` and continues. Integer division by zero panics. The two behaviours come from two different standards, not from an inconsistency.
+
+:::
+
+:::warning NaN == NaN is true
+
+It is false, and every ordering comparison with `NaN` is false too. Use `is_nan()` to detect it and `total_cmp` to order it. A `NaN` that reaches an `else` branch has already made a decision you did not intend.
+
+:::
+
+:::warning if count works because numbers are truthy
+
+Rust has no truthiness. Conditions must be `bool`. Write `count != 0`, `!items.is_empty()`, or the comparison you actually mean.
+
+:::
+
+:::warning A char is one character, so len() counts characters
+
+A `char` is one Unicode scalar value stored in four bytes; inside a string it occupies one to four bytes. `len()` counts bytes. A user-perceived character can be several scalar values. Three different units, three different answers.
+
+:::
+
+## 10. Summary
+
+- `f32` and `f64` are IEEE-754 binary32 and binary64: a sign, an exponent and a base-two mantissa. Fractions whose denominator is not a power of two are rounded on sight.
+- Precision runs out at 2^24 for `f32` and 2^53 for `f64`; above that, consecutive integers are no longer representable.
+- Float arithmetic never panics: overflow gives infinity, undefined operations give `NaN`, and division by zero is defined.
+- `NaN` is unordered and propagates, which is why `f64` is `PartialOrd` but not `Ord`. Use `is_nan` to test and `total_cmp` to sort.
+- Compare computed floats with a tolerance that scales with magnitude, chosen from the domain; keep exact equality for exactly representable values.
+- `as` truncates toward zero and saturates when going float to integer, and rounds when going integer to float. `From` marks the lossless directions.
+- `bool` is a one-byte type with no truthiness and no arithmetic; `&&` and `||` short-circuit, `&` and `|` do not.
+- `char` is a four-byte Unicode scalar value. Bytes, scalar values and grapheme clusters are three different units; name the one your code means.
+
+### Self-check
+
+1. Why is `0.5 + 0.25 == 0.75` reliable while `0.1 + 0.2 == 0.3` is not?
+
+:::details Solution
+
+1. `0.5`, `0.25` and `0.75` have denominators that are powers of two, so all three are stored exactly and the sum is exact.
+2. `0.1`, `0.2` and `0.3` are not dyadic; each is rounded to a nearby representable value.
+3. The rounded sum and the rounded literal `0.3` are different bit patterns, so `==` correctly reports false.
+
+:::
+
+2. What does `1.0 / 0.0` produce, and what would `1 / 0` produce?
+
+:::details Solution
+
+1. `1.0 / 0.0` is `inf`: IEEE-754 defines the result, and execution continues.
+2. `1 / 0` on integers panics with `attempt to divide by zero`, or is rejected at compile time when the zero is visible then.
+3. The difference is the standard each type follows, not a compiler inconsistency.
+
+:::
+
+3. Your comparison `(a - b).abs() < f64::EPSILON` works in tests and fails in production on large values. Why?
+
+:::details Solution
+
+1. `EPSILON` is the spacing of values near 1.0.
+2. Spacing grows with magnitude, so two neighbours near 1e20 differ by 16_384, which is vastly larger than `EPSILON`.
+3. Use a relative tolerance scaled by the larger magnitude, with an absolute floor for values near zero.
+
+:::
+
+4. How many bytes does `'🙂'` occupy as a `char`, and how many inside a `String`?
+
+:::details Solution
+
+1. Four bytes as a `char`: every `char` is four bytes.
+2. Four bytes in UTF-8 as well, because U+1F642 needs a four-byte encoding.
+3. For `'é'` the answers differ: four bytes as a `char`, two bytes inside the string.
+
+:::
+
+5. Why does `if items.len()` fail to compile, and what do you write instead?
+
+:::details Solution
+
+1. `len()` returns `usize`, and conditions must be `bool`; Rust has no truthiness.
+2. Write `if items.len() != 0`, or better `if !items.is_empty()`.
+3. The explicit comparison states the intent that other languages leave implicit.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The `f64` primitive](https://doc.rust-lang.org/std/primitive.f64.html) — constants, methods, and the documented rounding behaviour.
+- [The `bool` primitive](https://doc.rust-lang.org/std/primitive.bool.html) — operators and conversions.
+- [The `char` primitive](https://doc.rust-lang.org/std/primitive.char.html) — scalar-value range, `from_u32`, `len_utf8`.
+- [The Rust Reference: numeric types](https://doc.rust-lang.org/reference/types/numeric.html) — the language-level guarantees for floats and integers.
+- [The Rust Reference: textual types](https://doc.rust-lang.org/reference/types/textual.html) — what `char` and `str` are defined to be.
+- [What Every Computer Scientist Should Know About Floating-Point Arithmetic](https://docs.oracle.com/cd/E19957-01/806-3568/ncg_goldberg.html) — the canonical background on representation and rounding error.
+- [Unicode glossary: scalar value](https://www.unicode.org/glossary/#unicode_scalar_value) — the definition `char` implements.
+- [Unicode Standard Annex #29](https://www.unicode.org/reports/tr29/) — grapheme cluster boundaries, the unit `char` does not model.
