@@ -1,0 +1,453 @@
+---
+title: "Exercises: Mini-project P1 — Number Tools"
+description: Eight exercises that build and extend the P1 program — mapping the spec to functions, predicting reports including parsed infinities, tracing the shell, diagnosing three real defects, adding a checked-arithmetic command, reusing the input buffer safely, accumulating session statistics, and planning the next iteration.
+page_id: 02.08.01 · exercises
+location: Part 2 · Core Language Basics → 8 · Mini-project
+tier: Core
+Prerequisites: 02.08.01 lesson — Mini-project P1:\ Number Tools
+time: "~60 min"
+format: Build and extend — every exercise changes the same program
+
+---
+
+# Exercises: Mini-project P1 — Number Tools
+
+
+
+Eight problems, rising difficulty: mapping the spec → predicting reports → tracing the shell → diagnosing defects → adding a command → reusing the buffer → accumulating statistics → planning the next iteration. Keep the program from the lesson open; most of these change it.
+
+:::note How to work
+
+Use your own project and the workflow from 02.07.01. Where output is given, compare by eye, including spacing and decimals. For the interactive exercises, drive the program by typing the listed inputs, and check both the printed lines and the exit behaviour.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Map the spec to functions (comprehension)
+
+For each numbered responsibility, name the function that owns it in the lesson's program, and say why it belongs there rather than in `main`.
+
+1. Deciding that `NaN` is unusable.
+2. Multiplying by nine and dividing by five.
+3. Deciding that 0 °C counts as freezing.
+4. Choosing one decimal place for the output.
+5. Removing the newline the user typed.
+6. Deciding that zero bytes means the session is over.
+
+:::details Hint
+
+Two of these are shell responsibilities. The rest are core responsibilities, and one of them is deliberately duplicated.
+
+:::
+
+:::details Solution
+
+1. `classify` and `report` both check `is_finite()`. Each is independently callable, so each validates its own input.
+2. `celsius_to_fahrenheit` — a pure conversion, no I/O, trivially checkable.
+3. `classify` — the threshold is a domain rule, expressed against the named constant `FREEZING_C`.
+4. `report` — precision is presentation, applied when building the text.
+5. `main` — trimming is a property of the input channel, not of temperature.
+6. `main` — end of input is an I/O fact; the core never sees it.
+
+Notes: the split is "what would still be true if the terminal disappeared". Arithmetic, thresholds and validity survive; trimming and EOF do not.
+
+:::
+
+## Exercise 2 ★★ — Predict the reports (prediction)
+
+Predict the output line for each numbered input, without running the program first.
+
+1. `21.5`
+2. `7`
+3. `1e2`
+4. `-0.0`
+5. `inf`
+6. `NaN`
+7. `abc`
+8. an empty line
+
+:::details Hint
+
+Two of these parse successfully into values that are still unusable. One of them is a negative zero.
+
+:::
+
+:::details Solution
+
+1. Predictions:
+
+   ```text
+   21.5 °C = 70.7 °F (mild)
+   7.0 °C = 44.6 °F (cold)
+   100.0 °C = 212.0 °F (mild)
+   -0.0 °C = 32.0 °F (freezing)
+   invalid reading
+   invalid reading
+   invalid reading
+   invalid reading
+   ```
+
+2. Reasoning: `1e2` is accepted scientific notation and parses to 100. `-0.0` parses to negative zero, which is finite and compares equal to zero, so it is freezing; `{:.1}` keeps the sign, and the Fahrenheit result is positive 32. `inf` and `NaN` **parse successfully** but fail `is_finite()`. `abc` fails to parse and becomes `NaN` through `unwrap_or`. An empty line trims to the empty string, which also fails to parse.
+
+3. The core, unchanged, is what decides all eight:
+
+   ```rust
+   #[must_use]
+   fn report(celsius: f64) -> String {
+       if !celsius.is_finite() {
+           return String::from("invalid reading");
+       }
+       let fahrenheit = celsius_to_fahrenheit(celsius);
+       let label = classify(celsius);
+       format!("{celsius:.1} °C = {fahrenheit:.1} °F ({label})")
+   }
+   ```
+
+Notes: four different failures, one message, one code path. That is the design paying off. If you wanted distinct messages, you would need to keep the parse result rather than collapse it — which is Part 05.
+
+:::
+
+## Exercise 3 ★★ — Trace the shell (code reading)
+
+Answer for the lesson's `main`.
+
+1. What does the program do when you press Enter with no text?
+2. What does it do at end of input, and why is the extra `println!()` there?
+3. What would a user see if the `flush` line were deleted?
+4. Why is `line.trim()` used instead of `line` for both the quit comparison and the parse?
+
+:::details Hint
+
+`read_line` appends the line ending. stdout flushes on a newline, and the prompt has none.
+
+:::
+
+:::details Solution
+
+1. `read_line` returns 1 byte, the newline. Trimming gives the empty string, which is not `q`, parses to `NaN`, and prints `invalid reading`. The loop continues.
+
+2. `read_line` returns 0 bytes, the `if bytes == 0` guard fires, and the program breaks. The `println!()` moves the terminal to a fresh line so the shell prompt does not end up glued to the last `celsius> ` prompt.
+
+3. The prompt could stay in the buffer while the program blocks on input, so the user sees a cursor with no prompt. It sometimes appears anyway once later output flushes the buffer, which makes the bug intermittent and easy to misdiagnose.
+
+4. The raw line contains the trailing newline, so `line == "q"` would never be true and parsing would depend on the parser tolerating whitespace. Trimming once, then using the trimmed text everywhere, removes both problems and handles `\r\n` too.
+
+   ```rust
+   let command = line.trim();
+   if command == "q" {
+       break;
+   }
+   let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+   ```
+
+Notes: `trim` returns a borrowed view of the same string rather than a new allocation. References are Part 03; the habit to keep now is "trim once, use the trimmed value".
+
+:::
+
+## Exercise 4 ★★★ — Three defects (error diagnosis)
+
+Each numbered change is a real bug. Predict the symptom, then give the fix.
+
+1. The `io::stdout().flush().unwrap();` line is removed.
+2. `classify` loses its `is_finite()` guard, and `report` keeps its own.
+3. `report` rounds before classifying:
+
+   ```rust
+   let celsius = (celsius * 10.0).round() / 10.0;
+   let label = classify(celsius);
+   ```
+
+:::details Hint
+
+One is a buffering symptom, one only shows when a function is called directly, and one changes an answer near a threshold.
+
+:::
+
+:::details Solution
+
+1. **The prompt may not appear before the program waits.** stdout is line-buffered and the prompt has no newline. Restore the flush, or end the prompt with a newline if the layout allows it.
+
+2. **`report` still behaves, but `classify(f64::NAN)` returns `"mild"`.** Every comparison with `NaN` is false, so control falls through all three guards to the tail expression. The defect is invisible through `report` and wrong for every other caller. Restore the guard:
+
+   ```rust
+   #[must_use]
+   fn classify(celsius: f64) -> &'static str {
+       if !celsius.is_finite() {
+           return "invalid";
+       }
+       if celsius <= FREEZING_C {
+           return "freezing";
+       }
+       if celsius < COLD_BELOW_C {
+           return "cold";
+       }
+       "mild"
+   }
+   ```
+
+3. **A reading of `0.04` is reported as freezing.** `0.04 * 10.0` is about `0.4`, `round()` gives `0.0`, dividing by ten gives `0.0`, and `0.0 <= FREEZING_C` holds. The true reading is above freezing and below 15, so the correct label is `cold`. Fix by classifying the original value and rounding only inside `format!`:
+
+   ```rust
+   let label = classify(celsius);
+   format!("{celsius:.1} °C = {fahrenheit:.1} °F ({label})")
+   ```
+
+Notes: defect 3 is the one that survives review, because the output looks tidy. Presentation must never feed back into a decision.
+
+:::
+
+## Exercise 5 ★★★ — Add a checked-addition command (implementation)
+
+Extend the program so that a line beginning with `add` performs safe `u8` addition instead of a temperature conversion.
+
+Requirements:
+
+1. `add 200 30` prints `230`.
+2. `add 250 10` prints `overflow`.
+3. A bare number still produces a temperature report.
+4. Use a method that cannot panic on overflow.
+5. Explain what your handling of malformed arguments hides, and what would fix it.
+
+:::details Hint
+
+`split_whitespace` gives you the words; `next` gives you one at a time. `checked_add` returns an `Option`, and `is_none` tests it without needing `match`.
+
+:::
+
+:::details Solution
+
+1. Dispatch and the new command:
+
+   ```rust
+   let command = line.trim();
+   if command == "q" {
+       break;
+   }
+
+   let mut words = command.split_whitespace();
+   let head = words.next().unwrap_or("");
+
+   if head == "add" {
+       let left = words.next().unwrap_or("").parse::<u8>().unwrap_or(0);
+       let right = words.next().unwrap_or("").parse::<u8>().unwrap_or(0);
+       let sum = left.checked_add(right);
+       if sum.is_none() {
+           println!("overflow");
+       } else {
+           println!("{}", sum.unwrap());
+       }
+       continue;
+   }
+
+   let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+   println!("{}", report(celsius));
+   ```
+
+2. Behaviour: `add 200 30` gives `230`; `add 250 10` gives `overflow`, because 260 exceeds `u8::MAX`; `21.5` still gives the temperature report. `checked_add` returns `None` rather than panicking or wrapping, so the answer is the same in every build profile (02.02.01).
+
+3. What it hides: `unwrap_or(0)` turns a missing or malformed argument into zero, so `add 250 oops` silently reports `250`. That is a worse policy than the temperature path, where unusable input is rejected rather than replaced. The fix is to keep the parse results and report a distinct message for each failure, which needs `Result` and `match` (Part 05, Part 04).
+
+Notes: `continue` skips the rest of the body and starts the next iteration, which keeps the two commands from falling into each other (02.05.01). Resist widening to `u16` to "fix" the overflow — the overflow report is the feature.
+
+:::
+
+## Exercise 6 ★★★★ — Reuse the buffer safely (debugging)
+
+A teammate hoists the string out of the loop to avoid allocating one per iteration:
+
+```rust
+let mut line = String::new();
+loop {
+    print!("celsius> ");
+    io::stdout().flush().unwrap();
+
+    let bytes = io::stdin().read_line(&mut line).unwrap_or(0);
+    if bytes == 0 {
+        println!();
+        break;
+    }
+
+    let command = line.trim();
+    if command == "q" {
+        break;
+    }
+
+    let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+    println!("{}", report(celsius));
+}
+```
+
+1. Predict what happens when the user types `21.5` and then `0`.
+2. Explain the cause precisely.
+3. Fix it with one added line.
+4. Say when the hoisted version is worth the risk, and what makes the lesson's version safer.
+
+:::details Hint
+
+`read_line` appends. It does not replace.
+
+:::
+
+:::details Solution
+
+1. The first line prints `21.5 °C = 70.7 °F (mild)`. The second prints `invalid reading`, and so does every line after it.
+
+2. `read_line` **appends** to the string. After two iterations the buffer holds `"21.5\n0\n"`. Trimming removes only the outer whitespace, leaving `"21.5\n0"`, which does not parse as a float, so `unwrap_or` yields `NaN` and the core rejects it. The buffer grows without bound and every subsequent reading fails.
+
+3. Clear the buffer before each read:
+
+   ```rust
+   let mut line = String::new();
+   loop {
+       print!("celsius> ");
+       io::stdout().flush().unwrap();
+
+       line.clear();
+       let bytes = io::stdin().read_line(&mut line).unwrap_or(0);
+       if bytes == 0 {
+           println!();
+           break;
+       }
+
+       let command = line.trim();
+       if command == "q" {
+           break;
+       }
+
+       let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+       println!("{}", report(celsius));
+   }
+   ```
+
+4. Hoisting is worth it when you are reading a very large number of lines and want to reuse the allocation. The lesson's version — a fresh `String` inside the loop — is safer because the empty state is guaranteed by construction rather than by remembering a call. Correctness first; measure before optimising.
+
+Notes: this is a classic Rust beginner bug, and it is not a memory-safety bug — the compiler cannot catch it because appending is exactly what `read_line` promises. Part 03 explains why the API takes `&mut String` at all.
+
+:::
+
+## Exercise 7 ★★★★ — Accumulate session statistics (integrated)
+
+Add a `stats` command that reports how many valid readings were entered, their sum, and their average.
+
+Requirements:
+
+1. Only readings that pass the validity policy count.
+2. `stats` with no readings prints `no readings`.
+3. After entering `21.5`, `-3`, `100`, `stats` prints exactly:
+
+   ```text
+   3 readings, sum 118.5 °C, average 39.5 °C
+   ```
+
+4. The quit command still works, and invalid input does not change the statistics.
+5. Explain why the average needs a guard, and why the count is a `usize`.
+
+:::details Hint
+
+Accumulators live outside the loop. Update them only on the path where the reading is valid, and format only when printing.
+
+:::
+
+:::details Solution
+
+1. Implementation:
+
+   ```rust
+   let mut count = 0usize;
+   let mut sum = 0.0f64;
+
+   println!("Number Tools — type a Celsius value, stats, or q to quit.");
+   loop {
+       print!("celsius> ");
+       io::stdout().flush().unwrap();
+
+       let mut line = String::new();
+       let bytes = io::stdin().read_line(&mut line).unwrap_or(0);
+       if bytes == 0 {
+           println!();
+           break;
+       }
+
+       let command = line.trim();
+       if command == "q" {
+           break;
+       }
+
+       if command == "stats" {
+           if count == 0 {
+               println!("no readings");
+           } else {
+               let average = sum / count as f64;
+               println!(
+                   "{count} readings, sum {sum:.1} °C, average {average:.1} °C"
+               );
+           }
+           continue;
+       }
+
+       let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+       if celsius.is_finite() {
+           count += 1;
+           sum += celsius;
+       }
+       println!("{}", report(celsius));
+   }
+   ```
+
+2. Verification: `21.5`, `-3`, `100` accumulate to a count of 3 and a sum of 118.5; `stats` prints `3 readings, sum 118.5 °C, average 39.5 °C`. Entering `abc` prints `invalid reading` and leaves both accumulators untouched.
+
+3. Why the guard: with no readings the average would be `0.0 / 0.0`, which is `NaN`, and the output would read `NaN °C` — a number presented as a measurement. `no readings` is the honest answer (02.02.02).
+
+4. Why `usize`: a count of things is a `usize`, matching every length API in the standard library. The division needs `count as f64` because Rust never mixes numeric types implicitly, and the cast is lossless for any realistic count (02.02.01).
+
+Notes: the accumulators are `mut` because they genuinely change; the per-reading values stay immutable. The sum keeps full precision and only the printed form is rounded — the same boundary rule as `report`.
+
+:::
+
+## Exercise 8 ★★★★ — Plan the next iteration (open-ended)
+
+Write a plan for turning P1 into a tool you would ship. Do not implement it; the deliverable is the plan.
+
+1. Choose the interface: stdin loop, command-line arguments, or both. Justify the choice for a user who wants to convert one value in a script.
+2. Choose the error strategy: keep collapsing failures into one message, or report distinct reasons. Say what type would carry the reason.
+3. Choose the file layout: what moves into modules, and what stays in `main`.
+4. Choose the test plan: which of the lesson's acceptance rows become tests, and which boundary cases you would add.
+5. Name one thing you would deliberately **not** add yet, and why.
+
+Acceptance: five numbered decisions, each with a one-sentence justification, and a note on which later part supplies the missing capability.
+
+:::details Hint
+
+A script wants a single invocation with no prompt and a usable exit status. A person at a terminal wants the loop. Those are different interfaces, not different features.
+
+:::
+
+:::details Solution
+
+1. Interface: support both. With arguments, convert once, print the result, and exit — no prompt, no banner, so the output can be piped. With no arguments, run the interactive loop. Prompts and the banner belong on stderr in argument mode so stdout carries only the result (02.06.01). Argument reading is Part 09.
+
+2. Error strategy: report distinct reasons. "not a number", "out of range", and "missing argument" are different user actions. Carry them in an error enum and return `Result` from the parsing function instead of collapsing to `NaN`; the temperature core keeps its `is_finite()` policy for values that arrive from elsewhere. `Result` is Part 05, enums are Part 04.
+
+3. File layout: a `convert` module for the pure functions and constants, a `cli` module for argument handling, and `main` reduced to choosing a mode and reporting failures. Modules and visibility are Part 04.
+
+4. Test plan: every row of the acceptance table becomes an `assert_eq!` on `report`, plus boundaries at exactly `0.0` and `15.0`, a value just above each, negative zero, both infinities, `NaN`, and unparseable text. Tests are Part 05; because the core is pure, none of them need a terminal.
+
+5. Deliberately not added: a configuration file for the thresholds. Two named constants are reviewable and testable; a config file adds parsing, validation, error paths and a search order, none of which the current specification asks for. Revisit when a second user needs different thresholds.
+
+Notes: several plans are defensible. What is not defensible is adding features before deciding what the program owes its users on failure — that decision is what Part 05 exists to support.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] turn a short specification into an acceptance table before writing code;
+- [ ] choose types and named constants for a small numeric domain and justify each;
+- [ ] implement one invalidity policy that covers parse failures, `NaN` and infinities;
+- [ ] separate a pure core from an input/output shell and say why the split matters;
+- [ ] build a loop with a flushed prompt, trimmed input, EOF handling and a quit command;
+- [ ] apply precision only at the output boundary and explain the bug when you do not;
+- [ ] extend the program with a new command without disturbing the existing paths; and
+- [ ] state what your program cannot do yet and which part removes each limit.

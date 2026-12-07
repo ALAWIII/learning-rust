@@ -1,0 +1,445 @@
+---
+title: "Mini-project P1: Number Tools"
+description: Assemble Part 2 into one working program — a pure numeric core with an explicit invalid-value policy, a display layer with a fixed precision, and an interactive read-evaluate-print shell with flush, trim, EOF and quit handling.
+page_id: 02.08.01
+location: Part 2 · Core Language Basics → 8 · Mini-project
+tier: Core
+Prerequisites: 02.07.01 — Style and Tools
+time: "~50 min lesson + ~60 min exercises"
+format: Build and extend — you assemble one program, then grow it
+---
+
+# Mini-project P1: Number Tools
+
+Every page in Part 2 gave you one piece: bindings, integers, floats, compounds, expressions, control flow, formatting, style. This page puts them together into a program that does something a person would actually use, and — more importantly — into a program whose decisions are all deliberate. Nothing here is new syntax. The work is choosing types, choosing policies, and keeping the parts separate.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Turn a short specification into a set of small functions with explicit signatures.
+2. Separate a pure computational core from the input and output shell around it.
+3. State and implement an invalid-value policy that survives `NaN`, infinity, and unparseable text.
+4. Build a read-evaluate-print loop with a flushed prompt, trimmed input, EOF handling, and a quit command.
+5. Verify a program against a written test plan instead of by eyeballing it.
+6. Name what your program cannot do yet, and which later part supplies it.
+
+:::note What you will build and run
+
+This page produces one program. Put the complete listing from §6 into `src/main.rs` of your own project and run it with `cargo run`. It reads from the terminal, so it waits for you: type a number and press Enter, type `q` and press Enter to quit. The exercises then extend that same program.
+
+:::
+
+## 1. What we are building
+
+The specification, deliberately small:
+
+> Read a Celsius temperature from the user. Print it with one decimal, its Fahrenheit equivalent with one decimal, and a classification: `freezing` at or below 0, `cold` below 15, `mild` otherwise. Anything that is not a usable number reports `invalid reading`. Repeat until the user quits or input ends.
+
+Acceptance, stated before any code:
+
+| Input | Required output |
+| --- | --- |
+| `21.5` | `21.5 °C = 70.7 °F (mild)` |
+| `0` | `0.0 °C = 32.0 °F (freezing)` |
+| `-3` | `-3.0 °C = 26.6 °F (freezing)` |
+| `7` | `7.0 °C = 44.6 °F (cold)` |
+| `100` | `100.0 °C = 212.0 °F (mild)` |
+| `abc` | `invalid reading` |
+| empty line | `invalid reading` |
+| `q` | program exits |
+
+Writing the acceptance table first is the whole discipline of Part 2 in one move. You cannot check a program against a feeling.
+
+## 2. Design decisions before code
+
+| Decision | Choice | Why |
+| --- | --- | --- |
+| Reading type | `f64` | fractional measurement; the default float (02.02.02) |
+| Thresholds | `const FREEZING_C`, `const COLD_BELOW_C` | named rules, not magic numbers in branches (02.01.01) |
+| Classification type | `&'static str` | fixed labels owned by the program, no allocation |
+| Invalid values | rejected by `is_finite()` before any comparison | every comparison with `NaN` is false (02.02.02) |
+| Unparseable text | becomes `NaN`, then hits the same policy | one rejection path instead of two |
+| Display precision | `{:.1}` at the output boundary only | presentation must not change stored values (02.06.01) |
+| Return shapes | pure functions return values; only the shell prints | testable core, replaceable shell |
+| Repetition | `loop` with `break` | exit lives inside the body (02.05.01) |
+
+Two of these deserve emphasis.
+
+**One rejection path.** Text that fails to parse and a number that parses to infinity are different failures, but they mean the same thing to this program: unusable. Funnelling both into `NaN` and checking `is_finite()` once means there is exactly one place where invalidity is decided.
+
+**Precision at the edge.** The stored `f64` keeps full precision. `{:.1}` happens only when building the output string. Rounding earlier would change classification near the thresholds, which is a real bug and not a cosmetic one — exercise 4 makes you produce it.
+
+## 3. The pure core
+
+Three functions, no printing, no input. Each one is a value in, value out.
+
+```rust
+const FREEZING_C: f64 = 0.0;
+const COLD_BELOW_C: f64 = 15.0;
+
+#[must_use]
+fn celsius_to_fahrenheit(celsius: f64) -> f64 {
+    celsius * 9.0 / 5.0 + 32.0
+}
+
+#[must_use]
+fn classify(celsius: f64) -> &'static str {
+    if !celsius.is_finite() {
+        return "invalid";
+    }
+    if celsius <= FREEZING_C {
+        return "freezing";
+    }
+    if celsius < COLD_BELOW_C {
+        return "cold";
+    }
+    "mild"
+}
+
+#[must_use]
+fn report(celsius: f64) -> String {
+    if !celsius.is_finite() {
+        return String::from("invalid reading");
+    }
+    let fahrenheit = celsius_to_fahrenheit(celsius);
+    let label = classify(celsius);
+    format!("{celsius:.1} °C = {fahrenheit:.1} °F ({label})")
+}
+
+fn main() {
+    println!("{}", report(21.5));
+    println!("{}", report(-3.0));
+    println!("{}", report(f64::NAN));
+}
+```
+
+```text
+21.5 °C = 70.7 °F (mild)
+-3.0 °C = 26.6 °F (freezing)
+invalid reading
+```
+
+That `main` is a temporary harness, not the finished program. It exists so you can check the core before any input code is written — the habit from 02.07.01, applied.
+
+Details worth noticing:
+
+- Every function carries `#[must_use]`. Calling one and discarding the result does nothing at all, so the compiler should say so (02.04.01).
+- `classify` uses guard clauses and a tail expression: reject, reject, reject, then the normal answer (02.04.01).
+- `classify` checks `is_finite()` even though `report` already did. It is a public-shaped function that can be called on its own; it must not depend on its caller having validated. A guard that only works because of who calls it today is a bug waiting for a second caller.
+- `report` returns an owned `String` because it builds text. `classify` returns `&'static str` because its labels are literals compiled into the program. Those are different ownership situations, and Part 03 explains them properly.
+
+## 4. Checking the core by hand
+
+Before adding input, run the acceptance table through the core. Replace `main` with:
+
+```rust
+fn main() {
+    println!("{}", report(21.5));
+    println!("{}", report(0.0));
+    println!("{}", report(-3.0));
+    println!("{}", report(7.0));
+    println!("{}", report(100.0));
+    println!("{}", report(f64::NAN));
+    println!("{}", report(f64::INFINITY));
+}
+```
+
+```text
+21.5 °C = 70.7 °F (mild)
+0.0 °C = 32.0 °F (freezing)
+-3.0 °C = 26.6 °F (freezing)
+7.0 °C = 44.6 °F (cold)
+100.0 °C = 212.0 °F (mild)
+invalid reading
+invalid reading
+```
+
+Seven cases, seven lines, compared by eye against §1. This is a manual test plan. In Part 05 you will write these as `assert_eq!` statements that the machine checks for you, and the structure of the program will not have to change — that is the payoff for keeping the core pure.
+
+:::tip Test the boundaries, not just the middle
+
+`0.0` and `15.0` are where the classification changes. `21.5` proves arithmetic; `0.0` proves the comparison direction. A test plan of only comfortable values proves very little.
+
+:::
+
+## 5. The interactive shell
+
+Now the part that talks to a person. Four problems have to be solved, and none of them are about temperature.
+
+**The prompt must appear before you wait.** `print!` writes without a newline, and stdout is line-buffered, so the prompt can sit in the buffer while the program blocks on input. Flush it (02.06.01).
+
+**The line arrives with its newline.** `read_line` appends what the user typed, including the line ending. `trim()` removes leading and trailing whitespace, which also handles Windows-style `\r\n`.
+
+**Input can end.** At end of file, `read_line` reports zero bytes. If you ignore that, your loop spins forever on an empty string. Zero bytes means break.
+
+**The user needs a way out.** A quit command, compared against the trimmed text.
+
+```rust
+use std::io::{self, Write};
+
+fn main() {
+    loop {
+        print!("celsius> ");
+        io::stdout().flush().unwrap();
+
+        let mut line = String::new();
+        let bytes = io::stdin().read_line(&mut line).unwrap_or(0);
+        if bytes == 0 {
+            println!();
+            break;
+        }
+
+        let command = line.trim();
+        if command == "q" {
+            break;
+        }
+
+        let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+        println!("{}", report(celsius));
+    }
+}
+```
+
+Three shapes here are borrowed from later, and it is worth being explicit about what they cost:
+
+- `io::stdin().read_line(&mut line)` hands the standard input a mutable reference to a string it will write into. References and `&mut` are Part 03; for now read it as "fill this string".
+- `.unwrap()` on the flush and `.unwrap_or(0)` on the read are `Result` methods (Part 05). `unwrap` would panic on an I/O failure; `unwrap_or(0)` turns a failure into the same zero-byte case as EOF, which exits cleanly. That is a deliberate policy choice, not a shortcut: this program cannot do anything useful if the terminal is broken.
+- `.parse::<f64>()` names the type to parse into. The `::<>` syntax is 07.01. `unwrap_or(f64::NAN)` is the single rejection path from §2: bad text becomes `NaN`, and the core already knows what to do with `NaN`.
+
+:::important Parse failure is not the only invalid input
+
+`"inf".parse::<f64>()` and `"NaN".parse::<f64>()` both **succeed**. A program that only handles parse errors would happily accept infinity as a temperature. `is_finite()` catches the parsed infinities and the parse-failure `NaN` in one test, which is exactly why the policy lives in the core rather than in the input code.
+
+:::
+
+## 6. The complete program
+
+Assemble the core and the shell. This is the listing to put in `src/main.rs`.
+
+```rust
+use std::io::{self, Write};
+
+const FREEZING_C: f64 = 0.0;
+const COLD_BELOW_C: f64 = 15.0;
+
+#[must_use]
+fn celsius_to_fahrenheit(celsius: f64) -> f64 {
+    celsius * 9.0 / 5.0 + 32.0
+}
+
+#[must_use]
+fn classify(celsius: f64) -> &'static str {
+    if !celsius.is_finite() {
+        return "invalid";
+    }
+    if celsius <= FREEZING_C {
+        return "freezing";
+    }
+    if celsius < COLD_BELOW_C {
+        return "cold";
+    }
+    "mild"
+}
+
+#[must_use]
+fn report(celsius: f64) -> String {
+    if !celsius.is_finite() {
+        return String::from("invalid reading");
+    }
+    let fahrenheit = celsius_to_fahrenheit(celsius);
+    let label = classify(celsius);
+    format!("{celsius:.1} °C = {fahrenheit:.1} °F ({label})")
+}
+
+fn main() {
+    println!("Number Tools — type a Celsius value, or q to quit.");
+    loop {
+        print!("celsius> ");
+        io::stdout().flush().unwrap();
+
+        let mut line = String::new();
+        let bytes = io::stdin().read_line(&mut line).unwrap_or(0);
+        if bytes == 0 {
+            println!();
+            break;
+        }
+
+        let command = line.trim();
+        if command == "q" {
+            break;
+        }
+
+        let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
+        println!("{}", report(celsius));
+    }
+}
+```
+
+Read it top to bottom and notice the shape: imports, constants, pure functions, then a `main` that is only orchestration. `main` contains no arithmetic and no classification rules. If you later replace the terminal with a file, a socket, or a test harness, none of the numeric code moves.
+
+## 7. Running it
+
+A session looks like this, where the text after each prompt is what you type:
+
+```text
+Number Tools — type a Celsius value, or q to quit.
+celsius> 21.5
+21.5 °C = 70.7 °F (mild)
+celsius> -3
+-3.0 °C = 26.6 °F (freezing)
+celsius> 7
+7.0 °C = 44.6 °F (cold)
+celsius> abc
+invalid reading
+celsius> inf
+invalid reading
+celsius> q
+```
+
+Two behaviours to verify explicitly, because they are the ones beginners miss:
+
+1. Type nothing and press Enter. You get `invalid reading`, not a crash and not a hang.
+2. Send end of file instead of `q` — Ctrl-D on Unix-like systems, Ctrl-Z then Enter on Windows. The program prints a newline and exits rather than looping forever.
+
+Then run the Part 2 toolchain over it: `cargo fmt`, then `cargo clippy`. The listing is already formatted and lint-clean in shape; if Clippy flags something in your transcription, read the lint before changing the code (02.07.01).
+
+## 8. What this program cannot do yet
+
+Being precise about the limits is part of the deliverable. Each gap maps to a later part.
+
+| Limit | What it would take | Where |
+| --- | --- | --- |
+| Bad input gets one generic message | a real error type carrying the reason | Part 05 |
+| No command-line arguments, only stdin | `std::env::args` and argument parsing | Part 09 |
+| Checks are manual and by eye | `assert_eq!` tests and doc tests | Part 05 |
+| Everything in one file | modules and visibility | Part 04 |
+| One tool only | more commands, then a dispatch table | exercises, then Part 06 |
+| `unwrap` on flush can panic | propagating `Result` from `main` | Part 05 |
+| No saved history | collections and file I/O | Part 06, Part 09 |
+
+:::warning A swallowed error is a design decision, not a free win
+
+`unwrap_or(f64::NAN)` is right for this program because every unusable input deserves the same answer. It would be wrong in an importer, where the user needs to know *which* line failed and why. Collapsing errors is a choice you make per program, and Part 05 gives you the tools to make the other choice.
+
+:::
+
+## 9. Engineering notes
+
+- **Keep `main` boring.** Orchestration only. If `main` grows a formula, the formula belongs in a function.
+- **One policy, one place.** Invalidity is decided by `is_finite()` in the core. The shell does not invent a second rule.
+- **Name your thresholds.** `COLD_BELOW_C` is reviewable; `15.0` in a comparison is not.
+- **Guard independently.** Every function that can be called directly validates its own inputs.
+- **Format at the boundary.** Precision belongs in `format!`, never in the stored value.
+- **Write the acceptance table first.** It is the cheapest specification you will ever write, and it survives into your tests unchanged.
+- **Prefer a fresh buffer per iteration.** Reusing one string is a real optimisation and a real bug source; exercise 6 makes you earn it.
+
+## 10. Common misconceptions
+
+:::warning A mini-project is mainly about writing more code
+
+It is mainly about deciding where things live. This program is under sixty lines, and every one of its design decisions — types, policies, boundaries — is the actual content.
+
+:::
+
+:::warning Handling the parse error is enough
+
+`"inf"` parses successfully. Validity is a property of the value, not of the parse, so the check belongs after parsing and inside the core.
+
+:::
+
+:::warning Rounding first makes the output simpler
+
+It makes the output simpler and the classification wrong. A reading of 0.04 rounded to one decimal becomes 0.0 and is then reported as freezing. Round for display, compare with the real value.
+
+:::
+
+:::warning The prompt appears because you printed it
+
+stdout is line-buffered. Without a newline or an explicit flush, a prompt can stay in the buffer while the program waits for input, and the user sees a blank screen.
+
+:::
+
+:::warning An empty line means input has ended
+
+An empty line is one byte, the newline. End of input is zero bytes. Treating them the same either hangs on EOF or quits on a stray Enter.
+
+:::
+
+:::warning unwrap_or is always the lazy option
+
+Here it is the correct policy: every unusable input gets one answer, and I/O failure exits cleanly. The lazy option is `unwrap` everywhere with no thought about what failure means.
+
+:::
+
+## 11. Summary
+
+- The specification and its acceptance table come before the code, and become your test plan unchanged.
+- Types and thresholds are chosen deliberately: `f64` readings, named `const` boundaries, `&'static str` labels, owned `String` for built text.
+- Invalid input funnels into one path: unparseable text becomes `NaN`, and `is_finite()` rejects it along with parsed infinities.
+- The pure core computes and classifies; the shell reads, trims, dispatches and prints. Neither does the other's job.
+- Precision is applied only when building output, never to the value being compared.
+- The loop flushes its prompt, trims the line, distinguishes an empty line from end of input, and offers a quit command.
+- The program's limits are written down, each mapped to the part that removes it.
+
+### Self-check
+
+1. Why does `classify` check `is_finite()` when `report` already checked it?
+
+:::details Solution
+
+1. `classify` can be called on its own, from anywhere.
+2. A guard that relies on its caller having validated breaks as soon as a second caller appears.
+3. Each function that accepts the value validates the value.
+
+:::
+
+2. Why is `unwrap_or(f64::NAN)` used after `parse`, rather than `unwrap`?
+
+:::details Solution
+
+1. Unparseable text is expected user behaviour, not a bug, so it must not panic.
+2. Turning it into `NaN` routes it into the single invalidity policy the core already implements.
+3. `unwrap` would crash the program on a typo.
+
+:::
+
+3. What is the difference between `read_line` returning 1 and returning 0?
+
+:::details Solution
+
+1. One byte means a line arrived — an empty line is still the newline character.
+2. Zero bytes means end of input.
+3. The program prints `invalid reading` for the first and exits for the second.
+
+:::
+
+4. Where does `{:.1}` belong, and what goes wrong if it moves earlier?
+
+:::details Solution
+
+1. In `format!`, when building the output text.
+2. If the stored value is rounded first, comparisons use the rounded value.
+3. A reading of 0.04 would round to 0.0 and be classified as freezing instead of cold.
+
+:::
+
+5. Why is there no arithmetic in `main`?
+
+:::details Solution
+
+1. `main` is orchestration: prompt, read, dispatch, print.
+2. Arithmetic and rules live in pure functions that can be checked without a terminal.
+3. Replacing the shell later leaves the numeric code untouched.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [`std::io::stdin`](https://doc.rust-lang.org/std/io/fn.stdin.html) and [`Stdin::read_line`](https://doc.rust-lang.org/std/io/struct.Stdin.html#method.read_line) — the byte count, the appended newline, and EOF behaviour.
+- [`std::io::Stdout`](https://doc.rust-lang.org/std/io/struct.Stdout.html) — line buffering, locking, and flushing.
+- [`str::trim`](https://doc.rust-lang.org/std/primitive.str.html#method.trim) — what counts as whitespace.
+- [`str::parse`](https://doc.rust-lang.org/std/primitive.str.html#method.parse) — parsing and the accepted float syntax.
+- [`f64::is_finite`](https://doc.rust-lang.org/std/primitive.f64.html#method.is_finite) — the validity test used throughout.
+- [`std::fmt`](https://doc.rust-lang.org/std/fmt/index.html) — the precision and alignment rules used in `report`.
+- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — naming, documentation, and predictability conventions for the functions you extracted.
