@@ -1,0 +1,453 @@
+---
+title: "Exercises: Printing and Formatting"
+description: Eight exercises on choosing the right macro, predicting Display and Debug output, resolving placeholders, reading number specifications, diagnosing format errors, composing an aligned table, driving width from data, and designing an output policy.
+page_id: 02.06.01 · exercises
+location: Part 2 · Core Language Basics → 6 · Formatting
+tier: Core
+Prerequisites: 02.06.01 lesson — Printing and Formatting
+time: "~45 min"
+format: Prediction and composition — exact output to predict and reports to build
+---
+
+# Exercises: Printing and Formatting
+
+Eight problems, rising difficulty: choosing macros → predicting `Display` and `Debug` → resolving placeholders → reading number specs → diagnosing errors → composing a table → driving width from data → designing an output policy.
+
+:::note How to work
+
+Put each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye, including spaces. Brackets in the format strings exist so padding is visible — they are part of the output.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Choose the macro (comprehension)
+
+For each numbered need, name the macro you would use.
+
+1. Print a result line, with a newline, to the program's normal output.
+2. Print a prompt without a newline.
+3. Report a warning that must stay visible when the user pipes the output to a file.
+4. Build a message you will store in a variable and use later.
+5. Append a line into a `String` you already own.
+6. Stop the thread with a message that includes the offending value.
+
+:::details Hint
+
+Two questions per row: where does it go, and do you get a value back or an effect?
+
+:::
+
+:::details Solution
+
+1. `println!` — stdout, newline added.
+2. `print!` — stdout, no newline; remember to flush before waiting for input.
+3. `eprintln!` — stderr is not redirected by a stdout pipe.
+4. `format!` — returns an owned `String`.
+5. `writeln!` with `use std::fmt::Write;` — writes into an existing string.
+6. `panic!` — same format machinery, diverging type `!`.
+
+Notes: all six share one format-string grammar. Learning the specification once pays off in every one of them, including in error messages in Part 05.
+
+:::
+
+## Exercise 2 ★★ — Predict Display and Debug (prediction)
+
+Predict all four lines exactly.
+
+```rust
+fn main() {
+    let text = "hi";
+    let whole = 1.0;
+    let values = [1, 2];
+    println!("{text}|{text:?}");
+    println!("{whole}|{whole:?}");
+    println!("{values:?}");
+    println!("{:?}", (1, "x"));
+}
+```
+
+:::details Hint
+
+`Debug` shows shape: quotes around strings, a trailing `.0` on whole floats, brackets and parentheses around compounds.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   hi|"hi"
+   1|1.0
+   [1, 2]
+   (1, "x")
+   ```
+
+2. Reasoning: `Display` on a string prints the text; `Debug` adds quotes. `Display` on `1.0` prints `1`, while `Debug` prints `1.0` to make the type visible. Arrays and tuples have no `Display` implementation at all, so `{:?}` is the only option.
+
+   ```rust
+   fn main() {
+       let text = "hi";
+       let whole = 1.0;
+       let values = [1, 2];
+       println!("{text}|{text:?}");
+       println!("{whole}|{whole:?}");
+       println!("{values:?}");
+       println!("{:?}", (1, "x"));
+   }
+   ```
+
+Notes: replacing `{values:?}` with `{values}` is a compile error, E0277, because `[i32; 2]` does not implement `Display`. That is a design decision in the standard library, not an omission.
+
+:::
+
+## Exercise 3 ★★ — Resolve the placeholders (prediction)
+
+Predict all four lines.
+
+```rust
+fn main() {
+    println!("{0}-{1}-{0}", "a", "b");
+    println!("{} {}", 10, 20);
+    println!("{name}={value}", name = "x", value = 3);
+    let n = 7;
+    println!("{n} {} {{escaped}}", 8);
+}
+```
+
+:::details Hint
+
+Explicit indices can repeat. Captured identifiers come from scope. Doubled braces are literal braces, not placeholders.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   a-b-a
+   10 20
+   x=3
+   7 {escaped}
+   ```
+
+   Wait — the last line also contains the positional argument. The full line is `7 8 {escaped}`.
+
+2. Reasoning: `{0}` is reused for the first and third slots. The implicit `{}` pair takes 10 and 20 in order. Named arguments are matched by name, not position. In the last line `{n}` captures the binding, the bare `{}` takes the single positional argument `8`, and `{{escaped}}` prints literal braces.
+
+   ```rust
+   fn main() {
+       println!("{0}-{1}-{0}", "a", "b");
+       println!("{} {}", 10, 20);
+       println!("{name}={value}", name = "x", value = 3);
+       let n = 7;
+       println!("{n} {} {{escaped}}", 8);
+   }
+   ```
+
+Notes: captured identifiers and positional arguments coexist happily; the implicit ones are numbered among themselves, ignoring named and captured slots.
+
+:::
+
+## Exercise 4 ★★★ — Read the number specifications (prediction)
+
+Predict all five lines, including the brackets.
+
+```rust
+fn main() {
+    let n = 255;
+    println!("{n:x} {n:#X} {n:b} {n:o}");
+    println!("{:+} {:+}", 5, -5);
+    println!("[{:08}]", -42);
+    println!("[{:0>8}]", -42);
+    println!("{:.3} {:e}", 1.0 / 3.0, 12345.0);
+}
+```
+
+:::details Hint
+
+`#` adds a base prefix. `X` is uppercase hex. The `0` flag is sign-aware; `0>` is just a fill character.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   ff 0XFF 11111111 377
+   +5 -5
+   [-0000042]
+   [00000-42]
+   0.333 1.2345e4
+   ```
+
+2. Reasoning: 255 is `ff` in hex, `377` in octal, `11111111` in binary; `{:#X}` uses the uppercase prefix `0X` and uppercase digits. `{:+}` forces a sign on positive values. `{:08}` puts the sign first and fills the digits with zeros to width 8; `{:0>8}` pads the whole rendering, sign included, so the zeros end up in front of the minus.
+
+   ```rust
+   fn main() {
+       let n = 255;
+       println!("{n:x} {n:#X} {n:b} {n:o}");
+       println!("{:+} {:+}", 5, -5);
+       println!("[{:08}]", -42);
+       println!("[{:0>8}]", -42);
+       println!("{:.3} {:e}", 1.0 / 3.0, 12345.0);
+   }
+   ```
+
+Notes: `{:.3}` rounds to three decimals; `{:e}` is scientific notation with a lowercase `e` and no leading zeros in the exponent. Use the `0` flag for numbers and reserve fill characters for decoration.
+
+:::
+
+## Exercise 5 ★★★ — Four format failures (error diagnosis)
+
+Each numbered fragment fails inside `fn main()`. Predict the reason and give the fix.
+
+1.
+   ```rust
+   println!("{}", 1, 2);
+   ```
+
+2.
+   ```rust
+   let message = String::from("hello");
+   println!(message);
+   ```
+
+3.
+   ```rust
+   println!("{values}", values = [1, 2]);
+   ```
+
+4.
+   ```rust
+   println!("{missing}");
+   ```
+
+:::details Hint
+
+One has too many arguments, one is not a literal, one asks for a trait the type does not implement, and one names something that does not exist.
+
+:::
+
+:::details Solution
+
+1. **Argument never used.** The format string has one placeholder and two arguments are supplied. Remove the extra, or add a placeholder.
+
+   ```rust
+   fn main() {
+       println!("{} {}", 1, 2);
+   }
+   ```
+
+2. **Format argument must be a string literal.** The macro parses the format at compile time, so a `String` value cannot be the format. Use a placeholder.
+
+   ```rust
+   fn main() {
+       let message = String::from("hello");
+       println!("{message}");
+   }
+   ```
+
+3. **E0277, the array does not implement `Display`.** Named arguments still go through a trait; `[i32; 2]` only has `Debug`.
+
+   ```rust
+   fn main() {
+       println!("{values:?}", values = [1, 2]);
+   }
+   ```
+
+4. **E0425, cannot find value `missing` in this scope.** A captured identifier must name a real binding. Declare it, or pass it explicitly.
+
+   ```rust
+   fn main() {
+       let missing = 0;
+       println!("{missing}");
+   }
+   ```
+
+Notes: the fixed programs print `1 2`, `hello`, `[1, 2]` and `0`. Every one of these failures is caught before the program runs — that guarantee is the reason formatting is a macro.
+
+:::
+
+## Exercise 6 ★★★ — Compose an aligned table (implementation)
+
+Produce this exact output using width, alignment and precision — no hand-counted spaces:
+
+```text
+name    count  ratio
+alpha       3   0.33
+beta       12   0.67
+gamma     120   0.50
+```
+
+Requirements:
+
+1. The name column is left-aligned, width 8.
+2. The count column is right-aligned, width 5.
+3. The ratio column is right-aligned, width 7, with two decimal places.
+4. The ratios are computed as `1.0 / 3.0`, `2.0 / 3.0` and `0.5`, not typed as text.
+
+:::details Hint
+
+Three placeholders per line, each with its own specification. The header uses the same widths as the rows, so the columns line up automatically.
+
+:::
+
+:::details Solution
+
+1. Program:
+
+   ```rust
+   fn main() {
+       println!("{:<8}{:>5}{:>7}", "name", "count", "ratio");
+       println!("{:<8}{:>5}{:>7.2}", "alpha", 3, 1.0 / 3.0);
+       println!("{:<8}{:>5}{:>7.2}", "beta", 12, 2.0 / 3.0);
+       println!("{:<8}{:>5}{:>7.2}", "gamma", 120, 0.5);
+   }
+   ```
+
+2. Expected output:
+
+   ```text
+   name    count  ratio
+   alpha       3   0.33
+   beta       12   0.67
+   gamma     120   0.50
+   ```
+
+3. Reasoning: `{:<8}` pads the label to eight characters on the right. `{:>5}` right-aligns the count. `{:>7.2}` rounds the ratio to two decimals and then right-aligns it in seven characters — precision first, width second. `0.5` becomes `0.50` because precision fixes the number of decimals, not the number of significant digits.
+
+Notes: if a name were longer than eight characters the column would widen for that row, because width is a minimum. When data can exceed the column, compute the widest label and pass it as a dynamic width (exercise 7).
+
+:::
+
+## Exercise 7 ★★★★ — Drive the width from data (integrated)
+
+Print a small bar chart where the bar length comes from the data, not from a loop:
+
+```text
+alpha     3 ***
+beta      7 *******
+gamma     5 *****
+```
+
+Requirements:
+
+1. Start from `let rows = [("alpha", 3_usize), ("beta", 7), ("gamma", 5)];`.
+2. Name column left-aligned width 8, count right-aligned width 3, then a space, then the bar.
+3. Build the bar with a format specification, not with `repeat` or a loop.
+4. Explain why the counts are `usize`.
+
+:::details Hint
+
+An empty string formatted with a fill character, left alignment and a runtime width produces exactly that many fill characters.
+
+:::
+
+:::details Solution
+
+1. Program:
+
+   ```rust
+   fn main() {
+       let rows = [("alpha", 3_usize), ("beta", 7), ("gamma", 5)];
+       for (name, count) in rows {
+           println!("{name:<8}{count:>3} {:*<width$}", "", width = count);
+       }
+   }
+   ```
+
+2. Expected output:
+
+   ```text
+   alpha     3 ***
+   beta      7 *******
+   gamma     5 *****
+   ```
+
+3. How the bar works: `{:*<width$}` formats the empty string with fill `*`, left alignment, and a width taken from the named argument `width`. Padding an empty value to width *n* produces exactly *n* fill characters. No allocation, no loop.
+
+4. Why `usize`: a width supplied at runtime must be `usize`, because it is a count. An `i32` literal would be rejected; annotating the first element fixes the inference for the whole array (02.02.01).
+
+Notes: `count.to_string().len()` style tricks and `"*".repeat(count)` also work, but `repeat` allocates a `String` per row (06.02). The formatting approach is the cheapest and keeps the layout in one place.
+
+:::
+
+## Exercise 8 ★★★★ — Design an output policy (open-ended)
+
+You are building the report side of project P1. Readings arrive as `f64`; some are invalid.
+
+1. Write a four-sentence policy covering: which stream carries results and which carries warnings; how many decimals the report shows; whether the stored values are rounded; and when a prompt needs flushing.
+2. Implement a program that walks `[21.5, -0.5, f64::NAN]`, prints each valid reading on stdout with one decimal and the unit `°C`, and prints a warning on stderr for the invalid one.
+3. Explain why the invalid reading must be detected with `is_finite()` rather than a comparison.
+4. Critique your own code: is the `format!` call necessary, and what would you change in a loop that printed a million lines?
+
+Acceptance: a written policy, a program whose stdout is exactly the two lines below, one warning line on stderr, and a short critique.
+
+```text
+21.5 °C
+-0.5 °C
+```
+
+:::details Hint
+
+Separate the three decisions: channel, precision, and buffering. They are independent, and each has a right answer for a different reason.
+
+:::
+
+:::details Solution
+
+1. A model policy: results go to stdout so they can be piped; warnings go to stderr so they stay visible when stdout is redirected; the report shows one decimal because the instrument's resolution is 0.1 °C, while stored values keep full precision and are never rounded before comparison; any prompt printed without a newline is flushed before the program blocks on input.
+
+2. Implementation:
+
+   ```rust
+   fn main() {
+       let readings = [21.5, -0.5, f64::NAN];
+       for reading in readings {
+           if !reading.is_finite() {
+               eprintln!("warning: invalid reading skipped");
+               continue;
+           }
+           let line = format!("{reading:.1} °C");
+           println!("{line}");
+       }
+   }
+   ```
+
+   stdout:
+
+   ```text
+   21.5 °C
+   -0.5 °C
+   ```
+
+   stderr:
+
+   ```text
+   warning: invalid reading skipped
+   ```
+
+3. Every comparison with `NaN` is false, so `reading < 0.0` and `reading >= 0.0` are both false and an invalid reading would fall through whichever branch you wrote (02.02.02). `is_finite()` tests the value's class directly and also catches infinities.
+
+4. Critique: the `format!` is unnecessary — `println!("{reading:.1} °C")` prints the same text without allocating a `String` per row. Keeping it makes the allocation visible for the exercise, but production code should print directly. For a million lines, lock stdout once and use `writeln!` on the handle, ideally through a buffered writer, rather than paying a lock and a flush check per `println!` (09.05).
+
+Notes: several policies are defensible; what is not defensible is leaving the choices implicit. If a warning ever ends up on stdout, a downstream program will try to parse it as data — that is the failure this policy exists to prevent.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain why formatting is a macro and what the compile-time checks catch;
+- [ ] pick the right macro for stdout, stderr, a new string, or an existing one;
+- [ ] choose `{}` or `{:?}` deliberately and know which types support each;
+- [ ] resolve implicit, indexed, named and captured arguments, and escape literal braces;
+- [ ] write specifications for alignment, fill, sign, bases, zero padding, width and precision;
+- [ ] supply width and precision at runtime and say why they must be `usize`;
+- [ ] compose an aligned table without hand-counted spaces; and
+- [ ] explain line buffering, flush a prompt, and separate results from diagnostics.

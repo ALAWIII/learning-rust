@@ -1,0 +1,591 @@
+---
+title: Printing and Formatting
+description: Why printing is a macro, the print and format family, Display versus Debug, placeholders and captured identifiers, the full format specification for numbers and text, dynamic width and precision, building strings, and what buffering costs you.
+page_id: 02.06.01
+location: Part 2 · Core Language Basics → 6 · Formatting
+tier: Core
+Prerequisites: 02.05.01 — Control Flow
+time: "~40 min lesson + ~45 min exercises"
+format: Prediction and layout — you predict exact output, then compose formatted reports
+---
+
+# Printing and Formatting
+
+You have used `println!` on every page so far without being told how it works. That was deliberate: it is the one tool you need before you can check anything else. Now it is worth understanding properly, because Rust's formatting is a small language of its own, checked at compile time, and it is the difference between output a user can read and output only you can read.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why `println!` is a macro and what that buys you.
+2. Choose the right macro for stdout, stderr, or building a string.
+3. Choose between `{}` and `{:?}` deliberately, and know which types support each.
+4. Write format specifications for alignment, width, sign, bases, and precision.
+5. Supply width and precision at runtime.
+6. Predict what buffering does to your output, and when to flush.
+
+:::note What you will run
+
+Every snippet is a complete program; put it in your own project and run it with `cargo run`. Several use shapes from later: `String` and `format!` allocation (Part 03, 06.02), `#[derive(Debug)]` on a struct (04.01, 07.04), `unwrap` on a `Result` (Part 05), and the `std::fmt::Write` trait (Part 07). Formatting is the topic; those shapes are the scaffolding.
+
+:::
+
+## 1. Why printing is a macro
+
+The `!` is not decoration. `println!` is a macro invocation, and macros expand into code at compile time (Part 12). For formatting, that has three concrete consequences.
+
+**The format string is checked while compiling.** The compiler parses it, counts the placeholders, matches them against the arguments, and checks that each argument's type supports the requested formatting. A typo is a compile error, not a runtime surprise.
+
+```rust
+fn main() {
+    println!("{}", 1, 2);
+}
+```
+
+Trimmed:
+
+```sh
+error: argument never used
+```
+
+**The argument count is flexible.** Rust functions have fixed arity (02.04.01). A macro can accept any number of arguments, which is why `println!` can take one, three, or ten.
+
+**The format string must be a literal.** Because it is parsed at compile time, it cannot be a value computed at runtime:
+
+```rust
+fn main() {
+    let message = String::from("hello");
+    println!(message);
+}
+```
+
+```sh
+error: format argument must be a string literal
+```
+
+Write `println!("{message}")` instead. If you genuinely need a runtime-chosen format, that is a different design — usually a `match` over the cases, or a formatting crate.
+
+## 2. The printing family
+
+| Macro | Destination | Trailing newline | Evaluates to |
+| --- | --- | --- | --- |
+| `print!` | stdout | no | `()` |
+| `println!` | stdout | yes | `()` |
+| `eprint!` | stderr | no | `()` |
+| `eprintln!` | stderr | yes | `()` |
+| `format!` | a new `String` | no | `String` |
+| `write!` | a writer you supply | no | `Result` |
+| `writeln!` | a writer you supply | yes | `Result` |
+| `panic!` | stops the thread | — | `!` |
+
+They all share the same format-string machinery. Learn the specification once and it works everywhere, including in `panic!` messages and in the error types of Part 05.
+
+```rust
+fn main() {
+    print!("a");
+    print!("b");
+    println!("c");
+    println!();
+    println!("done");
+}
+```
+
+```text
+abc
+
+done
+```
+
+`println!()` with no arguments prints just a newline. All the printing macros evaluate to `()`, which is why they appear as statements (02.04.01).
+
+:::important Diagnostics belong on stderr
+
+Program output goes to stdout; warnings, progress and errors go to stderr. That separation lets a user pipe your data into another program while still seeing your diagnostics on the terminal. `eprintln!` is not a lesser `println!` — it is the correct channel for anything that is not the program's result.
+
+:::
+
+`dbg!` also writes to stderr, but it prints the expression, its value, and the source location, and gives the value back so you can wrap an expression without changing it. It is a debugging tool, covered in 05.08, not a printing style.
+
+## 3. Display and Debug
+
+Two placeholders, two different traits, two different audiences:
+
+- `{}` uses `Display` — the human-facing presentation of a value.
+- `{:?}` uses `Debug` — the developer-facing representation, meant to be unambiguous.
+
+```rust
+fn main() {
+    let text = "hi";
+    let numbers = [1, 2, 3];
+    let pair = (1, "x");
+    println!("{text}");
+    println!("{text:?}");
+    println!("{numbers:?}");
+    println!("{pair:?}");
+}
+```
+
+```text
+hi
+"hi"
+[1, 2, 3]
+(1, "x")
+```
+
+The quotes around `"hi"` are the whole point of `Debug`: it shows you that the value is a string, including where it starts and ends. `Display` shows the text itself.
+
+Not every type implements `Display`. Arrays, tuples, `Option` and `Result` deliberately do not, because there is no single obvious user-facing rendering for them. They implement `Debug`, so `{:?}` works:
+
+```rust
+fn main() {
+    let values = [1, 2, 3];
+    println!("{values}");
+}
+```
+
+```sh
+error[E0277]: `[i32; 3]` doesn't implement `std::fmt::Display`
+```
+
+The fix is `{values:?}`, not a manual loop — unless you actually want a specific presentation, in which case you write it yourself.
+
+For nested data, `{:#?}` is pretty-printed `Debug`:
+
+```rust
+fn main() {
+    let grid = [[1, 2], [3, 4]];
+    println!("{grid:?}");
+    println!("{grid:#?}");
+}
+```
+
+```text
+[[1, 2], [3, 4]]
+[
+    [
+        1,
+        2,
+    ],
+    [
+        3,
+        4,
+    ],
+]
+```
+
+Your own types get `Debug` by deriving it. Structs are 04.01 and traits are Part 07; the shape is worth seeing now:
+
+```rust
+#[derive(Debug)]
+struct Reading {
+    value: f64,
+    unit: char,
+}
+
+fn main() {
+    let reading = Reading { value: 21.5, unit: 'C' };
+    println!("{reading:?}");
+}
+```
+
+```text
+Reading { value: 21.5, unit: 'C' }
+```
+
+`Display` is never derived — you write it, because only you know how the value should read to a user (07.04).
+
+:::tip Debug is not a serialization format
+
+`{:?}` output is for humans reading logs and test failures. It is not stable across versions and not meant to be parsed. When you need a machine-readable form, that is serialization (09.04), not `Debug`.
+
+:::
+
+## 4. Placeholders and arguments
+
+Four ways to say which value goes where:
+
+```rust
+fn main() {
+    println!("{} {}", 10, 20);
+    println!("{0}-{1}-{0}", "a", "b");
+    println!("{first}={second}", first = 1, second = 2);
+    let city = "Oslo";
+    println!("{city}");
+}
+```
+
+```text
+10 20
+a-b-a
+1=2
+Oslo
+```
+
+1. **Implicit positions.** Each `{}` takes the next argument in order.
+2. **Explicit indices.** `{0}`, `{1}` select by position, and may repeat.
+3. **Named arguments.** `{first}` matched by `first = value` at the end.
+4. **Captured identifiers.** `{city}` picks up a variable in scope. This is the idiomatic form when a binding already has the right name.
+
+Implicit and explicit indices are independent: the implicit ones number themselves in order of appearance, ignoring the explicit ones. Mixing them is legal but confusing; pick one style per format string.
+
+Literal braces are doubled:
+
+```rust
+fn main() {
+    println!("{{literal braces}}");
+    println!("{{{}}}", 42);
+}
+```
+
+```text
+{literal braces}
+{42}
+```
+
+## 5. The format specification
+
+After a colon comes the specification. Its parts must appear in this order:
+
+```text
+[fill][align][sign][#][0][width][.precision][type]
+```
+
+| Part | Example | Effect |
+| --- | --- | --- |
+| fill and align | `{:*>8}` | pad with `*`, right-aligned |
+| sign | `{:+}` | always print `+` or `-` |
+| `#` | `{:#x}`, `{:#?}` | alternate form: prefixes, pretty `Debug` |
+| `0` | `{:08}` | zero-pad to width, sign-aware |
+| width | `{:8}` | minimum field width |
+| `.precision` | `{:.3}` | decimals for floats, maximum characters for text |
+| type | `{:x}`, `{:?}`, `{:e}` | which formatting trait to use |
+
+Alignment markers are `<` left, `>` right, `^` centre. A fill character is only recognised when an alignment marker follows it.
+
+Two defaults matter: **numbers right-align, text left-align**. That is why a column of numbers lines up without you asking, and a column of labels does too.
+
+## 6. Formatting numbers
+
+```rust
+fn main() {
+    let n = 255;
+    println!("{n} {n:x} {n:X} {n:o} {n:b}");
+    println!("{n:#x} {n:#o} {n:#b}");
+    println!("{:+} {:+}", 7, -7);
+    println!("[{:08}]", 42);
+    println!("[{:08}]", -42);
+    println!("[{:0>8}]", -42);
+}
+```
+
+```text
+255 ff FF 377 11111111
+0xff 0o377 0b11111111
++7 -7
+[00000042]
+[-0000042]
+[00000-42]
+```
+
+The last two lines are the trap. `{:08}` is the *sign-aware* zero flag: the sign comes first and the zeros fill the digits. `{:0>8}` is an ordinary fill-and-align, which pads blindly and buries the sign inside the number. Use `0` for numeric padding, and fill characters for decoration.
+
+Floats take a precision, which is a number of decimal places, rounded:
+
+```rust
+fn main() {
+    let value = 1.0 / 3.0;
+    println!("{value}");
+    println!("{value:.2}");
+    println!("{value:.0}");
+    println!("[{value:10.3}]");
+    println!("{value:e}");
+    println!("{value:E}");
+}
+```
+
+```text
+0.3333333333333333
+0.33
+0
+[     0.333]
+3.333333333333333e-1
+3.333333333333333E-1
+```
+
+`e` and `E` are scientific notation. Note that the default `{}` prints the shortest decimal that round-trips (02.02.02), which is why it looks long; `.2` is a presentation decision, not a change to the stored value.
+
+:::warning Round for display, not for comparison
+
+Formatting to two decimals does not change the value. Compare with a tolerance chosen from the domain (02.02.02), and format only at the moment you show the number. Rounding early and then comparing hides bugs.
+
+:::
+
+## 7. Alignment, width, and truncation
+
+```rust
+fn main() {
+    println!("[{:>8}]", 42);
+    println!("[{:<8}]", 42);
+    println!("[{:^8}]", 42);
+    println!("[{:*>8}]", 42);
+    println!("[{:_^9}]", "hi");
+}
+```
+
+```text
+[      42]
+[42      ]
+[   42   ]
+[******42]
+[___hi____]
+```
+
+Width is a **minimum**, never a maximum: a value longer than the width is printed in full. Centring puts the extra padding on the right when the amount is odd.
+
+For text, precision is a **maximum** — it truncates:
+
+```rust
+fn main() {
+    let text = "hello world";
+    println!("[{text:.5}]");
+    println!("[{text:10.5}]");
+    println!("[{text:>10.5}]");
+}
+```
+
+```text
+[hello]
+[hello     ]
+[     hello]
+```
+
+The same `.5` means "five decimal places" on a float and "at most five characters" on a string. Truncation counts characters, not bytes, so it will not split a multi-byte character (02.02.02) — but it can still cut a grapheme cluster in half, because `char` is not what a reader calls a character.
+
+Width and precision compose: truncate first, then pad to the minimum width.
+
+## 8. Dynamic width and precision
+
+Hard-coded widths are fine for a fixed report. When the width depends on data, supply it as an argument:
+
+```rust
+fn main() {
+    let width = 8;
+    let precision = 3;
+    println!("[{:width$}]", 42);
+    println!("{:.precision$}", 1.0 / 3.0);
+    println!("[{:1$}]", 42, width);
+    println!("{:.*}", precision, 1.0 / 3.0);
+}
+```
+
+```text
+[      42]
+0.333
+[      42]
+0.333
+```
+
+Four forms:
+
+1. `{:width$}` — a named argument called `width` supplies the width.
+2. `{:.precision$}` — a named argument supplies the precision.
+3. `{:1$}` — argument 1 supplies the width for argument 0.
+4. `{:.*}` — the next argument supplies the precision, and the one after it is the value.
+
+The supplied value must be `usize`. An `i32` counter will not do; convert or declare it as `usize` (02.02.01).
+
+A useful consequence: you can build a bar of any length without a loop, by formatting an empty string with a fill character and a runtime width. Exercise 7 uses exactly that.
+
+## 9. Building strings instead of printing
+
+`format!` uses the same specification but returns an owned `String` instead of writing anywhere:
+
+```rust
+fn main() {
+    let city = "Oslo";
+    let temperature = 21.5;
+    let line = format!("{city}: {temperature:.1} °C");
+    println!("{line}");
+    println!("{}", line.len());
+}
+```
+
+```text
+Oslo: 21.5 °C
+14
+```
+
+The length is 14 bytes, not 13 characters, because `°` takes two bytes in UTF-8 (02.02.02). `format!` allocates; that is the cost of handing you an owned string.
+
+To append into an existing string, use `writeln!` with the formatting trait in scope:
+
+```rust
+use std::fmt::Write;
+
+fn main() {
+    let mut report = String::new();
+    for row in 1..=3 {
+        writeln!(report, "row {row}").unwrap();
+    }
+    print!("{report}");
+}
+```
+
+```text
+row 1
+row 2
+row 3
+```
+
+`writeln!` returns a `Result` because writing can fail in general; writing into a `String` cannot, which is why `unwrap` is safe here (Part 05 discusses when that reasoning is legitimate). The `use std::fmt::Write;` line brings the trait's methods into scope — traits are Part 07.
+
+There is also `format_args!`, which prepares the arguments without allocating. You will meet it when writing macros and logging adapters; ordinary code uses `format!` or prints directly.
+
+## 10. Streams, buffering, and cost
+
+Three facts that explain most "why is my output out of order?" questions:
+
+1. **stdout is line-buffered.** It flushes when it sees a newline. `println!` therefore appears promptly; `print!` without a newline may sit in the buffer.
+2. **stderr is unbuffered.** Diagnostics appear immediately.
+3. **Each printing call locks stdout.** In a tight loop that cost is real.
+
+The first fact bites every interactive program: a prompt printed with `print!` has no newline, so it may not appear before you wait for input. Flush it explicitly:
+
+```rust
+use std::io::{self, Write};
+
+fn main() {
+    print!("no newline yet");
+    io::stdout().flush().unwrap();
+    println!(" ...and now a newline");
+}
+```
+
+```text
+no newline yet ...and now a newline
+```
+
+You will need this in the mini-project at 02.08, where a prompt must be visible before the program reads a line.
+
+For bulk output, lock stdout once and write to the handle, rather than calling `println!` per line; buffered writers are 09.05. And do not build a `String` with `format!` only to print it immediately — print directly and skip the allocation.
+
+## 11. Engineering notes
+
+- **Decide the audience first.** User-facing result: `Display`, stdout. Developer-facing detail: `Debug`, stderr or a log.
+- **Keep presentation out of the model.** Store full-precision values; format at the boundary. A `.1` in a report must not become a `.1` in the data.
+- **Prefer captured identifiers.** `println!("{total}")` reads better than `println!("{}", total)`, and Clippy suggests it (02.07).
+- **Use `Debug` for test failures.** `assert_eq!` prints its operands with `Debug`, which is why deriving it on your types is near-universal.
+- **Never parse `Debug` output.** It is not a format you control; it changes with the type and the standard library.
+- **Printing is not logging.** Levels, spans, subscribers and structured fields are 09.03. A `println!` left in production code is a debugging artifact.
+- **Align columns with width, not with spaces.** Hand-counted spaces break the moment a value gets longer.
+
+## 12. Common misconceptions
+
+:::warning println! is a function
+
+It is a macro. That is why the format string is checked at compile time, why the argument count is flexible, and why the format string must be a literal rather than a runtime value.
+
+:::
+
+:::warning `{}` works for any value
+
+`{}` requires `Display`, which arrays, tuples, `Option` and `Result` do not implement. Use `{:?}` for those, or write the presentation you actually want.
+
+:::
+
+:::warning `{:?}` is just a more detailed {}
+
+They call different traits with different purposes. `Debug` adds quotes to strings and structure to compounds; `Display` is the presentation you design for users. For integers they coincide, which is why the difference is easy to miss until a string appears.
+
+:::
+
+:::warning Width limits how much is printed
+
+Width is a minimum. Only precision truncates, and only for non-numeric types. A long value in a narrow column overflows the column rather than being cut.
+
+:::
+
+:::warning print! shows output immediately
+
+stdout is line-buffered, so text without a newline can wait in the buffer. Flush before blocking on input, or use `println!`.
+
+:::
+
+:::warning Zero padding and zero fill are the same thing
+
+`{:08}` keeps the sign in front of the zeros; `{:0>8}` pads blindly and produces `00000-42`. Use the `0` flag for numbers and fill characters for decoration.
+
+:::
+
+## 13. Summary
+
+- `println!` and friends are macros: the format string is a compile-time literal, checked against the arguments.
+- stdout carries results, stderr carries diagnostics; `format!` builds a `String`, `write!` and `writeln!` write into a target you supply.
+- `{}` is `Display` for users; `{:?}` is `Debug` for developers; `{:#?}` pretty-prints nested data.
+- Arguments can be implicit, indexed, named, or captured from scope; literal braces are doubled.
+- The specification order is fill, align, sign, `#`, `0`, width, precision, type — numbers right-align, text left-aligns.
+- Precision means decimal places on floats and a maximum character count on text; width is always a minimum.
+- Width and precision can come from arguments, and must be `usize`.
+- stdout is line-buffered and locked per call; flush prompts, and lock once for bulk output.
+
+### Self-check
+
+1. Why does `println!(some_string)` fail, and what do you write instead?
+
+:::details Solution
+
+1. The format string is parsed at compile time, so it must be a literal.
+2. A `String` value is not a literal, so the macro rejects it.
+3. Write `println!("{some_string}")` to print the value through a placeholder.
+
+:::
+
+2. What is the difference between `{}` and `{:?}` for the string `"hi"`?
+
+:::details Solution
+
+1. `{}` uses `Display` and prints `hi`.
+2. `{:?}` uses `Debug` and prints `"hi"`, quotes included.
+3. The quotes are deliberate: `Debug` shows the value's shape, not just its content.
+
+:::
+
+3. What do `{:08}` and `{:0>8}` produce for `-42`, and why do they differ?
+
+:::details Solution
+
+1. `{:08}` gives `-0000042`.
+2. `{:0>8}` gives `00000-42`.
+3. The `0` flag is sign-aware numeric padding; `0>` is an ordinary fill character that pads before everything, including the sign.
+
+:::
+
+4. What does `{:.5}` do to a float, and what does it do to a string?
+
+:::details Solution
+
+1. On a float it rounds to five decimal places.
+2. On a string it truncates to at most five characters.
+3. Width, by contrast, is a minimum for both and never truncates.
+
+:::
+
+5. Your program prints a prompt with `print!` and then waits for input, but nothing appears. Why?
+
+:::details Solution
+
+1. stdout is line-buffered and the prompt has no newline, so it stays in the buffer.
+2. Flush explicitly with `io::stdout().flush()`, bringing `std::io::Write` into scope.
+3. Alternatively end the prompt with a newline, when the layout allows it.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [`std::fmt`](https://doc.rust-lang.org/std/fmt/index.html) — the authoritative grammar for format specifications, with examples for every flag.
+- [`std::fmt::Display`](https://doc.rust-lang.org/std/fmt/trait.Display.html) — the user-facing formatting trait.
+- [`std::fmt::Debug`](https://doc.rust-lang.org/std/fmt/trait.Debug.html) — the developer-facing trait and its derive.
+- [`std::print!`](https://doc.rust-lang.org/std/macro.print.html) and [`std::println!`](https://doc.rust-lang.org/std/macro.println.html) — destination and buffering behaviour.
+- [`std::format!`](https://doc.rust-lang.org/std/macro.format.html) — building an owned `String`.
+- [`std::io::Stdout`](https://doc.rust-lang.org/std/io/struct.Stdout.html) — line buffering and locking.
+- [The Rust Book: control flow and formatting context](https://doc.rust-lang.org/book/ch03-05-control-flow.html) — the introductory treatment surrounding these macros.
