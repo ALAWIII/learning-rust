@@ -1,0 +1,579 @@
+---
+title: Expressions and Functions
+description: Rust's expression orientation — what produces a value and what discards one, blocks and tail expressions, the semicolon rule, function signatures as contracts, early return, by-value parameters, divergence and the never type, and functions as items and values.
+page_id: 02.04.01
+location: Part 2 · Core Language Basics → 4 · Expressions
+tier: Core
+Prerequisites: 02.03.01 — Tuples, Arrays, and Unit
+time: "~45 min lesson + ~50 min exercises"
+format: Tracing and repair — you follow evaluation, then fix what a semicolon broke
+---
+
+# Expressions and Functions
+
+In C you write statements and occasionally get a value back. In Rust you write expressions, and most constructs you would think of as control flow produce a value you can bind, return, or pass along. Once that clicks, a great deal of Rust stops looking like syntax and starts looking like arithmetic: a block computes something, an `if` chooses between two somethings, and a function body is just an expression with a signature attached.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Say whether a construct produces a value, and what type that value has.
+2. Predict the effect of adding or removing a semicolon at the end of a block.
+3. Write functions with explicit parameter and return types, and explain why they are required.
+4. Choose between a tail expression and an early `return`, and use each idiomatically.
+5. Explain what a by-value parameter does to the caller's variable.
+6. Recognise divergence, the never type, and `const fn`, and know where each belongs.
+
+:::note What you will run
+
+Every snippet is a complete program; put it in your own project and run it with `cargo run`. Two shapes are borrowed from later: `&'static str`, the type of a string literal, needs references and lifetimes (Part 03), and `!` is described here but fully treated later. `if` appears in its value form on this page; loops, `match` and the rest of control flow are 02.05.
+
+:::
+
+## 1. Why expression-orientation matters
+
+Consider computing a value that needs a couple of temporary steps. In a statement-oriented language you declare a mutable variable, assign into it from each branch, and hope every path covered it. In Rust you write the computation where the value is needed:
+
+```rust
+fn main() {
+    let hypotenuse_squared = {
+        let a = 3;
+        let b = 4;
+        a * a + b * b
+    };
+    println!("{hypotenuse_squared}");
+}
+```
+
+```text
+25
+```
+
+The temporaries `a` and `b` exist inside the block and nowhere else. The binding is immutable, initialised exactly once, and the reader can see the whole computation in one place. That is the payoff: expression-orientation lets you keep `let` instead of `let mut`, keeps temporaries scoped, and removes the "did every branch assign it?" question entirely.
+
+## 2. Expressions, statements, and the semicolon
+
+An **expression** produces a value. A **statement** does something and produces nothing you can use. Rust has few statement forms:
+
+- `let` declarations, including `let (a, b) = pair;`.
+- Item declarations: `fn`, `const`, `struct`, `use`, and friends.
+- An expression followed by a semicolon, which runs the expression and **discards its value**.
+
+That last rule is the one that surprises people. The semicolon is not punctuation you may add or omit freely; it is an operator that turns a value into a statement.
+
+```rust
+fn main() {
+    let kept = { 7 };
+    let discarded = { 7; };
+    println!("{kept}");
+    println!("{discarded:?}");
+}
+```
+
+```text
+7
+()
+```
+
+Both blocks compute 7. The first hands it back; the second throws it away and evaluates to unit, which is what the previous page said every discarded expression becomes.
+
+Here is the rule in its most common habitat:
+
+```rust
+fn square(n: i32) -> i32 {
+    n * n;
+}
+
+fn main() {
+    println!("{}", square(5));
+}
+```
+
+Trimmed:
+
+```sh
+error[E0308]: mismatched types
+expected `i32`, found `()`
+help: consider removing this semicolon
+```
+
+The signature promised an `i32`. The body computed one and then discarded it, so the body's value was `()`.
+The compiler's help is exact: remove the semicolon and the value survives.
+
+| Construct | Evaluates to |
+| --- | --- |
+| `a + b` | the sum |
+| `{ expr }` | the value of `expr` |
+| `{ expr; }` | `()` |
+| `{}` | `()` |
+| `if c { a } else { b }` | `a` or `b`, which must share a type |
+| `if c { a }` | `()` |
+| `x = 1`, `x += 1` | `()` |
+| `println!(...)` | `()` |
+| `let x = 1;` | a statement, no value at all |
+| `return x`, `panic!(...)` | `!` — never produces a value (§8) |
+| `loop { break v }` | `v` (02.05) |
+
+Two consequences worth internalising: assignment evaluates to `()`, so `a = b = 1` does not chain; and `let` is a statement, so `let x = let y = 1;` is not a thing. Rust has no `++`, and `+=` is an effect, not a value.
+
+## 3. Blocks and tail expressions
+
+A block is a sequence of statements followed by an optional final expression, wrapped in braces. That final expression — the one with **no** semicolon — is called the *tail expression*, and it is the block's value.
+
+```rust
+fn main() {
+    let value = {
+        let raw: f32 = 21.5;
+        let rounded = raw.round();
+        rounded as i32
+    };
+    println!("{value}");
+}
+```
+
+```text
+22
+```
+
+Three details:
+
+- The tail expression must be last. Anything after it is unreachable, and the compiler warns.
+- A block introduces a scope. Bindings inside it die at the closing brace, and shadowing inside it does not leak out (02.01.01).
+- An empty block, or one whose last item ends with a semicolon, evaluates to `()`.
+
+:::tip Use a block to scope a computation
+
+When a value needs several intermediate steps but those steps are nobody else's business, compute it in a block and bind the result once. You get an immutable binding, no name pollution, and a clear visual boundary around the working.
+
+:::
+
+## 4. if as an expression
+
+`if` chooses between two expressions, so it produces a value:
+
+```rust
+fn main() {
+    let temperature = 21.5;
+    let label = if temperature < 0.0 { "freezing" } else { "above freezing" };
+    println!("{label}");
+}
+```
+
+```text
+above freezing
+```
+
+Note what is absent: no parentheses around the condition, and no ternary operator. Rust has no `?:` because `if` already is one. The condition must be `bool` — there is no truthiness (02.02.02).
+
+Both arms must produce the same type, because the whole expression has one type:
+
+```rust
+fn main() {
+    let flag = true;
+    let value = if flag { 1 } else { "one" };
+    println!("{value}");
+}
+```
+
+```sh
+error[E0308]: `if` and `else` have incompatible types
+expected integer, found `&str`
+```
+
+:::important An if without else has type ()
+
+There is no second arm to produce a value, so the expression can only evaluate to unit. That is fine as a statement — `if flag { log(); }` — and an error wherever a non-unit value is required. If you need a value, you need an `else`, even if it is `else { 0 }`.
+
+:::
+
+`else if` chains work as you would expect, and the final `else` supplies the fallback. Blocks are allowed in every arm, so an arm can compute its value with temporaries of its own.
+
+## 5. Functions and their signatures
+
+```rust
+fn celsius_to_fahrenheit(c: f64) -> f64 {
+    c * 9.0 / 5.0 + 32.0
+}
+
+fn main() {
+    println!("{}", celsius_to_fahrenheit(21.5));
+    println!("{}", celsius_to_fahrenheit(0.0));
+}
+```
+
+```text
+70.7
+32
+```
+
+The anatomy: `fn`, a `snake_case` name, parameters in parentheses, an optional `-> Type`, and a body block. The body is an expression, and its value is what the function returns.
+
+Every parameter type and the return type must be written. There is no inference across a function boundary, and that is deliberate:
+
+- Type checking stays **local**. A body is checked against its own signature, not against every call site, so errors point at one place.
+- The signature is a **contract**. Changing a body cannot silently change what callers must pass.
+- The signature is **documentation** that the compiler enforces, which is why 01.04.01 told you to read signatures first.
+
+Omitting `-> Type` means `-> ()`. Writing `-> ()` explicitly is allowed and identical.
+
+Rust does not have default arguments, named arguments, overloading, or variadic functions. Two functions in the same module cannot share a name:
+
+```sh
+error[E0428]: the name `area` is defined multiple times
+```
+
+The alternatives are ordinary: different names (`area_of_circle`, `area_of_rect`), an enum parameter, a struct of options, generics (07.01), or a builder. `println!` accepts a variable number of arguments because it is a macro, not a function — that distinction is Part 08.
+
+Argument count and types are checked at the call site:
+
+```sh
+error[E0061]: this function takes 2 arguments but 1 argument was supplied
+```
+
+## 6. Returning values
+
+The normal path is the tail expression. `return` exists for leaving early:
+
+```rust
+fn classify(n: i32) -> &'static str {
+    if n < 0 {
+        return "negative";
+    }
+    if n == 0 {
+        return "zero";
+    }
+    "positive"
+}
+
+fn main() {
+    println!("{}", classify(-3));
+    println!("{}", classify(0));
+    println!("{}", classify(7));
+}
+```
+
+```text
+negative
+zero
+positive
+```
+
+The first two exits are **guard clauses**: reject a case, leave immediately, and let the rest of the body assume it did not happen. The last line is the happy path, with no semicolon and no `return`.
+
+Style guidance that the ecosystem enforces:
+
+- End with a tail expression. A trailing `return value;` is redundant, and Clippy flags it as `needless_return` (02.07).
+- Use `return` for early exits, especially guards, where it flattens nesting.
+- Both forms are expressions. `return` has type `!` (§8), which is why `let x = if bad { return; } else { 1 };` type-checks.
+
+:::warning return is not a function call
+
+`return` takes no parentheses: write `return value;`, not `return(value);`. The latter parses as returning the parenthesised expression, which happens to work and reads like a call. Keep the space.
+
+:::
+
+## 7. Parameters: patterns, mut, and by-value
+
+A parameter is a binding, so it accepts an irrefutable pattern — including a tuple pattern:
+
+```rust
+fn distance((x1, y1): (f64, f64), (x2, y2): (f64, f64)) -> f64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn main() {
+    println!("{}", distance((0.0, 0.0), (3.0, 4.0)));
+}
+```
+
+```text
+5
+```
+
+The type annotation still applies to the whole parameter; the pattern only names its parts. This is often cleaner than taking a tuple and writing `.0` and `.1` in the body.
+
+A parameter can be `mut`, which makes the local binding mutable:
+
+```rust
+fn bumped(mut n: i32) -> i32 {
+    n += 1;
+    n
+}
+
+fn main() {
+    let count = 10;
+    println!("{}", bumped(count));
+    println!("{count}");
+}
+```
+
+```text
+11
+10
+```
+
+:::important A by-value parameter is a copy of the caller's value
+
+`bumped` receives its own `n`. Mutating it changes nothing outside the function, and `mut` in a parameter list is an implementation detail of the body, not part of the contract callers see. To let a function modify the caller's data you need a mutable reference, and that is Part 03. For non-`Copy` types the same call *moves* the value instead of copying it, which is also Part 03.
+
+:::
+
+## 8. Divergence and the never type
+
+Some expressions never produce a value because they never finish normally. `panic!`, `todo!`, `unimplemented!`, an infinite `loop`, and `return` all have the type `!`, pronounced "never".
+
+`!` is not `()`. Unit is a value that carries no information; never is the absence of any value at all. Because there is no value to contradict anything, `!` coerces to any type, which is what makes this legal:
+
+```rust
+fn require_positive(n: i32) -> i32 {
+    if n > 0 {
+        n
+    } else {
+        panic!("expected a positive number, got {n}");
+    }
+}
+
+fn main() {
+    println!("{}", require_positive(3));
+}
+```
+
+```text
+3
+```
+
+The `if` arm is `i32` and the `else` arm is `!`, and they unify to `i32`. With `require_positive(-1)` the program prints the panic message and stops; there is no return value to be wrong.
+
+The same mechanism lets you leave a signature in place while the body is unfinished:
+
+```rust
+fn later() -> i32 {
+    todo!("decide the rounding rule first")
+}
+```
+
+This compiles. Calling it panics with the message. That is strictly better than commenting the function out: callers still type-check, and the missing work is recorded where it will be found.
+
+| Form | Meaning |
+| --- | --- |
+| `()` | finished, nothing to report |
+| `!` | never finishes normally |
+| `Option<T>` | finished, value may be absent (04.03) |
+| `Result<T, E>` | finished, may have failed (Part 05) |
+
+Reach for `panic!` when the situation is a bug in the program, and for `Result` when it is an expected failure the caller should handle.
+
+Panicking is not error handling!
+
+## 9. Functions as items and values
+
+Functions are **items**, like `const`. They are not bindings, which has three visible consequences.
+
+Order does not matter — `main` can call a function defined below it, or in another module. Items can also be declared inside a function body:
+
+```rust
+fn main() {
+    fn double(n: i32) -> i32 {
+        n * 2
+    }
+    println!("{}", double(21));
+}
+```
+
+```text
+42
+```
+
+A nested `fn` is scoped to the block, but it cannot capture anything from the enclosing function. It is an item, not a closure. If you need the surrounding variables, that is a closure (Part 07).
+
+Each function also has its own unnameable, zero-sized *item type*. When you need to store or swap functions, coerce to a **function pointer**, written `fn(Args) -> Ret`:
+
+```rust
+fn double(n: i32) -> i32 {
+    n * 2
+}
+
+fn triple(n: i32) -> i32 {
+    n * 3
+}
+
+fn main() {
+    let mut operation: fn(i32) -> i32 = double;
+    println!("{}", operation(21));
+    operation = triple;
+    println!("{}", operation(21));
+}
+```
+
+```text
+42
+63
+```
+
+Without the annotation, `let operation = double;` still works and is still callable — it just has `double`'s unique item type, so assigning `triple` to it afterwards would be a type error. The annotation is what makes the two interchangeable.
+
+A `const fn` may be evaluated at compile time as well as run normally:
+
+```rust
+const fn square(n: u32) -> u32 {
+    n * n
+}
+
+const NINE_SQUARED: u32 = square(9);
+
+fn main() {
+    println!("{NINE_SQUARED}");
+    println!("{}", square(7));
+}
+```
+
+```text
+81
+49
+```
+
+This is how you build compile-time tables without hand-computing them. `const fn` bodies are restricted to what the compiler can evaluate; the restrictions have been shrinking release by release, so check the current rules rather than relying on an old blog post.
+
+Finally, attributes annotate items. The one you will write soonest is `#[must_use]`:
+
+```rust
+#[must_use]
+fn doubled(n: i32) -> i32 {
+    n * 2
+}
+
+fn main() {
+    doubled(21);
+}
+```
+
+```text
+warning: unused return value of `doubled` that must be used
+```
+
+Without the attribute, ignoring a returned `i32` is silent. `Result` is `#[must_use]`, which is why forgetting to handle an error produces a warning by default.
+
+## 10. Engineering notes
+
+- **Design the signature first.** Types are the contract; write them, then the body. If the signature is awkward, the function is probably doing two things.
+- **Take the least specific type that works.** A function that only reads a sequence should take a slice rather than a fixed-size array or a `Vec`, so callers are not forced into one container (03.07).
+- **Guards flatten.** Validate and `return` early; keep the main path at the lowest indentation. Deeply nested `if` pyramids are the shape refactoring removes.
+- **Recursion is not free.** Rust does not guarantee tail-call elimination, so a deep recursion can overflow the stack. Prefer iteration, or an explicit stack, for unbounded depth.
+- **Mark builders and constructors `#[must_use]`.** A returned value that is pointless to discard should say so.
+- **Keep `const fn` for genuine constants.** It is a compile-time capability, not a general performance hint; ordinary functions are already inlinable.
+- **Name functions as verbs, accessors as nouns.** `parse_reading`, `is_valid`, `total_cents`. `snake_case` is enforced by the `non_snake_case` lint.
+- **A private function nobody calls draws `dead_code`.** Delete it rather than keeping it "just in case"; version control remembers.
+
+## 11. Common misconceptions
+
+:::warning The semicolon is optional decoration
+
+It changes the value. `expr` produces a value; `expr;` discards it and produces `()`. Most "expected i32, found ()" errors are one semicolon too many, and the compiler says so.
+
+:::
+
+:::warning Rust has no return statement
+
+It has both. The tail expression is the idiomatic normal path; `return` is for early exits. Writing `return` at the end is legal and unidiomatic, and Clippy will tell you.
+
+:::
+
+:::warning Parameter types can be inferred like let bindings
+
+They cannot. Inference is local to a body; the signature is written out so that checking stays local and the contract stays stable. The absence of inference here is a design decision, not a missing feature.
+
+:::
+
+:::warning You can overload functions or give parameters defaults
+
+Neither exists. Use distinct names, an enum, an options struct, generics, or a builder. Macros can look like overloading or variadics, but they are a different mechanism.
+
+:::
+
+:::warning Ignoring a return value always warns
+
+Only `#[must_use]` values warn. A plain `i32` returned and ignored is silent. That is why libraries mark the types where discarding the result is almost certainly a mistake.
+
+:::
+
+:::warning A nested fn can use the enclosing function's variables
+
+It cannot. Items do not capture their environment; closures do. A nested `fn` that references an outer local is a compile error, not a subtle bug.
+
+:::
+
+## 12. Summary
+
+- Most Rust constructs are expressions: blocks, `if`, and function bodies all produce values.
+- A semicolon discards a value and yields `()`. The tail expression of a block is the one without it.
+- `if` used as a value needs an `else`, and both arms must have the same type; there is no ternary operator and no truthiness.
+- Function signatures are explicit contracts. Parameters and return types are never inferred across the boundary.
+- Return normally with a tail expression; use `return` for guards and early exits.
+- Parameters are bindings: they accept irrefutable patterns, may be `mut`, and receive a copy (or a move) of the caller's value.
+- `panic!`, `todo!` and `return` have type `!`, which coerces to any type; `!` is not `()`.
+- Functions are items: order-free, nestable, non-capturing, and coercible to `fn` pointers. `const fn` runs at compile time; `#[must_use]` makes discarding a result a warning.
+
+### Self-check
+
+1. What does `fn f() -> i32 { 3; }` do, and why?
+
+:::details Solution
+
+1. It fails to compile with E0308, expected `i32`, found `()`.
+2. The semicolon discards the 3, so the block's tail is empty and its value is unit.
+3. Removing the semicolon makes `3` the tail expression and fixes it.
+
+:::
+
+2. Why does `let x = if flag { 1 };` fail while `if flag { do_it(); }` is fine?
+
+:::details Solution
+
+1. An `if` without `else` has type `()`, because there is no second arm to produce a value.
+2. In the first case the binding needs an integer, and `()` is not one.
+3. In the second case the expression is used as a statement, where `()` is exactly right.
+
+:::
+
+3. After `let n = 10; bumped(n);` where `fn bumped(mut n: i32) -> i32`, what is `n`?
+
+:::details Solution
+
+1. Still 10.
+2. The parameter is a separate binding holding a copy of the caller's value; `mut` applies to that local copy only.
+3. Affecting the caller requires a mutable reference, which is Part 03.
+
+:::
+
+4. Why does an `if` arm returning `i32` unify with an `else` arm calling `panic!`?
+
+:::details Solution
+
+1. `panic!` has type `!`, the never type: that path produces no value at all.
+2. Since there is no value to conflict, `!` coerces to any type, including `i32`.
+3. This is also why `todo!()` can stand in for an unfinished body with any signature.
+
+:::
+
+5. What is the difference between `let f = double;` and `let f: fn(i32) -> i32 = double;`?
+
+:::details Solution
+
+1. The first binds `double`'s unique, zero-sized function item type; it is callable but only ever that function.
+2. The second coerces to a function pointer, so `f` can later be assigned a different function with the same signature.
+3. Both call the same code; the difference is whether the variable can hold another function.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: expressions](https://doc.rust-lang.org/reference/expressions.html) — the full catalogue and evaluation rules.
+- [The Rust Reference: statements](https://doc.rust-lang.org/reference/statements.html) — what counts as a statement and what the semicolon does.
+- [The Rust Reference: block expressions](https://doc.rust-lang.org/reference/expressions/block-expr.html) — tail expressions and scoping.
+- [The Rust Reference: if expressions](https://doc.rust-lang.org/reference/expressions/if-expr.html) — typing rules for arms.
+- [The Rust Reference: function item types](https://doc.rust-lang.org/reference/types/function-item.html) — item types versus `fn` pointers.
+- [The Rust Reference: the never type](https://doc.rust-lang.org/reference/types/never.html) — `!` and its coercion.
+- [The Rust Reference: constant evaluation](https://doc.rust-lang.org/reference/const_eval.html) — what a `const fn` may do today.
+- [The Rust Book: functions](https://doc.rust-lang.org/book/ch03-03-how-functions-work.html) — the introductory treatment of the same material.

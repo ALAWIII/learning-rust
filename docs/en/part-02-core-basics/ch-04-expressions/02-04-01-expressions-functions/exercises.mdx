@@ -1,0 +1,691 @@
+---
+title: "Exercises: Expressions and Functions"
+description: Ten exercises on classifying expressions, predicting block values, tracing function results, diagnosing semicolon and arm-type errors, flattening nested conditionals, reasoning about by-value parameters, divergence, const fn tables, function pointers, and designing a small typed API.
+page_id: 02.04.01 · exercises
+location: Part 2 · Core Language Basics → 4 · Expressions
+tier: Core
+Prerequisites: 02.04.01 lesson — Expressions and Functions
+time: "~50 min"
+format: Tracing, diagnosis and design — snippets to run and signatures to justify
+---
+
+# Exercises: Expressions and Functions
+
+Ten problems, rising difficulty: classifying constructs → predicting blocks → tracing functions → diagnosing errors → flattening conditionals → by-value parameters → divergence → compile-time tables → functions as values → designing an API.
+
+:::note How to work
+
+Put each snippet in your own project and run it with `cargo run`. Where output is given, compare by eye. For the error exercises, predict the message before compiling — the compiler's wording is the vocabulary you will use for the rest of the book.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`&'static str` is the type of a string literal; references and lifetimes are Part 03. `#[must_use]` is an attribute, introduced in the lesson and treated fully in Part 08. Everything else here is from Parts 01 and 02.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Value or no value (comprehension)
+
+For each row, give the value produced and its type. Assume `x` is a `mut i32` binding.
+
+| # | Construct |
+| --- | --- |
+| a | `3 + 4` |
+| b | `{ 3 + 4 }` |
+| c | `{ 3 + 4; }` |
+| d | `()` |
+| e | `if true { 1 } else { 2 }` |
+| f | `if true { 1 }` |
+| g | `x = 5` |
+| h | `println!("hi")` |
+
+:::details Hint
+
+Ask one question per row: is there a semicolon turning it into a statement, and is there a second arm?
+
+:::
+
+:::details Solution
+
+1. Values and types:
+
+   | # | Value | Type |
+   | --- | --- | --- |
+   | a | `7` | `i32` |
+   | b | `7` | `i32` |
+   | c | `()` | `()` |
+   | d | `()` | `()` |
+   | e | `1` | `i32` |
+   | f | `()` | `()` |
+   | g | `()` | `()` |
+   | h | `()` | `()` |
+
+2. Reasoning: a block's value is its tail expression, and a semicolon removes the tail. An `if` without `else` will fail if the value from if block isnt evaluated to unit type.
+
+Assignment and `println!` perform effects and report nothing.
+
+   ```rust
+   fn main() {
+       let mut x = 0;
+       println!("{:?}", (3 + 4, { 3 + 4 }, { 3 + 4; }, ()));
+       println!("{:?}", (if true { 1 } else { 2 }, if true { 1 })); // should fail compiling.
+       println!("{:?}", (x = 5, println!("hi")));
+   }
+   ```
+
+Notes: the tuple in the first `println!` is `(i32, i32, (), ())`. Row (h) prints `hi` while being evaluated, then prints `()` as part of the outer tuple — an effect and a value are separate things.
+
+:::
+
+## Exercise 2 ★★ — Predict the blocks (prediction)
+
+Predict the single line of output.
+
+```rust
+fn main() {
+    let a = { 2 + 3 };
+    let b = { 2 + 3; };
+    let c = {
+        let x = 4;
+        x * x
+    };
+    let d = {
+        let x = 4;
+        x * x;
+    };
+    println!("{a} {b:?} {c} {d:?}");
+}
+```
+
+:::details Hint
+
+Two of these blocks compute a number and keep it; two compute the same number and throw it away.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   5 () 16 ()
+   ```
+
+2. Reasoning: `a` and `c` end with an expression, so the block yields it. `b` and `d` end with a semicolon, so the value is discarded and the block yields `()`. The inner `x` bindings are scoped to their blocks and never collide.
+
+   ```rust
+   fn main() {
+       let a = { 2 + 3 };
+       let b = { 2 + 3; };
+       let c = {
+           let x = 4;
+           x * x
+       };
+       let d = {
+           let x = 4;
+           x * x;
+       };
+       println!("{a} {b:?} {c} {d:?}");
+   }
+   ```
+
+Notes: `b` and `d` still performed the arithmetic; the work happened and the result was dropped. That is why the semicolon rule is about values, not about optimisation.
+
+:::
+
+## Exercise 3 ★★ — Trace the functions (prediction)
+
+Predict all four lines.
+
+```rust
+fn f(n: i32) -> i32 {
+    if n > 0 {
+        n * 2
+    } else {
+        -n
+    }
+}
+
+fn g(n: i32) -> i32 {
+    let doubled = f(n);
+    doubled + 1
+}
+
+fn main() {
+    println!("{}", f(3));
+    println!("{}", f(-3));
+    println!("{}", g(3));
+    println!("{}", g(-2));
+}
+```
+
+:::details Hint
+
+Evaluate the inner call first. Note that `f` returns a value from both arms, and that `g`'s tail expression has no semicolon.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   6
+   3
+   7
+   3
+   ```
+
+2. Reasoning: `f(3)` takes the first arm, `3 * 2 = 6`. `f(-3)` takes the second, `-(-3) = 3`. `g(3)` is `f(3) + 1 = 7`. `g(-2)` is `f(-2) + 1 = 2 + 1 = 3`.
+
+   ```rust
+   fn f(n: i32) -> i32 {
+       if n > 0 {
+           n * 2
+       } else {
+           -n
+       }
+   }
+
+   fn g(n: i32) -> i32 {
+       let doubled = f(n);
+       doubled + 1
+   }
+
+   fn main() {
+       println!("{}", f(3));
+       println!("{}", f(-3));
+       println!("{}", g(3));
+       println!("{}", g(-2));
+   }
+   ```
+
+Notes: neither function writes `return`, and both are complete. Adding a semicolon after `doubled + 1` would break `g` with E0308 while leaving `f` untouched — the error is per body, not per file.
+
+:::
+
+## Exercise 4 ★★★ — Three ways to lose a value (error diagnosis)
+
+Each function fails to compile. Predict the reason, then give the smallest fix and the value the fixed function returns for the argument shown.
+
+```rust
+// a — called with square(5)
+fn square(n: i32) -> i32 {
+    n * n;
+}
+
+// b — called with label(true)
+fn label(flag: bool) -> i32 {
+    if flag { 1 }
+}
+
+// c — called with pick(true)
+fn pick(flag: bool) -> i32 {
+    if flag { 1 } else { "one" }
+}
+```
+
+:::details Hint
+
+One lost its value to punctuation, one has no second arm, and one has two arms that disagree.
+
+:::
+
+:::details Solution
+
+1. E0308, expected `i32`, found `()`: the semicolon discarded the tail. Remove it.
+
+   ```rust
+   fn square(n: i32) -> i32 {
+       n * n
+   }
+   ```
+
+   `square(5)` is `25`.
+
+2. The `if` has no `else`, so the body's value is `()`, not `i32`. Add the missing arm.
+
+   ```rust
+   fn label(flag: bool) -> i32 {
+       if flag { 1 } else { 0 }
+   }
+   ```
+
+   `label(true)` is `1`.
+
+3. E0308, `if` and `else` have incompatible types: an integer and a `&str` cannot be one type. Make the second arm an integer.
+
+   ```rust
+   fn pick(flag: bool) -> i32 {
+       if flag { 1 } else { 0 }
+   }
+   ```
+
+   `pick(true)` is `1`. If you genuinely wanted text, the return type would have to be `&'static str` and both arms strings.
+
+Notes: all three are found before the program runs. Notice that (b) and (c) are different failures with the same underlying rule — the whole `if` expression has exactly one type, and every path must supply it.
+
+:::
+
+## Exercise 5 ★★★ — Flatten the pyramid (refactoring)
+
+This works but is hard to read. Rewrite it with guard clauses so the deepest indentation is one level, keeping the output identical.
+
+```rust
+fn grade(score: i32) -> char {
+    if score >= 0 {
+        if score <= 100 {
+            if score >= 90 {
+                'A'
+            } else if score >= 75 {
+                'B'
+            } else {
+                'C'
+            }
+        } else {
+            '?'
+        }
+    } else {
+        '?'
+    }
+}
+
+fn main() {
+    println!("{}", grade(95));
+    println!("{}", grade(80));
+    println!("{}", grade(50));
+    println!("{}", grade(-1));
+    println!("{}", grade(101));
+}
+```
+
+:::details Hint
+
+Reject the invalid range first and leave. Then each remaining test can assume the score is in range.
+
+:::
+
+:::details Solution
+
+1. Output before and after:
+
+   ```text
+   A
+   B
+   C
+   ?
+   ?
+   ```
+
+2. Refactored:
+
+   ```rust
+   fn grade(score: i32) -> char {
+       if score < 0 || score > 100 {
+           return '?';
+       }
+       if score >= 90 {
+           return 'A';
+       }
+       if score >= 75 {
+           return 'B';
+       }
+       'C'
+   }
+
+   fn main() {
+       println!("{}", grade(95));
+       println!("{}", grade(80));
+       println!("{}", grade(50));
+       println!("{}", grade(-1));
+       println!("{}", grade(101));
+   }
+   ```
+
+3. Reasoning: the two invalid cases collapse into one guard using `||`. After it, the reader knows the score is between 0 and 100, so the remaining tests need no nesting. The final `'C'` is the tail expression — no `return`, no semicolon.
+
+Notes: the guard version has four exits at one indentation level instead of five nested branches. Both compile to the same decisions; the change is entirely for the reader. Writing `return 'C';` at the end would also work and would draw Clippy's `needless_return`.
+
+:::
+
+## Exercise 6 ★★★ — What the caller keeps (code reading)
+
+```rust
+fn bump(mut n: i32) -> i32 {
+    n += 1;
+    n
+}
+
+fn bump_pair((a, b): (i32, i32)) -> (i32, i32) {
+    (a + 1, b + 1)
+}
+
+fn main() {
+    let count = 10;
+    let pair = (1, 2);
+    println!("{}", bump(count));
+    println!("{count}");
+    println!("{:?}", bump_pair(pair));
+    println!("{pair:?}");
+}
+```
+
+1. Predict all four lines.
+2. Explain why `count` and `pair` are unchanged, and why neither caller binding needed `mut`.
+3. Explain what `(a, b): (i32, i32)` is doing in the parameter list.
+4. Say what would have to change for `bump` to modify the caller's variable, without writing the code.
+
+:::details Hint
+
+A parameter is a new binding inside the function. Ask where its storage lives.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+   ```text
+   11
+   10
+   (2, 3)
+   (1, 2)
+   ```
+
+2. Both parameters are by-value: `i32` and `(i32, i32)` are `Copy`, so the function receives its own copy. Mutating a copy cannot reach the caller, which is why `count` and `pair` stay immutable and unchanged.
+
+3. It is an irrefutable tuple pattern with a type annotation on the whole parameter. The pattern names the parts so the body can use `a` and `b` instead of `.0` and `.1`; the type is still `(i32, i32)`.
+
+   ```rust
+   fn bump(mut n: i32) -> i32 {
+       n += 1;
+       n
+   }
+
+   fn bump_pair((a, b): (i32, i32)) -> (i32, i32) {
+       (a + 1, b + 1)
+   }
+
+   fn main() {
+       let count = 10;
+       let pair = (1, 2);
+       println!("{}", bump(count));
+       println!("{count}");
+       println!("{:?}", bump_pair(pair));
+       println!("{pair:?}");
+   }
+   ```
+
+4. The parameter would become a mutable reference `&mut i32`, the caller would need `let mut count`, and the call would pass `&mut count`. `mut` on a by-value parameter is private to the body; `&mut` in the type is part of the contract. That is Part 03.
+
+Notes: `mut n` in the signature does not appear in the type callers see — `bump` still takes an `i32`. Reading signatures means reading types, not parameter modifiers.
+
+:::
+
+## Exercise 7 ★★★ — Divergence (prediction and repair)
+
+```rust
+fn value_or_stop(available: bool) -> i32 {
+    if available {
+        42
+    } else {
+        panic!("value not available");
+    }
+}
+
+fn main() {
+    println!("{}", value_or_stop(true));
+    println!("{}", value_or_stop(false));
+}
+```
+
+1. The two arms have types `i32` and something else. Explain why this type-checks.
+2. Predict what running it prints.
+3. Rewrite the function so it never panics and reports absence with a fallback of `0`, keeping the signature.
+4. What does `fn later() -> ! { todo!() }` mean, and how does it differ from `fn later() -> ()`?
+
+:::details Hint
+
+`panic!` does not produce a value of some weird type — it produces no value at all.
+
+:::
+
+:::details Solution
+
+1. `panic!` has type `!`, the never type. Because that path never yields a value, `!` coerces to any type, so the arms unify to `i32`.
+
+2. It prints `42`, then panics:
+
+   ```text
+   42
+   thread 'main' panicked at src/main.rs:5:9:
+   value not available
+   ```
+
+   The second `println!` never runs.
+
+3. Replace the diverging arm with a value:
+
+   ```rust
+   fn value_or_stop(available: bool) -> i32 {
+       if available {
+           42
+       } else {
+           0
+       }
+   }
+
+   fn main() {
+       println!("{}", value_or_stop(true));
+       println!("{}", value_or_stop(false));
+   }
+   ```
+
+   Output is `42` then `0`. A sentinel is acceptable only when `0` cannot be a real reading; otherwise the honest signature returns `Option<i32>` (04.03) or `Result<i32, E>` (Part 05).
+
+4. `-> !` says the function never returns normally: it panics, loops forever, or exits. `-> ()` says it returns normally with nothing to report. Callers of a `!` function can be followed by code the compiler knows is unreachable; callers of a `()` function cannot.
+
+Notes: the panic location depends on where the macro sits, so your line and column may differ from the ones shown. Use `panic!` for bugs and `Result` for expected failures — a missing sensor reading is usually the second kind.
+
+:::
+
+## Exercise 8 ★★★★ — A compile-time table (integrated)
+
+1. Write a `const fn` named `square` taking a `u32` and returning a `u32`.
+2. Use it to build a `const` array of the squares of 1 through 5, without typing the results by hand.
+3. Print the array, then print `square(7)` computed at runtime.
+4. Explain why the same function can be used in both places, and what happens if you try to initialise a `const` using a value read at runtime.
+
+Acceptance: the program prints `[1, 4, 9, 16, 25]` and `49`, and the array literal contains calls rather than numbers.
+
+:::details Hint
+
+A `const` item needs a compile-time value, and `const fn` is how you compute one without hand-evaluating it.
+
+:::
+
+:::details Solution
+
+1. Program:
+
+   ```rust
+   const fn square(n: u32) -> u32 {
+       n * n
+   }
+
+   const SQUARES: [u32; 5] = [square(1), square(2), square(3), square(4), square(5)];
+
+   fn main() {
+       println!("{SQUARES:?}");
+       println!("{}", square(7));
+   }
+   ```
+
+2. Expected output:
+
+   ```text
+   [1, 4, 9, 16, 25]
+   49
+   ```
+
+3. A `const fn` is an ordinary function with an extra capability: when called in a constant context the compiler evaluates it during compilation, and when called normally it runs like any other function. The body must therefore stay within what constant evaluation supports.
+
+4. A runtime value cannot initialise a `const`: the compiler must know the value while compiling, so it rejects the attempt. Use a `let` binding for runtime values, and remember from 02.02.01 that constant evaluation always checks overflow, in every profile.
+
+Notes: this is the idiomatic way to build lookup tables — the arithmetic stays visible and checkable instead of being frozen into hand-computed literals that nobody dares edit.
+
+:::
+
+## Exercise 9 ★★★★ — Swapping functions (integrated)
+
+Given:
+
+```rust
+fn double(n: i32) -> i32 {
+    n * 2
+}
+
+fn triple(n: i32) -> i32 {
+    n * 3
+}
+```
+
+1. Write a `main` that stores `double` in a variable, applies it to 21, then reassigns the same variable to `triple` and applies it again. Predict the output.
+2. Explain why the type annotation on that variable is necessary.
+3. Explain why a `fn` declared inside `main` cannot use a local variable of `main`.
+4. Name the mechanism you would use instead if the operation needed to capture a local factor.
+
+:::details Hint
+
+Each function has its own type. What single type can hold both of them?
+
+:::
+
+:::details Solution
+
+1. Program and output:
+
+   ```rust
+   fn double(n: i32) -> i32 {
+       n * 2
+   }
+
+   fn triple(n: i32) -> i32 {
+       n * 3
+   }
+
+   fn main() {
+       let mut operation: fn(i32) -> i32 = double;
+       println!("{}", operation(21));
+       operation = triple;
+       println!("{}", operation(21));
+   }
+   ```
+
+   ```text
+   42
+   63
+   ```
+
+2. Without the annotation, `operation` gets `double`'s unique function item type, and assigning `triple` to it is a type mismatch. Annotating as `fn(i32) -> i32` coerces the item to a function pointer, which is one type covering every function with that signature. The variable also needs `mut`, because it is reassigned rather than shadowed.
+
+3. A nested `fn` is an item, and items do not capture their environment. It can see other items and constants, but not the enclosing function's bindings.
+
+4. A closure — `|n| n * factor` — captures `factor` from the surrounding scope. Closures are Part 07; the point here is that "function that remembers something" is a different construct, not a nested `fn`.
+
+Notes: function pointers are the simplest form of indirection and cost one indirect call. Generics and closures usually optimise better because the target is known at compile time; reach for `fn` pointers when the choice genuinely happens at runtime.
+
+:::
+
+## Exercise 10 ★★★★ — Design a small typed API (open-ended)
+
+You are building the temperature part of project P1. Write three functions and a `main`:
+
+- a conversion from Celsius to Fahrenheit;
+- a classification returning `&'static str`, which must return `"invalid"` for a non-finite reading, `"freezing"` at or below 0, `"cold"` below 15, and `"mild"` otherwise;
+- a `main` that prints the converted value and the classification for `21.5`, `-3.0`, and `f64::NAN`.
+
+Constraints: explicit types everywhere, guard clauses for the invalid case, tail expressions for normal paths, no panics, and `#[must_use]` on any function whose result is pointless to discard.
+
+Acceptance: the program prints exactly
+
+```text
+70.7 mild
+26.6 freezing
+NaN invalid
+```
+
+plus a short justification of your classification order and of where you put `#[must_use]`.
+
+:::details Hint
+
+Check `is_finite()` before any comparison — remember from 02.02.02 what every comparison with `NaN` returns.
+
+:::
+
+:::details Solution
+
+1. One defensible implementation:
+
+   ```rust
+   #[must_use]
+   fn celsius_to_fahrenheit(c: f64) -> f64 {
+       c * 9.0 / 5.0 + 32.0
+   }
+
+   #[must_use]
+   fn describe(c: f64) -> &'static str {
+       if !c.is_finite() {
+           return "invalid";
+       }
+       if c <= 0.0 {
+           return "freezing";
+       }
+       if c < 15.0 {
+           return "cold";
+       }
+       "mild"
+   }
+
+   fn main() {
+       for_none_yet(21.5);
+       for_none_yet(-3.0);
+       for_none_yet(f64::NAN);
+   }
+
+   fn for_none_yet(c: f64) {
+       println!("{} {}", celsius_to_fahrenheit(c), describe(c));
+   }
+   ```
+
+2. Expected output:
+
+   ```text
+   70.7 mild
+   26.6 freezing
+   NaN invalid
+   ```
+
+3. Ordering justification: validity is checked first, because every comparison with `NaN` is false and an unchecked `NaN` would fall through to `"mild"` — a classification invented by accident. The remaining thresholds are then ordered from lowest to highest, so each guard can assume the earlier ones did not apply.
+
+4. `#[must_use]` justification: both functions are pure — calling one and discarding the result does nothing at all, so the attribute turns a silent mistake into a warning. A function called for its effect, such as the printing helper, should not carry it.
+
+Notes: `NaN * 9.0 / 5.0 + 32.0` is still `NaN`, so the conversion needs no special case; the policy lives in one place, `describe`. If you would rather not add the helper function, repeating the three `println!` calls in `main` is equally correct — a loop would be shorter still, and loops are the next page. The exact decimal output depends on the shortest round-trip display rule from 02.02.02, not on rounding you write yourself.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state whether a construct produces a value and what type it has;
+- [ ] predict the effect of a semicolon on a block, and repair the resulting E0308;
+- [ ] write an `if` expression whose arms agree, and explain why `else` is required in value position;
+- [ ] write a function signature and say why its types cannot be inferred;
+- [ ] choose a tail expression for the normal path and guards for early exits;
+- [ ] explain what a by-value parameter does, and why `mut` on it is invisible to callers;
+- [ ] recognise `!`, use `todo!()` deliberately, and distinguish divergence from unit; and
+- [ ] build a compile-time table with `const fn` and swap functions through a `fn` pointer.
