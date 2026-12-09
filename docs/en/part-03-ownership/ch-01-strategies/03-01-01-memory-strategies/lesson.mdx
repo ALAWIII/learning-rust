@@ -1,0 +1,357 @@
+---
+title: Memory Strategies and Bug Classes
+description: The three memory-management strategies as answers to one question, the exact mechanism of each memory bug class, and the precise boundary of what safe Rust guarantees.
+page_id: 03.01.01
+location: Part 3 · Ownership and Borrowing → 1 · Strategies
+tier: Core
+Prerequisites: "02.08.01 — Mini-project P1: Number Tools"
+time: "~45 min lesson + ~50 min exercises"
+format: Conceptual — reading and analysis, with one runnable check
+---
+import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx';
+
+# Memory Strategies and Bug Classes
+
+Part 1 named the memory bug classes and the three strategies for managing memory. Part 3 is where Rust's answer becomes precise. Before learning a single ownership rule, you need the problem those rules exist to solve — in enough mechanical detail that each rule, when it arrives, feels inevitable rather than arbitrary.
+
+This page is a map. Every mechanism in Part 3 — ownership, moves, borrows, lifetimes — exists to eliminate one of the bug classes below. By the end you should be able to read a fragment of C and name what goes wrong, and read a Rust refusal and name what it prevented.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Explain the three strategies as answers to one question: who decides when memory is released, and when does that decision execute.
+2. Describe the mechanism of each bug class: dangling pointers, use-after-free, double free, data races, iterator invalidation.
+3. Distinguish undefined behaviour from a wrong value, a controlled panic, and a safe-but-wasteful leak.
+4. State precisely what safe Rust guarantees and what it does not.
+5. Map each bug class to the Part 03 mechanism that prevents it.
+6. Read a short C fragment and name the bug it contains.
+
+:::note What you will run
+
+This is a conceptual page: most of the work is reading and analysis. The C fragments are motivation — read them, never compile or run them; they demonstrate undefined behaviour, which has no reliable output to compare against. The few runnable Rust snippets use only Part 2 syntax; put them in your own project and run with `cargo run`. Snippets marked **preview** use syntax from later pages and are for reading only — some are refused by the compiler on purpose.
+
+:::
+
+## 1. Why this page exists
+
+Ownership is the part of Rust most often learned with a wrong mental model: "the compiler is fighting me", or "it is garbage collection but inconvenient". Both are wrong, and both make the next nine chapters harder than they need to be. The rules are a precise answer to a precise problem, and the problem is worth real money: Microsoft's security response centre and the Chromium project each report that around 70% of their serious security vulnerabilities are memory-safety bugs, with use-after-free the largest single category. These are not exotic failure modes. They are the default failure modes of manual memory management at scale.
+
+You already know the taxonomy from 01.01.01. This page adds the mechanism: what actually happens in memory, step by step, and which Rust feature removes each possibility. Keep one question in mind throughout: for each bug, *what invariant was broken, and who was responsible for upholding it?* In C the answer is always "the programmer, at runtime, by discipline". Rust's entire proposal is to move that responsibility to a checkable place.
+
+## 2. Three strategies, one question
+
+Every program that allocates memory must answer: **when is this memory released?** The three strategies differ in who answers, and in when the answer executes.
+
+| Strategy | Who decides | When decided | What runs at runtime | Cleanup timing |
+| --- | --- | --- | --- | --- |
+| Manual (C) | the programmer | while writing the code | `free` calls, exactly where placed | wherever `free` was placed — or never |
+| Garbage collection (Python) | a runtime algorithm | while the program runs | count updates or tracing cycles | when the collector gets to it |
+| Ownership (Rust) | the compiler | while compiling | ordinary calls at compiler-chosen points | at scope end, deterministically |
+
+```mermaid
+flowchart TD
+    Q["Who decides when memory is released?"] --> M["Manual: the programmer, while writing"]
+    Q --> G["Collector: a runtime algorithm, while running"]
+    Q --> O["Ownership: the compiler, while compiling"]
+    M --> M1["free runs wherever it was placed"]
+    G --> G1["Reclamation runs on the collector's schedule"]
+    O --> O1["Drop calls run at scope ends the compiler chose"]
+```
+
+**Manual.** The pairing rule is simple to state: exactly one `free` per allocation, on every path, after the last use. There are exactly three ways to violate it — too early (dangling pointers and use-after-free), twice (double free), or never (leak). The cost of this strategy is not runtime; it is discipline that does not scale across a team and a decade.
+
+**Garbage collection.** CPython is the concrete example you know: every object carries a reference count, updated on every assignment, and a separate cycle collector reclaims containers that reference each other. A runtime algorithm decides liveness; the programmer never frees. The costs are bookkeeping on pointer operations, memory overhead, and — for tracing collectors — a schedule you do not control. The benefits are real: an entire bug class disappears, and cyclic structures are reclaimed automatically.
+
+**Ownership.** The compiler decides, using rules you will learn in 03.02–03.05, and inserts cleanup calls — *drop* — at scope ends. At runtime there is no collector and no counting: the program executes ordinary calls at points chosen at compile time. The runtime work is exactly the cleanup a careful C programmer would have written by hand, except the placement is machine-checked.
+
+:::note No strategy is free
+
+Modern garbage collectors are sophisticated; "GC is slow" is a slogan, not an analysis. Manual management gives total control and a minimal runtime, and the 70% numbers are the receipt for its cost. Ownership gives deterministic cleanup with no runtime layer, and charges you at compile time instead: the analysis is *conservative* — it never accepts a program that breaks the rules, but it rejects some programs that would actually have been fine. You will meet refusals you must redesign around (03.06), and patterns that need later tools (`Rc`, `RefCell` — Part 08). That is the honest trade, not a defect.
+
+:::
+
+One precision before moving on: "no runtime layer" is a design property of the ownership model. The *checks* are compile-time analysis; what remains at runtime is the cleanup work itself, which every strategy must run in some form.
+
+## 3. The bug classes, mechanism by mechanism
+
+Three terms, used precisely from here on. An **allocation** is a block of memory reserved for your use. A **pointer** is a value holding an address. An allocation is **live** while it is still reserved and valid to access. Every bug class below is a way these three get out of sync.
+
+### Dangling pointers — the state
+
+```c
+int *first(void) {
+    int a[3] = {1, 2, 3};
+    return a;   /* address of a stack array */
+}
+```
+
+`a` lives in `first`'s stack frame. Returning pops the frame; the returned address now refers to memory that the next function call will reuse. The pointer has outlived its target. Notice that nothing has been read yet: *dangling* is a state, not an access.
+
+In Rust, a reference cannot outlive the value it points into. The compiler checks this at every function boundary — borrowing in 03.05, lifetimes in 03.08. Returning a reference to a local is refused, not debugged.
+
+
+{/* 2. Dangling pointer (static) */}
+<img
+  src="/img/part-03/bugs-002-dangling-pointer.svg"
+  alt="A pointer returned from a function points into a stack frame that has been popped, so it outlives its target."
+  width="960"
+  height="540"
+  loading="lazy"
+/>
+
+### Use-after-free — the access
+
+```c
+int *p = malloc(sizeof(int));
+*p = 7;
+free(p);
+*p = 42;   /* write through a pointer to freed memory */
+```
+
+`free` returns the block to the allocator. The value of `p` — the address — is unchanged. Three outcomes are all possible: the block is still mapped, so the write "works"; the block is unmapped, so the program crashes; the block has already been handed to another allocation, so the write silently corrupts someone else's data. The language promises nothing about which. This is undefined behaviour, not "a wrong value".
+
+In Rust, the owner drops the value exactly once, at scope end (03.02); moves make the old binding unusable (03.03); borrows are checked to stay within the owner's life (03.05). There is no safe way to hold a pointer past its allocation.
+
+{/* 1. Use-after-free (animated) */}
+<AnimatedSvg
+  src="/img/part-03/bugs-001-use-after-free.svg"
+  alt="A pointer on the stack keeps pointing at a heap block after the block is freed; a later write through the pointer corrupts data that a new allocation now owns."
+  duration={8}
+/>
+
+
+### Double free — corrupting the allocator
+
+```c
+char *s = malloc(8);
+free(s);
+free(s);   /* the same block returned twice */
+```
+
+Allocators keep bookkeeping metadata — free lists of available blocks. Returning a block twice corrupts that metadata. The effect ranges from an immediate abort to a silently corrupted heap that crashes, or is exploited, many allocations later. The bug is not "freeing memory that is already free"; it is *writing inconsistent state into the allocator itself*.
+
+In Rust, there is one owner per value. When ownership moves, the source binding is invalidated, so two bindings can never both drop the same allocation (03.03). Types that duplicate freely — `Copy` types — own no heap memory at all (03.04).
+
+{/* 3. Double free (animated) */}
+<AnimatedSvg
+  src="/img/part-03/bugs-003-double-free.svg"
+  alt="Freeing the same block twice corrupts the allocator's free list, so two later allocations receive the same block."
+  duration={9}
+/>
+
+### Data races — two threads, one location
+
+```c
+/* shared: int counter = 0; */
+
+/* thread A */          /* thread B */
+counter += 1;           counter += 1;
+```
+
+`counter += 1` is a load, an add, and a store. Interleaved, both threads can read 0 and both store 1: one increment is lost. But the lost update is only the visible symptom. A **data race** — two unsynchronized concurrent accesses to one location, at least one writing — is undefined behaviour in both C's and Rust's memory models. The compiler is entitled to assume races never happen and optimize accordingly, which is why "it only miscounts occasionally" undersells the problem.
+
+In Rust, safe code cannot express a data race. The same borrow rules you will learn for single-threaded code (03.05), plus two marker traits — `Send` and `Sync`, Part 10 — make conflicting concurrent access a compile error. Note the limit honestly: race freedom is not deadlock freedom, and logic errors with locks remain possible (10.05).
+
+{/* 4. Data race (animated) */}
+<AnimatedSvg
+  src="/img/part-03/bugs-004-data-race.svg"
+  alt="Two threads each load the counter as 0, add one, and store 1, so one of the two increments is lost."
+  duration={10}
+/>
+
+### Iterator invalidation — the container moved
+
+```c
+int *buf = malloc(4 * sizeof(int));
+int *first = &buf[0];
+buf = realloc(buf, 8 * sizeof(int));   /* may move the block */
+*first = 1;                            /* first may now dangle */
+```
+
+Growing a buffer may relocate it. `realloc` may extend in place or copy to a new block and free the old one — an implementation detail you must not rely on. Every pointer into the old block is now suspect. In C++ the same failure is called *iterator invalidation*: a vector that grows while you iterate. The general shape: **a view into a container outlives the buffer layout it was created from.**
+
+In Rust, growing a collection requires mutable access, and holding an element reference is a borrow; the two cannot coexist (03.05). Preview — `Vec` is covered in 06.01, borrowing in 03.05; this is for reading, and the compiler refuses it:
+
+```rust
+let mut v = Vec::from([1, 2, 3]);
+let first = &v[0];   // a borrowed view into v's buffer
+v.push(4);           // refused: growth needs exclusive access
+println!("{first}");
+```
+
+The refusal happens at compile time. No runtime check, no exception, no overhead.
+
+{/* 5. Iterator invalidation (static) */}
+<img
+  src="/img/part-03/bugs-005-iterator-invalidation.svg"
+  alt="Growing a buffer moves it, leaving a pointer into the old block dangling. In Rust the same program is refused at compile time."
+  width="960"
+  height="540"
+  loading="lazy"
+/>
+
+### The safe outliers: leaks and bounds
+
+A **leak** is memory allocated, never freed, and no longer reachable. It is wasteful, but no forbidden access ever happens — a leak is *safe*, not undefined behaviour. GC languages leak too, whenever objects stay reachable but are never used again; Rust can leak through reference-count cycles (08.04). Keep this distinction from 01.01.01 sharp: safety is about forbidden accesses, not about efficiency.
+
+{/* 7. Leak (static) */}
+<img
+  src="/img/part-03/bugs-007-leak.svg"
+  alt="A heap block that is never freed and no longer reachable. It wastes memory but is safe, unlike use-after-free."
+  width="960"
+  height="360"
+  loading="lazy"
+/>
+
+**Buffer over-read and overflow** — accessing past an allocation — are undefined behaviour in C. In safe Rust, indexing is bounds-checked: a bad index produces a *defined panic* (02.03.01), never undefined behaviour. That check is a runtime cost, and it is the honest exception to "all ownership checks are compile-time".
+
+{/* 6. Buffer overflow (static) */}
+<img
+  src="/img/part-03/bugs-006-buffer-overflow.svg"
+  alt="C writes past the end of an array into other memory; safe Rust checks the index and panics in a defined way."
+  width="960"
+  height="360"
+  loading="lazy"
+/>
+
+Here is the whole map. The rest of Part 3 is this table, one row at a time:
+
+| Bug class | What goes wrong | Rust mechanism | Page |
+| --- | --- | --- | --- |
+| Dangling pointer | pointer outlives its target | borrows checked against the owner's scope; lifetimes | 03.05, 03.08 |
+| Use-after-free | access through a freed pointer | one owner; drop once; moves invalidate the source | 03.02, 03.03 |
+| Double free | one allocation freed twice | one owner; moves never duplicate ownership | 03.03 |
+| Data race | unsynchronized conflicting access | shared XOR mutable, plus `Send`/`Sync` | 03.05, Part 10 |
+| Iterator invalidation | view outlives the buffer layout | growth needs exclusive access; views are borrows | 03.05, 06.01 |
+| Buffer overflow | access past the bounds | bounds checks, defined panic | 02.03.01 |
+| Leak | unreachable, never freed | not prevented — safe; cycles and tools in 08.04 | — |
+
+## 4. What safe Rust guarantees — and what it does not
+
+State the guarantee precisely, because both overclaiming and underclaiming are common.
+
+**Guaranteed in safe Rust**, assuming sound libraries: no dangling references, no use-after-free, no double free, no buffer overflows, no data races, no iterator invalidation — and deterministic cleanup at scope ends.
+
+**Not guaranteed:** no leaks; no deadlocks; no logic errors; no panics — a panic is a defined, controlled failure, not a safety violation (05.01); no aborts when the machine runs out of resources.
+
+**The boundary is `unsafe`.** The Reference is explicit: `unsafe` does not relax the rules — it transfers responsibility. An `unsafe` block must uphold the same invariants for every possible safe caller; code that does is called *sound*. Part 13 teaches writing it. Until then, the guarantee you rely on is: safe code, built on sound libraries, cannot exhibit the bug classes above. Standard library types are exactly such sound wrappers — `String`, for instance, manages a heap buffer using `unsafe` internally and exposes a safe API. Its representation is documented: a pointer, a length, and a capacity on the stack, pointing at a buffer that is always on the heap. That layout is the running example of 03.02.
+
+Where each piece of work happens:
+
+| Check | When | Runtime cost |
+| --- | --- | --- |
+| Ownership, move and borrow rules | compile time — an analysis, not a runtime mechanism (NLL, 03.06) | none |
+| Bounds checks | runtime | per access; often optimized away — an implementation detail, not a guarantee |
+| Drop calls | runtime, at compiler-chosen points | the cleanup work itself |
+
+Finally, keep **panic** and **undefined behaviour** apart. A panic is a defined outcome: a message, a location, a controlled unwind or abort (05.01). Undefined behaviour is the absence of any promise. "It printed the old value" is not evidence that a C fragment is correct; it is one of the outcomes UB permits.
+
+## 5. Engineering notes
+
+These bugs are expensive for reasons beyond their frequency:
+
+1. **Action at a distance.** The crash site is not the bug site. Allocator corruption surfaces many allocations after the double free that caused it; a use-after-free write corrupts a module that never touched the freed pointer.
+2. **Heisenbugs.** Debug builds "work"; release builds break. Adding a print changes timing and allocator behaviour. UB is optimizer-sensitive by definition, so any observation can change the outcome.
+3. **Testing cannot prove absence.** A passing test exercises one execution; UB is a property of the program, not of a run. The C ecosystem's answer is runtime instrumentation — sanitizers and Valgrind — which finds real instances but costs overhead and only covers executed paths. Valuable, not proofs.
+4. **Rust shifts the check left.** The same mistakes become compile errors with spans and explanations; 03.06 teaches reading them. The cost moves from incident response to design time. Budget for it: your first ownership fights are the fee, not a defect.
+
+## 6. Common misconceptions
+
+:::warning Rust prevents all memory bugs
+
+It prevents the *safety* classes: dangling, use-after-free, double free, overflow, races, invalidation. Leaks are safe and possible; deadlocks and logic errors are possible; and `unsafe` code can break every guarantee if written unsoundly. The claim is precise, not total.
+
+:::
+
+:::warning Use-after-free crashes the program
+
+Sometimes. It can also appear to work, or silently corrupt an unrelated allocation. UB means no promises — the silent cases are the dangerous ones, because they ship.
+
+:::
+
+:::warning The borrow checker runs while my program runs
+
+It does not. Borrow checking is a compile-time analysis; nothing ownership-related executes at runtime except the cleanup calls themselves. Your binary contains no borrow checker.
+
+:::
+
+:::warning Garbage collection prevents data races
+
+GC answers a lifetime question — when is memory released. A race is a concurrency question — who may access this location now. They are orthogonal; GC languages have data races too. Rust's borrowing rules address both because both are about access, not just freeing.
+
+:::
+
+:::warning Dangling, use-after-free and double free are three names for one bug
+
+Three mechanisms: a pointer outliving its target (state), an access through a freed pointer (access), and returning one block to the allocator twice (allocator corruption). They chain, but they are distinct — and Rust prevents each with a different rule.
+
+:::
+
+## 7. Summary
+
+1. The strategies differ in who decides when memory is released and when that decision executes: the programmer while writing (manual), an algorithm while running (GC), the compiler while compiling (ownership).
+2. Each bug class is a broken invariant: dangling is a state, use-after-free an access, double free allocator corruption, a data race unsynchronized conflicting access, iterator invalidation a view outliving its buffer layout.
+3. Undefined behaviour means no promises — not "a wrong value", and not "a crash". A panic, by contrast, is defined and repeatable.
+4. Safe Rust guarantees the safety classes away, with deterministic cleanup; it does not guarantee freedom from leaks, deadlocks, logic errors or panics. The boundary is sound `unsafe` code.
+5. Ownership and borrow checks are compile-time analysis with no runtime layer; bounds checks are the runtime exception; drop calls are ordinary runtime work at compiler-chosen points.
+6. Every row of the bug-class map is a chapter of Part 3. You now know what each mechanism is for before you learn how it works.
+
+### Self-check
+
+1. Which strategy makes its decision at compile time, and what work still runs at runtime?
+
+:::details Solution
+
+1. Ownership: the compiler decides placement while compiling.
+2. At runtime, only the cleanup calls themselves execute, at the scope ends the compiler chose.
+3. No collector, no reference counting, no borrow checking happens at runtime.
+
+:::
+
+2. A pointer whose target was freed, but which has not been used since — which bug class is present, and which one occurs on the next read?
+
+:::details Solution
+
+1. The pointer is dangling: that is the state of outliving the target.
+2. The next read or write through it is use-after-free: the access.
+3. The distinction matters because Rust prevents the state from ever arising in safe code.
+
+:::
+
+3. Why is a memory leak safe while use-after-free is not?
+
+:::details Solution
+
+1. Safety is about forbidden accesses. A leak performs none: the memory stays allocated and is simply never used or freed.
+2. Use-after-free accesses memory that is no longer live — a forbidden access, hence undefined behaviour.
+3. A leak is a correctness or efficiency bug; use-after-free is a safety bug. Different categories, different consequences.
+
+:::
+
+4. Name two things safe Rust does not guarantee.
+
+:::details Solution
+
+1. Any two of: no leaks, no deadlocks, no logic errors, no panics, no aborts on resource exhaustion.
+2. Each is real: cycles leak (08.04), locks can deadlock (10.05), bounds violations panic by design (02.03.01).
+
+:::
+
+5. Which mechanism prevents iterator invalidation, and when does it run?
+
+:::details Solution
+
+1. Shared XOR mutable access: growing a collection needs mutable access, and a live element reference is a shared borrow; the two cannot coexist.
+2. The check is a compile-time analysis (03.05, 03.06) — no runtime check and no exception.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 4.1 — What Is Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) — the tutorial framing of the three rules and the `String` example.
+2. [The Reference — Destructors](https://doc.rust-lang.org/reference/destructors.html) — the precise rules for when values are dropped.
+3. [The Reference — Behavior Considered Undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the authoritative UB list, including data races and dangling access, and the soundness obligation on `unsafe`.
+4. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — the Representation section: pointer, length, capacity, and the always-heap buffer.
+5. [Chromium — Memory safety](https://www.chromium.org/Home/chromium-security/memory-safety/) — the ~70% figure for serious security bugs.
+6. [MSRC — We need a safer systems programming language](https://www.microsoft.com/en-us/msrc/blog/2019/07/we-need-a-safer-systems-programming-language) — Microsoft's ~70% CVE figure.

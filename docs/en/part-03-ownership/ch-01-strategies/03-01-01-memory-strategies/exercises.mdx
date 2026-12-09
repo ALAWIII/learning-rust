@@ -1,0 +1,344 @@
+---
+title: "Exercises: Memory Strategies and Bug Classes"
+description: Eight exercises on the three strategies, reading C bug fragments, predicting undefined behaviour, classifying Rust refusals, debugging an error path, and auditing a faulty allocator function.
+page_id: 03.01.01 · exercises
+location: Part 3 · Ownership and Borrowing → 1 · Strategies
+tier: Core
+Prerequisites: 03.01.01 lesson — Memory Strategies and Bug Classes
+time: "~50 min"
+format: Analysis and design — C fragments to read, Rust previews to reason about, one runnable check
+---
+
+# Exercises: Memory Strategies and Bug Classes
+
+Eight problems, rising difficulty: strategies → classification → reading C → predicting undefined behaviour → Rust refusals → debugging an error path → choosing a strategy → a full audit.
+
+:::note How to work
+
+The C fragments are read-only — never compile or run them; undefined behaviour has no reliable output. Rust snippets marked preview are for reading. The single runnable snippet goes in your own project, run with `cargo run`; expected output is given where it matters.
+
+:::
+
+:::note Syntax you have not learned yet
+
+Previews use `&`, `Vec` and collection methods. Those are covered in 03.05 and 06.01. Here you practice recognizing what a refusal prevents, not writing the code.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Name the strategy (comprehension)
+
+For each property, name the strategy: manual, garbage collection, or ownership.
+
+| # | Property |
+| --- | --- |
+| 1 | Cleanup happens wherever the programmer placed a `free` call |
+| 2 | A runtime algorithm decides which objects are still needed |
+| 3 | The compiler inserts cleanup calls at scope ends |
+| 4 | Every assignment updates a count stored with the object (CPython) |
+| 5 | No runtime bookkeeping, but some correct programs are refused |
+| 6 | Reclamation timing depends on a collector's schedule |
+
+:::details Solution
+
+1. Manual — the decision executes exactly where it was written.
+2. Garbage collection — liveness is decided at runtime.
+3. Ownership — the decision is made at compile time; the calls run at scope ends.
+4. Garbage collection, reference-counting flavour — the count is runtime bookkeeping.
+5. Ownership — the analysis is conservative: sound, but it rejects some programs that would have been fine.
+6. Garbage collection, tracing flavour — you do not control the schedule.
+
+Why it matters: every later comparison — determinism, pauses, overhead — follows from who decides and when the decision executes.
+
+:::
+
+## Exercise 2 ★ — Classify the failure (comprehension)
+
+Name the bug class for each description.
+
+| # | Description |
+| --- | --- |
+| 1 | A function returns the address of one of its local arrays |
+| 2 | A write goes through a pointer whose block was already freed |
+| 3 | The same block is handed back to the allocator twice |
+| 4 | Two threads increment one shared counter with no synchronization |
+| 5 | A buffer grows and relocates while a pointer into it is still held |
+| 6 | An object graph is unreachable but never reclaimed |
+
+:::details Hint
+
+Separate state from access from allocator corruption; then ask whether any forbidden access happens at all.
+
+:::
+
+:::details Solution
+
+1. Dangling pointer — the pointer outlives its target; no access has happened yet.
+2. Use-after-free — the access through a pointer to freed memory.
+3. Double free — allocator metadata corruption.
+4. Data race — unsynchronized conflicting access, at least one write; UB, not just a lost update.
+5. Iterator invalidation — a view outliving the buffer layout it was created from.
+6. Memory leak — wasteful but safe; no forbidden access occurs.
+
+Why it matters: rows 1–5 are safety bugs Rust refuses; row 6 is a bug Rust permits. The line between them is the guarantee boundary.
+
+:::
+
+## Exercise 3 ★★ — Read the C (code reading)
+
+For each fragment: name the bug class, state whether the behaviour is undefined or merely wrong, and give the one-line mechanism.
+
+1.
+
+```c
+int *p = malloc(sizeof(int));
+*p = 7;
+free(p);
+printf("%d\n", *p);
+```
+
+2.
+
+```c
+char *s = malloc(8);
+free(s);
+free(s);
+```
+
+3.
+
+```c
+int *bad(void) {
+    int x = 5;
+    return &x;
+}
+```
+
+:::details Solution
+
+1. Use-after-free (a read). Undefined behaviour: the block is no longer live; the read may return the old value, garbage, or crash.
+2. Double free. Undefined behaviour: the allocator's free-list metadata is corrupted; effects range from abort to delayed heap corruption.
+3. Dangling pointer. `x` dies when `bad` returns; the returned address refers to a dead stack frame. The state is created here; the UB occurs when the caller reads through it.
+
+Why it matters: fragment 3 creates a bug without any access — precise vocabulary lets you name the state before it becomes an access.
+
+:::
+
+## Exercise 4 ★★ — Predict the unpredictable (prediction)
+
+Consider this C fragment:
+
+```c
+int *p = malloc(sizeof(int));
+*p = 7;
+free(p);
+printf("%d\n", *p);
+```
+
+1. List three different outcomes this program could produce on different machines or builds.
+2. Explain why no single output can be predicted, even in principle.
+3. Why might it often print `7`, and why is that the most dangerous outcome?
+4. Contrast: run this Rust snippet in your own project.
+
+```rust
+fn main() {
+    let a = [1, 2, 3];
+    let i = a.len();
+    println!("{}", a[i]);
+}
+```
+
+State exactly what happens, and why this failure is categorically different from the C one.
+
+:::details Hint
+
+Freed memory is often still mapped — the allocator, not the OS, owns it now. For the Rust snippet, `i` is not a compile-time constant index.
+
+:::
+
+:::details Solution
+
+1. Any three of: prints `7`; prints an unrelated value (the block was reused); crashes with a segmentation fault; behaves differently under optimization.
+2. The read is undefined behaviour: the language makes no promises, so every outcome is permitted. The result depends on allocator state, mapping, and optimizer assumptions — none of which the program controls.
+3. Freed blocks are frequently still mapped and untouched, so the old bytes are readable. That is dangerous because the bug ships: it "works" in testing and corrupts data later, elsewhere.
+4. The Rust program compiles and then panics at runtime: the index equals the length, which is out of bounds. Expect a panic message of the form `index out of bounds: the len is 3 but the index is 3` (wording paraphrased). The failure is defined, repeatable, and located — a bounds check converted a would-be over-read into a controlled panic, never UB.
+
+Why it matters: "defined failure" versus "no promises" is the single most important distinction in this chapter.
+
+:::
+
+## Exercise 5 ★★★ — Name the refusal (error diagnosis)
+
+Each Rust preview is refused by the compiler. For each: name the C bug class it corresponds to, state the rule that refuses it, and give the page that explains the rule.
+
+1.
+
+```rust
+let s = String::from("hello");
+let t = s;
+println!("{t}");
+println!("{s}");
+```
+
+2.
+
+```rust
+let mut s = String::from("hello");
+let r = &s;
+s.push_str("!");
+println!("{r}");
+```
+
+3.
+
+```rust
+let mut v = Vec::from([1, 2, 3]);
+let first = &v[0];
+v.push(4);
+println!("{first}");
+```
+
+:::details Hint
+
+Ask what each snippet would be in C: a stale pointer after a transfer, a write during a read, a growth under a live view.
+
+:::
+
+:::details Solution
+
+1. The use-after-free family. `s` was moved into `t`; using `s` afterwards would access a value whose ownership has transferred. One owner per value; moves invalidate the source. Explained in 03.03.
+2. The aliasing family behind iterator invalidation. `r` is a shared borrow still live at the `println!`; `push_str` needs mutable access. Shared XOR mutable refuses the overlap. Explained in 03.05, with the analysis refined in 03.06.
+3. Iterator invalidation itself. `first` is a view into `v`'s buffer; `push` may relocate it and needs exclusive access while `first` is live. Same rule as 2, applied to growth. Explained in 03.05; `Vec` in 06.01.
+
+Notes: all three refusals happen at compile time. In C, each fragment would compile and misbehave at runtime — that difference is the entire proposal of Part 3.
+
+:::
+
+## Exercise 6 ★★★ — The error path (debugging)
+
+This C function is correct on the success path and broken on the failure path. `read_file` returns 0 on failure.
+
+```c
+int load(const char *path) {
+    char *buf = malloc(1024);
+    if (buf == NULL) return -1;
+    if (!read_file(path, buf)) {
+        free(buf);
+        /* failure path */
+    }
+    process(buf);
+    free(buf);
+    return 0;
+}
+```
+
+1. Which inputs trigger the broken path?
+2. Name both bugs that occur on it, in the order they happen.
+3. Fix the function with a one-line change.
+4. Explain, in prose, how single-owner discipline prevents this whole class — no Rust syntax required.
+
+:::details Hint
+
+Trace the failure path line by line past the comment. What is missing?
+
+:::
+
+:::details Solution
+
+1. Any path where `read_file` fails: the `free` runs, but execution continues instead of returning.
+2. First, use-after-free: `process(buf)` reads a freed block. Then, double free: the final `free(buf)` returns the same block again.
+3. Add `return -1;` immediately after `free(buf);` inside the failure branch:
+
+```c
+if (!read_file(path, buf)) {
+    free(buf);
+    return -1;
+}
+```
+
+4. With one owner per allocation, cleanup is tied to the owner's scope, not to hand-placed calls on each path. Every exit — success, failure, early return — leaves the scope, and the value is dropped exactly once. The bug class disappears because there is no path on which a human must remember to free. Rust's rules and drop placement are 03.02.
+
+Why it matters: error paths are where manual management fails most often, because they are the paths tests exercise least.
+
+:::
+
+## Exercise 7 ★★★★ — Choose a strategy (design, open-ended)
+
+For each context, choose a memory-management strategy and defend the choice. Several answers are defensible; the defence is the deliverable.
+
+1. A hard-real-time audio callback that must finish every 5 ms, with no exceptions.
+2. A throwaway data-analysis script where developer time dominates everything.
+3. A long-lived service holding a cache whose objects can reference each other in cycles.
+
+For each: your choice, two reasons, and one honest cost of your choice. Steelman the strategy you rejected for context 3.
+
+:::details Hint
+
+Match the failure mode each strategy tolerates against the failure mode the context cannot tolerate.
+
+:::
+
+:::details Solution
+
+A model answer — other defences are valid:
+
+1. Ownership (or disciplined manual management). Reasons: cleanup timing is deterministic, and there are no collector pauses to blow the 5 ms budget. Cost: compile-time design effort; some patterns need restructuring. A tracing GC is the wrong tool here regardless of its average throughput — the budget is about the worst case, not the average.
+2. Garbage collection, for example Python. Reasons: no lifetime design at all, and the fastest path from question to answer. Cost: runtime overhead and non-deterministic cleanup — both irrelevant for a throwaway script.
+3. Genuine trade-off. A tracing GC reclaims cycles automatically — the strongest case for GC in this entire exercise. Rust's `Rc` cycles leak by design (08.04); the Rust answer is a design change: `Weak` for back-references, or an arena with indices (08.07). Cost of the Rust choice: you must design the ownership graph up front. Cost of the GC choice: pauses and overhead for the whole service, forever.
+
+Why it matters: strategy choice is requirements engineering. "Which is best" is unanswerable; "which failure can this system not tolerate" is answerable.
+
+:::
+
+## Exercise 8 ★★★★ — Full audit (integrated, open-ended)
+
+Audit this C function. Assume `n` is at least 1.
+
+```c
+int *make_window(int n) {
+    int *tmp = malloc((size_t)n * sizeof(int));
+    int local[4] = {0};
+    if (n <= 4) {
+        return local;
+    }
+    if (n > 1024) {
+        return NULL;
+    }
+    return tmp;
+}
+```
+
+1. Identify both bugs and the exact inputs that trigger each.
+2. Classify each: undefined behaviour, or safe-but-wasteful? Justify with the forbidden-access test.
+3. Explain why the two bugs belong to different categories even though both are "memory bugs".
+4. Sketch, in prose, how an ownership-based redesign removes both — name the Part 03 pages whose rules do the work. What would the function return instead of a raw pointer?
+
+:::details Hint
+
+Walk the three return statements separately. For each, ask: who owns the allocation afterwards, and is the returned memory live?
+
+:::
+
+:::details Solution
+
+1. Bug 1: `n` from 1 to 4 returns `local`, a stack array — a dangling pointer the moment the function returns. Bug 2: `n` above 1024 returns `NULL` without freeing `tmp` — the allocation leaks on every such call.
+2. Bug 1 is undefined behaviour *when the caller accesses the result*: the access targets a dead stack frame. Bug 2 is safe-but-wasteful: the memory stays allocated and unreachable; no forbidden access ever occurs.
+3. The categories differ because safety is about accesses, not efficiency. The dangling return enables a forbidden access; the leak enables none. One is a security-grade bug, the other a resource bug — both real, only one unsound.
+4. Redesign: one owner per allocation; the returned value is an owned, growable buffer whose cleanup is tied to its owner's scope, so every exit path drops exactly once and no stack memory ever escapes. Moves (03.03) transfer ownership to the caller; drop at scope end (03.02) reclaims `tmp` on the rejecting path automatically. The rejection itself would be reported as a value — absence or failure, `Option`/`Result` in 04.03 and Part 05 — instead of an in-band `NULL`. No raw pointer crosses the boundary at all.
+
+Why it matters: this is the whole chapter in one function — a lifetime bug and a resource bug, side by side, with the guarantee boundary running exactly between them.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain each strategy as who decides when memory is released, and when that decision executes;
+- [ ] name the mechanism of each bug class: dangling, use-after-free, double free, data race, iterator invalidation;
+- [ ] separate undefined behaviour from defined panic, wrong value, and safe leak;
+- [ ] state what safe Rust guarantees and name at least two things it does not;
+- [ ] read a short C fragment and classify its bug precisely;
+- [ ] look at a Rust refusal and name the bug class it prevents and the page that explains it; and
+- [ ] defend a strategy choice for a given context, including the honest cost.
