@@ -1,0 +1,364 @@
+---
+title: Ownership Rules
+description: The three ownership rules, what scope and drop mean precisely, and String as the running example of a value that owns a heap buffer.
+page_id: 03.02.01
+location: Part 3 · Ownership and Borrowing → 2 · Ownership
+tier: Core
+Prerequisites: 03.01.01 — Memory Strategies and Bug Classes
+time: "~50 min lesson + ~60 min exercises"
+format: Rules and traces — annotated code, a layout diagram, and drop timelines
+---
+
+# Ownership Rules
+
+03.01.01 ended with a map: every memory bug class, and the Rust mechanism that removes it. This page starts filling in the first column. Ownership is the foundation — three rules, stated precisely, that make use-after-free and double free unrepresentable in safe code. Everything else in Part 3 is a consequence or a refinement of these rules.
+
+The running example is `String`, because it is the simplest type you already know that owns something worth freeing: a heap buffer. Integers will serve as the contrast — values with nothing to clean up.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. State the three ownership rules and identify the owner of a value in a snippet.
+2. Predict exactly when a value is dropped: at scope end, on reassignment, or never at a shadowing point.
+3. Describe what a `String` owns — the pointer, length and capacity on the stack, and the buffer on the heap.
+4. Explain why assignment of a `String` moves rather than copies, and what the compiler refuses afterwards.
+5. Trace ownership across a function call and a return.
+6. Distinguish the language's drop guarantee from the library's allocation behaviour and from implementation details.
+
+:::note What you will run
+
+Every snippet uses Part 2 syntax plus the ownership rules introduced here. Put them in your own project and run with `cargo run`. Expected output is given where it matters. One diagnostic is shown trimmed and paraphrased — it is flagged as such, and the rule it reports is stated in prose.
+
+:::
+
+## 1. Why this page exists
+
+Manual memory management fails in exactly three ways, as 03.01.01 showed: free too early, free twice, or never free. All three are failures of *bookkeeping* — keeping track of who is responsible for an allocation and whether they have already acted. The discipline does not scale across a team and a decade, and the ~70% security-bug figures are the receipt.
+
+Ownership replaces that bookkeeping with a compile-time check. The insight is small: if every allocation has exactly one responsible party, and that party's responsibility ends at a syntactically visible point, then "who frees this, and when" has a machine-checkable answer. No runtime collector, no reference counts, no pauses. The rules are the whole mechanism; the rest of Part 3 is what happens when you want to share access without transferring responsibility.
+
+## 2. The three rules
+
+:::important The ownership rules
+
+1. Each value in Rust has an **owner**.
+2. There can be only **one owner at a time**.
+3. When the owner goes out of scope, the value is **dropped**.
+
+:::
+
+Three words need precision before the rules do any work.
+
+**Value.** The data itself — the `String` with its buffer, the integer, the array. Not the name. A value can exist without a name (a temporary), and a name can be rebound to a different value.
+
+**Owner.** The binding currently responsible for the value. In this page the owner is always a `let` binding or a function parameter. Values can also be owned by struct fields and collection elements; those are covered in 04.01 and 06.01, and the rules apply to them identically.
+
+**Drop.** Running the value's destructor — the cleanup code for its type. For `String`, drop frees the heap buffer. For `i32`, there is nothing to free, so drop is a no-op. The compiler inserts the drop call; you never write it. The full destructor machinery, including how to write your own, is 08.03.
+
+Rule 2 is the one that prevents double free. If ownership transfers, the source binding stops being the owner — it becomes unusable, and the compiler will not let you read or drop through it again. Rule 3 is the one that prevents leaks-by-forgetting: cleanup is tied to a syntactic point, not to a programmer's memory.
+
+## 3. Scope and drop
+
+A **scope** is the region from a binding's declaration to the end of its enclosing block (02.01.01). Drop happens when control leaves that region — not necessarily at the end of the function.
+
+### 3.1 Blocks are scopes
+
+```rust
+fn main() {
+    let outer = String::from("outer");
+    {
+        let inner = String::from("inner");
+        println!("{inner}");
+    } // inner drops here
+    println!("{outer}");
+} // outer drops here
+```
+
+`inner` is dropped at the closing brace of the inner block, while `outer` is still alive. This is the primary tool for releasing a value early: give it a smaller scope. You will use this in the exercises to bound peak memory.
+
+### 3.2 Order within a scope
+
+When several bindings leave scope together, they drop in **reverse order of declaration** — last declared, first dropped. This is a language rule, not an implementation detail.
+
+```rust
+fn main() {
+    let a = String::from("a");
+    let b = String::from("b");
+    {
+        let c = String::from("c");
+        let d = String::from("d");
+    } // d drops, then c
+} // b drops, then a
+```
+
+The drop sequence is `d`, `c`, `b`, `a`. When multiple scopes are left at once — a `return`, for instance — they are exited from the inside outwards, and each scope's bindings drop in reverse declaration order.
+
+### 3.3 Reassignment drops the old value
+
+```rust
+let mut s = String::from("first");
+s = String::from("second"); // "first" is dropped here, immediately
+println!("{s}");
+```
+
+Assignment runs the destructor of the left-hand side's current value before storing the new one. The old buffer is freed at the assignment, not at scope end. This is the mechanism for "free this now and replace it."
+
+### 3.4 Shadowing does not drop
+
+```rust
+let s = String::from("first");
+let s = String::from("second"); // "first" is NOT dropped here
+println!("{s}");
+```
+
+A second `let` with the same name creates a *new binding*. The first binding is hidden, not ended — its value is still initialized and still associated with the enclosing block. Both values drop at scope end, in reverse declaration order: `second` first, then `first`. This discharges the promise from 02.01.01: shadowing hides a name; it does not free the old value.
+
+:::warning Shadowing is not a cleanup tool
+
+If you need the old value freed before the scope ends, use reassignment on a `mut` binding, or an inner block. Shadowing delays nothing and frees nothing early.
+
+:::
+
+### 3.5 Every exit path
+
+Drop is inserted at *every* point where control leaves a scope: normal fall-through, an early `return`, a `break` or `continue` that exits the block, and unwinding after a panic. You do not write cleanup on the error path; the scope handles it. This is why the C error-path bug from 03.01.01's exercises cannot occur in safe Rust.
+
+There are limits, and they are worth stating honestly: `std::process::exit` and `std::process::abort` terminate without running destructors, and a panic configured to abort does the same. Drop is guaranteed for normal scope exit and unwinding, not for every conceivable termination.
+
+## 4. What a String owns
+
+`String` is the running example because its ownership is visible. The standard library documents its representation: three components stored on the stack — a pointer to the bytes, a length, and a capacity — pointing at a buffer that is **always on the heap**.
+
+```rust
+let s = String::from(" hello ");
+println!("{}", s.len());      // 7
+println!("{}", s.capacity()); // at least 7; the exact value is not guaranteed
+```
+
+```mermaid
+flowchart LR
+    B["binding s (stack)"] --> S["String: pointer, length 7, capacity"]
+    S -->|"points to"| H["heap buffer:
+    space h e l l o space"]
+```
+
+The diagram is conceptual. The default representation does not guarantee field order (02.03.01); the pointer-length-capacity triple is the documented model, not a layout promise.
+
+Three facts to keep separate:
+
+| Claim | Status |
+| --- | --- |
+| A `String` owns its heap buffer; drop frees it | Language + library contract |
+| Length is the byte count in use; capacity is the buffer size; length is at most capacity | Documented guarantee |
+| The exact capacity after `String::from`, and the growth factor on `push_str` | Implementation detail — do not rely on it |
+
+`len()` counts **bytes**, not characters (02.02.02). `" hello "` is seven bytes: five letters and two spaces. `"héllo"` would be six bytes, because `é` occupies two in UTF-8.
+
+### 4.1 Construction and allocation
+
+| Expression | Allocates? | What you get |
+| --- | --- | --- |
+| `String::from("text")` | Yes — copies the literal's bytes into a fresh heap buffer | An owned `String` |
+| `"text".to_string()` | Yes | An owned `String` |
+| `format!("{x}")` | Yes | An owned `String` |
+| `String::new()` | No — empty, zero capacity | An owned, empty `String` |
+| `"text"` (a literal) | No — bytes live in the binary | A `&'static str`, borrowed text (03.07, 03.09) |
+
+`String::with_capacity(n)` allocates room for at least `n` bytes up front, avoiding repeated reallocation as you append. The capacity you get may exceed `n`; the guarantee is the lower bound.
+
+### 4.2 Growing
+
+`push_str` appends to the buffer. If the current capacity suffices, no reallocation happens. If it does not, the buffer grows — typically by allocating a larger block, copying, and freeing the old one. The growth factor is unspecified; only `len <= capacity` is guaranteed. This is the same relocation hazard behind iterator invalidation (03.01.01), and 03.05 will show how borrowing rules make it safe.
+
+## 5. Ownership in motion
+
+### 5.1 A drop timeline
+
+```rust
+fn main() {
+    let a = String::from("a");
+    {
+        let b = String::from("b");
+        let c = String::from("c");
+        println!("{b} {c}");
+    }
+    let d = String::from("d");
+    println!("{a} {d}");
+}
+```
+
+| Event | Action | Alive afterwards |
+| --- | --- | --- |
+| `let a` | allocate "a" | a |
+| `let b` | allocate "b" | a, b |
+| `let c` | allocate "c" | a, b, c |
+| inner block ends | drop c, then drop b | a |
+| `let d` | allocate "d" | a, d |
+| `main` ends | drop d, then drop a | none |
+
+Four allocations, four drops, each exactly once. No path through this function leaks or double-frees.
+
+### 5.2 Assignment moves
+
+```rust
+let s1 = String::from("hello");
+let s2 = s1;
+println!("{s2}");
+```
+
+`s1` and `s2` would both point at the same heap buffer if Rust copied the stack triple. Both would then try to free it at scope end — a double free. Rust's answer is rule 2: the assignment **moves** ownership. The stack triple is copied to `s2`, and `s1` is invalidated. Only `s2` is the owner; only `s2` drops the buffer.
+
+Using `s1` afterwards is refused:
+
+```rust
+let s1 = String::from("hello");
+let s2 = s1;
+println!("{s1}"); // refused
+```
+
+The diagnostic, trimmed and paraphrased:
+
+```sh
+error[E0382]: borrow of moved value: `s1`
+  |
+  | let s2 = s1;   value moved here
+  | println!("{s1}");  value borrowed here after move
+```
+
+The rule in prose: after a move, the source binding is not the owner and cannot be read, borrowed, or dropped. Moves in full — including partial moves and moves through calls and returns — are 03.03.
+
+### 5.3 Integers copy
+
+```rust
+let x = 5;
+let y = x;
+println!("{x} {y}"); // both usable
+```
+
+`i32` is `Copy`: assignment duplicates the value, and both bindings remain owners of their own independent copies. There is no heap buffer, no double-free risk, and nothing to invalidate. The full `Copy`/`Clone` distinction is 03.04; for now, the rule of thumb is that types owning heap memory move, and plain scalar types copy.
+
+### 5.4 Across a function boundary
+
+```rust
+fn shout(mut s: String) -> String {
+    s.push_str("!");
+    s
+}
+
+fn main() {
+    let a = String::from("hi");
+    let b = shout(a); // a moves into the parameter
+    println!("{b}");  // b owns the returned value
+} // b drops here; a was moved, so nothing drops for a
+```
+
+Passing `a` by value moves it into the parameter; `a` is unusable in `main` afterwards. The function owns the value for the duration of the call. Returning it moves ownership back out to `b`. One allocation, one owner at every instant, one drop.
+
+This is also why passing a large array by value is expensive (02.03.01): `[f64; 10_000]` is `Copy`, so the call copies 80 KB. Borrowing — 03.05 — exists to let a function use a value without taking ownership.
+
+## 6. Engineering notes
+
+1. **Deterministic cleanup.** You know the exact point a buffer is freed: the end of its owner's scope, or the reassignment that replaces it. This is what makes Rust suitable for latency-sensitive code where a collector pause is unacceptable.
+2. **Resources beyond memory.** The same scope-end mechanism closes files, releases locks and flushes buffers. The pattern is called RAII; 08.03 covers writing destructors for your own types. In this page, `String`'s buffer is the resource.
+3. **Allocation is the cost, not ownership.** The ownership checks add no runtime work. What costs time is the heap allocation in `String::from`, `to_string` and `format!`, and the copying when a buffer grows. Reuse a `mut String` with `clear` and `push_str` when you would otherwise allocate in a loop; borrow with `&str` when you only need to read (03.05, 03.07).
+4. **Leaks are still possible.** Ownership prevents double free and use-after-free; it does not prevent every leak. Reference-count cycles leak by design (08.04), and `mem::forget` can suppress a drop safely. The guarantee is about forbidden accesses, not about maximal efficiency.
+
+## 7. Common misconceptions
+
+:::warning Drop happens at the end of the function
+
+Drop happens at the end of the owner's scope, which may be an inner block. And reassignment drops the old value immediately, mid-scope. Scope, not function, is the unit.
+
+:::
+
+:::warning Shadowing frees the old value
+
+It does not. The shadowed value stays alive until the enclosing scope ends. Shadowing changes which name you see; it changes nothing about lifetime.
+
+:::
+
+:::warning Rust tracks owners with reference counts at runtime
+
+There are no counts and no runtime tracking for ordinary ownership. The compiler determines the owner statically and inserts drop calls. Reference counting exists as an opt-in library type (`Rc`, 08.04), not as the default mechanism.
+
+:::
+
+:::warning Drop is guaranteed to run no matter how the program ends
+
+Normal scope exit and unwinding run destructors. `process::exit`, `process::abort`, and a panic set to abort do not. Design cleanup that must happen on every path around normal scope exit, not around forced termination.
+
+:::
+
+:::warning Assigning a String copies the buffer
+
+It copies the stack triple and moves ownership; the heap buffer is not duplicated. The source binding becomes unusable precisely so that two owners cannot free the same buffer.
+
+:::
+
+## 8. Summary
+
+1. Three rules: each value has one owner; only one owner at a time; the value drops when the owner leaves scope.
+2. Scope is the block, not the function. Inner blocks drop their bindings at their own closing brace, in reverse declaration order.
+3. Reassignment drops the old value immediately; shadowing does not drop anything early.
+4. A `String` owns a heap buffer through a stack-side pointer, length and capacity. `len` counts bytes; capacity is at least `len`; the exact capacity and growth factor are implementation details.
+5. Assigning a non-`Copy` value moves it; the source is unusable afterwards. `Copy` scalars duplicate instead.
+6. Ownership is checked at compile time with no runtime layer; the costs you pay are allocation and copying, not bookkeeping.
+
+### Self-check
+
+1. State the three ownership rules.
+
+:::details Solution
+
+1. Each value has an owner.
+2. There is only one owner at a time.
+3. When the owner goes out of scope, the value is dropped.
+
+:::
+
+2. In the timeline of §5.1, why does `c` drop before `b`, and why do both drop before `d` is created?
+
+:::details Solution
+
+1. Within a scope, bindings drop in reverse declaration order; `c` was declared after `b`.
+2. The inner block ends before the `let d` statement, so its bindings are dropped at that closing brace, earlier in program order than `d`'s creation.
+
+:::
+
+3. Does `let s = String::from("a"); let s = String::from("b");` free `"a"` at the second line?
+
+:::details Solution
+
+1. No. The second `let` shadows; it does not end the first binding's scope.
+2. Both values drop at the end of the enclosing block, `"b"` first, then `"a"`.
+3. To free `"a"` immediately, reassign a `mut` binding instead.
+
+:::
+
+4. What does a `String` own, and what is freed when it drops?
+
+:::details Solution
+
+1. It owns a heap buffer, referenced through a stack-side pointer, length and capacity.
+2. Drop frees that heap buffer.
+3. The stack triple itself is reclaimed as part of the frame; the meaningful cleanup is the heap allocation.
+
+:::
+
+5. Why does the compiler refuse `println!("{s1}")` after `let s2 = s1;` for a `String`?
+
+:::details Solution
+
+1. The assignment moved ownership to `s2`; `s1` is no longer the owner.
+2. Reading through `s1` would access a value whose responsibility has transferred — the use-after-move that rules 1 and 2 exist to prevent.
+3. For an `i32`, the same code compiles, because `Copy` types duplicate rather than move.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 4.1 — What Is Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) — the tutorial framing of the three rules and the `String` example.
+2. [The Reference — Destructors](https://doc.rust-lang.org/reference/destructors.html) — drop scopes, reverse declaration order, assignment dropping the left-hand value, and termination paths that skip destructors.
+3. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — the Representation section, `new`, `with_capacity`, and the capacity guarantees.
+4. [The Reference — Behavior Considered Undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — why double free and dangling access are UB, the motivation for rule 2.

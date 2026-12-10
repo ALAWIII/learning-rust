@@ -1,0 +1,444 @@
+---
+title: "Exercises: Ownership Rules"
+description: Ten exercises on identifying owners, predicting drop order, separating shadowing from reassignment, reading String layout, tracing calls, diagnosing move and initialization errors, and designing ownership.
+page_id: 03.02.01 · exercises
+location: Part 3 · Ownership and Borrowing → 2 · Ownership
+tier: Core
+Prerequisites: 03.02.01 lesson — Ownership Rules
+time: "~60 min"
+format: Snippet-based — traces, predictions, diagnosis, refactoring and design
+---
+
+# Exercises: Ownership Rules
+
+Ten problems, rising difficulty: owners and scope → drop order → shadowing versus reassignment → `String` layout → call traces → error diagnosis → debugging → refactoring → an algorithmic trace → a design decision.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Trace exercises ask you to write the event sequence before opening the solution. No crates are needed.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Owners and scopes (comprehension)
+
+For each `String` value, name its owner and the point where its scope ends.
+
+```rust
+fn main() {
+    let a = String::from("a");
+    {
+        let b = String::from("b");
+        let c = String::from("c");
+    }
+    let d = String::from("d");
+}
+```
+
+:::details Solution
+
+1. `"a"` is owned by `a`; its scope ends at the closing brace of `main`.
+2. `"b"` is owned by `b`; its scope ends at the closing brace of the inner block.
+3. `"c"` is owned by `c`; same inner-block end.
+4. `"d"` is owned by `d`; its scope ends at the closing brace of `main`.
+
+Why it matters: scope is the block, not the function. Getting this wrong is the root of most "why is this still alive" confusion.
+
+:::
+
+## Exercise 2 ★★ — Predict the drop order (prediction)
+
+Write the exact sequence of drops for this program, then state what changes if the inner block's braces are removed.
+
+```rust
+fn main() {
+    let first = String::from("first");
+    let second = String::from("second");
+    {
+        let third = String::from("third");
+        let fourth = String::from("fourth");
+    }
+    let fifth = String::from("fifth");
+}
+```
+
+:::details Hint
+
+Two rules: a scope's bindings drop at its closing brace, in reverse declaration order; scopes exit from the inside outwards.
+
+:::
+
+:::details Solution
+
+1. At the inner block's closing brace: `fourth`, then `third`.
+2. At the end of `main`: `fifth`, then `second`, then `first`.
+3. Full sequence: fourth, third, fifth, second, first.
+4. Without the inner braces, all five bindings share one scope and drop in reverse declaration order at the end of `main`: fifth, fourth, third, second, first. The inner block is what moves `third` and `fourth` earlier.
+
+Why it matters: reverse declaration order is a language guarantee, and block structure is your lever for controlling cleanup timing.
+
+:::
+
+## Exercise 3 ★★ — Shadowing versus reassignment (code reading)
+
+Two programs:
+
+```rust
+// Program 1
+fn main() {
+    let mut s = String::from("one");
+    s = String::from("two");
+    println!("{s}");
+}
+```
+
+```rust
+// Program 2
+fn main() {
+    let s = String::from("one");
+    let s = String::from("two");
+    println!("{s}");
+}
+```
+
+1. What does each print?
+2. In each program, when is the buffer holding `"one"` freed?
+3. At the `println!`, how many `String` values are alive in each program?
+
+:::details Solution
+
+1. Both print `two`.
+2. Program 1: `"one"` is freed at the reassignment, before the `println!`. Program 2: `"one"` is freed at the end of `main`, after the `println!`.
+3. Program 1: one value alive at the `println!` (`"two"`). Program 2: two values alive (`"one"` hidden but still initialized, and `"two"`).
+
+Why it matters: identical output, different lifetimes. If `"one"` held a large buffer or a file handle, the two programs would differ in peak resource use — and shadowing would be the wrong tool.
+
+:::
+
+## Exercise 4 ★★ — Read the String (code reading)
+
+```rust
+fn main() {
+    let s = String::from("héllo");
+    println!("{}", s.len());
+    println!("{}", s.capacity() >= s.len());
+    let empty = String::new();
+    println!("{}", empty.capacity());
+}
+```
+
+1. Predict the output.
+2. Explain why `len()` is not 5.
+3. Is the exact value of `s.capacity()` guaranteed? What is guaranteed?
+4. Where does the buffer live, and what frees it?
+
+:::details Hint
+
+`é` is two bytes in UTF-8. `String::new()` allocates nothing.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+6
+true
+0
+```
+
+2. `len()` counts bytes. `h`, `l`, `l`, `o` are one byte each; `é` is two. Total 6, not 5 characters.
+3. The exact capacity is not guaranteed; it is an implementation detail. The guarantee is `capacity >= len`, so the comparison prints `true`.
+4. The buffer is on the heap. It is freed when `s` drops at the end of `main`. `empty` has no buffer to free.
+
+Why it matters: byte counts, capacity bounds and heap ownership are the three facts you will reuse in every `String` trace.
+
+:::
+
+## Exercise 5 ★★★ — Trace the call (prediction)
+
+```rust
+fn consume(s: String) -> usize {
+    s.len()
+}
+
+fn main() {
+    let a = String::from("hello");
+    let n = consume(a);
+    println!("{n}");
+}
+```
+
+1. Who owns the buffer at each point: after `let a`, during `consume`, after the call?
+2. How many heap allocations occur, and how many drops?
+3. Where does the drop happen?
+4. What happens if you add `println!("{a}");` after the call?
+
+:::details Solution
+
+1. After `let a`: `a` owns it. During `consume`: the parameter `s` owns it (ownership moved in). After the call: nobody — `s` was dropped when `consume` returned; `a` is moved-from.
+2. One allocation (`String::from`), one drop.
+3. The drop happens at the end of `consume`'s scope, when the parameter `s` goes out of scope. `consume` returns only the `usize`, not the `String`.
+4. The compiler refuses: `a` was moved into `consume`, so reading it afterwards is a use-after-move (E0382). To keep `a` usable you would borrow instead — 03.05.
+
+Why it matters: a by-value parameter takes ownership and drops it unless it returns the value. This is the trace behind every "why can't I use this after the call" error.
+
+:::
+
+## Exercise 6 ★★★ — Two refusals (error diagnosis)
+
+For each snippet: name the rule violated, describe the diagnostic in prose, and give a fix that preserves the intent.
+
+1.
+
+```rust
+fn main() {
+    let s = String::from("data");
+    let t = s;
+    println!("{s}");
+    println!("{t}");
+}
+```
+
+2.
+
+```rust
+fn main() {
+    let flag = true;
+    let s;
+    if flag {
+        s = String::from("yes");
+    }
+    println!("{s}");
+}
+```
+
+:::details Hint
+
+Snippet 1 is about ownership transfer. Snippet 2 is about whether the binding is initialized on every path.
+
+:::
+
+:::details Solution
+
+1. Rule 2: one owner at a time. `let t = s` moves ownership; `s` is no longer usable. The compiler reports a borrow of moved value (E0382), pointing at the move and at the later use. Fixes: print `t` only; or clone if two independent buffers are genuinely needed (`let t = s.clone();` — 03.04); or borrow (`let t = &s;` — 03.05).
+2. Definite initialization: the compiler must prove `s` is assigned on every path before use. The `if` without `else` leaves a path where `s` is uninitialized, so it reports use of a possibly-uninitialized binding (E0381). Fixes: initialize at declaration (`let s = String::new();`), or add an `else` branch that assigns, or restructure so the use is inside the initialized path.
+
+Why it matters: these are the two most common ownership-adjacent refusals you will meet, and both are compile-time — never a runtime surprise.
+
+:::
+
+## Exercise 7 ★★★ — The accumulating greeting (debugging)
+
+This program is meant to print one greeting per name. It does not.
+
+```rust
+fn main() {
+    let names = ["Ada", "Grace", "Alan"];
+    let mut greeting = String::from("Hi ");
+    for name in names {
+        greeting.push_str(name);
+        println!("{greeting}");
+    }
+}
+```
+
+1. What does it actually print?
+2. Explain the bug in terms of what `push_str` does to the owned buffer.
+3. Give two fixes: one that reuses the buffer, one that creates a fresh value each iteration.
+4. For the fresh-value fix, when does each greeting drop, and what does that imply for peak memory?
+
+:::details Hint
+
+`push_str` appends; it does not replace. Think about where a binding's scope ends inside a loop body.
+
+:::
+
+:::details Solution
+
+1. Actual output:
+
+```text
+Hi Ada
+Hi AdaGrace
+Hi AdaGraceAlan
+```
+
+2. `push_str` appends to the same owned buffer. The buffer is never reset, so each iteration adds to the previous content.
+3. Fix A — reuse: call `greeting.clear();` before `push_str(name)` each iteration (or truncate back to the prefix length). Fix B — fresh value: move the creation inside the loop:
+
+```rust
+for name in names {
+    let greeting = format!("Hi {name}");
+    println!("{greeting}");
+}
+```
+
+4. In Fix B, each `greeting` is declared inside the loop body, so it drops at the end of that iteration. Only one greeting buffer is alive at a time; peak memory is bounded by the longest single greeting, not the sum. Fix A keeps one buffer whose capacity grows to the longest greeting and is then reused.
+
+Why it matters: loop-body scope is a cleanup boundary. Creating the value inside the loop gives you per-iteration drop for free.
+
+:::
+
+## Exercise 8 ★★★★ — Release earlier (refactoring)
+
+This function holds three large buffers alive until the end, even though each is used in only one phase.
+
+```rust
+fn process() {
+    let input = String::from("a very large input buffer");
+    println!("read {}", input.len());
+
+    let mut cleaned = String::from("a very large cleaned buffer");
+    cleaned.push_str(" done");
+    println!("cleaned {}", cleaned.len());
+
+    let report = format!("report on {} bytes", cleaned.len());
+    println!("{report}");
+}
+```
+
+Refactor so that each buffer is dropped as soon as its phase finishes, using only scope and ownership. State the peak number of live buffers before and after, and give the acceptance criterion.
+
+:::details Hint
+
+A value drops at the end of its owner's scope. Give each phase its own scope. Watch what later phases still need from earlier ones.
+
+:::
+
+:::details Solution
+
+1. Wrap each phase in a block. The report needs `cleaned.len()`, so compute the length before `cleaned`'s block ends and carry the `usize` out (a `Copy` value):
+
+```rust
+fn process() {
+    let cleaned_len;
+    {
+        let input = String::from("a very large input buffer");
+        println!("read {}", input.len());
+    } // input drops here
+
+    {
+        let mut cleaned = String::from("a very large cleaned buffer");
+        cleaned.push_str(" done");
+        cleaned_len = cleaned.len();
+        println!("cleaned {}", cleaned_len);
+    } // cleaned drops here
+
+    {
+        let report = format!("report on {cleaned_len} bytes");
+        println!("{report}");
+    } // report drops here
+}
+```
+
+2. Before: up to three buffers alive simultaneously. After: at most one.
+3. Acceptance: each buffer's last use precedes the closing brace of its block; no buffer is referenced after its block; the printed output is unchanged.
+
+Why it matters: scope is the tool for bounding peak memory without any runtime mechanism. The `usize` crosses the boundary because it is `Copy` and owns nothing.
+
+:::
+
+## Exercise 9 ★★★★ — Format the readings (algorithmic)
+
+Reuse the P1 temperature core. Build a formatted label for each reading and trace the allocations.
+
+```rust
+fn celsius_to_fahrenheit(c: f64) -> f64 {
+    c * 9.0 / 5.0 + 32.0
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    for c in readings {
+        let f = celsius_to_fahrenheit(c);
+        let label = format!("{c:.1} C -> {f:.1} F");
+        println!("{label}");
+    }
+}
+```
+
+1. Give the exact output.
+2. How many `String` allocations does the loop perform, and when does each drop?
+3. What is the maximum number of label buffers alive at once?
+4. Modify the program to also print the number of readings processed, without storing the labels.
+
+:::details Hint
+
+`{:.1}` renders one decimal place. Each `format!` creates a fresh owned `String` scoped to the loop body.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+7.0 C -> 44.6 F
+21.5 C -> 70.7 F
+-3.0 C -> 26.6 F
+```
+
+2. Three allocations, one per iteration. Each `label` drops at the end of its loop-body iteration.
+3. One. The previous label is dropped before the next is created.
+4. Add a counter outside the loop and print it after:
+
+```rust
+let mut count = 0;
+for c in readings {
+    let f = celsius_to_fahrenheit(c);
+    let label = format!("{c:.1} C -> {f:.1} F");
+    println!("{label}");
+    count += 1;
+}
+println!("processed {count}");
+```
+
+The counter is an integer, not a `String`; it adds no heap allocation. The labels are still created and dropped one at a time.
+
+Why it matters: an algorithm that formats per item has a predictable allocation-and-drop rhythm. Knowing it lets you reason about memory without storing everything.
+
+:::
+
+## Exercise 10 ★★★★ — Who owns the report? (design, open-ended)
+
+You need a function that builds a multi-line text report as a `String`.
+
+1. Option A: `fn build_report() -> String` creates and returns the buffer. Option B: `fn fill_report(buf: String) -> String` takes a buffer by value and returns it. For each, state who owns the buffer before the call, during the call, and after — and what happens if the caller ignores the return value.
+2. Choose one for a caller that builds a report, prints it, then builds a second report. Justify with the rules.
+3. A colleague suggests: "To free the first report before building the second, just shadow it — `let report = build_report();` again." Explain precisely what happens to the first report's memory and when it is actually freed.
+4. Name one thing neither option guarantees about memory.
+
+:::details Hint
+
+Track the owner at each instant. Remember the difference between reassignment and shadowing, and what drop does and does not promise.
+
+:::
+
+:::details Solution
+
+A model answer — other defensible choices exist:
+
+1. Option A: before the call the caller owns nothing relevant; during the call the function owns the buffer it creates; after, the caller owns the returned `String`. If the caller writes `build_report();` as a statement, the returned temporary drops at the end of that statement. Option B: the caller owns `buf` before; it moves into the parameter (the caller's binding becomes unusable); the callee owns it during; ownership returns to the caller. If the return is ignored, the returned value drops at the end of the statement, and the original binding was already moved.
+2. Option A is simpler for this caller: each call yields a fresh owned `String`. To free the first before building the second, reassign a `mut` binding (`report = build_report();`), which drops the old value immediately. Option B adds a move in and out without benefit when the caller has no buffer to reuse.
+3. Shadowing does not free the first report at the shadow point. Both `String` values stay alive until the enclosing scope ends; the first drops then, after the second (reverse declaration order). To free immediately, use reassignment or an inner block — not shadowing.
+4. Neither guarantees freedom from leaks in all designs (a reference-count cycle can leak — 08.04), nor that destructors run on forced termination (`process::exit`, abort). Neither says anything about capacity growth during building.
+
+Why it matters: ownership design is deciding who is responsible at each instant and where responsibility ends. The rules make the answer checkable; shadowing is not a cleanup mechanism.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the three ownership rules and identify the owner of a value;
+- [ ] predict drop order within and across nested scopes;
+- [ ] explain why reassignment drops the old value but shadowing does not;
+- [ ] describe what a `String` owns and separate guarantees from implementation details;
+- [ ] trace ownership through a call and a return;
+- [ ] diagnose use-after-move and possibly-uninitialized refusals and fix them;
+- [ ] use scope to release values earlier and bound peak memory; and
+- [ ] justify an ownership choice for a function's buffer.
