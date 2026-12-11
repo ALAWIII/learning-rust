@@ -1,0 +1,338 @@
+---
+title: Lifetimes I
+description: Why references need lifetimes, how annotations connect inputs to outputs across function boundaries, and the signature-only elision rules that make most annotations unnecessary.
+page_id: 03.08.01
+location: Part 3 · Ownership and Borrowing → 8 · Lifetimes I
+tier: Core
+Prerequisites: 03.07.01 — Slices
+time: "~55 min lesson + ~65 min exercises"
+format: Contracts and regions — annotated signatures, scope traces, and elision tables
+---
+
+# Lifetimes I
+
+03.06 showed a refusal you could not yet fix: a function returning a reference to a local value. 03.07 showed signatures that return views and said the compiler accepts them "by elision". This page explains both. A **lifetime** is the region where a reference is valid. Most of the time the compiler computes it for you; at function boundaries you sometimes have to write the connection down.
+
+Lifetimes are not a new mechanism. They are the same borrow checking from 03.05–03.06, extended across function boundaries. Nothing about them runs in your program.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Explain why a reference needs a lifetime and why function boundaries need annotations.
+2. Read and write `&'a T`, `&'a mut T`, and `fn f<'a>(...)` signatures.
+3. Predict which input a returned reference is tied to, and how long the result may be used.
+4. Apply the three elision rules and know when they fail.
+5. Explain why annotations constrain rather than extend life, and why returning a reference to a local is refused.
+6. Choose between returning a view and returning an owned value.
+
+:::note What you will run
+
+Snippets use Part 2 syntax plus ownership, borrowing and slices from 03.02–03.07. Put them in your own project and run with `cargo run`. Expected output is given where it matters. `'static` appears only as a forward reference (03.09). Methods and `impl` blocks are 04.01; the elision rule involving `&self` is stated here but not exercised with code. Refusals are described in prose; diagnostics are not reproduced.
+
+:::
+
+## 1. Why lifetimes exist
+
+Inside one function, the checker sees every statement. It knows where each owner is created, where each borrow is created, and where each is last used. It can compute regions directly.
+
+A function call breaks that visibility. When you call `trimmed(s)`, the checker does not re-analyze `trimmed`'s body at the call site. It uses the **signature** as a contract. If the signature says the result is a view, the checker must know *whose* view — which input's region bounds the result. Without that connection, it cannot prove the result is used safely.
+
+Lifetimes are the names for those connections. They are compile-time regions, not runtime values, and they do not keep anything alive. They state constraints the caller and callee must satisfy.
+
+## 2. The mental model: regions, not durations
+
+Every reference has a region where it is valid. Every owner has a scope where its value is live. The rule from 03.05 is: the reference's region must be inside the owner's live region.
+
+```mermaid
+flowchart TD
+    A["owner a: long region"] --> C["choose returns a or b"]
+    B["owner b: short region"] --> C
+    C --> R["result region: intersection of inputs"]
+    R --> U["use result only inside the short region"]
+```
+
+A lifetime parameter like `'a` is a **region variable**. You do not choose its length; the caller's usage determines it, and the checker verifies the constraints. Writing `'a` does not make a value live longer. It says "this output is valid wherever this input is valid" — and if the input's region is short, the output's region is short too.
+
+Three consequences to fix now:
+
+1. Lifetimes are compile-time only. No lifetime information is stored in the binary.
+2. Annotations are constraints, not instructions. They cannot extend a value's life.
+3. The checker uses the signature, not the body, at call sites. A body that happens to return the first argument does not teach the checker anything unless the signature says so.
+
+## 3. Writing lifetime annotations
+
+The syntax has three parts: declare the parameter, use it on inputs, use it on outputs.
+
+```rust
+fn trimmed<'a>(s: &'a str) -> &'a str {
+    s.trim()
+}
+```
+
+Read it as: "for any region `'a`, given a text view valid for `'a`, return a text view valid for `'a`." The result is tied to the input. This is exactly what elision would infer (§4), so you would normally omit the annotation.
+
+### 3.1 Returning one of two inputs
+
+```rust
+fn prefer_left<'a>(left: &'a str, right: &'a str) -> &'a str {
+    if !left.is_empty() {
+        left
+    } else {
+        right
+    }
+}
+```
+
+Both inputs share `'a`, and the output uses `'a`. The checker cannot know which branch runs, so it requires the result to be valid in the **intersection** of the two input regions — effectively, no longer than the shorter-lived input.
+
+```rust
+fn main() {
+    let a = String::from("long");
+    let result;
+    {
+        let b = String::from("short");
+        result = prefer_left(&a, &b);
+    } // b drops here
+    // println!("{result}"); // refused: result may point into b
+}
+```
+
+The refusal is correct even though `prefer_left` happens to return `a` here. The signature promised only "valid while both inputs are valid", and `b` is gone.
+
+### 3.2 Tying the output to one input
+
+When the result always comes from one input, say so with two lifetimes:
+
+```rust
+fn left<'a, 'b>(a: &'a str, _b: &'b str) -> &'a str {
+    a
+}
+
+fn main() {
+    let a = String::from("long");
+    let result;
+    {
+        let b = String::from("short");
+        result = left(&a, &b);
+    } // b drops here
+    println!("{result}"); // long — result is tied only to a
+}
+```
+
+Output:
+
+```text
+long
+```
+
+Over-constraining with a single `'a` when the inputs are independent is a common API mistake. It forces callers to keep both values alive even when only one matters.
+
+### 3.3 Mutable references
+
+The same syntax applies to `&'a mut T`:
+
+```rust
+fn identity_mut<'a>(s: &'a mut String) -> &'a mut String {
+    s
+}
+
+fn main() {
+    let mut s = String::from("x");
+    let r = identity_mut(&mut s);
+    r.push_str("!");
+    println!("{r}"); // x!
+    println!("{s}"); // x! — r's last use was the previous line
+}
+```
+
+Output:
+
+```text
+x!
+x!
+```
+
+The exclusive loan is returned to the caller and ends at its last use, exactly as in 03.06. Elision would infer this signature too.
+
+### 3.4 What cannot be fixed by annotation
+
+```rust
+fn dangling() -> &String {
+    let s = String::from("x");
+    &s // refused
+}
+```
+
+No annotation helps. The owner is local and drops when the function returns. The signature would need a region that outlives the function, and no input provides one. Return the owned `String`, or accept a reference and return a view of that input.
+
+## 4. Elision: the three rules
+
+Most signatures do not need annotations because the compiler applies **lifetime elision** — a fixed set of signature-only rules. They are not inference from the body.
+
+:::important The elision rules
+
+1. Each elided lifetime in an input position gets its own fresh lifetime parameter.
+2. If there is exactly one input lifetime position, elided or not, that lifetime is assigned to every elided output lifetime.
+3. If there are multiple input lifetime positions but one of them is `&self` or `&mut self`, the lifetime of `self` is assigned to every elided output lifetime.
+
+If, after applying these rules, an output lifetime is still unknown, the signature is refused and you must write it explicitly.
+
+:::
+
+| Signature | Result | Rule |
+| --- | --- | --- |
+| `fn trim(s: &str) -> &str` | `fn trim<'a>(s: &'a str) -> &'a str` | 2 |
+| `fn id_mut(s: &mut String) -> &mut String` | tied to `s` | 2 |
+| `fn pick(a: &str, b: &str) -> &str` | refused: two inputs, no `self` | none applies |
+| `fn get(&self, k: &str) -> &str` | tied to `self` | 3 |
+| `fn lit() -> &str` | refused: no input lifetime | none applies |
+| `fn lit() -> &'static str` | accepted: explicit `'static` | written |
+
+Two clarifications. Rule 1 gives *distinct* lifetimes to distinct inputs; elision does not merge them. Rule 3 is why methods that return views usually need no annotations (methods in full are 04.01). And a string literal can be returned as `&'static str` because its bytes live for the whole program; `'static` is covered in 03.09.
+
+## 5. Choosing views or owned values
+
+The decision is ownership, not syntax:
+
+1. **Return a view** when the result points into an input the caller owns. Elision or one lifetime usually suffices.
+2. **Return owned data** when the function creates the data. A local `String` cannot be returned as a view.
+3. **Tie the output to the right input.** If only one input can be returned, use independent lifetimes so callers are not over-constrained.
+4. **Do not reach for `'static` to silence a dangling error.** It is a claim about the data's life, not a repair (03.09).
+
+```rust
+fn label(c: f64) -> String {
+    let f = c * 9.0 / 5.0 + 32.0;
+    format!("{f:.1}")
+}
+
+fn main() {
+    println!("{}", label(7.0));
+    println!("{}", label(21.5));
+    println!("{}", label(-3.0));
+}
+```
+
+Output:
+
+```text
+44.6
+70.7
+26.6
+```
+
+The function creates the text, so it returns ownership. Trying to return `&s[..]` here is the dangling pattern from §3.4.
+
+## 6. Engineering notes
+
+1. **Let elision work.** Write annotations only when the rules fail or when you need independent lifetimes. Extra annotations are noise and can over-constrain.
+2. **Read the output's tie.** When a function returns a reference, ask which input it is tied to. That tells you how long the result may be used.
+3. **Prefer the least constraining correct signature.** Independent lifetimes give callers freedom; a shared lifetime is a real constraint, not a default.
+4. **Return owned data from constructors.** If the function builds the value, the caller should own it. Views are for borrowing existing data.
+5. **Lifetimes are documentation.** A signature with `'a` on one input and the output tells every caller exactly what the result depends on.
+
+## 7. Common misconceptions
+
+:::warning Lifetimes keep values alive longer
+
+They do not. They are constraints the checker verifies. An annotation cannot extend a value's life; it can only describe which regions must contain which.
+
+:::
+
+:::warning 'a is a duration I choose
+
+`'a` is a region variable determined by the call site. You declare the relationship; the caller's scopes supply the regions. You cannot pick a length that makes a dangling reference valid.
+
+:::
+
+:::warning Elision means the compiler reads the body
+
+Elision is signature-only. The compiler does not inspect the body to decide output lifetimes. If the rules cannot determine an output, you must annotate, even if the body obviously returns one input.
+
+:::
+
+:::warning All references in a signature share one lifetime
+
+Rule 1 gives each elided input its own lifetime. Sharing happens only when you write it, or when rule 2 or 3 assigns an output from a single input or `self`.
+
+:::
+
+:::warning Adding 'static fixes a dangling reference
+
+`'static` claims the data lives for the whole program. A local `String` does not. The claim would be false, and the checker refuses it. Return owned data instead (03.09).
+
+:::
+
+:::warning Lifetimes are runtime metadata
+
+They are compile-time regions. Nothing about lifetimes is stored or checked in the binary. The only runtime cost of a reference is the pointer itself.
+
+:::
+
+## 8. Summary
+
+1. A lifetime is the region where a reference is valid. Function signatures need lifetimes to connect outputs to inputs across boundaries.
+2. `fn f<'a>(x: &'a str) -> &'a str` declares a region variable and ties the output to the input. The caller's scopes determine the region.
+3. Returning one of two inputs with a shared lifetime limits the result to the shorter input; independent lifetimes tie it to one input only.
+4. Elision is three signature-only rules: fresh input lifetimes, single-input output assignment, and `self` output assignment. If they fail, annotate.
+5. Annotations constrain; they never extend life. Returning a reference to a local is refused regardless of annotation.
+6. Return views of inputs; return owned data when the function creates it. `'static` is a life claim, not a repair (03.09).
+
+### Self-check
+
+1. Why does a function returning a reference need a lifetime connection to an input?
+
+:::details Solution
+
+1. The checker uses the signature, not the body, at call sites.
+2. It must know which input's region bounds the result.
+3. Without that connection it cannot prove the result is used while valid.
+
+:::
+
+2. What does `fn f<'a>(a: &'a str, b: &'a str) -> &'a str` promise about the result's region?
+
+:::details Solution
+
+1. The result is valid only while both inputs are valid.
+2. Its region is the intersection of the two input regions.
+3. If either input drops, the result may no longer be used.
+
+:::
+
+3. Apply elision to `fn trim(s: &str) -> &str`.
+
+:::details Solution
+
+1. Rule 1 gives the input a fresh lifetime `'a`.
+2. Rule 2 sees exactly one input lifetime and assigns it to the output.
+3. The expanded form is `fn trim<'a>(s: &'a str) -> &'a str`.
+
+:::
+
+4. Why is `fn pick(a: &str, b: &str) -> &str` refused?
+
+:::details Solution
+
+1. Rule 1 gives two distinct input lifetimes.
+2. Rule 2 does not apply because there are two inputs.
+3. Rule 3 does not apply because there is no `self`; the output lifetime is unknown.
+
+:::
+
+5. Can an annotation make `fn bad() -> &String { let s = String::from("x"); &s }` compile?
+
+:::details Solution
+
+1. No. The owner is local and drops at return.
+2. Annotations constrain regions; they cannot extend a value's life.
+3. Return the owned `String`, or accept a reference and return a view of it.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Rust Reference](https://doc.rust-lang.org/reference/) — the authoritative language rules, including lifetimes and elision.
+2. [The Reference — Destructors](https://doc.rust-lang.org/reference/destructors.html) — drop scopes that bound the regions references may occupy.
+3. [The Reference — Behavior Considered Undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — why dangling access is undefined behaviour, the hazard lifetimes prevent.
+4. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — the owner whose scope bounds text views.

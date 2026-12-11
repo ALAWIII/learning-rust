@@ -1,0 +1,473 @@
+---
+title: "Exercises: Lifetimes I"
+description: Ten exercises on reading lifetime signatures, writing annotations, expanding elision, predicting region limits, diagnosing missing-lifetime and dangling errors, refactoring over-constrained APIs, and choosing views versus owned returns.
+page_id: 03.08.01 · exercises
+location: Part 3 · Ownership and Borrowing → 8 · Lifetimes I
+tier: Core
+Prerequisites: 03.08.01 lesson — Lifetimes I
+time: "~65 min"
+format: Snippet-based — signatures, prediction, diagnosis, refactoring and design
+---
+
+# Exercises: Lifetimes I
+
+Ten problems, rising difficulty: reading signatures → writing annotations → elision expansion → region prediction → mutable loans → refusals → debugging a dangling return → refactoring over-constrained lifetimes → an algorithmic trace → designing an API.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`'static` appears only as a forward reference to 03.09. The elision rule involving `&self` is stated but not exercised with code; methods and `impl` blocks are 04.01. Iterator methods appear as shapes already used in Part 02; iterators in full are 06.05.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the tie (comprehension)
+
+For each signature, say which input the output is tied to, or whether the signature is refused without annotation.
+
+| # | Signature |
+| --- | --- |
+| 1 | `fn a(s: &str) -> &str` |
+| 2 | `fn b(x: &str, y: &str) -> &str` |
+| 3 | `fn c<'a, 'b>(x: &'a str, y: &'b str) -> &'a str` |
+| 4 | `fn d<'a>(x: &'a str, y: &'a str) -> &'a str` |
+| 5 | `fn e() -> &'static str` |
+| 6 | `fn f(s: &mut String) -> &mut String` |
+
+:::details Solution
+
+1. Tied to `s` (elision rule 2).
+2. Refused without annotation: two inputs, no `self`, output unknown.
+3. Tied to `x` only; `y` is independent.
+4. Tied to both; result limited by the shorter input.
+5. Explicit `'static`; no input needed because the data lives for the program.
+6. Tied to `s` (elision rule 2).
+
+Why it matters: the output's tie tells you how long the result may be used.
+
+:::
+
+## Exercise 2 ★ — Write the annotation (syntax)
+
+Write each signature with explicit lifetimes where needed.
+
+1. A function `trim` that returns a trimmed view of its input.
+2. A function `pick` that returns one of two inputs, with the result limited by both.
+3. A function `left` that always returns the first input, with independent lifetimes.
+4. A function `lit` that returns a string literal.
+5. A function `id_mut` that returns the mutable reference it received.
+
+:::details Hint
+
+Use elision where it works. Annotate when the rules fail or when you need independence.
+
+:::
+
+:::details Solution
+
+1. `fn trim(s: &str) -> &str` (elision suffices).
+2. `fn pick<'a>(a: &'a str, b: &'a str) -> &'a str`.
+3. `fn left<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`.
+4. `fn lit() -> &'static str`.
+5. `fn id_mut(s: &mut String) -> &mut String` (elision suffices).
+
+Why it matters: annotations are contracts. Write the least constraining correct one.
+
+:::
+
+## Exercise 3 ★★ — Expand the elision (code reading)
+
+For each, write the fully explicit form or explain the refusal.
+
+1. `fn trim(s: &str) -> &str`
+2. `fn two(a: &str, b: &str) -> &str`
+3. `fn get(&self, k: &str) -> &str`
+4. `fn lit() -> &str`
+5. `fn left<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`
+
+:::details Hint
+
+Apply the three rules in order. Rule 3 needs a receiver; methods are 04.01.
+
+:::
+
+:::details Solution
+
+1. `fn trim<'a>(s: &'a str) -> &'a str` — rules 1 and 2.
+2. Refused. Rule 1 gives `'a` and `'b`; rule 2 fails (two inputs); rule 3 fails (no `self`). Output unknown.
+3. `fn get<'a, 'b>(&'a self, k: &'b str) -> &'a str` — rules 1 and 3.
+4. Refused. No input lifetime; output unknown. Write `&'static str` if returning a literal.
+5. Already explicit; output tied to `a` only.
+
+Why it matters: elision is mechanical, not clever. Knowing the rules predicts every refusal.
+
+:::
+
+## Exercise 4 ★★ — Region limits (prediction)
+
+```rust
+fn choose<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if a.len() >= b.len() {
+        a
+    } else {
+        b
+    }
+}
+
+fn left<'a, 'b>(a: &'a str, _b: &'b str) -> &'a str {
+    a
+}
+
+fn main() {
+    let a = String::from("long");
+    let r1;
+    {
+        let b = String::from("short");
+        r1 = left(&a, &b);
+    }
+    println!("{r1}");
+
+    let r2;
+    {
+        let b = String::from("short");
+        r2 = choose(&a, &b);
+    }
+    // println!("{r2}"); // line X
+}
+```
+
+1. Give the output of the active `println!`.
+2. Is line X refused? Why?
+3. `choose` happens to return `b` here. Does that change the answer?
+4. How would you change `choose`'s signature to make line X compile if it always returned `a`?
+
+:::details Hint
+
+The signature promises a region; the body's actual choice does not relax it.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+long
+```
+
+2. Yes. `choose` ties the result to both inputs; `b` dropped before line X, so the result's region has ended.
+3. No. The checker uses the signature, not the body. The promise was "valid while both inputs are valid".
+4. Use independent lifetimes and tie the output to `a`: `fn choose<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`.
+
+Why it matters: over-constraining a signature forces callers to keep values alive unnecessarily.
+
+:::
+
+## Exercise 5 ★★★ — Mutable loans across a boundary (prediction)
+
+```rust
+fn identity_mut<'a>(s: &'a mut String) -> &'a mut String {
+    s
+}
+
+fn main() {
+    let mut s = String::from("x");
+    let r = identity_mut(&mut s);
+    r.push_str("!");
+    println!("{r}");
+    println!("{s}");
+}
+```
+
+1. Give the exact output.
+2. Which region bounds `r`?
+3. Why is `println!("{s}")` allowed after `r` was used?
+4. What would make the final `println!` refused?
+
+:::details Hint
+
+The exclusive loan is returned to the caller. Its region ends at its last use.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+x!
+x!
+```
+
+2. The region of the exclusive loan on `s`, tied to the input lifetime `'a`.
+3. `r`'s last use is the first `println!`; the loan ends there, so `s` is accessible afterwards.
+4. Move `println!("{r}")` after `println!("{s}")`, or otherwise use `r` after reading `s`. Then the exclusive loan is live across the read.
+
+Why it matters: returning a reference does not change the liveness rules from 03.06.
+
+:::
+
+## Exercise 6 ★★★ — Three refusals (error diagnosis)
+
+For each: name the rule violated, describe the refusal in prose, and fix it.
+
+1.
+
+```rust
+fn pick(a: &str, b: &str) -> &str {
+    a
+}
+```
+
+2.
+
+```rust
+fn bad() -> &str {
+    let s = String::from("x");
+    &s[..]
+}
+```
+
+3.
+
+```rust
+fn nothing() -> &str {
+    "hi"
+}
+```
+
+:::details Hint
+
+Snippet 1 has two inputs and no receiver. Snippet 2 returns a view of a local. Snippet 3 has no input lifetime.
+
+:::
+
+:::details Solution
+
+1. Elision cannot determine the output lifetime. Fix: `fn pick<'a, 'b>(a: &'a str, b: &'b str) -> &'a str` if it always returns `a`, or a shared `'a` if it may return either.
+2. The local `String` drops at return; the view would dangle. Fix: return `String`, or accept a `&str` input and return a view of it.
+3. No input lifetime exists, so elision cannot assign an output. Fix: `fn nothing() -> &'static str` because the literal lives for the program.
+
+Why it matters: two of the three are signature problems; one is an ownership problem. Annotations fix the former, never the latter.
+
+:::
+
+## Exercise 7 ★★★ — The dangling label (debugging)
+
+This function is refused.
+
+```rust
+fn label(c: f64) -> &str {
+    let f = c * 9.0 / 5.0 + 32.0;
+    let s = format!("{f:.1}");
+    &s[..]
+}
+
+fn main() {
+    println!("{}", label(7.0));
+    println!("{}", label(21.5));
+    println!("{}", label(-3.0));
+}
+```
+
+1. Explain the refusal.
+2. Fix the function so the caller receives the text.
+3. Give the exact output after the fix.
+4. Could adding a lifetime annotation fix it without changing the return type? Why?
+
+:::details Hint
+
+The function creates the data. Ask who owns it when the function returns.
+
+:::
+
+:::details Solution
+
+1. `s` is local and drops when `label` returns; the returned view would point into freed memory.
+2. Return ownership:
+
+```rust
+fn label(c: f64) -> String {
+    let f = c * 9.0 / 5.0 + 32.0;
+    format!("{f:.1}")
+}
+```
+
+3. Output:
+
+```text
+44.6
+70.7
+26.6
+```
+
+4. No. Annotations constrain regions; they cannot extend the life of a local. The data must be owned by the caller or by something that outlives the call.
+
+Why it matters: constructors return owned values. Views are for borrowing existing data.
+
+:::
+
+## Exercise 8 ★★★★ — Loosen the contract (refactoring)
+
+This API is over-constrained.
+
+```rust
+fn pick<'a>(a: &'a str, b: &'a str) -> &'a str {
+    a
+}
+
+fn main() {
+    let a = String::from("kept");
+    let result;
+    {
+        let b = String::from("temporary");
+        result = pick(&a, &b);
+    }
+    // println!("{result}"); // refused
+}
+```
+
+1. Why is the final `println!` refused even though `pick` always returns `a`?
+2. Refactor the signature so the call compiles and the result is usable after `b` drops.
+3. Give the output after the fix.
+4. State the acceptance criteria.
+
+:::details Hint
+
+The body always returns `a`. The signature should say so.
+
+:::
+
+:::details Solution
+
+1. The shared `'a` ties the result to both inputs. `b` drops before the use, so the promised region has ended.
+2.
+
+```rust
+fn pick<'a, 'b>(a: &'a str, b: &'b str) -> &'a str {
+    a
+}
+```
+
+3. Output:
+
+```text
+kept
+```
+
+4. Acceptance: the result is usable after `b` drops; no clone; no `'static`; the signature ties the output only to `a`; the body unchanged.
+
+Why it matters: independent lifetimes give callers freedom. Over-constraining is an API bug, not a safety feature.
+
+:::
+
+## Exercise 9 ★★★★ — Longest word (algorithmic)
+
+```rust
+fn longest<'a>(words: &[&'a str]) -> &'a str {
+    let mut best = words[0];
+    for w in words {
+        if w.len() > best.len() {
+            best = *w;
+        }
+    }
+    best
+}
+
+fn main() {
+    let words = ["a", "bb", "ccc"];
+    let result;
+    {
+        let slice = &words[..];
+        result = longest(slice);
+    }
+    println!("{result}");
+}
+```
+
+1. Give the exact output.
+2. Which lifetime bounds `result`: the slice borrow, or the elements' lifetime `'a`?
+3. Why is `result` usable after `slice`'s borrow ends?
+4. What happens if `words` is empty? How would you handle it?
+5. If the elements were views into a local `String` that drops before the use, would `result` still be usable?
+
+:::details Hint
+
+The slice is a borrowed container of borrowed text. The result points into the text, not the container.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+ccc
+```
+
+2. The elements' lifetime `'a`. The slice borrow has its own elided lifetime, distinct from `'a`.
+3. The result points into the text elements, which outlive the slice borrow. The slice borrow ends inside the block; the text is still live.
+4. `words[0]` panics on an empty slice. Handle it by returning an `Option<&'a str>` (04.03) or by documenting a non-empty precondition and checking with `is_empty`.
+5. No. The result is tied to the elements' lifetime; if the owner of the text drops, the result's region ends.
+
+Why it matters: nested references have separate lifetimes. The output's tie determines what must stay alive.
+
+:::
+
+## Exercise 10 ★★★★ — Design the signatures (integrated, open-ended)
+
+Design signatures for five functions. For each, say whether elision suffices, explicit lifetimes are needed, or an owned return is required — and defend the choice.
+
+1. `trim_view` — returns a trimmed view of input text.
+2. `first_non_empty` — returns the first non-empty of two inputs, or the second if both are empty.
+3. `left_only` — always returns the first of two inputs.
+4. `make_label` — builds a new label from a number.
+5. `longest_word` — returns the longest element of a slice of text views.
+
+Then answer:
+
+6. For each, say what must stay alive while the result is used.
+7. Why is `'static` not a fix for a dangling return?
+8. Steelman returning `String` from every function. What does it cost?
+
+:::details Hint
+
+Match the output's tie to where the data actually comes from. Constructors own; views borrow.
+
+:::
+
+:::details Solution
+
+A model answer — other defensible choices exist:
+
+1. `fn trim_view(s: &str) -> &str`. Elision rule 2 ties the result to the input. No allocation.
+2. `fn first_non_empty<'a>(a: &'a str, b: &'a str) -> &'a str`. May return either, so a shared lifetime limits the result to both inputs.
+3. `fn left_only<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`. Always returns `a`; independent lifetimes avoid over-constraining.
+4. `fn make_label(n: f64) -> String`. Creates data; must return ownership.
+5. `fn longest_word<'a>(words: &[&'a str]) -> &'a str`. Result tied to the elements' lifetime, not the slice borrow. Non-empty precondition or `Option` return (04.03).
+6. `trim_view`: the input text. `first_non_empty`: both inputs. `left_only`: the first input only. `make_label`: nothing — the caller owns the result. `longest_word`: the text elements, not the slice.
+7. `'static` claims the data lives for the whole program. A local does not. The claim would be false; return owned data instead (03.09).
+8. The steelman: uniform signatures, no lifetime questions, no dangling returns. The cost: every call allocates, hot paths degrade, and callers cannot borrow existing data cheaply. Views are the honest default when the data already exists.
+
+Why it matters: lifetime design is API design. The signature tells callers exactly what the result depends on and what it costs.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain why function boundaries need lifetime connections;
+- [ ] read and write `&'a T`, `&'a mut T`, and `fn f<'a>` signatures;
+- [ ] apply the three elision rules and know when they fail;
+- [ ] predict which input bounds a returned reference;
+- [ ] use independent lifetimes to avoid over-constraining;
+- [ ] diagnose missing-lifetime and dangling-return refusals;
+- [ ] choose views versus owned returns; and
+- [ ] explain why annotations constrain rather than extend life.
