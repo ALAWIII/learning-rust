@@ -1,0 +1,505 @@
+---
+title: "Exercises: References and Borrowing"
+description: Ten exercises on parameter contracts, writing borrows, predicting liveness and iteration behavior, diagnosing borrow conflicts, debugging an invisible-mut mistake, replacing clones with borrows, and choosing an API shape.
+page_id: 03.05.01 · exercises
+location: Part 3 · Ownership and Borrowing → 5 · Borrowing
+tier: Core
+Prerequisites: 03.05.01 lesson — References and Borrowing
+time: "~65 min"
+format: Snippet-based — contracts, prediction, diagnosis, debugging, refactoring and design
+---
+
+# Exercises: References and Borrowing
+
+Ten problems, rising difficulty: contracts → writing borrows → liveness → iteration forms → writing through a reference → conflicts → an invisible-`mut` bug → replacing clones → in-place transformation → choosing an API shape.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`Sample` is the `String`-field struct from 03.04 (full struct treatment 04.01). `&str` appears only as a forward reference to 03.07. The `*` operator is used as introduced in this page's lesson.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the contract (comprehension)
+
+For each signature, answer: does the caller keep the value? Can the function change the caller's value? Does the call allocate?
+
+| # | Signature |
+| --- | --- |
+| 1 | `fn a(s: &String) -> usize` |
+| 2 | `fn b(s: &mut String)` |
+| 3 | `fn c(s: String) -> usize` |
+| 4 | `fn d(mut s: String)` |
+| 5 | `fn e(s: &String) -> String` |
+| 6 | `fn f(r: &Reading) -> f64` |
+
+:::details Solution
+
+1. Keeps it; cannot change it; no allocation.
+2. Keeps it; changes it in place; no allocation.
+3. Loses it (moved); the function owns its own value; no allocation.
+4. Loses it; `mut` is invisible to the caller and only affects the function's own value; no allocation.
+5. Keeps it; cannot change it; the returned `String` is a new allocation.
+6. Keeps it; cannot change it; no allocation — `Reading` is borrowed, not copied.
+
+Why it matters: the receiver and parameter types answer all three questions before you read a line of the body.
+
+:::
+
+## Exercise 2 ★ — Write the borrow (syntax)
+
+1. Create a shared reference `r` to a `String` named `s`, and print the byte length through it.
+2. Declare a mutable `String` named `buf` and create a mutable reference `m` to it.
+3. Append `"!"` through `m`, then replace the whole value behind `m` with `String::from("new")`.
+4. Write a function `fn clear_it(s: &mut String)` that empties the buffer, and show the call for a mutable `String` named `buf`.
+
+:::details Hint
+
+Method calls follow references automatically; replacing the value behind a reference needs `*`.
+
+:::
+
+:::details Solution
+
+1.
+
+```rust
+let s = String::from("héllo");
+let r = &s;
+println!("{}", r.len()); // 6
+```
+
+2.
+
+```rust
+let mut buf = String::from("start");
+let m = &mut buf;
+```
+
+3.
+
+```rust
+m.push_str("!");
+*m = String::from("new");
+```
+
+4.
+
+```rust
+fn clear_it(s: &mut String) {
+    s.clear();
+}
+
+clear_it(&mut buf);
+```
+
+Why it matters: `&mut` in the parameter is the contract; `&mut buf` at the call site is the caller acknowledging it.
+
+:::
+
+## Exercise 3 ★★ — Liveness (code reading)
+
+```rust
+fn main() {
+    let mut s = String::from("hello");
+    let r = &s;
+    println!("{r}");
+    s.push_str("!");
+    println!("{s}");
+}
+```
+
+1. Does this compile? Justify with the borrow rule.
+2. Give the exact output.
+3. Where does the shared borrow end?
+4. What single change would make it refused?
+
+:::details Hint
+
+The rule is about borrows that are *live*, not borrows that exist in the same scope.
+
+:::
+
+:::details Solution
+
+1. Yes. The shared borrow's last use is the first `println!`; the mutation happens after it is no longer live, so there is no overlap.
+2. Output:
+
+```text
+hello
+hello!
+```
+
+3. At its last use — the first `println!` — not at the end of `main`. This is the NLL analysis (03.06).
+4. Move the `println!("{r}")` after `s.push_str("!")`. Then the shared borrow is live across the mutation and the compiler refuses.
+
+Why it matters: "same scope" is the wrong mental model; "overlapping live regions" is the right one.
+
+:::
+
+## Exercise 4 ★★ — Three iteration forms (prediction)
+
+```rust
+fn main() {
+    let mut values = [1, 2, 3];
+    for v in &values {
+        println!("{v}");
+    }
+    for v in &mut values {
+        *v *= 10;
+    }
+    for v in values {
+        println!("{v}");
+    }
+    println!("{:?}", values);
+}
+```
+
+1. Give the exact output.
+2. State the type of `v` in each of the three loops.
+3. Why is `values` still printable at the end?
+4. What changes if the elements are `String` instead of `i32`?
+
+:::details Hint
+
+The by-value loop takes the array; whether that is a move or a copy depends on the element type (03.04).
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+1
+2
+3
+10
+20
+30
+[10, 20, 30]
+```
+
+2. `&i32`, then `&mut i32`, then `i32`.
+3. `[i32; 3]` is `Copy`, so the by-value loop copied the array rather than moving it.
+4. `[String; 2]` is not `Copy`: the by-value loop moves each element out, the array is consumed, and the final `println!` is refused. The two borrowing loops would still work.
+
+Why it matters: this discharges the 02.05.01 promise, and the last part is 03.04's structural rule showing up in a loop.
+
+:::
+
+## Exercise 5 ★★★ — Writing through a reference (prediction)
+
+```rust
+fn main() {
+    let mut s = String::from("one");
+    let m = &mut s;
+    m.push_str(" two");
+    println!("{m}");
+    *m = String::from("three");
+    println!("{s}");
+}
+```
+
+1. Give the exact output.
+2. `m` is not declared `mut`. Why does writing through it work?
+3. When is the buffer holding `"one two"` freed?
+4. Why is `println!("{s}")` allowed after `m` was used?
+
+:::details Hint
+
+Distinguish mutating the target from reassigning the reference. Then apply the reassignment rule from 03.02.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+one two
+three
+```
+
+2. `mut` on a reference binding controls reassigning the reference itself. Writing through `*m` or calling a `&mut self` method needs only that the reference is mutable and the owner is a mutable binding.
+3. At the assignment `*m = String::from("three")` — assignment drops the old value immediately (03.02).
+4. `m`'s last use is that assignment, so the exclusive borrow ends there; `s` is accessible afterwards.
+
+Why it matters: two separate meanings of `mut`, plus liveness, plus drop-on-assignment — three rules in five lines.
+
+:::
+
+## Exercise 6 ★★★ — Three conflicts (error diagnosis)
+
+For each: name the rule violated, describe the refusal in prose, and fix it while keeping the intent.
+
+1.
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+s.push_str("y");
+println!("{r}");
+```
+
+2.
+
+```rust
+let mut s = String::from("x");
+let a = &mut s;
+let b = &mut s;
+println!("{a} {b}");
+```
+
+3.
+
+```rust
+let s = String::from("x");
+let r = &mut s;
+r.push_str("y");
+```
+
+:::details Hint
+
+Count the live borrows at the point of the conflicting operation, and check whether the owner is mutable.
+
+:::
+
+:::details Solution
+
+1. Aliasing XOR mutability: a shared borrow is live at the final `println!`, so the mutation overlaps a reader. The compiler reports that the value cannot be borrowed as mutable while also borrowed as immutable. Fixes: print `r` before mutating; or read through `s` afterwards instead of keeping `r`.
+2. One writer at a time: two mutable borrows are live together. The compiler reports a second mutable borrow. Fixes: use one `&mut` and reuse it; or take two shared borrows if only reading is needed.
+3. A mutable borrow requires a mutable owner. The compiler reports that an immutable binding cannot be borrowed as mutable. Fix: `let mut s = ...`.
+
+Why it matters: every borrow error reduces to these three questions — how many borrows, of what kind, live at that moment, and is the owner mutable.
+
+:::
+
+## Exercise 7 ★★★ — The change that never arrived (debugging)
+
+The author intended `add_suffix` to change the caller's text in place. The program is refused.
+
+```rust
+fn add_suffix(mut s: String) {
+    s.push_str(" [ok]");
+}
+
+fn main() {
+    let label = String::from("report");
+    add_suffix(label);
+    println!("{label}"); // refused
+}
+```
+
+1. Why is the final `println!` refused?
+2. Even if the refusal were removed, why would the function still not do what the author intended?
+3. Fix it so the caller's value is changed in place, and give the output.
+4. State the general rule about `mut` on a by-value parameter.
+
+:::details Hint
+
+The function took ownership. `mut` made its own value mutable — it did not reach back to the caller.
+
+:::
+
+:::details Solution
+
+1. `label` moved into the function, so it is unusable afterwards.
+2. The function mutates its own value and drops it at its scope end. The caller's text would be unchanged even if it still had access — the change went nowhere.
+3.
+
+```rust
+fn add_suffix(s: &mut String) {
+    s.push_str(" [ok]");
+}
+
+fn main() {
+    let mut label = String::from("report");
+    add_suffix(&mut label);
+    println!("{label}");
+}
+```
+
+Output:
+
+```text
+report [ok]
+```
+
+4. `mut` on a by-value parameter is invisible to callers: it is not part of the function's type or contract. Only `&mut` in the signature promises a change the caller can see.
+
+Why it matters: this discharges the 02.04.01 promise, and it is the most common ownership mistake made by programmers arriving from languages with implicit reference parameters.
+
+:::
+
+## Exercise 8 ★★★★ — Replace the clones (refactoring)
+
+This program works but allocates twice to do read-only work.
+
+```rust
+fn label_len(s: String) -> usize {
+    s.len()
+}
+
+fn main() {
+    let s = String::from("héllo");
+    let a = label_len(s.clone());
+    let b = label_len(s.clone());
+    println!("{a} {b} {}", s.len());
+}
+```
+
+1. Why were the clones needed at all?
+2. Refactor so no clone and no allocation occurs in the calls, keeping the output identical.
+3. Give the output and the number of heap allocations before and after (count only the calls, not the initial `String::from`).
+4. In idiomatic Rust the parameter would not be `&String`. What would it be, and where is that covered?
+
+:::details Hint
+
+The function only reads. Ask what the minimum access is that lets it do its job.
+
+:::
+
+:::details Solution
+
+1. Because the function took ownership, each call consumed a `String`; cloning produced a throwaway value to feed it while keeping `s` usable.
+2.
+
+```rust
+fn label_len(s: &String) -> usize {
+    s.len()
+}
+
+fn main() {
+    let s = String::from("héllo");
+    let a = label_len(&s);
+    let b = label_len(&s);
+    println!("{a} {b} {}", s.len());
+}
+```
+
+3. Output:
+
+```text
+6 6 6
+```
+
+Allocations from the calls: two before, zero after. (`é` is two bytes, so `héllo` is six.)
+4. `&str` — a borrowed text view that also accepts literals and slices. Covered in 03.07, with the conversion in 08.02.
+
+Why it matters: a clone added to satisfy the compiler is usually a signal that the parameter should have been a borrow.
+
+:::
+
+## Exercise 9 ★★★★ — Convert in place, then measure (algorithmic)
+
+Reuse the P1 temperature core.
+
+```rust
+fn celsius_to_fahrenheit(c: f64) -> f64 {
+    c * 9.0 / 5.0 + 32.0
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    for v in &mut readings {
+        *v = celsius_to_fahrenheit(*v);
+    }
+    let mut max = readings[0];
+    for v in &readings {
+        if *v > max {
+            max = *v;
+        }
+    }
+    for v in &readings {
+        println!("{v:.1}");
+    }
+    println!("max {max:.1}");
+}
+```
+
+1. Give the exact output.
+2. Why does the first loop need `&mut readings` and the other two `&readings`?
+3. Could the maximum be computed inside the first loop? Would that change the borrow requirements?
+4. How many heap allocations does this program perform?
+
+:::details Hint
+
+Each loop's access needs are different. Re-derive the three conversions rather than trusting memory.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+44.6
+70.7
+26.6
+max 70.7
+```
+
+(7 × 9 / 5 + 32 = 44.6; 21.5 × 9 / 5 + 32 = 70.7; −3 × 9 / 5 + 32 = 26.6.)
+2. The first loop writes each element, so it needs exclusive access; the other two only read, so shared access suffices — and shared borrows may coexist with each other.
+3. Yes: track the maximum while writing, using the same `&mut` loop. That needs no additional borrow, because the exclusive borrow already permits reading. It would remove the second loop entirely.
+4. None. Arrays of `f64` live on the stack, references are pointers, and `println!` formatting does not allocate a `String`.
+
+Why it matters: in-place transformation through `&mut` plus read-only passes through `&` is the standard shape for numeric work — no copies, no allocations.
+
+:::
+
+## Exercise 10 ★★★★ — Choose the API shape (design, open-ended)
+
+You are designing three functions over text and readings. For each, choose the parameter form and defend it. Several answers are defensible; the defence is the deliverable.
+
+1. `count_bytes` — reports how many bytes a text value holds.
+2. `normalize_in_place` — trims surrounding whitespace and appends a marker to a buffer the caller keeps using in a loop.
+3. `store_label` — keeps the text for later, inside a value that outlives the call.
+
+Then answer:
+
+4. For each choice, say what the caller must write and what the caller keeps.
+5. Steelman taking `String` by value for all three. What does it cost, and when is it genuinely right?
+6. Why is `&mut` in a signature a promise to the caller while `mut` on a by-value parameter is not?
+
+:::details Hint
+
+Match the access the function actually needs to the cheapest form that provides it — and think about who owns the buffer afterwards.
+
+:::
+
+:::details Solution
+
+A model answer — other defences are valid:
+
+1. A shared borrow (`&String` here, `&str` idiomatically — 03.07). Read-only, no allocation, caller keeps the value.
+2. `&mut String`. The change must be visible to the caller and the buffer must stay theirs so it can be cleared and reused each iteration — exactly the `read_line` pattern.
+3. Owned `String`. The value is stored and outlives the call, so ownership must transfer; borrowing would leave a reference to something the caller may drop. Cloning inside instead would hide the cost.
+4. `count_bytes(&s)` — keeps it, unchanged. `normalize_in_place(&mut buf)` — keeps it, changed; `buf` must be a mutable binding. `store_label(s)` — gives it up; the stored value now owns the buffer.
+5. The steelman: uniform signatures, no borrow conflicts, no lifetime questions, and the function can do whatever it likes with its own value. The cost: every call either loses the value or forces a clone, so read-only work allocates and hot loops degrade. It is genuinely right when the function stores or consumes the value — case 3 — or when the caller was finished with it anyway.
+6. `&mut` appears in the function's type, so it is checkable at every call site and the caller must supply mutable access. `mut` on a by-value parameter is a property of the callee's local binding; it is not in the type, callers cannot see it, and it changes nothing about their value.
+
+Why it matters: this is the whole page as a design skill. Access needs decide the parameter form, and the parameter form decides what callers pay. 03.10 turns it into a repeatable method.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] create shared and mutable references and read or write through them;
+- [ ] state the aliasing XOR mutability rule and predict which combinations are refused;
+- [ ] explain that a borrow lives to its last use, not to the end of the scope;
+- [ ] choose between owned, shared and mutable parameters and say what each costs the caller;
+- [ ] explain why `mut` on a by-value parameter is invisible while `&mut` is a contract;
+- [ ] use all three iteration forms and say when the collection survives;
+- [ ] diagnose the three standard borrow conflicts and fix them; and
+- [ ] replace defensive clones with borrows.
