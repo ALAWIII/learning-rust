@@ -1,0 +1,376 @@
+---
+title: "Exercises: Copy and Clone"
+description: Eight exercises on classifying Copy types, deriving Copy and Clone, predicting copy-versus-move behavior, diagnosing derive and repeat-expression refusals, removing needless clones, and choosing a duplication strategy.
+page_id: 03.04.01 · exercises
+location: Part 3 · Ownership and Borrowing → 4 · Copy/Clone
+tier: Core
+Prerequisites: 03.04.01 lesson — Copy and Clone
+time: "~50 min"
+format: Snippet-based — classification, prediction, diagnosis, debugging, refactoring and design
+---
+
+# Exercises: Copy and Clone
+
+Eight problems, rising difficulty: classification → derives → copy-versus-move prediction → clone cost → refusals → debugging a moved value → removing needless clones → choosing a strategy.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`Reading` is the struct shape from 02.06.01; `Sample` is the `String`-field struct from this page's lesson (full struct treatment 04.01). Shared and mutable references appear only as classification items; they are covered in 03.05.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Copy or not (comprehension)
+
+For each type, say whether it is `Copy` and give the one-line reason.
+
+| # | Type |
+| --- | --- |
+| 1 | `i32` |
+| 2 | `f64` |
+| 3 | `bool` |
+| 4 | `char` |
+| 5 | `()` |
+| 6 | `(i32, bool)` |
+| 7 | `[char; 4]` |
+| 8 | `String` |
+| 9 | `(String, i32)` |
+| 10 | `[String; 2]` |
+| 11 | `&i32` |
+| 12 | `&mut i32` |
+
+:::details Solution
+
+1. Yes — plain stack bytes.
+2. Yes — plain stack bytes.
+3. Yes — plain stack bytes.
+4. Yes — a four-byte scalar, still plain bytes.
+5. Yes — zero bytes, nothing to own.
+6. Yes — every part is `Copy`.
+7. Yes — every element is `Copy`.
+8. No — owns a heap buffer.
+9. No — one non-`Copy` part disqualifies the whole.
+10. No — the element type is not `Copy`.
+11. Yes — copying a shared reference gives two read-only views (03.05).
+12. No — exclusive access cannot be duplicated (03.05).
+
+Why it matters: the answer is structural. Check the parts, and the whole follows.
+
+:::
+
+## Exercise 2 ★ — Write the derives (syntax)
+
+1. Write the derive line that makes `Reading` (fields `value: f64`, `is_valid: bool`) copy on assignment, keeping `Debug`.
+2. Write the derive line for `Sample` (fields `label: String`, `value: f64`) that allows explicit duplication but keeps assignment as a move.
+3. Write the statement that duplicates a `Sample` named `s` into `t`, leaving both usable.
+4. State why adding `Copy` to `Sample`'s derive list is refused.
+
+:::details Solution
+
+1. `#[derive(Debug, Copy, Clone)]`
+2. `#[derive(Debug, Clone)]`
+3. `let t = s.clone();`
+4. `String` is not `Copy`; the compiler checks every field, and a heap-owning field cannot be bitwise-duplicated.
+
+Why it matters: `Copy` requires `Clone`, so the copy derive always lists both.
+
+:::
+
+## Exercise 3 ★★ — Copy baseline, move contrast (code reading)
+
+Two programs:
+
+```rust
+// Program 1
+fn main() {
+    let mut a = [1, 2, 3];
+    let mut b = a;
+    b[0] = 99;
+    println!("{:?}", a);
+    println!("{:?}", b);
+}
+```
+
+```rust
+// Program 2
+fn main() {
+    let a = [String::from("x"), String::from("y")];
+    let b = a;
+    println!("{:?}", b);
+    // println!("{:?}", a); // line X
+}
+```
+
+1. Give Program 1's output.
+2. In Program 2, is line X refused? Why?
+3. How many heap buffers exist in Program 2 at the `println!`, and who owns them?
+
+:::details Hint
+
+The element type decides the array's behavior. `i32` copies; `String` moves.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+[1, 2, 3]
+[99, 2, 3]
+```
+
+2. Yes. `[String; 2]` is not `Copy`, so `let b = a;` moved the whole array; `a` is unusable.
+3. Two buffers, both owned through `b`. The move transferred ownership of the array — and with it the elements' buffers — without duplicating anything.
+
+Why it matters: this is the 02.03.01 promise discharged: `Copy` is why array assignment duplicated the numbers, and its absence is why the `String` array moves.
+
+:::
+
+## Exercise 4 ★★ — Clone cost and independence (prediction)
+
+```rust
+fn main() {
+    let a = String::from("héllo");
+    let b = a.clone();
+    let mut c = a.clone();
+    c.push('!');
+    println!("{a}");
+    println!("{b}");
+    println!("{c}");
+    println!("{} {}", a.len(), c.len());
+}
+```
+
+1. Give the exact output.
+2. How many heap buffers were allocated by the two `clone()` calls?
+3. Does mutating `c` affect `a` or `b`? Why?
+4. Is `clone()` on an `i32` the same kind of cost? What does Clippy say about it?
+
+:::details Hint
+
+`é` is two bytes. Each `String::clone` allocates an independent buffer.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+héllo
+héllo
+héllo!
+6 7
+```
+
+2. Two — one per clone. (The `push` may reallocate `c`'s buffer; that is an implementation detail, not a third owned value.)
+3. No. Each clone owns its own buffer; independence is the point of `Clone`.
+4. No — an `i32` clone is the same trivial byte copy as assignment. Clippy flags it as redundant (`clone_on_copy`).
+
+Why it matters: `String::clone` is O(len) plus an allocation; the cost is visible at the call site.
+
+:::
+
+## Exercise 5 ★★★ — Three refusals (error diagnosis)
+
+For each: name the rule violated, describe the refusal in prose, and fix it.
+
+1.
+
+```rust
+#[derive(Debug, Copy)]
+struct Sample {
+    label: String,
+    value: f64,
+}
+```
+
+2.
+
+```rust
+#[derive(Debug, Copy)]
+struct Reading {
+    value: f64,
+    is_valid: bool,
+}
+```
+
+3.
+
+```rust
+let buffers = [String::new(); 3];
+```
+
+:::details Hint
+
+Snippet 1 fails on a field's type. Snippet 2 fails on a missing companion trait. Snippet 3 fails on the repeat-expression rule.
+
+:::
+
+:::details Solution
+
+1. `Copy` requires every field to be `Copy`; `String` is not. The compiler refuses the derive, naming the `String` field. Fix: `#[derive(Debug, Clone)]` and use `.clone()` explicitly.
+2. `Copy` requires `Clone`. All fields are `Copy`, but the derive lists only `Copy`; the compiler reports that `Reading` does not implement `Clone`. Fix: `#[derive(Debug, Copy, Clone)]`.
+3. A repeat expression duplicates one evaluated value and requires the element type to be `Copy`; `String` is not. Fix: write the elements out — `[String::new(), String::new(), String::new()]` — or build a `Vec` (06.01). A const-block form also exists (12.04).
+
+Why it matters: each refusal protects the same invariant — no silent duplication of owned resources.
+
+:::
+
+## Exercise 6 ★★★ — The moved reading (debugging)
+
+This program is refused. `Reading` has only the derive from 02.06.01.
+
+```rust
+#[derive(Debug)]
+struct Reading {
+    value: f64,
+    is_valid: bool,
+}
+
+fn store(r: Reading) {
+    println!("stored {:?}", r);
+}
+
+fn main() {
+    let r = Reading { value: 21.5, is_valid: true };
+    store(r);
+    println!("{:?}", r); // refused
+}
+```
+
+1. Why is the final `println!` refused?
+2. Give the fix that makes `Reading` cheap to duplicate, and the resulting output.
+3. Give a fix that keeps `Reading` non-`Copy` and still lets the caller print afterwards.
+4. Which fix will become idiomatic after 03.05, and why?
+
+:::details Solution
+
+1. `Reading` is not `Copy`, so `store(r)` moved it; `r` is unusable afterwards.
+2. Add `Copy, Clone` to the derive: `#[derive(Debug, Copy, Clone)]`. The call copies, `r` stays usable. Output:
+
+```text
+stored Reading { value: 21.5, is_valid: true }
+Reading { value: 21.5, is_valid: true }
+```
+
+3. Return ownership (`fn store(r: Reading) -> Reading`) and rebind, or clone explicitly at the call: `store(r.clone());` with `Clone` derived.
+4. Borrowing: `fn store(r: &Reading)` reads without taking ownership — no duplication at all. References are 03.05.
+
+Why it matters: for small plain-data types, `Copy` removes the ceremony entirely; for owning types, borrowing is usually better than cloning.
+
+:::
+
+## Exercise 7 ★★★★ — Remove the needless clones (refactoring)
+
+This program works but clones a `String` on every iteration.
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let prefix = String::from("reading");
+    for c in readings {
+        let label = format!("{}: {c:.1}", prefix.clone());
+        println!("{label}");
+    }
+}
+```
+
+1. Why is the clone unnecessary?
+2. Refactor to eliminate every clone, keeping the output identical.
+3. Refactor further so no intermediate `String` is created at all.
+4. State the acceptance criteria.
+
+:::details Hint
+
+Formatting macros borrow their arguments (03.03). Ask whether the intermediate `String` is needed at all.
+
+:::
+
+:::details Solution
+
+1. `format!` borrows its arguments; it never takes ownership of `prefix`. The clone produces a buffer that is immediately read and discarded.
+2.
+
+```rust
+let label = format!("{prefix}: {c:.1}");
+```
+
+3. Print directly — no intermediate `String`:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let prefix = String::from("reading");
+    for c in readings {
+        println!("{prefix}: {c:.1}");
+    }
+}
+```
+
+4. Acceptance: output identical —
+
+```text
+reading: 7.0
+reading: 21.5
+reading: -3.0
+```
+
+— zero `clone()` calls; the final version creates no per-iteration `String` at all.
+
+Why it matters: clones in loops are a common performance smell. Often the receiver contract (borrowing) already did the right thing, and the clone was defensive noise.
+
+:::
+
+## Exercise 8 ★★★★ — Choose a duplication strategy (design, open-ended)
+
+For each type, decide: derive `Copy, Clone`, derive `Clone` only, or neither — and defend the choice. Several answers are defensible; the defence is the deliverable.
+
+1. `Reading { value: f64, is_valid: bool }` — passed to many small functions.
+2. `Sample { label: String, value: f64 }` — occasionally duplicated for independent editing.
+3. A wrapper around `[f64; 10_000]` — passed to analysis functions that only read it.
+
+Then answer:
+
+4. Why can none of these be `Copy` if it implements a custom destructor (08.03)?
+5. Steelman the position "just derive `Clone` on everything and clone whenever the compiler complains". What does it cost, and what does borrowing (03.05) offer instead?
+
+:::details Hint
+
+Match the duplication cost to how often duplication actually happens — and ask whether duplication is needed at all.
+
+:::
+
+:::details Solution
+
+A model answer — other defences are valid:
+
+1. `Copy, Clone`. Plain scalar fields, small, passed frequently; bitwise duplication is trivial and removes all move ceremony.
+2. `Clone` only. The `String` field disqualifies `Copy` regardless of preference; explicit clones make the occasional allocation visible.
+3. Neither is the interesting option: the type is technically `Copy`-able, but each copy moves 80 KB. Derive `Clone` if independent copies are genuinely needed; otherwise pass by reference (03.05) so analysis functions read without duplicating. `Copy` on a large type is a footgun, not a feature.
+4. A custom destructor encodes unique cleanup responsibility; free duplication would run it per copy. The compiler forbids `Copy` on any type implementing `Drop`.
+5. The steelman: it compiles quickly and never fights the borrow checker. The cost: hidden allocations wherever a clone was sprinkled to silence an error, degraded performance in hot paths, and a design that never asks who should own the data. Borrowing offers access without duplication — no allocation, no copy, and the ownership story stays clear. Cloning to silence the compiler is a design smell, not a fix.
+
+Why it matters: duplication strategy is part of API design. The traits give you the options; the cost model tells you which one is honest.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] classify a type as `Copy` or not by checking its parts;
+- [ ] predict copy-versus-move behavior at assignment, call and return sites;
+- [ ] explain why `[0; 5]` works and `[String::new(); 3]` is refused;
+- [ ] use `clone()` deliberately and state its cost for `String`, `Rc` and scalars;
+- [ ] derive `Clone` and `Copy, Clone` correctly, and diagnose the common derive refusals;
+- [ ] remove needless clones by reading receiver contracts; and
+- [ ] choose a duplication strategy for a type and defend it.

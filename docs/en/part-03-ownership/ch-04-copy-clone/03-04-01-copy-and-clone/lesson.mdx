@@ -1,0 +1,314 @@
+---
+title: Copy and Clone
+description: Copy as the compiler-checked marker for cheap duplication, Clone as explicit duplication with a visible cost, which types qualify, and how to derive both on your own types.
+page_id: 03.04.01
+location: Part 3 · Ownership and Borrowing → 4 · Copy/Clone
+tier: Core
+Prerequisites: 03.03.01 — Move Semantics
+time: "~45 min lesson + ~50 min exercises"
+format: Rules and cost models — annotated code, a decision diagram, and derive examples
+---
+
+# Copy and Clone
+
+03.03 ended with a rule of thumb: owning types move, plain scalars copy. This page replaces the rule of thumb with the precise mechanism. Two traits decide what happens when a value is assigned, passed, or returned: `Copy`, the compiler-checked marker for duplication so cheap it can be implicit, and `Clone`, the explicit method for duplication that may cost real work.
+
+The design goal is cost visibility. Rust never silently duplicates a heap buffer. If duplication happens automatically, it is cheap; if it is expensive, you spelled it.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Predict whether an assignment, call, or return copies or moves, from the type alone.
+2. Explain what `Copy` guarantees about a type's bytes, and why that makes duplication safe.
+3. List which standard types are `Copy`, and why `String` and compounds containing it are not.
+4. Explain why `[0; 5]` works and `[String::new(); 3]` is refused.
+5. Use `clone()` deliberately, state its cost for a given type, and derive `Clone` and `Copy` on your own types.
+6. Explain why `Copy` requires `Clone`, and why a type with a custom destructor cannot be `Copy`.
+
+:::note What you will run
+
+Snippets use Part 2 syntax plus the ownership rules from 03.02–03.03. Put them in your own project and run with `cargo run`. Two structs appear: `Reading`, the shape from 02.06.01, and one new struct in the same shape with a `String` field. Full struct treatment is 04.01; traits in full are Part 07. Refusals are described in prose — no compiler output is reproduced.
+
+:::
+
+## 1. Why this page exists
+
+Moves keep ownership safe, but they are not always what you want. Sometimes two bindings should each hold their own value: two independent readings, two copies of a small coordinate, two separate buffers you will mutate independently. For a type that owns a heap buffer, duplication means allocating and copying bytes — real work. For a type made of plain stack bytes, duplication is just copying those bytes — trivial work.
+
+Rust splits these cases into two traits so the cost is never hidden:
+
+1. **`Copy`** — duplication is a bitwise copy of the value's own bytes. No allocation, no custom code. The compiler allows it implicitly at every move site from 03.03.
+2. **`Clone`** — duplication runs a method, `clone()`, which may do anything: allocate, copy a buffer, bump a count. You write the call.
+
+Every `Copy` type is also `Clone`; the reverse is not true. `String` is `Clone` but not `Copy`.
+
+## 2. Copy: the marker for cheap duplication
+
+`Copy` is a **marker trait**: it has no methods. It asserts a property of a type, and the compiler checks the assertion against the type's parts. You cannot write `Copy` behavior by hand; you declare the property with a derive (§4), and the compiler verifies that every field is itself `Copy`. Traits in full — including marker traits and the `Copy: Clone` relationship — are Part 07.
+
+### 2.1 What Copy changes
+
+At every site where 03.03 said "moves", a `Copy` type copies instead:
+
+```rust
+let x = 5;
+let y = x;          // copies; x stays usable
+println!("{x} {y}");
+
+fn take(n: i32) -> i32 { n + 1 }
+
+let a = 10;
+let b = take(a);    // copies into the parameter; a stays usable
+println!("{a} {b}");
+```
+
+Both bindings own independent values. Mutating one never affects the other. There is no invalidation, because there is no shared resource to double-free: the bytes *are* the value.
+
+### 2.2 Which types are Copy
+
+| Type | `Copy`? | Why |
+| --- | --- | --- |
+| `i32`, all integers, `f32`, `f64` | yes | plain stack bytes |
+| `bool`, `char` | yes | plain stack bytes |
+| `()` | yes | zero bytes, nothing to own |
+| `(i32, f64)`, `[char; 4]` | yes | every part is `Copy` |
+| `String` | no | owns a heap buffer |
+| `(String, i32)`, `[String; 2]` | no | one non-`Copy` part disqualifies the whole |
+| `&T` (shared reference) | yes | copying gives two read-only views — safe because shared views cannot mutate (03.05) |
+| `&mut T` (mutable reference) | no | exclusive access cannot be duplicated (03.05) |
+
+Two honest caveats. First, `Copy` does not always mean *independent data*: copying a shared reference `&T` aliases the same value. That is safe precisely because shared views are read-only; the full rule is 03.05. Second, `Copy` means cheap per byte, not free: copying `[f64; 10_000]` duplicates 80,000 bytes of stack data. For large values, borrowing (03.05) is still the right tool.
+
+### 2.3 Why arrays and repeat expressions needed Copy
+
+02.03.01 promised the explanation. Array assignment copies every element when the element type is `Copy`:
+
+```rust
+let mut a = [1, 2, 3];
+let mut b = a;      // copies all three elements
+b[0] = 99;
+println!("{:?}", a); // [1, 2, 3]
+println!("{:?}", b); // [99, 2, 3]
+```
+
+For `[String; 2]`, the same assignment moves the whole array — the element type is not `Copy`, so the array is not either.
+
+The repeat expression `[value; count]` evaluates `value` once and duplicates it `count` times. Duplication without running code is only sound for `Copy` types, so the language requires it:
+
+```rust
+let zeros = [0; 5];              // fine: i32 is Copy
+// let buffers = [String::new(); 3]; // refused: String is not Copy
+```
+
+`[String::new(); 3]` would need three independent heap buffers from one evaluated value — three clones, which Rust will not perform silently. The everyday fixes: write the elements out (`[String::new(), String::new(), String::new()]`), or build a `Vec` (06.01). A const-block form also exists for non-`Copy` elements; it belongs to compile-time computation (12.04).
+
+## 3. Clone: explicit duplication
+
+`Clone` is a trait with a method: `fn clone(&self) -> Self`. It takes a shared reference — it reads the value and produces a new, independent one — and it may run arbitrary code.
+
+```rust
+let a = String::from("héllo");
+let b = a.clone();      // allocates a new buffer, copies the bytes
+println!("{a} {b}");    // both usable, independent
+```
+
+```mermaid
+flowchart TD
+    A["let b = a;"] --> C{"Is the type Copy?"}
+    C -->|"yes: i32, [i32; 3]"| D["bits duplicated; a and b both usable"]
+    C -->|"no: String"| E["ownership moves; a unusable"]
+    F["let b = a.clone();"] --> G["Clone runs: new buffer, new owner; a and b both usable"]
+```
+
+### 3.1 The cost model
+
+| Operation | Cost | Allocation |
+| --- | --- | --- |
+| Move (03.03) | a few machine words, independent of buffer size | none |
+| `Copy` duplication | the value's own bytes, on the stack | none |
+| `String::clone` | O(len): copy every byte into a fresh buffer | one |
+| `Rc::clone` (08.04) | O(1): increment a shared count, no data copied | none |
+
+The last row matters for fairness: `clone()` is not synonymous with "deep copy". The contract is "an independent handle to the value", and what that costs is the type's decision. For `String` it is a full buffer copy; for a reference-counted pointer it is a count bump. Read the type's documentation (01.04.01) — the cost is part of the contract.
+
+### 3.2 Clone on a Copy type
+
+Because every `Copy` type is also `Clone`, `x.clone()` compiles for an `i32` — and does exactly what `let y = x;` does. It is redundant, and Clippy flags it (the `clone_on_copy` lint; Clippy workflow in 02.07.01). Write the plain assignment.
+
+## 4. Deriving on your own types
+
+### 4.1 Reading becomes Copy
+
+In 03.03, `Reading` moved on assignment because it did not implement `Copy`. Both fields are plain data, so you can change that with a derive — the attribute form from 02.04.01, already used for `Debug` in 02.06.01:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Reading {
+    value: f64,
+    is_valid: bool,
+}
+
+fn main() {
+    let r = Reading { value: 21.5, is_valid: true };
+    let r2 = r;               // copies now
+    println!("{:?} {:?}", r, r2); // both usable
+}
+```
+
+Two rules to remember:
+
+1. **`Copy` requires `Clone`.** Deriving `Copy` alone is refused; write `#[derive(Copy, Clone)]`. The duplication `Copy` performs must also be available as the explicit `clone()` method.
+2. **The compiler checks every field.** All parts must be `Copy`; the derive is an assertion, not a override.
+
+### 4.2 A struct that owns a String
+
+Here is the promised `String`-field struct, in the same named-field shape (full treatment 04.01):
+
+```rust
+#[derive(Debug, Clone)]
+struct Sample {
+    label: String,
+    value: f64,
+}
+
+fn main() {
+    let s = Sample { label: String::from("alpha"), value: 3.0 };
+    let t = s.clone();        // clones label (allocates), copies value
+    println!("{:?} {:?}", s, t); // both usable, independent buffers
+}
+```
+
+`#[derive(Clone)]` generates a field-by-field clone: `label.clone()` allocates a new buffer, `value` is copied. Assignment without `clone()` still moves — `Sample` is `Clone`, not `Copy`.
+
+Adding `Copy` to that derive list is refused: `String` is not `Copy`, so `Sample` cannot be. No attribute can make a heap-owning field bitwise-duplicable.
+
+Partial moves work exactly as 03.03 promised for tuples:
+
+```rust
+let s = Sample { label: String::from("alpha"), value: 3.0 };
+let name = s.label;        // moves the String out
+println!("{name}");
+println!("{}", s.value);   // ok: Copy field, never moved
+// println!("{:?}", s);    // refused: s is partially moved
+```
+
+### 4.3 Copy and Drop are mutually exclusive
+
+A type that implements `Drop` — a custom destructor, 08.03 — cannot be `Copy`. The reason is the same one behind moves: a destructor encodes unique responsibility for a resource, and a type that duplicates freely would run that cleanup twice. The compiler enforces the exclusion; you cannot derive or implement both. This is a language rule, not a convention.
+
+## 5. Why Rust is designed this way
+
+The design choice is **cost visibility at the call site**.
+
+1. In C, struct assignment copies bytes — including pointers inside the struct. That shallow copy is exactly the double-free setup from 03.01.01; the language checks nothing. Rust's `Copy` is the same bitwise operation, restricted to types where it is provably safe.
+2. In Python, assignment never copies the object; it aliases it. That is cheap and safe under GC, but mutation through one name is visible through the other — a different trade, not a free win.
+3. Rust takes a third position: cheap duplication may be implicit (`Copy`), expensive duplication must be written (`clone()`), and sharing without duplication is borrowing (03.05). When you read Rust code, every heap copy is visible as a call.
+
+The trade-off is honest: explicit `clone()` calls add noise, and some designs clone where a GC language would share freely. The answers are borrowing for access (03.05) and shared ownership when deep copies are too expensive (`Rc`, 08.04) — not hiding the cost.
+
+## 6. Engineering notes
+
+1. **Derive `Copy` for small plain-data types.** Coordinates, readings, flags — types made of scalars. They become ergonomic to pass around, and the duplication is genuinely cheap.
+2. **Do not contort designs to make everything `Copy`.** A type that owns a `String` is fine as `Clone`-only. Clone when you need independence; borrow when you need access.
+3. **Audit clones in loops.** A `clone()` inside a hot loop is an allocation per iteration. Often the clone is unnecessary — formatting macros borrow their arguments (03.03), and buffers can be reused (03.02).
+4. **Large `Copy` values still cost bytes.** Copying `[f64; 10_000]` duplicates 80 KB. `Copy` removes the ownership ceremony, not the memory traffic; borrow large values (03.05).
+
+## 7. Common misconceptions
+
+:::warning Copy and Clone are two names for the same thing
+
+`Copy` is a marker with no methods: implicit, compiler-checked, bitwise. `Clone` is a method that may run arbitrary code: explicit, type-defined, possibly allocating. Every `Copy` type is `Clone`; most `Clone` types are not `Copy`.
+
+:::
+
+:::warning I can make any type Copy with a derive
+
+The derive is an assertion the compiler checks against every field. A `String` field disqualifies the struct, and no attribute overrides that. `Copy` is a property of the data, not a preference.
+
+:::
+
+:::warning Copy is free
+
+`Copy` copies the value's own bytes. For an `i32` that is trivial; for `[f64; 10_000]` it is 80 KB of memory traffic per copy. Cheap per byte is not zero cost.
+
+:::
+
+:::warning clone() always means a deep, expensive copy
+
+The cost is the type's contract. `String::clone` copies the whole buffer; `Rc::clone` bumps a count; an `i32` clone is the same as assignment. Read the type's docs.
+
+:::
+
+:::warning Deriving Copy alone is enough
+
+`Copy` requires `Clone`. Derive both together: `#[derive(Copy, Clone)]`. The implicit duplication must also exist as the explicit method.
+
+:::
+
+## 8. Summary
+
+1. At every move site, a `Copy` type copies instead: both bindings stay usable, holding independent bytes.
+2. `Copy` is a compiler-checked marker: every part of the type must be `Copy`. Integers, floats, `bool`, `char`, `()`, and compounds of them qualify; `String` and anything containing it do not.
+3. Array assignment copies when the element is `Copy`; `[value; count]` requires `Copy` because it duplicates one evaluated value — hence `[String::new(); 3]` is refused.
+4. `Clone` is explicit duplication with a type-defined cost: O(len) plus an allocation for `String`, O(1) for `Rc`, trivial for scalars.
+5. Derive `Clone` for owning types; derive `Copy, Clone` together for plain-data types. `Copy` requires `Clone`, and a type with a custom destructor cannot be `Copy`.
+6. The design goal is cost visibility: automatic copying is cheap, expensive copying is written, and sharing without copying is borrowing (03.05).
+
+### Self-check
+
+1. After `let a = [1, 2, 3]; let mut b = a; b[0] = 99;`, what does `a` hold, and why?
+
+:::details Solution
+
+1. `[1, 2, 3]` — unchanged.
+2. The element type `i32` is `Copy`, so the array is `Copy`; assignment duplicated all elements.
+3. `b` owns an independent copy.
+
+:::
+
+2. Why is `[String::new(); 3]` refused?
+
+:::details Solution
+
+1. A repeat expression evaluates the value once and duplicates it `count` times.
+2. Duplication without running code is only sound for `Copy` types; `String` is not.
+3. Three independent buffers would require three clones, which Rust will not do silently. Write the elements out or use a `Vec` (06.01).
+
+:::
+
+3. What does `#[derive(Copy, Clone)]` on `Reading` change about `let r2 = r;`?
+
+:::details Solution
+
+1. It copies instead of moving; `r` stays usable.
+2. Both fields are `Copy`, so the compiler accepts the assertion.
+3. `clone()` on `Reading` now does the same cheap duplication.
+
+:::
+
+4. Why can a struct with a `String` field derive `Clone` but not `Copy`?
+
+:::details Solution
+
+1. `Clone` runs code: the derived method calls `label.clone()`, which allocates a new buffer.
+2. `Copy` is bitwise duplication with no code; duplicating the pointer would create two owners of one buffer — a double free.
+3. The compiler checks every field; `String` disqualifies the struct.
+
+:::
+
+5. Why can a type that implements `Drop` not be `Copy`?
+
+:::details Solution
+
+1. A destructor encodes unique responsibility for cleanup.
+2. Free duplication would run that cleanup once per copy — the double-free pattern again.
+3. The compiler enforces the exclusion (08.03 covers `Drop` in full).
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 4.1 — What Is Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) — the `Copy` section: which types qualify, the `clone` method, and the `Copy`/`Drop` exclusion.
+2. [The Reference — Destructors](https://doc.rust-lang.org/reference/destructors.html) — what drop does per type, the context for why `Copy` types have no cleanup.
+3. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — the Representation section: the buffer a `String` clone must duplicate.
