@@ -1,0 +1,492 @@
+---
+title: "Exercises: Slices"
+description: Ten exercises on classifying slice types, creating views, predicting bounds and UTF-8 behavior, diagnosing temporary-owner and borrow errors, debugging slice indexing, refactoring APIs to views, and reversing a mutable slice.
+page_id: 03.07.01 · exercises
+location: Part 3 · Ownership and Borrowing → 7 · Slices
+tier: Core
+Prerequisites: 03.07.01 lesson — Slices
+time: "~65 min"
+format: Snippet-based — classification, prediction, diagnosis, debugging, refactoring and design
+---
+
+# Exercises: Slices
+
+Ten problems, rising difficulty: types → creating slices → reading slice code → UTF-8 boundaries → temporary owners → refusals → debugging a slice index → refactoring APIs → in-place reversal → designing a text API.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`chars()` and iterator methods appear as shapes already used in Part 02; iterators in full are 06.05. Returning views uses lifetime elision, covered in 03.08. `get` returns an `Option` (04.03). `split_at_mut` and the slice API are introduced here and covered further in 06.06.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Owner, view, or unsized (comprehension)
+
+For each type, say whether it owns elements, is a borrowed view, or is an unsized slice type. For references, say whether the reference is thin or fat.
+
+| # | Type |
+| --- | --- |
+| 1 | `String` |
+| 2 | `&str` |
+| 3 | `str` |
+| 4 | `[i32; 3]` |
+| 5 | `&[i32; 3]` |
+| 6 | `[i32]` |
+| 7 | `&[i32]` |
+| 8 | `&mut [i32]` |
+
+:::details Solution
+
+1. Owner; sized; thin when referenced.
+2. Borrowed text view; reference is fat.
+3. Unsized slice type; cannot be held bare.
+4. Owner; sized; length in the type.
+5. Borrowed whole-array reference; thin.
+6. Unsized slice type; cannot be held bare.
+7. Shared slice view; reference is fat.
+8. Exclusive mutable slice view; reference is fat.
+
+Why it matters: the type tells you ownership and whether length is static or carried with the reference.
+
+:::
+
+## Exercise 2 ★ — Write the view (syntax)
+
+Write one statement for each task.
+
+1. Create a shared slice of the whole array `a: [i32; 4]`.
+2. Create a shared slice of elements 1 and 2 of `a`.
+3. Create a mutable slice of the whole mutable array `b`.
+4. Create a `&str` view of the whole `String` named `s`.
+5. Create a trimmed view of `s` without allocating.
+
+:::details Solution
+
+1. `let all = &a[..];`
+2. `let mid = &a[1..3];`
+3. `let m = &mut b[..];`
+4. `let view: &str = &s[..];`
+5. `let trimmed = s.trim();`
+
+Why it matters: range syntax creates views; `trim` is a method that returns a view, not an owned copy.
+
+:::
+
+## Exercise 3 ★★ — Read the slice (code reading)
+
+```rust
+fn main() {
+    let a = [10, 20, 30, 40];
+    let s = &a[1..3];
+    println!("{}", s.len());
+    println!("{}", s[0]);
+    println!("{:?}", s);
+    println!("{}", a.len());
+}
+```
+
+1. Give the exact output.
+2. Why is `s[0]` equal to 20 rather than 10?
+3. Does creating `s` copy elements or allocate?
+4. What is the type of `s`?
+
+:::details Hint
+
+A slice is a window. Its indexing starts at the window's first element.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+2
+20
+[20, 30]
+4
+```
+
+2. Slice indexing is relative to the slice. `s` starts at original index 1.
+3. No. A slice reference is address plus length; no elements are copied.
+4. `&[i32]`.
+
+Why it matters: the original array keeps its length; the view has its own.
+
+:::
+
+## Exercise 4 ★★ — UTF-8 boundaries (prediction)
+
+For each text, predict `len()`, `chars().count()`, `is_char_boundary(1)`, and the result of `&s[0..2]` (or panic).
+
+| # | Text |
+| --- | --- |
+| 1 | `"héllo"` |
+| 2 | `"é"` |
+| 3 | `"e\u{301}"` |
+
+:::details Hint
+
+`é` is one scalar value in two bytes. `e\u{301}` is two scalar values in three bytes. Boundaries are byte offsets where a scalar value starts or ends.
+
+:::
+
+:::details Solution
+
+1. `"héllo"`: `len()` 6; `chars().count()` 5; `is_char_boundary(1)` true; `&s[0..2]` panics because byte 2 is inside `é`.
+2. `"é"`: `len()` 2; `chars().count()` 1; `is_char_boundary(1)` false; `&s[0..2]` is `"é"`.
+3. `"e\u{301}"`: `len()` 3; `chars().count()` 2; `is_char_boundary(1)` true; `&s[0..2]` panics because byte 2 is inside the combining accent.
+
+Why it matters: byte indices, scalar values, and perceived characters are three different units. Slicing must respect boundaries.
+
+:::
+
+## Exercise 5 ★★★ — The temporary owner (prediction and repair)
+
+1. Snippet A is refused. Explain why, and fix it without changing the printed text.
+
+```rust
+let view = String::from(" hello ").trim();
+println!("[{view}]");
+```
+
+2. Snippet B is also refused. Explain the conflict, and fix it by reordering.
+
+```rust
+let mut owner = String::from(" hello ");
+let view = owner.trim();
+owner.push_str("!");
+println!("[{view}]");
+```
+
+3. In the fixed version of B, what does `owner` hold after the mutation?
+4. Which operation allocates: `trim`, `push_str`, or `to_string` on the view?
+
+:::details Hint
+
+A view is a loan. The owner must outlive it, and cannot be mutated while it is live.
+
+:::
+
+:::details Solution
+
+1. The temporary `String` is dropped at the end of the `let` statement; `view` would outlive it. Fix:
+
+```rust
+let owner = String::from(" hello ");
+let view = owner.trim();
+println!("[{view}]");
+```
+
+Output:
+
+```text
+[hello]
+```
+
+2. `view` is live at the `println!`, so `push_str` overlaps a shared loan. Fix: print the view before mutating:
+
+```rust
+let mut owner = String::from(" hello ");
+let view = owner.trim();
+println!("[{view}]");
+owner.push_str("!");
+```
+
+3. `" hello !"` — the original spaces remain, and `!` is appended.
+4. `trim` does not allocate. `to_string` allocates. `push_str` may reallocate if capacity is insufficient; that is an implementation detail.
+
+Why it matters: views are cheap because they borrow; the price is keeping the owner alive and unmutated.
+
+:::
+
+## Exercise 6 ★★★ — Three refusals (error diagnosis)
+
+For each: name the rule violated, describe the refusal in prose, and fix it.
+
+1.
+
+```rust
+let s = String::from("x");
+let r = &s[..];
+s.push_str("!");
+println!("{r}");
+```
+
+2.
+
+```rust
+let a = [1, 2, 3];
+let m = &mut a[..];
+m[0] = 10;
+```
+
+3.
+
+```rust
+fn bad() -> &str {
+    let s = String::from("x");
+    &s[..]
+}
+```
+
+:::details Hint
+
+Snippet 1 is a live view across mutation. Snippet 2 needs a mutable owner. Snippet 3 returns a view of a local owner.
+
+:::
+
+:::details Solution
+
+1. A shared slice view is live across a mutable access (E0502). Fix: print `r` before mutating, or read through `s` afterwards.
+2. A mutable slice requires a mutable owner. Fix: `let mut a = [1, 2, 3];`.
+3. The returned view would outlive the local `String` (E0515/E0716 family). Fix: return `String`, or accept a `&str` parameter and return a view of that input:
+
+```rust
+fn trimmed(s: &str) -> &str {
+    s.trim()
+}
+```
+
+Why it matters: slices do not extend ownership. The owner must exist, be mutable when required, and outlive the view.
+
+:::
+
+## Exercise 7 ★★★ — The hardcoded length (debugging)
+
+This program panics at runtime.
+
+```rust
+fn sum(xs: &[i32]) -> i32 {
+    let mut total = 0;
+    for i in 0..3 {
+        total += xs[i];
+    }
+    total
+}
+
+fn main() {
+    let a = [10, 20, 30, 40];
+    let part = &a[1..3];
+    println!("{}", sum(part));
+}
+```
+
+1. Explain the panic: which index is invalid, and what is the slice length?
+2. Fix `sum` so it works for any slice length.
+3. Give the output after the fix.
+4. Why is iterating by reference preferable to indexing here?
+
+:::details Hint
+
+The function receives a view, not the original array. Its length is the view's length.
+
+:::
+
+:::details Solution
+
+1. `part` has length 2. The loop reaches index 2, which is out of bounds for the slice; the panic reports index 2, length 2.
+2.
+
+```rust
+fn sum(xs: &[i32]) -> i32 {
+    let mut total = 0;
+    for x in xs {
+        total += *x;
+    }
+    total
+}
+```
+
+3. Output:
+
+```text
+50
+```
+
+4. Iteration uses the slice's actual length and avoids off-by-one bounds mistakes. It also makes the read-only access explicit.
+
+Why it matters: a slice API must use the slice's length, not an assumed original length.
+
+:::
+
+## Exercise 8 ★★★★ — Refactor to views (refactoring)
+
+These APIs are too narrow.
+
+```rust
+fn upper(s: &String) -> String {
+    s.to_uppercase()
+}
+
+fn sum3(a: &[i32; 3]) -> i32 {
+    a[0] + a[1] + a[2]
+}
+
+fn main() {
+    let s = String::from("hello");
+    let a = [1, 2, 3];
+    println!("{}", upper(&s));
+    println!("{}", sum3(&a));
+}
+```
+
+1. Refactor both functions to accept the widest read-only view.
+2. Show calls using a literal, a `String`, a whole array, and a sub-range.
+3. Give the output of your calls.
+4. State the acceptance criteria.
+
+:::details Hint
+
+Read-only text takes `&str`; read-only elements take `&[i32]`. Coercions make the calls work.
+
+:::
+
+:::details Solution
+
+1.
+
+```rust
+fn upper(s: &str) -> String {
+    s.to_uppercase()
+}
+
+fn sum(xs: &[i32]) -> i32 {
+    let mut total = 0;
+    for x in xs {
+        total += *x;
+    }
+    total
+}
+```
+
+2.
+
+```rust
+fn main() {
+    let s = String::from("hello");
+    let a = [1, 2, 3];
+    println!("{}", upper("hi"));
+    println!("{}", upper(&s));
+    println!("{}", sum(&a));
+    println!("{}", sum(&a[1..]));
+}
+```
+
+3. Output:
+
+```text
+HI
+HELLO
+6
+5
+```
+
+4. Acceptance: no clones; functions accept literals, owned strings, arrays and sub-ranges; output unchanged for the original calls; no hardcoded length.
+
+Why it matters: view parameters are the idiomatic way to accept many inputs without copying.
+
+:::
+
+## Exercise 9 ★★★★ — Reverse a mutable slice (algorithmic)
+
+```rust
+fn reverse(xs: &mut [i32]) {
+    let n = xs.len();
+    for i in 0..n / 2 {
+        xs.swap(i, n - 1 - i);
+    }
+}
+
+fn main() {
+    let mut a = [1, 2, 3, 4, 5];
+    reverse(&mut a[..]);
+    println!("{:?}", a);
+}
+```
+
+1. Give the exact output.
+2. Why is `xs.swap(i, n - 1 - i)` accepted, while `let x = &mut xs[i]; let y = &mut xs[n - 1 - i];` is refused?
+3. How could `split_at_mut` give two disjoint mutable halves?
+4. What happens for an empty slice or a one-element slice?
+
+:::details Hint
+
+`swap` takes one mutable borrow of the slice and two positions. Positions are data, not loans.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+[5, 4, 3, 2, 1]
+```
+
+2. `swap` takes a single `&mut` loan on the slice and two `usize` arguments. Two separate mutable borrows of indexed places are refused because the checker cannot prove the indices differ (03.06).
+3. `let (left, right) = xs.split_at_mut(n / 2);` gives two non-overlapping mutable slices; each can be mutated independently.
+4. The loop runs zero times; the slice is unchanged. No panic occurs.
+
+Why it matters: mutable slice algorithms use methods and positions to avoid borrow conflicts by construction.
+
+:::
+
+## Exercise 10 ★★★★ — Design a text API (integrated, open-ended)
+
+You are designing four functions. Choose parameter and return types, and defend the choice. Several answers are defensible; the defence is the deliverable.
+
+1. `trim_view` — returns surrounding-whitespace-removed text without allocating.
+2. `normalize_owned` — returns text with some transformation applied, independent of the input.
+3. `append_marker` — appends a marker to a buffer the caller keeps using.
+4. `store_label` — keeps the text for later, inside a value that outlives the call.
+
+Then answer:
+
+5. For each, say what the caller keeps and what allocates.
+6. Why can `trim_view` not return a view of a `String` it creates internally?
+7. What UTF-8 boundary policy would you document for a function that slices user text?
+8. Steelman taking `String` by value everywhere. What does it cost?
+
+:::details Hint
+
+Match access needs to the cheapest form. A view borrows; an owned value allocates or moves; a mutable buffer stays with the caller.
+
+:::
+
+:::details Solution
+
+A model answer — other defences are valid:
+
+1. `fn trim_view(s: &str) -> &str`. Returns a view of the input; no allocation. Elision ties the result to the input (03.08).
+2. `fn normalize_owned(s: &str) -> String`. Reads the input, produces an independent owned result; allocates.
+3. `fn append_marker(s: &mut String)`. Mutates the caller's buffer in place; may reallocate on growth, but ownership stays with the caller.
+4. `fn store_label(s: String)`. Takes ownership because the value is stored and outlives the call.
+5. `trim_view`: caller keeps input, no allocation. `normalize_owned`: caller keeps input, result allocates. `append_marker`: caller keeps buffer, growth may reallocate. `store_label`: caller gives up the value; no new allocation if it already owned one.
+6. The internal `String` would drop at the end of the function; the view would dangle. Return owned text, or return a view of an input the caller owns.
+7. Document that indices are byte offsets; slicing only at UTF-8 boundaries; non-boundary slicing panics or returns `None` via `get`; scalar values and grapheme clusters differ. For user-facing "characters", define whether you mean scalar values or clusters.
+8. The steelman: uniform signatures, no lifetime questions, no borrow conflicts. The cost: every read-only call forces a move or clone, hot paths allocate, and callers lose values they still need. Views are the honest default for access.
+
+Why it matters: slice APIs are ownership design. The type tells the caller who owns the text, who may mutate it, and where allocation happens.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain slices as borrowed contiguous views that do not own elements;
+- [ ] distinguish `&[T; N]` from `&[T]` and describe the fat-pointer model;
+- [ ] create shared and mutable slices and predict bounds behavior;
+- [ ] explain byte indices, UTF-8 boundaries, and why non-boundary slicing panics;
+- [ ] use `trim`, `as_bytes`, `is_char_boundary`, and `split_at_mut` correctly;
+- [ ] keep owners alive while views are used;
+- [ ] refactor APIs to `&str` and `&[T]`; and
+- [ ] design a text API with explicit ownership and boundary policy.
