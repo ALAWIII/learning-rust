@@ -1,0 +1,448 @@
+---
+title: "Exercises: Lifetimes II"
+description: Eight exercises on the two meanings of 'static, declaring borrowing structs, tracing their usable regions, choosing method output lifetimes, diagnosing lifetime refusals, and adding outlives bounds.
+page_id: 03.09.01 · exercises
+location: Part 3 · Ownership and Borrowing → 9 · Lifetimes II
+tier: Core
+Prerequisites: 03.09.01 lesson — Lifetimes II
+time: "~60 min"
+format: Snippet-based — types, prediction, diagnosis, refactoring and design
+---
+
+# Exercises: Lifetimes II
+
+Eight problems, rising difficulty: `'static` meanings → writing the declarations → region traces → method output lifetimes → refusals → an algorithmic trace → outlives bounds → designing struct fields.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+The `impl` header used here is the minimal shape introduced in this page's lesson; methods and associated functions in full are 04.01.01. `Box::leak` and `mem::forget` are named only as forward references (08.01, 08.03). Generic bounds `T: 'a` are 07.10.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Two meanings of 'static (comprehension)
+
+For each statement, say whether it is true or false and give the one-line reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | `"hello"` has type `&'static str` |
+| 2 | `String: 'static` is satisfied |
+| 3 | A value of type `String` lives for the whole program |
+| 4 | `Excerpt<'a>` satisfies `T: 'static` for any `'a` |
+| 5 | A `&'static str` can be passed where `&'a str` is expected |
+| 6 | Adding `'static` to a signature makes a local `String` returnable as a view |
+
+:::details Solution
+
+1. True — literal bytes are in the binary and live for the whole run.
+2. True — `String` owns its buffer and holds no borrowed data.
+3. False — it is dropped at its owner's scope end. The bound is about the type, not the value's life.
+4. False — only when `'a` is `'static`. A shorter borrowed field disqualifies it.
+5. True — `'static` is the longest region, so it satisfies any shorter requirement.
+6. False — the claim would be untrue; the compiler refuses it. Return owned data instead.
+
+Why it matters: `&'static T` and `T: 'static` answer different questions. Confusing them produces the most common wrong fix in this chapter.
+
+:::
+
+## Exercise 2 ★ — Write the declarations (syntax)
+
+1. Declare a struct `Excerpt` holding one shared text view with lifetime `'a`.
+2. Write the `impl` header for it, naming the lifetime.
+3. Add a method `len` that reads the struct and returns the byte length of the view.
+4. Construct an `Excerpt` from a `String` named `owned`, borrowing its trimmed text.
+5. Declare a struct `Pair` holding two independent text views.
+
+:::details Hint
+
+The lifetime is declared on the struct and repeated on the type in the `impl` header. `len` needs no output lifetime.
+
+:::
+
+:::details Solution
+
+1.
+
+```rust
+struct Excerpt<'a> {
+    text: &'a str,
+}
+```
+
+2. `impl<'a> Excerpt<'a> {`
+3.
+
+```rust
+fn len(&self) -> usize {
+    self.text.len()
+}
+```
+
+4. `let e = Excerpt { text: owned.trim() };`
+5.
+
+```rust
+struct Pair<'a, 'b> {
+    left: &'a str,
+    right: &'b str,
+}
+```
+
+Why it matters: the parameter is part of the type. Every place you name the type, you name the region.
+
+:::
+
+## Exercise 3 ★★ — Region trace (code reading)
+
+Program 1:
+
+```rust
+struct Excerpt<'a> {
+    text: &'a str,
+}
+
+fn main() {
+    let owned = String::from(" hello world ");
+    let e = Excerpt { text: owned.trim() };
+    println!("[{}]", e.text);
+}
+```
+
+Program 2:
+
+```rust
+fn main() {
+    let e;
+    {
+        let owned = String::from(" hello world ");
+        e = Excerpt { text: owned.trim() };
+    }
+    // println!("{}", e.text); // line X
+}
+```
+
+1. Give Program 1's exact output.
+2. Is line X refused? Explain with regions.
+3. Give two fixes with different design consequences.
+4. Does constructing the `Excerpt` allocate?
+
+:::details Hint
+
+The struct stores a loan. Its usable region must be inside the owner's live region.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+[hello world]
+```
+
+2. Yes. `owned` drops at the end of the inner block, but `e` holds a view into it and line X uses `e` afterwards. The struct would outlive its owner.
+3. Fix 1: declare `owned` before the block so its region contains `e`'s uses — no allocation, but the caller must keep the buffer alive. Fix 2: change the field to `String` and store `owned.trim().to_string()` — one allocation, and the struct depends on nothing.
+4. No. The struct stores a fat pointer into the existing buffer; `trim` does not allocate (03.07).
+
+Why it matters: a borrowing struct is a loan with a name. The same region reasoning applies, one level up from a plain reference.
+
+:::
+
+## Exercise 4 ★★★ — Which output lifetime (prediction)
+
+```rust
+struct Excerpt<'a> {
+    text: &'a str,
+}
+
+impl<'a> Excerpt<'a> {
+    fn tied(&self) -> &str {
+        self.text
+    }
+
+    fn free(&self) -> &'a str {
+        self.text
+    }
+}
+
+fn main() {
+    let kept;
+    {
+        let e = Excerpt { text: "hello" };
+        kept = e.free();
+    }
+    println!("{kept}");
+}
+```
+
+1. Give the exact output.
+2. What bounds the result of `free`? What would bound the result of `tied`?
+3. Is replacing `e.free()` with `e.tied()` accepted? Why?
+4. Which signature would you ship in a library, and why?
+
+:::details Hint
+
+Elision rule 3 assigns the output the lifetime of `&self`. The struct's own parameter is a different region.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+hello
+```
+
+2. `free`'s result is bounded by `'a`, the borrowed text — here `'static`, because the text is a literal. `tied`'s result would be bounded by the borrow of `e`.
+3. No. `e` drops at the end of the block, so a result tied to the borrow of `e` cannot be used afterwards.
+4. `free`'s form: `fn text(&self) -> &'a str`. It is the looser correct contract — the result depends on the data, not on how long the struct happens to be borrowed.
+
+Why it matters: elision is correct but not always most useful. On view methods, naming the struct's lifetime is a deliberate improvement.
+
+:::
+
+## Exercise 5 ★★★ — Three refusals (error diagnosis)
+
+For each: name the rule violated, describe the refusal in prose, and fix it.
+
+1.
+
+```rust
+struct Excerpt {
+    text: &str,
+}
+```
+
+2.
+
+```rust
+struct Excerpt<'a> {
+    text: &'a str,
+}
+
+fn main() {
+    let e;
+    {
+        let owned = String::from("data");
+        e = Excerpt { text: &owned[..] };
+    }
+    println!("{}", e.text);
+}
+```
+
+3.
+
+```rust
+fn bad() -> Excerpt<'static> {
+    let s = String::from("data");
+    Excerpt { text: &s[..] }
+}
+```
+
+:::details Hint
+
+Snippet 1 omits a parameter. Snippet 2 outlives its owner. Snippet 3 makes a claim about the data's life that is not true.
+
+:::
+
+:::details Solution
+
+1. A struct field holding a reference requires a declared lifetime parameter. Fix: `struct Excerpt<'a> { text: &'a str }`.
+2. The struct would outlive the local `String`. Fix: declare `owned` outside the block, or make the field an owned `String`.
+3. The local `String` does not live for the whole program, so `Excerpt<'static>` cannot be built from a view of it. Fix: return an owned field (`Excerpt { text: s }` with `text: String`), or accept an input view and return `Excerpt<'a>` tied to it:
+
+```rust
+fn excerpt(s: &str) -> Excerpt<'_> {
+    Excerpt { text: s }
+}
+```
+
+Why it matters: two of the three are region problems; one is a false claim. `'static` never repairs a dangling view.
+
+:::
+
+## Exercise 6 ★★★★ — Longest word as a struct (algorithmic)
+
+```rust
+struct Excerpt<'a> {
+    text: &'a str,
+}
+
+fn longest<'a>(words: &[&'a str]) -> Excerpt<'a> {
+    let mut best = words[0];
+    for w in words {
+        if w.len() > best.len() {
+            best = *w;
+        }
+    }
+    Excerpt { text: best }
+}
+
+fn main() {
+    let words = ["a", "bb", "ccc"];
+    let e;
+    {
+        let slice = &words[..];
+        e = longest(slice);
+    }
+    println!("{}", e.text);
+}
+```
+
+1. Give the exact output.
+2. Which region bounds `e`: the slice borrow, or the elements' lifetime `'a`?
+3. Why is `e` usable after the block ends?
+4. What happens for an empty slice, and how would you handle it?
+5. If the elements were views into a local `String` that dropped before the `println!`, would this compile?
+
+:::details Hint
+
+The slice is a borrowed container of borrowed text. The struct stores a view of the text, not of the container.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+ccc
+```
+
+2. The elements' lifetime `'a`. The slice borrow has its own elided lifetime, distinct from `'a`.
+3. The struct's view points into the text elements, which outlive the slice borrow. The slice borrow ends inside the block; the text is still live.
+4. `words[0]` panics on an empty slice. Handle it by returning `Option<Excerpt<'a>>` (04.03) or by documenting and checking a non-empty precondition with `is_empty`.
+5. No. `'a` would be bounded by that `String`'s life, and the struct could not be used after it drops.
+
+Why it matters: nested references have separate regions, and a struct inherits the region of the data it stores — not of the container it came from.
+
+:::
+
+## Exercise 7 ★★★★ — Add the bound (refactoring)
+
+This signature is refused.
+
+```rust
+fn pick<'a, 'b>(a: &'a str, b: &'b str) -> &'a str {
+    if a.len() <= b.len() {
+        a
+    } else {
+        b
+    }
+}
+
+fn main() {
+    println!("{}", pick("hi", "hello"));
+}
+```
+
+1. Explain the refusal precisely.
+2. Fix it with an outlives bound, and give the output.
+3. Fix it a second way using a single shared lifetime.
+4. Compare the two contracts: what does each demand of the caller?
+5. Which would you ship, and why?
+
+:::details Hint
+
+The body may return `b`, whose region is unrelated to `'a`. Either relate the regions or merge them.
+
+:::
+
+:::details Solution
+
+1. The output is declared as `&'a str`, but the `else` branch returns `b` of type `&'b str`. Nothing establishes that `'b` contains `'a`, so the regions are incompatible.
+2.
+
+```rust
+fn pick<'a, 'b: 'a>(a: &'a str, b: &'b str) -> &'a str {
+    if a.len() <= b.len() {
+        a
+    } else {
+        b
+    }
+}
+```
+
+Output (`"hi"` has length 2, `"hello"` length 5, so the condition holds and `a` is returned):
+
+```text
+hi
+```
+
+3.
+
+```rust
+fn pick<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if a.len() <= b.len() {
+        a
+    } else {
+        b
+    }
+}
+```
+
+4. The bound version demands only that `b` outlive `a`; the result is tied to `a`. The shared version forces both inputs into one common region, so the result cannot outlive either input.
+5. The bound version, when the relationship genuinely holds: it is the more precise contract and gives callers more freedom. If either input may be the result and neither is guaranteed to outlive the other, the shared lifetime is the honest statement.
+
+Why it matters: an outlives bound is how you say "this region contains that one" without merging them. Precision here is API quality.
+
+:::
+
+## Exercise 8 ★★★★ — Owned or borrowed fields (design, open-ended)
+
+Choose the field types for three structs, and defend each choice. Several answers are defensible; the defence is the deliverable.
+
+1. A `Token` produced by a parser over a source buffer the caller owns and keeps alive while parsing.
+2. A `CacheEntry` stored in a long-lived cache, built from text that may be dropped soon after insertion.
+3. A `Banner` holding a fixed message known at compile time.
+
+Then answer:
+
+4. For each, say whether the struct needs a lifetime parameter and what bounds its usable region.
+5. A library asks for `T: 'static`. Which of your three structs can be passed, and what would you change about the others?
+6. Why can none of them hold a view into their own `String` field, and what are two alternatives?
+7. Steelman making every field an owned `String`. What does it cost, and when is that the right call?
+
+:::details Hint
+
+Match the field type to how long the value must live and who owns the source. `'static` in bound position asks about borrowed data, not immortality.
+
+:::
+
+:::details Solution
+
+A model answer — other defences are valid:
+
+1. `Token<'a> { text: &'a str, start: usize }`. Borrowing is the point: the parser produces many tokens over one buffer, and copying each would allocate per token. The caller keeps the buffer alive.
+2. `CacheEntry { text: String }`. The entry outlives the source text, so it must own its data. A borrowed field would make the cache unusable the moment the source dropped.
+3. `Banner { text: &'static str }`. The message is a literal, so a static view is exact and free. `Excerpt<'static>` from the lesson is the same shape.
+4. `Token<'a>` needs a parameter and is bounded by the source buffer. `CacheEntry` needs none and is bounded only by its own scope. `Banner` names `'static` explicitly; its usable region is the whole run.
+5. `CacheEntry` and `Banner` satisfy `T: 'static` — no borrowed data shorter than static. `Token<'a>` does not, unless `'a` is `'static`. To pass a token, produce an owned copy of its text (a `String` field) rather than leaking the source.
+6. A self-referential construction would require borrowing the field before moving the value into the struct, and the loan cannot survive that move; any later move of the struct would invalidate it. Alternatives: own the data and expose a method returning a view, or store indices into a buffer owned elsewhere (03.06, 08.07).
+7. The steelman: no lifetime parameters anywhere, no region errors, values are freely storable and movable, and signatures stay simple. The cost: an allocation and a copy per value, which for a parser producing thousands of tokens is the dominant cost. It is the right call whenever the value must outlive its source — case 2 — or when the data is small and the simplicity is worth more than the copy.
+
+Why it matters: the owned-versus-borrowed decision is made once, in the field types, and every signature that touches the struct inherits it. 03.10 turns this into a general method.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] declare a struct with one or two lifetime parameters and explain the constraint;
+- [ ] predict when a borrowing struct would outlive its owner and fix it two ways;
+- [ ] write the minimal `impl` header and choose between elided and explicit output lifetimes;
+- [ ] distinguish `&'static T` from `T: 'static` and say which types satisfy the bound;
+- [ ] explain why `'static` is not a repair for a dangling view;
+- [ ] read and add an outlives bound `'b: 'a`, and compare it with a shared lifetime;
+- [ ] explain the self-referential-struct limit and name the alternatives; and
+- [ ] choose owned or borrowed fields for a struct and defend the choice.
