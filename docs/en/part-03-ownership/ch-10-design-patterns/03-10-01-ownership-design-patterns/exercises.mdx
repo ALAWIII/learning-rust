@@ -1,0 +1,464 @@
+---
+title: "Exercises: Ownership Design Patterns"
+description: Eight exercises on choosing parameter and return forms, auditing allocations, diagnosing contract errors, refactoring an owned-everywhere API, and redesigning the P1 temperature core.
+page_id: 03.10.01 · exercises
+location: Part 3 · Ownership and Borrowing → 10 · Design Patterns
+tier: Core
+Prerequisites: 03.10.01 lesson — Ownership Design Patterns
+time: "~60 min"
+format: Snippet-based — decision tables, signature writing, audits, refactoring and design
+---
+
+# Exercises: Ownership Design Patterns
+
+Eight problems, rising difficulty: choosing forms → writing signatures → reading contracts → counting allocations → diagnosing contract errors → refactoring an owned-everywhere API → designing a module → a full redesign of the P1 core.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+There are no `impl` blocks here; every example is a free function. `Sample` is the `String`-field struct from 03.04 and `Excerpt` the borrowing struct from 03.09; methods are 04.01.01. `Cow`, `Vec`, `Option` and `Result` appear only as forward references.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Keep, change, or read (comprehension)
+
+For each function, choose the parameter form and say whether the call allocates at the boundary.
+
+| # | The function… |
+| --- | --- |
+| 1 | counts bytes in text it does not keep |
+| 2 | appends a marker to a buffer the caller keeps using |
+| 3 | stores the text inside a value that outlives the call |
+| 4 | converts one temperature reading |
+| 5 | sums elements of a sequence of any length |
+| 6 | doubles every element of a sequence in place |
+| 7 | takes a `Reading` and returns its `value` field |
+| 8 | consumes a buffer and returns its byte length, discarding the buffer |
+
+:::details Solution
+
+1. `&str` — read; no allocation.
+2. `&mut String` — change in place; no allocation at the boundary (growth may reallocate internally).
+3. `String` — keep; ownership moves, no new allocation.
+4. `f64` by value — small `Copy` scalar; no allocation.
+5. `&[f64]` — read, any length; no allocation.
+6. `&mut [f64]` — change in place; no allocation.
+7. `Reading` by value — it is `Copy` (03.04); no allocation.
+8. `String` — consume; the buffer is dropped inside, no new allocation.
+
+Why it matters: the three questions decide the form, and the form decides the boundary cost.
+
+:::
+
+## Exercise 2 ★★ — Write the signatures (syntax)
+
+Write signatures only, no bodies.
+
+1. `shout` — reads text, returns a new uppercase `String`.
+2. `classify` — takes a temperature, returns one of three fixed labels.
+3. `to_fahrenheit_in_place` — converts every element of a mutable sequence.
+4. `summarize` — reads a sequence of temperatures, returns a new `String`.
+5. `store_label` — takes text to keep and a value, returns a `Sample`.
+6. `trimmed` — returns a trimmed view of its input.
+7. `left_only` — always returns the first of two text inputs, with independent lifetimes.
+
+:::details Hint
+
+Ask keep, change, read for each parameter; then ask where the result comes from. Fixed labels are literals.
+
+:::
+
+:::details Solution
+
+1. `fn shout(s: &str) -> String`
+2. `fn classify(c: f64) -> &'static str`
+3. `fn to_fahrenheit_in_place(readings: &mut [f64])`
+4. `fn summarize(readings: &[f64]) -> String`
+5. `fn store_label(label: String, value: f64) -> Sample`
+6. `fn trimmed(s: &str) -> &str`
+7. `fn left_only<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`
+
+Why it matters: six of the seven need no lifetime annotation. Elision does the work when the contract is simple (03.08).
+
+:::
+
+## Exercise 3 ★★ — Read the contract (code reading)
+
+For each signature, say what the caller keeps, what the caller must supply, and whether the call allocates. Then name any that are over-narrow or over-constrained.
+
+| # | Signature |
+| --- | --- |
+| 1 | `fn a(s: &String) -> usize` |
+| 2 | `fn b(xs: &[f64; 3]) -> f64` |
+| 3 | `fn c(s: String) -> String` where the body returns `s` unchanged |
+| 4 | `fn d(s: &mut String)` where the body only reads |
+| 5 | `fn e<'a>(a: &'a str, b: &'a str) -> &'a str` where the body always returns `a` |
+| 6 | `fn f(x: &f64) -> f64` |
+
+:::details Solution
+
+1. Keeps the value; must supply a `&String`; no allocation. Over-narrow: `&str` accepts strictly more inputs.
+2. Keeps the array; must supply exactly a three-element array reference; no allocation. Over-narrow: `&[f64]` accepts any length and sub-ranges.
+3. Loses the value and gets it back; no allocation. Round-trip ownership: `&str` or `&String` would avoid the ceremony entirely.
+4. Keeps the value but must hold it mutably and grant exclusive access; no allocation. Over-constrained: `&` suffices for a read.
+5. Keeps both, but the result is bounded by both inputs. Over-constrained: independent lifetimes with the output tied to `a` (03.08).
+6. Keeps the value; no allocation. Borrowed scalar: by value is cheaper for eight `Copy` bytes.
+
+Why it matters: all six compile. None is a safety problem; every one is a contract problem.
+
+:::
+
+## Exercise 4 ★★★ — Count the allocations (prediction)
+
+```rust
+fn classify_before(c: f64) -> String {
+    if c <= 0.0 {
+        String::from("freezing")
+    } else if c < 10.0 {
+        String::from("cold")
+    } else {
+        String::from("mild")
+    }
+}
+
+fn classify_after(c: f64) -> &'static str {
+    if c <= 0.0 {
+        "freezing"
+    } else if c < 10.0 {
+        "cold"
+    } else {
+        "mild"
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    for c in readings {
+        println!("{}", classify_before(c));
+        println!("{}", classify_after(c));
+    }
+}
+```
+
+1. Give the exact output.
+2. How many heap allocations does each version perform across the whole run?
+3. Is `readings` still usable after the loop? Why?
+4. Why is `'static` a true claim here and not a workaround?
+
+:::details Hint
+
+Check each reading against both thresholds in order. Literals live in the binary.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+cold
+cold
+mild
+mild
+freezing
+freezing
+```
+
+(7.0 is above 0.0 and below 10.0; 21.5 is above both; −3.0 is at or below 0.0.)
+2. `classify_before`: three — one per call. `classify_after`: zero.
+3. Yes. `[f64; 3]` is `Copy`, so the by-value `for` copied the array (03.04, 03.05).
+4. The returned values are string literals, whose bytes are in the binary for the whole program run. The claim is accurate, unlike returning `&'static str` from a local `String`.
+
+Why it matters: a return-type change removed every allocation without changing behaviour. That is signature design, not optimization.
+
+:::
+
+## Exercise 5 ★★★ — Three contract errors (error diagnosis)
+
+For each: name the problem, describe the refusal or the cost in prose, and fix it.
+
+1.
+
+```rust
+fn label() -> &str {
+    let s = String::from("cold");
+    &s[..]
+}
+```
+
+2.
+
+```rust
+fn pick<'a>(a: &'a str, b: &'a str) -> &'a str {
+    a
+}
+
+fn main() {
+    let kept = String::from("kept");
+    let result;
+    {
+        let temp = String::from("temporary");
+        result = pick(&kept, &temp);
+    }
+    println!("{result}");
+}
+```
+
+3.
+
+```rust
+fn measure(s: String) -> usize {
+    s.len()
+}
+
+fn main() {
+    let s = String::from("héllo");
+    let n = measure(s);
+    println!("{n} {}", s.len());
+}
+```
+
+:::details Hint
+
+Snippet 1 returns a view of a local. Snippet 2 over-constrains. Snippet 3 takes ownership it does not need.
+
+:::
+
+:::details Solution
+
+1. The local `String` drops at return; the view would dangle. Fix: return `String`, or return `&'static str` if the label is a literal — here `fn label() -> &'static str { "cold" }` is the honest fix.
+2. The shared `'a` bounds the result by both inputs, and `temp` drops before the use. Fix: independent lifetimes, `fn pick<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`. Output after the fix: `kept`.
+3. `measure` only reads but takes ownership, so `s` is moved and the second use is refused. Fix: `fn measure(s: &str) -> usize` and call `measure(&s)`. Output after the fix: `6 6` (`é` is two bytes).
+
+Why it matters: one is a safety refusal, one is an over-constraint, one is an unnecessary move. All three are contract decisions.
+
+:::
+
+## Exercise 6 ★★★★ — Refactor the owned-everywhere API (refactoring)
+
+```rust
+fn shout(s: String) -> String {
+    s.to_uppercase()
+}
+
+fn total(xs: [f64; 3]) -> f64 {
+    xs[0] + xs[1] + xs[2]
+}
+
+fn tag(s: String) -> String {
+    format!("{s} [ok]")
+}
+
+fn main() {
+    let s = String::from("hello");
+    let xs = [7.0, 21.5, -3.0];
+    println!("{}", shout(s.clone()));
+    println!("{}", total(xs));
+    println!("{}", tag(s.clone()));
+    println!("{}", s.len());
+}
+```
+
+1. Identify every unnecessary cost in the current design.
+2. Refactor all three signatures so no clone is needed and the functions accept the widest useful inputs.
+3. Give the exact output after the refactor.
+4. State the acceptance criteria, including the clone count.
+5. Show one extra call each that the old signatures could not accept.
+
+:::details Hint
+
+None of the three keeps or changes its argument. Two of them build text; one only reads elements.
+
+:::
+
+:::details Solution
+
+1. Two clones (two allocations plus copies) purely to satisfy owned parameters; `total` fixes the length at 3 and copies the array; `shout` and `tag` force every caller to give up or clone its text.
+2.
+
+```rust
+fn shout(s: &str) -> String {
+    s.to_uppercase()
+}
+
+fn total(xs: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for x in xs {
+        sum += *x;
+    }
+    sum
+}
+
+fn tag(s: &str) -> String {
+    format!("{s} [ok]")
+}
+
+fn main() {
+    let s = String::from("hello");
+    let xs = [7.0, 21.5, -3.0];
+    println!("{}", shout(&s));
+    println!("{}", total(&xs));
+    println!("{}", tag(&s));
+    println!("{}", s.len());
+}
+```
+
+3. Output:
+
+```text
+HELLO
+25.5
+hello [ok]
+5
+```
+
+4. Acceptance: identical output; zero `clone()` calls; `s` still usable at the end; `total` accepts any length; no hardcoded indices.
+5. `shout("hi")` — a literal, which `&String` could not accept. `total(&xs[1..])` — a sub-range, which `[f64; 3]` could not accept.
+
+Why it matters: the clones were symptoms of the signatures, not requirements of the algorithm. Fixing the contract removed them.
+
+:::
+
+## Exercise 7 ★★★★ — Design a text module (abstraction, open-ended)
+
+Design signatures for a small text module. For each, choose the parameter and return forms and justify them in one sentence. Several answers are defensible; the defence is the deliverable.
+
+1. `byte_len` — reports the byte length of text.
+2. `first_word` — returns the text up to the first space, or all of it if there is no space, without allocating.
+3. `append_marker` — appends `" [ok]"` to a buffer the caller keeps using in a loop.
+4. `normalize_owned` — returns uppercased text as an independent value.
+5. `is_cold` — reports whether a temperature is below a threshold.
+6. `Entry` — a struct pairing a label with a value, stored in a long-lived collection.
+
+Then answer:
+
+7. Which of these allocate, and which cannot?
+8. Which signature needs a lifetime annotation, and why do the others not?
+9. Why does `Entry` take an owned `String` rather than an `Excerpt<'a>`?
+
+:::details Hint
+
+Apply keep, change, read to each parameter, then ask where each result comes from. `first_word` returns a view of its input.
+
+:::
+
+:::details Solution
+
+A model answer — other defences are valid:
+
+1. `fn byte_len(s: &str) -> usize`. Reads only; widest view; no allocation.
+2. `fn first_word(s: &str) -> &str`. Returns a view of the input; elision ties the result to `s`; no allocation.
+3. `fn append_marker(s: &mut String)`. The change must be visible and the buffer stays the caller's; growth may reallocate internally.
+4. `fn normalize_owned(s: &str) -> String`. Reads the input, creates the result; one allocation.
+5. `fn is_cold(c: f64) -> bool`. Small `Copy` scalar by value; no allocation.
+6. `struct Entry { label: String, value: f64 }`. Stored long-term, so it must own its text.
+7. `normalize_owned` allocates by contract; `append_marker` may reallocate on growth. `byte_len`, `first_word` and `is_cold` cannot allocate — nothing is created.
+8. None needs an annotation: `first_word` has one input lifetime, so elision rule 2 applies (03.08). An annotation would be needed only if the result could come from one of several inputs, or if a struct carried a lifetime.
+9. An `Excerpt<'a>` field would bound every entry to its source text's life and put `'a` on every signature touching the collection. The collection outlives the sources, so ownership is required.
+
+Why it matters: the module's whole ownership story follows from four questions, asked once per item.
+
+:::
+
+## Exercise 8 ★★★★ — Redesign the P1 core (integrated, open-ended)
+
+You are given the owned-everywhere temperature core:
+
+```rust
+const FREEZING_C: f64 = 0.0;
+const COLD_BELOW_C: f64 = 10.0;
+
+fn celsius_to_fahrenheit(c: f64) -> f64 {
+    c * 9.0 / 5.0 + 32.0
+}
+
+fn classify(c: f64) -> String {
+    if c <= FREEZING_C {
+        String::from("freezing")
+    } else if c < COLD_BELOW_C {
+        String::from("cold")
+    } else {
+        String::from("mild")
+    }
+}
+
+fn report(c: f64) -> String {
+    let f = celsius_to_fahrenheit(c);
+    let label = classify(c);
+    format!("{c:.1} C -> {f:.1} F ({label})")
+}
+```
+
+1. Apply the decision method to each item and state which signatures change and which do not — with a reason for the ones that do not.
+2. Add a summary function over any number of readings that builds text, and a conversion function that changes the caller's readings in place. Give both signatures.
+3. Your summary must handle an empty sequence. Give two designs and their trade-offs.
+4. Write a `main` that reports three readings, summarizes them, converts them in place, and summarizes again. Give the exact output for `[7.0, 21.5, -3.0]`.
+5. Audit allocations: how many does `classify` perform before and after, over three calls?
+6. Steelman keeping `classify` returning `String`. When is that genuinely the right call?
+
+:::details Hint
+
+Fixed labels are literals. Building text is not the same as returning a view. An empty sequence has no mean — decide what that means as a contract.
+
+:::
+
+:::details Solution
+
+A model answer — other defensible designs exist:
+
+1. `celsius_to_fahrenheit` unchanged: reads a small `Copy` scalar, returns a scalar. `report` unchanged: it builds text, so owned is correct. `classify` changes to `-> &'static str`: it returns one of three fixed literals, so no allocation is needed.
+2. `fn summarize(readings: &[f64]) -> String` and `fn to_fahrenheit_in_place(readings: &mut [f64])`.
+3. Design 1: guard clause returning a message — `if readings.is_empty() { return String::from("no readings"); }`. Simple, no new types, but the caller cannot distinguish "no readings" from a real summary without comparing text. Design 2: return `Option<String>` (04.03) or `Result<String, E>` (Part 05), making absence explicit in the type. Better contract, needs types not yet covered. Without either, dividing by a zero length yields `NaN` — a value, not an error (02.02.02).
+4.
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    for c in readings {
+        println!("{}", report(c));
+    }
+    println!("{}", summarize(&readings));
+
+    let mut converted = readings;
+    to_fahrenheit_in_place(&mut converted);
+    println!("{}", summarize(&converted));
+}
+```
+
+Output:
+
+```text
+7.0 C -> 44.6 F (cold)
+21.5 C -> 70.7 F (mild)
+-3.0 C -> 26.6 F (freezing)
+3 readings, mean 8.5 C
+3 readings, mean 47.3 C
+```
+
+(25.5 / 3 = 8.5; the converted mean is 141.9 / 3 = 47.3, printed with one decimal.)
+5. Before: three allocations, one per call. After: zero.
+6. The steelman: a uniform `String` return keeps every signature simple, allows the label to be built dynamically later (localization, formatting), and avoids `'static` appearing in the API. If labels will become runtime-generated, owned is the future-proof contract and changing it later is a breaking change. The cost today is one allocation per call — measurable in a hot loop, irrelevant in a CLI that prints three lines. Choose based on where the code is going, not on a rule.
+
+Why it matters: this is Part 03 in one exercise. The rules became a method, the method became signatures, and the signatures became a measurable difference in cost with identical behaviour.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose a parameter form from keep, change, or read;
+- [ ] choose a return form from where the data comes from;
+- [ ] use `&str`, `&[T]`, `&mut`, owned and by-value forms in their right places;
+- [ ] return `&'static str` for fixed labels and explain why the claim is true;
+- [ ] decide owned versus borrowed struct fields and state the propagation cost;
+- [ ] audit a signature set for allocations and for what the caller keeps;
+- [ ] recognize and fix the standard anti-patterns; and
+- [ ] redesign an owned-everywhere API without changing its behaviour.
