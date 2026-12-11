@@ -1,0 +1,419 @@
+---
+title: "Exercises: Structs and Methods"
+description: Seven problems on struct forms, field access, update syntax, receiver contracts, method-call desugaring, and diagnosing ownership errors in methods.
+page_id: 04.01.01 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 1 · Structs
+tier: Core
+Prerequisites: 04.01.01 lesson — Structs and Methods
+time: "~50 min"
+format: Code practice — write, predict, diagnose and refactor snippets in your own project
+---
+
+# Exercises: Structs and Methods
+
+Seven problems, rising difficulty: reading receivers → writing struct forms → predicting update syntax → tracing method calls → diagnosing errors → refactoring to methods → designing a small type.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Several problems reuse `Reading`, `Sample`, and `Excerpt<'a>` from the lesson, with their existing derives.
+
+:::
+
+:::note One shape mentions a type you have not learned
+
+Exercise 1 reads a signature returning `Vec<u8>` (06.01). You are reading the receiver, not using that type; treat the return as "some owned value" for now.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the receiver (comprehension)
+
+For each signature, answer: do you call it on the type or on a value? Does it need mutable access? Does it consume the value? What survives at the call site?
+
+| # | Signature |
+| --- | --- |
+| 1 | `pub fn len(&self) -> usize` |
+| 2 | `pub fn push_str(&mut self, string: &str)` |
+| 3 | `pub fn into_bytes(self) -> Vec<u8>` |
+| 4 | `pub fn new() -> String` |
+| 5 | `pub fn clear(&mut self)` |
+
+:::details Hint
+
+The first parameter is the receiver. No receiver means an associated function, called on the type. `self` without `&` means ownership moves.
+
+:::
+
+:::details Solution
+
+1. `len`: on a value, read-only. No `mut` needed, not consumed; the binding survives. Returns a byte count.
+2. `push_str`: on a value that must be `mut`. Modifies in place, not consumed; the binding survives, changed.
+3. `into_bytes`: on a value that is consumed. The binding is unusable afterwards (unless the value is `Copy`, which `String` is not); returns the owned bytes.
+4. `new`: on the type, `String::new()`. No receiver, nothing consumed; returns a fresh `String`.
+5. `clear`: on a value that must be `mut`. Empties it in place, not consumed; the binding survives.
+
+Why it matters: the receiver predicts every one of these outcomes before you write the call — the same skill as 01.04, now applied to types you define yourself.
+
+:::
+
+## Exercise 2 ★★ — Write the three forms (syntax)
+
+Declare a tuple struct `Celsius(f64)` and a unit struct `Frozen`. Give `Celsius` two methods: `to_fahrenheit(&self) -> f64` and `is_freezing(&self) -> bool` (true at or below `0.0`). Then run:
+
+```rust
+fn main() {
+    let body = Celsius(36.6);
+    let ice = Celsius(-2.0);
+    println!("{:.1}", body.to_fahrenheit());
+    println!("{}", ice.is_freezing());
+    let _f = Frozen;
+}
+```
+
+Acceptance: the program compiles and prints the expected output. State what `Frozen` stores.
+
+:::details Hint
+
+A tuple struct's field is `self.0`. Fahrenheit is `c * 9.0 / 5.0 + 32.0`. A unit struct is declared with a trailing semicolon and constructed by its bare name.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `Celsius` wraps one `f64`, read through `self.0`; both methods only read, so both take `&self`. `Frozen` carries no data.
+
+2. Code:
+
+```rust
+struct Celsius(f64);
+struct Frozen;
+
+impl Celsius {
+    fn to_fahrenheit(&self) -> f64 {
+        self.0 * 9.0 / 5.0 + 32.0
+    }
+
+    fn is_freezing(&self) -> bool {
+        self.0 <= 0.0
+    }
+}
+
+fn main() {
+    let body = Celsius(36.6);
+    let ice = Celsius(-2.0);
+    println!("{:.1}", body.to_fahrenheit());
+    println!("{}", ice.is_freezing());
+    let _f = Frozen;
+}
+```
+
+3. Expected output:
+
+```text
+97.9
+true
+```
+
+4. Notes: `36.6 * 9.0 / 5.0 + 32.0` is `97.88`, which `{:.1}` rounds to `97.9`. `Frozen` is a zero-sized type; it stores nothing. `Celsius` is a distinct type from `f64`, so a function taking `Celsius` will not accept a bare number.
+
+:::
+
+## Exercise 3 ★★ — Predict the update (code reading)
+
+Using `Sample` from the lesson (`#[derive(Debug, Clone)]`, fields `label: String`, `value: f64`), predict which numbered lines compile and which the compiler refuses, and why:
+
+```rust
+fn main() {
+    let s = Sample { label: String::from("core"), value: 21.5 };
+    let s2 = Sample { value: 99.0, ..s };
+    println!("{}", s.value);      // 1
+    println!("{}", s2.label);     // 2
+    println!("{}", s.label);      // 3
+    println!("{:?}", s);          // 4
+}
+```
+
+Then answer: if `Sample` were `Copy`, which lines would change status?
+
+:::details Hint
+
+Update syntax moves non-`Copy` fields and copies `Copy` fields. A moved field leaves the base partially moved; the whole value is then unusable, but untouched `Copy` fields remain readable.
+
+:::
+
+:::details Solution
+
+1. Line 1 compiles: `value` is `f64` (`Copy`), so it was copied into `s2`, not moved; `s.value` is still readable.
+2. Line 2 compiles: `s2.label` received the moved `String`.
+3. Line 3 is refused: `s.label` was moved into `s2`.
+4. Line 4 is refused: `s` is partially moved, so the whole value cannot be used.
+5. If `Sample` were `Copy`, every field would be copied and all four lines would compile. A struct is `Copy` only when every field is (03.04), and `String` is not `Copy`, so the real `Sample` cannot be.
+
+Why it matters: update syntax is assignment, not cloning. The same move rules from 03.03 decide what survives.
+
+:::
+
+## Exercise 4 ★★★ — Trace the calls (prediction)
+
+Using the `Reading` type and its four methods from the lesson, predict the exact output before running:
+
+```rust
+fn main() {
+    let mut r = Reading { value: 21.5, is_valid: true };
+    println!("{}", r.value_or(-999.0));
+    r.invalidate();
+    println!("{}", r.value_or(-999.0));
+    let v = r.into_value();
+    println!("{v}");
+    println!("{} {}", r.value, r.is_valid);
+}
+```
+
+Then answer: why is the last line legal even though `into_value` takes `self`? What would change if `Reading` were not `Copy`?
+
+:::details Hint
+
+Track `is_valid` through the calls. `value_or` returns the value when valid and the fallback otherwise. Remember what `Copy` does to a consuming call.
+
+:::
+
+:::details Solution
+
+1. First print: `is_valid` is true, so `value_or` returns `21.5`.
+2. `invalidate` sets `is_valid` to false through `&mut self`.
+3. Second print: now invalid, so `value_or` returns the fallback `-999.0`, printed as `-999`.
+4. `into_value` returns `21.5`; because `Reading` is `Copy`, the call copies `r` rather than moving it.
+5. Last print: `r` is still usable, with `value` unchanged and `is_valid` false.
+
+Expected output:
+
+```text
+21.5
+-999
+21.5
+21.5 false
+```
+
+6. If `Reading` were not `Copy`, `into_value(r)` would move `r`, and the last line would be refused. The receiver's effect depends on the type's `Copy` status, not on the receiver alone.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. For each, state the rule the compiler is enforcing and give a minimal fix. Do not invent error codes; describe the rule.
+
+Snippet 1:
+
+```rust
+let r = Reading { value: 1.0, is_valid: true };
+r.invalidate();
+```
+
+Snippet 2:
+
+```rust
+let s = Sample { label: String::from("core"), value: 1.0 };
+let label = s.into_label();
+println!("{:?}", s);
+```
+
+Snippet 3:
+
+```rust
+impl Sample {
+    fn bad_label(&self) -> &str {
+        let local = String::from("temporary");
+        &local
+    }
+}
+```
+
+:::details Hint
+
+Snippet 1 is about the binding, snippet 2 about ownership after a consuming call, snippet 3 about what a returned reference may point at. The receiver and the lifetime rules from Part 3 decide all three.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: `invalidate` takes `&mut self`, so it needs a mutable borrow, which a non-`mut` binding cannot provide. Fix: `let mut r = …`. The call itself is correct.
+2. Snippet 2: `into_label` takes `self`, moving `s`; `Sample` is not `Copy`, so `s` is unusable afterwards. Fix: print before the move, or clone first (`let label = s.clone().into_label();`), or have the method borrow instead of consume if consuming is not intended.
+3. Snippet 3: the method returns a reference to `local`, which is dropped when the method ends. No annotation can extend a local's life (03.08). Fix: return an owned `String`, or return a view of the struct's own data, e.g. `fn label(&self) -> &str { &self.label }`, whose lifetime is tied to the `&self` borrow and is valid.
+
+Why it matters: all three are the Part 3 rules surfacing through method signatures. Reading the receiver and the return lifetime predicts them before you compile.
+
+:::
+
+## Exercise 6 ★★★★ — Refactor functions into methods (refactoring)
+
+These free functions do the work, but the type's behavior is scattered. Refactor them into an `impl Sample` block, choosing each receiver deliberately, and keep the output identical.
+
+```rust
+fn describe(s: &Sample) -> String {
+    format!("{} = {}", s.label, s.value)
+}
+
+fn relabel(s: &mut Sample, new_label: String) {
+    s.label = new_label;
+}
+
+fn into_label(s: Sample) -> String {
+    s.label
+}
+
+fn main() {
+    let mut s = Sample { label: String::from("core"), value: 21.5 };
+    println!("{}", describe(&s));
+    relabel(&mut s, String::from("sensor"));
+    println!("{}", describe(&s));
+    let label = into_label(s);
+    println!("{label}");
+}
+```
+
+Acceptance: same output, all three functions become methods, and each receiver matches what the operation needs.
+
+:::details Hint
+
+Map each function's first parameter to a receiver: `&Sample` becomes `&self`, `&mut Sample` becomes `&mut self`, `Sample` becomes `self`. The bodies barely change.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `describe` only reads, so `&self`; `relabel` writes a field, so `&mut self`; `into_label` consumes, so `self`. Moving them into `impl Sample` organizes the type's behavior in one place and lets callers use dot syntax.
+
+2. Code:
+
+```rust
+impl Sample {
+    fn describe(&self) -> String {
+        format!("{} = {}", self.label, self.value)
+    }
+
+    fn relabel(&mut self, new_label: String) {
+        self.label = new_label;
+    }
+
+    fn into_label(self) -> String {
+        self.label
+    }
+}
+
+fn main() {
+    let mut s = Sample { label: String::from("core"), value: 21.5 };
+    println!("{}", s.describe());
+    s.relabel(String::from("sensor"));
+    println!("{}", s.describe());
+    let label = s.into_label();
+    println!("{label}");
+}
+```
+
+3. Expected output:
+
+```text
+core = 21.5
+sensor = 21.5
+sensor
+```
+
+4. Notes: the receivers are the contract, unchanged from the function versions. A further improvement is to make `relabel` append in place with `self.label.push_str(...)` when that fits the intent, avoiding a fresh allocation — but that changes behavior, so keep it as a separate decision.
+
+:::
+
+## Exercise 7 ★★★★ — Design a calibrated gauge (integrated, open-ended)
+
+Design a `Gauge` type that wraps a `Reading` with a calibration offset and an inclusive valid range, and gives it behavior. Requirements:
+
+1. Fields: a `Reading`, an `offset: f64`, and a range `lo: f64`, `hi: f64` (inclusive).
+2. `calibrate(&mut self)` adds `offset` to the reading's value, once.
+3. `in_range(&self) -> bool` reports whether the reading's value lies in `lo..=hi`.
+4. `report(&self) -> String` returns the value formatted with one decimal when the reading is valid and in range, and the text `out of range` otherwise.
+
+Acceptance: with `offset = 2.0`, `lo = -10.0`, `hi = 40.0`, a valid reading of `21.5` reports `23.5` after calibration; a valid reading of `-15.0` reports `out of range`; an invalid reading reports `out of range` regardless of value. Several internal designs are valid — argue yours.
+
+:::details Hint
+
+Decide whether `calibrate` mutates the stored reading or whether `report` applies the offset on the fly; both can satisfy the acceptance if you are consistent. `report` builds a new `String`, so it returns owned data (03.10). Use `format!("{:.1}", value)` for the formatted case.
+
+:::
+
+:::details Solution
+
+1. Reasoning: store the offset and apply it in `calibrate` through `&mut self`; `in_range` and `report` only read, so `&self`. `report` allocates a `String`, so it returns owned data. The invalid flag short-circuits the range check.
+
+2. Code (one valid design):
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Reading { value: f64, is_valid: bool }
+
+struct Gauge {
+    reading: Reading,
+    offset: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl Gauge {
+    fn calibrate(&mut self) {
+        self.reading.value += self.offset;
+    }
+
+    fn in_range(&self) -> bool {
+        self.reading.value >= self.lo && self.reading.value <= self.hi
+    }
+
+    fn report(&self) -> String {
+        if self.reading.is_valid && self.in_range() {
+            format!("{:.1}", self.reading.value)
+        } else {
+            String::from("out of range")
+        }
+    }
+}
+
+fn main() {
+    let mut g = Gauge {
+        reading: Reading { value: 21.5, is_valid: true },
+        offset: 2.0,
+        lo: -10.0,
+        hi: 40.0,
+    };
+    g.calibrate();
+    println!("{}", g.report());
+
+    g.reading.value = -15.0;
+    g.calibrate();
+    println!("{}", g.report());
+
+    g.reading.is_valid = false;
+    println!("{}", g.report());
+}
+```
+
+3. Expected output:
+
+```text
+23.5
+out of range
+out of range
+```
+
+4. Notes: `-15.0 + 2.0 = -13.0`, below `lo`, so out of range; the invalid flag forces `out of range` regardless. Alternative designs are legitimate: applying the offset inside `report` instead of storing it, or returning a borrowed `&'static str` for the fixed message and an owned `String` only for the formatted case (a borrowed-or-owned API, 08.06). The acceptance table, not the internal layout, is the contract.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] declare named, tuple, and unit structs and explain why each is a distinct type;
+- [ ] read and change fields, and explain whole-binding mutability;
+- [ ] predict what struct update syntax copies versus moves;
+- [ ] choose among `&self`, `&mut self`, and `self` and state what survives each call;
+- [ ] explain the automatic borrowing a method call performs;
+- [ ] expand an `impl` on a borrowing struct and distinguish the elided `&self` tie from `&'a str`; and
+- [ ] diagnose ownership and lifetime errors that surface through method signatures.
