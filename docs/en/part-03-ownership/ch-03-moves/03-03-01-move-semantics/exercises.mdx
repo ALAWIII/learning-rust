@@ -1,0 +1,436 @@
+---
+title: "Exercises: Move Semantics"
+description: Ten exercises on identifying move sites, tracing ownership chains, predicting partial-move usability, diagnosing move errors, debugging lost values, refactoring round-trips, and explaining consuming receivers.
+page_id: 03.03.01 · exercises
+location: Part 3 · Ownership and Borrowing → 3 · Moves
+tier: Core
+Prerequisites: 03.03.01 lesson — Move Semantics
+time: "~60 min"
+format: Snippet-based — traces, predictions, diagnosis, debugging, refactoring and design
+---
+
+# Exercises: Move Semantics
+
+Ten problems, rising difficulty: move sites → writing moves → ownership chains → partial-move prediction → reassignment and round-trips → error diagnosis → debugging a lost value → refactoring round-trips → an algorithmic trace → consuming receivers and API design.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Trace exercises ask you to write the usability state before opening the solution. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+One exercise recalls the `Reading` struct shape from 02.06.01 (full treatment 04.01). `Option` and `Some` appear only to reason about why `unwrap` consumes; they are covered in 04.03. `clone` is mentioned as a forward reference to 03.04, not used in runnable code.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Move, copy, or borrow (comprehension)
+
+Assume `s: String`, `x: i32`, and `t: (String, i32)`. For each statement, say whether it moves, copies, or borrows the value mentioned.
+
+| # | Statement |
+| --- | --- |
+| 1 | `let b = s;` |
+| 2 | `let y = x;` |
+| 3 | `println!("{s}");` |
+| 4 | `f(s)` where `fn f(v: String)` |
+| 5 | `return s;` from a function that owns `s` |
+| 6 | `let n = t.1;` |
+| 7 | `let v = t.0;` |
+
+:::details Solution
+
+1. Moves — `String` is non-`Copy`; `s` becomes unusable.
+2. Copies — `i32` is `Copy`; both `x` and `y` stay usable.
+3. Borrows — formatting does not take ownership; `s` stays usable.
+4. Moves — a by-value parameter takes ownership; `s` becomes unusable.
+5. Moves — ownership transfers to the caller.
+6. Copies — the `i32` field is `Copy`; `t` stays whole.
+7. Moves — the `String` field is moved out; `t` is partially moved.
+
+Why it matters: recognizing the site tells you immediately whether the source survives.
+
+:::
+
+## Exercise 2 ★ — Write the move (syntax)
+
+Write one statement or item for each task.
+
+1. Move a `String` named `src` into a new binding `dst`.
+2. Move `src` into a function `consume` that takes a `String` by value.
+3. Write a function `give` that creates a `String` and returns ownership of it.
+4. Move the `String` field out of `t: (String, i32)` into a binding `s`.
+
+:::details Solution
+
+1. `let dst = src;`
+2. `consume(src);`
+3.
+
+```rust
+fn give() -> String {
+    String::from("made")
+}
+```
+
+4. `let s = t.0;`
+
+Why it matters: there is no move keyword at these sites; the by-value position is the move.
+
+:::
+
+## Exercise 3 ★★ — Trace the chain (code reading)
+
+```rust
+fn main() {
+    let a = String::from("data");
+    let b = a;
+    let c = b;
+    println!("{c}");
+}
+```
+
+1. Which bindings are usable at the `println!`?
+2. How many heap allocations and how many drops occur?
+3. Where does the drop happen?
+4. What happens if you add `println!("{a}");` after the chain?
+
+:::details Solution
+
+1. Only `c`. `a` moved into `b`, and `b` moved into `c`.
+2. One allocation (`String::from`) and one drop.
+3. `c` drops at the end of `main`. Moved-from bindings perform no drop.
+4. The compiler refuses: `a` was moved, so reading it is a use-after-move (E0382).
+
+Why it matters: ownership is a single token passed along the chain; only the holder at the end cleans up.
+
+:::
+
+## Exercise 4 ★★ — Partial-move prediction (prediction)
+
+```rust
+fn main() {
+    let t = (String::from("hello"), 42);
+    let s = t.0;
+    println!("{s}");
+    println!("{}", t.1);
+    // println!("{:?}", t);   // line X
+}
+```
+
+1. Predict the output of the two active `println!` lines.
+2. Is `t.1` usable after the partial move? Why?
+3. Would line X compile? Why or why not?
+4. When does the `String` drop, and does the `i32` need dropping?
+
+:::details Hint
+
+Moving one field out does not touch the others — but it does invalidate the compound as a whole.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+hello
+42
+```
+
+2. Yes. The `i32` field was never moved, and `i32` is `Copy`.
+3. No. `t` is partially moved, so the whole tuple cannot be used (including `{:?}` formatting, which would borrow the whole).
+4. The `String` drops once, through `s`, at the end of `main`. The `i32` needs no cleanup.
+
+Why it matters: partial moves invalidate the whole, not the remaining fields.
+
+:::
+
+## Exercise 5 ★★★ — Reassignment and round-trip (prediction)
+
+```rust
+fn tag(mut s: String) -> (String, usize) {
+    s.push_str(" [ok]");
+    let n = s.len();
+    (s, n)
+}
+
+fn main() {
+    let mut a = String::from("alpha");
+    let b = String::from("beta");
+    a = b;
+    let (a, n) = tag(a);
+    println!("{a} {n}");
+}
+```
+
+1. When is the buffer holding `"alpha"` dropped?
+2. Is `b` usable after `a = b;`?
+3. Give the exact output.
+4. How many `String` values are alive at the `println!`, and where do they drop?
+
+:::details Hint
+
+Reassignment drops the old value before moving the new one in. Count the bytes in `"beta [ok]"`.
+
+:::
+
+:::details Solution
+
+1. At `a = b;` — reassignment drops `a`'s old value (`"alpha"`) immediately.
+2. No. `b` moved into `a`, so `b` is unusable.
+3. `tag` appends `" [ok]"` to `"beta"`, giving `"beta [ok]"`, whose length is 9. Output:
+
+```text
+beta [ok] 9
+```
+
+4. One `String` is alive at the `println!` (the returned value bound to `a`). It drops at the end of `main`. The `push_str` may reallocate the buffer; that is an implementation detail, not a new owned value.
+
+Why it matters: reassignment is drop-then-move; the round-trip hands ownership back without leaving two owners.
+
+:::
+
+## Exercise 6 ★★★ — Three refusals (error diagnosis)
+
+For each snippet: name the rule violated, describe the diagnostic in prose, and give a fix that preserves the intent.
+
+1.
+
+```rust
+let s = String::from("x");
+let t = s;
+println!("{s}");
+```
+
+2.
+
+```rust
+let t = (String::from("x"), 1);
+let s = t.0;
+println!("{:?}", t);
+```
+
+3.
+
+```rust
+let arr = [String::from("a"), String::from("b")];
+let first = arr[0];
+```
+
+:::details Hint
+
+Snippet 1 is a use-after-move. Snippet 2 uses a partially moved whole. Snippet 3 tries to move out of an array by index.
+
+:::
+
+:::details Solution
+
+1. One owner at a time: `s` moved into `t`. The compiler reports a use of moved value (E0382), pointing at the move and the later use. Fixes: print `t`; or return ownership from wherever it went; or borrow (`let t = &s;` — 03.05).
+2. A partially moved compound cannot be used as a whole. The compiler reports use of a partially moved value. Fixes: use the remaining field (`t.1`); or avoid moving `t.0`; or clone the field if two owners are genuinely needed (03.04).
+3. Arrays cannot be partially moved by index; initialization is tracked per field, not per element. The compiler refuses to move out of the array element. Fixes: consume the whole array by value (`for s in arr`); or borrow the element (`&arr[0]` — 03.05); or use `Vec`/slices/`mem::take` later (06.01, 03.07, 08.03).
+
+Why it matters: all three are compile-time refusals of would-be runtime bugs — use-after-free, incomplete values, and untracked holes.
+
+:::
+
+## Exercise 7 ★★★ — The lost message (debugging)
+
+This program is refused.
+
+```rust
+fn shout(s: String) {
+    println!("{}!", s.to_uppercase());
+}
+
+fn main() {
+    let msg = String::from("hello");
+    shout(msg);
+    println!("{msg}"); // refused
+}
+```
+
+1. Why is the final `println!` refused?
+2. Fix it by returning ownership from `shout`.
+3. Show the tuple round-trip if `shout` also needs to report the length.
+4. Name the idiomatic fix arriving in 03.05.
+
+:::details Hint
+
+`shout` takes ownership and drops the value at its scope end. The caller no longer owns anything.
+
+:::
+
+:::details Solution
+
+1. `msg` moved into `shout` and was dropped there; `msg` is unusable in `main`.
+2. Return ownership and rebind:
+
+```rust
+fn shout(s: String) -> String {
+    println!("{}!", s.to_uppercase());
+    s
+}
+
+fn main() {
+    let msg = String::from("hello");
+    let msg = shout(msg);
+    println!("{msg}");
+}
+```
+
+3.
+
+```rust
+fn shout(s: String) -> (String, usize) {
+    println!("{}!", s.to_uppercase());
+    let n = s.len();
+    (s, n)
+}
+```
+
+4. Borrow instead: `fn shout(s: &String)` or, idiomatically, `fn shout(s: &str)`, so the caller keeps ownership. References are 03.05; `&str` is 03.07.
+
+Why it matters: a by-value parameter consumes unless it returns the value. The round-trip works but is ceremony; borrowing removes it.
+
+:::
+
+## Exercise 8 ★★★★ — Collapse the round-trips (refactoring)
+
+This program moves the `String` in and out twice and allocates a new buffer at each step.
+
+```rust
+fn add_prefix(s: String) -> String {
+    format!(">> {s}")
+}
+
+fn add_suffix(s: String) -> String {
+    format!("{s} <<")
+}
+
+fn main() {
+    let s = String::from("body");
+    let s = add_prefix(s);
+    let s = add_suffix(s);
+    println!("{s}");
+}
+```
+
+Refactor so ownership moves once and only one new buffer is allocated, with the same output. State the acceptance criteria.
+
+:::details Hint
+
+Both decorations can be applied in a single `format!`. One function, one move in, one move out.
+
+:::
+
+:::details Solution
+
+1. Combine the two steps into one function:
+
+```rust
+fn decorate(s: String) -> String {
+    format!(">> {s} <<")
+}
+
+fn main() {
+    let s = String::from("body");
+    let s = decorate(s);
+    println!("{s}");
+}
+```
+
+2. Output is unchanged:
+
+```text
+>> body <<
+```
+
+3. Acceptance: same output; one call instead of two; one `format!` allocation instead of two; ownership moves in once and out once.
+
+Why it matters: every by-value round-trip is a move and, here, an allocation. Collapsing steps reduces both without changing behavior.
+
+:::
+
+## Exercise 9 ★★★★ — Sum the records (algorithmic)
+
+```rust
+fn consume_len(s: String) -> usize {
+    s.len()
+}
+
+fn main() {
+    let records = ((String::from("alpha"), 3), (String::from("beta"), 7));
+    let a = records.0.0;
+    let b = records.1.0;
+    let total = consume_len(a) + consume_len(b) + records.0.1 + records.1.1;
+    println!("{total}");
+}
+```
+
+1. Predict the output.
+2. After the two partial moves, is `records` usable as a whole? Are `records.0.1` and `records.1.1` usable?
+3. How many `String` drops occur, and where?
+4. Could you write `let a = records[0].0;` if `records` were an array of tuples? Why or why not?
+
+:::details Hint
+
+Partial moves work through nested tuple fields. The numeric fields are `Copy` and untouched.
+
+:::
+
+:::details Solution
+
+1. `consume_len(a)` is 5 (`alpha`), `consume_len(b)` is 4 (`beta`), plus 3 and 7. Total 19. Output:
+
+```text
+19
+```
+
+2. `records` as a whole is not usable — both `String` fields were moved out. `records.0.1` and `records.1.1` are usable: they are `Copy` fields that were never moved.
+3. Two `String` drops: `a` and `b` each drop inside `consume_len`, at its scope end.
+4. No. An array of tuples cannot be partially moved by index; initialization is tracked per field, not per element. You would consume the array by value or use later tools (06.01, 08.03).
+
+Why it matters: partial moves let you extract owned pieces from nested compounds while leaving `Copy` data in place — no cloning, no runtime tracking.
+
+:::
+
+## Exercise 10 ★★★★ — Consuming receivers and API choice (integrated, open-ended)
+
+1. Explain why `Option::unwrap` takes `self` rather than `&self`, using the move rules. (`Option` is covered in 04.03; consider `Option<String>`.)
+2. A caller writes `let maybe = Some(String::from("report"));` and wants the `String` but also wants to call `maybe.is_none()` afterwards. Explain why that is impossible with `unwrap`, and give two redesigns.
+3. For `fn process(data: String) -> usize` where the caller needs `data` afterwards, list three strategies and their trade-offs. Which becomes idiomatic after 03.05?
+
+:::details Hint
+
+Moving the interior out of a value invalidates the whole. Think about what each strategy costs and who owns the buffer afterwards.
+
+:::
+
+:::details Solution
+
+A model answer — other defensible choices exist:
+
+1. `unwrap` returns the inner value by ownership, so it must move the `String` out of the option. A value whose interior has been moved out cannot remain usable; taking `self` by value is the only signature that can transfer that ownership. A `&self` receiver could read the interior but not give it away. (For `Copy` contents the option itself is `Copy`, so nothing is invalidated — 03.04.)
+2. After `unwrap`, `maybe` is moved, so `is_none()` is refused. Redesigns: clone the contents before consuming, producing an independent buffer (03.04); or borrow the contents instead of extracting them, keeping the option intact (03.05, and `Option`'s borrowing methods in 04.03); or restructure so the option is consumed once and not reused.
+3. Three strategies: return ownership alongside the result (a tuple round-trip — works, but ceremony); clone the data so the caller keeps its own buffer (explicit cost, two allocations); borrow the data with a reference so the caller keeps ownership and the function only reads (no allocation, no round-trip). Borrowing becomes idiomatic after 03.05.
+
+Why it matters: the receiver and parameter types are an ownership contract. Choosing them is API design, and the move rules tell you exactly what each choice costs the caller.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] identify every move site and distinguish moves from copies and borrows;
+- [ ] explain what a move copies and why the source becomes unusable;
+- [ ] trace usability through a chain of moves;
+- [ ] predict which fields remain usable after a partial move, and repair one;
+- [ ] move ownership into and out of functions, including the tuple round-trip;
+- [ ] diagnose use-after-move, partially-moved, and array-move refusals and fix them;
+- [ ] refactor to reduce round-trips and allocations; and
+- [ ] explain why a consuming receiver written `self` invalidates its value.

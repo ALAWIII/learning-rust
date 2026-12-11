@@ -1,0 +1,356 @@
+---
+title: Move Semantics
+description: Every place a move happens, what the compiler tracks after a move or a partial move, what remains usable, and why a consuming receiver like unwrap invalidates its value.
+page_id: 03.03.01
+location: Part 3 · Ownership and Borrowing → 3 · Moves
+tier: Core
+Prerequisites: 03.02.01 — Ownership Rules
+time: "~50 min lesson + ~60 min exercises"
+format: Rules and traces — annotated code, usability tables, and ownership round-trips
+---
+
+# Move Semantics
+
+03.02 gave you the three rules. This page is the verb that keeps rule 2 — one owner at a time — true when a value changes hands. A **move** transfers responsibility for a value without duplicating the resource it owns. You will see every place a move happens, what the compiler tracks afterwards, and what remains usable.
+
+The running examples stay the same: `String` for a value that owns a heap buffer, integers for values that do not, tuples for compounds you can take apart, and the `Reading` struct you first met in 02.06.01.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Identify every move site: assignment, reassignment, a by-value call, a return, and field extraction.
+2. Explain what a move copies — the stack representation — and what it does not — the heap buffer — and why the source becomes unusable.
+3. Predict which bindings and fields remain usable after a chain of moves and after a partial move.
+4. Move ownership into and out of functions, including the tuple round-trip, and explain why it is tedious.
+5. Explain why a consuming receiver written `self`, like `Option::unwrap`, invalidates its value.
+6. Separate the compile-time usability rule from runtime byte copies and from implementation details.
+
+:::note What you will run
+
+Snippets use Part 2 syntax plus the ownership and move rules from 03.02 and this page. Put them in your own project and run with `cargo run`. One snippet recalls the `Reading` struct shape from 02.06.01; full struct treatment is 04.01. `Option` appears only to read why `unwrap` consumes its value; it is covered in 04.03. Diagnostics shown are trimmed and paraphrased, and flagged as such.
+
+:::
+
+## 1. Why moves exist
+
+Rule 2 says there is only one owner at a time. That rule needs a transfer operation: a way to hand responsibility from one binding to another. The naive transfer — copy the value — fails for a type that owns a resource. 03.02 showed why for `String`: copying the stack-side pointer, length and capacity would leave two bindings pointing at one heap buffer, and both would free it at scope end. That is a double free.
+
+Rust's answer is to copy the *representation* and invalidate the *source*. The new binding becomes the sole owner; the old binding stops being usable. This is a move. It is ownership transfer, not data duplication: the heap buffer is never copied by a move, no matter how large it is.
+
+## 2. What a move is mechanically
+
+For `String`, a move does three things:
+
+1. Copies the stack-side triple — pointer, length, capacity — into the destination.
+2. Leaves the heap buffer exactly where it is, untouched.
+3. Marks the source binding unusable, at compile time.
+
+{/* VISUAL ASSET REQUEST
+ID: MOVES-001
+TYPE: Animated diagram
+PURPOSE: Show that a move copies the stack representation to the new owner, invalidates the source binding at compile time, and never duplicates the heap buffer.
+PLACEMENT: Immediately after the three-step list in section 2, before the language-rule-versus-implementation paragraph.
+DESCRIPTION: Left region "stack" holds binding s1 with a triple (pointer, length, capacity). Right region "heap" holds one buffer labelled "hello". An arrow runs from s1's pointer to the buffer. A second binding s2 appears below s1.
+SEQUENCE: 1) initial: s1 owns the buffer, arrow from s1 to heap. 2) the statement let s2 = s1; the triple is copied into s2; a new arrow from s2 to the same buffer. 3) s1 is greyed and struck through with a label "unusable (compile time)"; its arrow removed; the heap buffer unchanged. 4) scope end: only s2 drops; a single "free" pulse on the buffer; s1 performs no drop.
+DURATION: about 8 seconds, looping with a 1-second pause on the final frame.
+FORMAT: Animated SVG, 960×540 (16:9), readable at mobile width.
+SUGGESTED_PATH: public/img/part-03/moves-001-move.svg
+ALT_TEXT: A move copies the pointer, length and capacity from s1 to s2; s1 becomes unusable at compile time; the heap buffer is not copied and is freed once, by s2.
+CAPTION: A move transfers ownership, not bytes on the heap. The source is invalidated so the buffer is freed exactly once.
+SOURCE: Original asset required.
+STATUS: Pending
+*/}
+
+Keep three layers apart:
+
+| Claim | Layer |
+| --- | --- |
+| After a move the source binding cannot be read, borrowed, or dropped | Language rule |
+| The compiler proves usability statically; there is no runtime "moved" flag and no nulling | Compiler behaviour |
+| At runtime a move typically copies a few machine words; the copy is often optimized away | Implementation detail |
+
+The cost of moving a `String` is independent of its buffer length: a fixed, small number of machine words — on a typical 64-bit target, 24 bytes — whether the buffer holds five bytes or five megabytes. That figure is an implementation detail, not a guarantee; the guarantee is that the heap is not duplicated.
+
+Types that own nothing heap-allocated — integers, `bool`, `char`, and compounds of them — do not move on assignment; they copy, and both bindings stay usable. The full `Copy`/`Clone` rules are 03.04. For now: owning types move, plain scalars copy.
+
+## 3. Where moves happen
+
+A move is implicit. There is no keyword for it at these sites; the compiler applies the rule wherever ownership transfers by value.
+
+| Site | Example | Effect on the source |
+| --- | --- | --- |
+| New binding | `let b = a;` | `a` unusable |
+| Reassignment | `b = a;` | `b`'s old value dropped, then `a` unusable |
+| By-value argument | `f(a)` where `f` takes `String` | `a` unusable |
+| Return / tail expression | `return s;` or a final `s` | ownership moves to the caller |
+| Field extraction | `let s = t.0;` (non-`Copy` field) | that field moved; see §4 |
+| By-value loop | `for s in owned_array` (non-`Copy` elements) | each element moved out |
+
+### 3.1 Assignment and reassignment
+
+```rust
+let a = String::from("data");
+let b = a;          // a moves into b
+// println!("{a}"); // refused: a is unusable
+println!("{b}");
+```
+
+Reassignment combines a drop with a move:
+
+```rust
+let mut b = String::from("old");
+let a = String::from("new");
+b = a;              // drops "old", then moves a into b
+// println!("{a}"); // refused
+println!("{b}");    // new
+```
+
+The old value of `b` is dropped at the assignment (03.02), and `a` is invalidated by the move. One buffer survives.
+
+### 3.2 Calls and returns
+
+A by-value parameter takes ownership; returning moves it back out:
+
+```rust
+fn shout(mut s: String) -> String {
+    s.push_str("!");
+    s                 // tail expression: ownership moves to the caller
+}
+
+fn main() {
+    let a = String::from("hi");
+    let b = shout(a); // a moves into the parameter
+    println!("{b}");  // b owns the returned value
+} // b drops here; a was moved, so nothing drops for a
+```
+
+One allocation, one owner at every instant, one drop. The parameter owns the value for the duration of the call; the return hands ownership back.
+
+### 3.3 Formatting does not move
+
+```rust
+let s = String::from("keep");
+println!("{s}");
+println!("{s}");   // still usable
+```
+
+The formatting macros borrow their arguments; they do not take ownership. That is why you can print a `String` repeatedly. A call moves its argument only when the parameter is by value — read the receiver and the parameter types (01.04.01).
+
+### 3.4 By-value loops
+
+```rust
+let words = [String::from("a"), String::from("b")];
+for w in words {     // each String moves out into w
+    println!("{w}");
+}
+// words is consumed; its elements were moved
+```
+
+Iterating an owned array by value moves each element out when the element type is non-`Copy`. The borrowing forms — `for w in &words` and `&mut words` — keep the array usable and are covered in 03.05 and 03.07.
+
+## 4. Partial moves
+
+You can move one field out of a compound you own. The remaining fields stay usable; the compound as a whole does not.
+
+```rust
+let t = (String::from("hello"), 42);
+let s = t.0;          // moves the String out
+println!("{s}");      // ok: s owns it
+println!("{}", t.1);  // ok: the i32 field was not moved
+// println!("{:?}", t); // refused: t is partially moved
+```
+
+| Expression after `let s = t.0;` | Usable? | Why |
+| --- | --- | --- |
+| `s` | yes | it owns the moved `String` |
+| `t.0` | no | moved out |
+| `t.1` | yes | never moved; `i32` is `Copy` |
+| `t` as a whole | no | partially moved |
+
+Two consequences worth knowing:
+
+1. **Drop is per field.** When `t`'s scope ends, only the fields still initialized are dropped. The moved `String` drops once, through `s`; the `i32` needs no cleanup. The compiler tracks initialization per field, statically — there is no runtime bookkeeping.
+2. **You can repair a partial move.** Reassigning the moved-out field restores the whole, if the binding is `mut`:
+
+```rust
+let mut t = (String::from("hello"), 42);
+let s = t.0;
+t.0 = String::from("again"); // reinitialize the field
+println!("{:?}", t);          // ok: t is whole again
+```
+
+### 4.1 Struct fields follow the same rule
+
+The `Reading` shape from 02.06.01 — full struct treatment in 04.01:
+
+```rust
+#[derive(Debug)]
+struct Reading {
+    value: f64,
+    is_valid: bool,
+}
+
+fn main() {
+    let r = Reading { value: 21.5, is_valid: true };
+    let v = r.value;        // f64 is Copy: this copies, r stays whole
+    println!("{v} {}", r.is_valid);
+
+    let r2 = r;             // Reading is not Copy: the whole struct moves
+    // println!("{:?}", r); // refused: r was moved
+    println!("{:?}", r2);
+}
+```
+
+Two different things happen here. Reading a `Copy` field copies it and leaves the struct intact. Assigning the whole struct moves it, because `Reading` does not implement `Copy` — deriving it is 03.04. A struct with a non-`Copy` field, such as a `String`, partial-moves exactly like the tuple above; you will build one in 03.04.
+
+### 4.2 Limits on moving out
+
+You can move out only of a value you own, and only along paths the compiler tracks per field:
+
+1. **Arrays cannot be partially moved by index.** `let s = arr[0];` for a non-`Copy` array is refused: the compiler tracks initialization per field, not per element, and an index is not a field. Consume the whole array by value, or use the tools that come later — `Vec` (06.01), slices (03.07), and `mem::take`/`replace` (08.03).
+2. **You cannot move out of a borrow.** A reference gives access, not ownership; taking a value out through one would leave the owner incomplete. Borrowing is 03.05.
+3. **A type with a custom destructor cannot be partially moved.** If a type implements `Drop` (08.03), its destructor expects the whole value, so fields cannot be moved out individually.
+
+## 5. Ownership round-trips and consuming receivers
+
+### 5.1 The round-trip is tedious
+
+If a function needs to use a `String` and the caller needs it afterwards, ownership must come back. Before borrows, the tool is a tuple return:
+
+```rust
+fn tag(mut s: String) -> (String, usize) {
+    s.push_str(" [ok]");
+    let n = s.len();
+    (s, n)            // hand ownership back, plus the measurement
+}
+
+fn main() {
+    let a = String::from("report");
+    let (a, n) = tag(a);
+    println!("{a} {n}");
+}
+```
+
+This works, but threading ownership in and out of every call is ceremony. 03.05 introduces references precisely so a function can use a value without taking ownership.
+
+### 5.2 Why `unwrap` consumes
+
+01.04.01 read the signature `pub fn unwrap(self) -> T` and noted that `self` means the method takes ownership. Now you can say why. `Option` and its `Some`/`None` variants are covered in 04.03; Part 02 already met them through checked arithmetic.
+
+```rust
+let maybe = Some(String::from("report")); // Option<String>, covered in 04.03
+let s = maybe.unwrap();                   // moves the String out
+println!("{s}");
+// maybe.is_none();                       // refused: maybe was moved
+```
+
+`unwrap` extracts the inner value *by ownership*. To hand you the `String`, it must move the `String` out of the option — and a value whose interior has been moved out cannot remain usable. Taking `self` by value is the only signature that can do this. A `&self` receiver could read the interior but could not give you ownership of it.
+
+One nuance for 03.04: when the contents are `Copy`, the option itself is `Copy`, so `unwrap` copies and nothing is invalidated. The consumption matters for non-`Copy` contents like `String`.
+
+## 6. Engineering notes
+
+1. **Moves are cheap; clones are not.** Moving a `String` copies a few words; duplicating its buffer copies every byte. When you can transfer responsibility, move. When you genuinely need two independent buffers, clone — explicitly, with the cost visible (03.04).
+2. **Partial moves extract without copying the rest.** Taking one `String` field out of a tuple or struct avoids cloning the other fields. Reach for it when you need one owned piece and the rest is disposable.
+3. **API design is ownership design.** Take ownership when the function will store or consume the value; return ownership to give it back; borrow when the function only reads or temporarily mutates. The borrow option, arriving in 03.05, is what makes most APIs ergonomic.
+4. **No runtime bookkeeping.** The compiler tracks initialization per field at compile time. Your binary carries no "is this moved" flags; the rules cost nothing at runtime.
+
+## 7. Common misconceptions
+
+:::warning A move copies the heap buffer
+
+It copies the stack representation — for `String`, the pointer, length and capacity. The heap buffer is never duplicated by a move. That is exactly what makes a move cheap regardless of buffer size.
+
+:::
+
+:::warning println! moves its arguments
+
+The formatting macros borrow. You can print a `String` as many times as you like. A call moves its argument only when the parameter is by value.
+
+:::
+
+:::warning A moved-from variable is null or empty at runtime
+
+There is no runtime state change. The bytes may be untouched; the rule is that the *name* is no longer usable, enforced at compile time. No flag is set and no pointer is nulled.
+
+:::
+
+:::warning Moving large data is expensive
+
+A move is a fixed, small copy of the value's stack representation, independent of any heap buffer it owns. Moving a five-megabyte `String` costs the same as moving a five-byte one.
+
+:::
+
+:::warning You can move one element out of an array
+
+Not by index. The compiler tracks initialization per field, not per array element. Consume the whole array by value, or use `Vec`, slices, or `mem::take` — covered later.
+
+:::
+
+## 8. Summary
+
+1. A move transfers ownership: the stack representation is copied, the heap resource is not, and the source binding becomes unusable at compile time.
+2. Moves happen at assignment, reassignment, by-value calls, returns, field extraction, and by-value loops. Formatting borrows instead.
+3. A partial move takes one field out of an owned compound; the other fields stay usable, the whole does not, and only the remaining fields drop at scope end.
+4. Reinitializing a moved-out field of a `mut` binding restores the whole. Arrays cannot be partially moved by index; borrows and `Drop` types cannot be moved out of.
+5. A consuming receiver written `self` — like `Option::unwrap` — takes ownership because it must move the value out; the source is invalidated.
+6. The usability rule is a compile-time analysis; runtime byte copies and their elision are implementation details.
+
+### Self-check
+
+1. After `let a = String::from("x"); let b = a; let c = b;`, which bindings are usable, and how many drops occur?
+
+:::details Solution
+
+1. Only `c` is usable; `a` and `b` were moved.
+2. One allocation and one drop: `c` drops at the end of its scope.
+3. Moved-from bindings perform no drop.
+
+:::
+
+2. After `let t = (String::from("x"), 7); let s = t.0;`, is `t.1` usable? Is `t` as a whole?
+
+:::details Solution
+
+1. `t.1` is usable: it was never moved, and `i32` is `Copy`.
+2. `t` as a whole is not usable: it is partially moved.
+3. The `String` drops once, through `s`.
+
+:::
+
+3. Does `println!("{s}")` move `s`? Why does that matter?
+
+:::details Solution
+
+1. No. The formatting macros borrow their arguments.
+2. So `s` remains usable afterwards, and you can print it repeatedly.
+3. A call moves its argument only when the parameter is by value.
+
+:::
+
+4. Why is `Option::unwrap` written `unwrap(self)` rather than `unwrap(&self)`?
+
+:::details Solution
+
+1. It returns the inner value by ownership, which requires moving it out of the option.
+2. A value whose interior has been moved out cannot stay usable, so the option is consumed.
+3. A `&self` receiver could read the interior but could not transfer ownership of it.
+
+:::
+
+5. Why is `let s = arr[0];` refused for `arr: [String; 2]`?
+
+:::details Solution
+
+1. Arrays cannot be partially moved by index.
+2. The compiler tracks initialization per field, not per element; an index is not a field.
+3. Consume the whole array by value, or use `Vec`, slices, or `mem::take` (06.01, 03.07, 08.03).
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 4.1 — What Is Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) — moves in assignment, calls and returns, and the use-after-move diagnostic.
+2. [The Reference — Destructors](https://doc.rust-lang.org/reference/destructors.html) — partial initialization and which fields are dropped.
+3. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — the Representation section: the pointer, length and capacity a move copies.
