@@ -1,0 +1,592 @@
+---
+title: "Exercises: The Borrow Checker in Practice"
+description: Ten exercises on matching diagnostics to rules, tracing NLL regions, predicting which snippets compile, repairing conflicts without cloning, index-based algorithms, and redesigning refused code.
+page_id: 03.06.01 · exercises
+location: Part 3 · Ownership and Borrowing → 6 · Borrow Checker
+tier: Core
+Prerequisites: 03.06.01 lesson — The Borrow Checker in Practice
+time: "~65 min"
+format: Snippet-based — diagnosis, prediction, debugging, refactoring and redesign
+---
+
+# Exercises: The Borrow Checker in Practice
+
+Ten problems, rising difficulty: diagnostics to rules → region tracing → prediction → two conflict patterns → assignment and move conflicts → debugging a held reference → removing defensive clones → an index-based algorithm → a full redesign.
+
+:::note How to work
+
+Put runnable snippets in your own project and run with `cargo run`. Expected output is given where it matters; compare by eye. Refusals are described in prose — reproduce them in your own project to see the real diagnostics, and use `rustc --explain CODE` for the authoritative explanation. No crates are needed.
+
+:::
+
+:::note Syntax you have not learned yet
+
+`Sample` is the `String`-field struct from 03.04 (full treatment 04.01). `trim` returns a borrowed view (03.07). `swap` is a slice method reached through an array, as in 02.03.01; the slice API is 03.07 and 06.06. `split_at_mut` is named only as a forward reference.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Match the diagnostic (comprehension)
+
+For each diagnostic headline, name the rule violated and the first fix you would try.
+
+| # | Headline (paraphrased) | Code |
+| --- | --- | --- |
+| 1 | cannot borrow as mutable because also borrowed as immutable | E0502 |
+| 2 | cannot borrow as mutable more than once at a time | E0499 |
+| 3 | cannot assign to a value because it is borrowed | E0506 |
+| 4 | cannot move out of a value because it is borrowed | E0505 |
+| 5 | use of moved value | E0382 |
+| 6 | temporary value dropped while borrowed | E0716 |
+
+:::details Solution
+
+1. A shared loan is live across a mutable access. First fix: move the later read before the mutation.
+2. Two mutable loans on one place. First fix: use one mutable loan and reuse it, or take shared loans if only reading.
+3. Assignment would drop a value a live loan reads. First fix: end the read before assigning.
+4. Ownership would transfer while a loan is live. First fix: finish reading, then move.
+5. The source is no longer the owner (03.03). First fix: use the destination binding, or borrow instead of moving.
+6. The view would outlive its temporary owner. First fix: give the owner a name with `let`.
+
+Why it matters: the headline identifies the pattern; the pattern identifies the cheapest fix.
+
+:::
+
+## Exercise 2 ★★ — Trace the regions (code reading)
+
+```rust
+fn main() {
+    let mut s = String::from("abc");
+    let r = &s;
+    println!("{r}");      // A
+    let m = &mut s;
+    m.push_str("d");      // B
+    println!("{m}");      // C
+    println!("{s}");      // D
+}
+```
+
+1. Does this compile? Justify with regions, not scopes.
+2. Give the exact output.
+3. At which labelled line does the shared region end? At which line does the exclusive region end?
+4. Write one change that makes it refused, and explain which rule the change breaks.
+
+:::details Hint
+
+Mark each loan's creation and its last use. Then check whether any two overlapping loans disagree in kind.
+
+:::
+
+:::details Solution
+
+1. Yes. The shared loan's region ends at A, before the mutable loan is created; the mutable loan's region ends at C, before D reads the owner. No overlap.
+2. Output:
+
+```text
+abc
+abcd
+abcd
+```
+
+3. Shared ends at A; exclusive ends at C.
+4. Move line A below line B. Then the shared loan is live across the mutation, so a shared and a mutable loan overlap — the XOR rule (E0502).
+
+Why it matters: two loans in one scope are fine. Overlapping *regions* of different kinds are not.
+
+:::
+
+## Exercise 3 ★★ — Four snippets (prediction)
+
+Predict compile or refuse for each. For refusals, name the conflicting accesses.
+
+1.
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+s.push_str("y");
+println!("{r}");
+```
+
+2.
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+println!("{r}");
+s.push_str("y");
+```
+
+3.
+
+```rust
+let mut s = String::from("x");
+let m = &mut s;
+println!("{s}");
+m.push_str("y");
+```
+
+4.
+
+```rust
+let mut s = String::from("x");
+let m = &mut s;
+m.push_str("y");
+println!("{s}");
+```
+
+:::details Hint
+
+Liveness works in both directions: a shared loan can conflict with a later write, and a mutable loan can conflict with a later read.
+
+:::
+
+:::details Solution
+
+1. Refused. The shared loan is live at the `println!`, so the mutation overlaps a reader (E0502).
+2. Compiles. The shared region ends at the `println!`, before the mutation.
+3. Refused. The mutable loan is live at its `push_str`, so reading `s` in between overlaps the exclusive loan (also reported as E0502, in the other direction).
+4. Compiles. The exclusive region ends at `push_str`, before the read of `s`.
+
+Why it matters: the rule is symmetric. "One writer" also means no readers while the writer's loan is live.
+
+:::
+
+## Exercise 4 ★★★ — Read while writing (error diagnosis)
+
+```rust
+fn main() {
+    let mut s = String::from("hello");
+    let r = &s;
+    s.push_str("!");
+    println!("{r}");
+    println!("{s}");
+}
+```
+
+1. Name the three spans a diagnostic would mark: origin, conflict, later use.
+2. Write the fix that shortens the region, and give the output.
+3. Write a fix that keeps a snapshot of the pre-mutation text, and state its cost.
+4. Write a fix that removes `r` entirely, and say when that is the right choice.
+
+:::details Hint
+
+The later use is what keeps the loan alive. Ask whether that use could happen earlier.
+
+:::
+
+:::details Solution
+
+1. Origin: `let r = &s;`. Conflict: `s.push_str("!");`. Later use: `println!("{r}");`.
+2. Move the read before the mutation:
+
+```rust
+let mut s = String::from("hello");
+let r = &s;
+println!("{r}");
+s.push_str("!");
+println!("{s}");
+```
+
+Output:
+
+```text
+hello
+hello!
+```
+
+3. Clone the snapshot: `let snapshot = s.clone();` before mutating, then print `snapshot`. Cost: one allocation plus a copy of the bytes (03.04). Correct only if you genuinely need the old text.
+4. Drop `r` and print `s` where `r` was printed — but note that changes *what* is printed if the mutation happens first. Right when the reference was never needed, only a read.
+
+Why it matters: three fixes, three different costs and semantics. The cheapest one is a line move.
+
+:::
+
+## Exercise 5 ★★★ — Two writers, and disjoint fields (error diagnosis)
+
+1. Snippet A is refused. Name the rule and give two fixes.
+
+```rust
+let mut s = String::from("x");
+let a = &mut s;
+let b = &mut s;
+a.push_str("y");
+println!("{a} {b}");
+```
+
+2. Snippet B is accepted. Explain precisely why, given that both borrow the same variable.
+
+```rust
+let mut sample = Sample { label: String::from("alpha"), value: 3.0 };
+let a = &mut sample.label;
+let b = &sample.value;
+a.push_str("!");
+println!("{a} {b}");
+```
+
+3. Snippet C is refused. Explain why it differs from B.
+
+```rust
+let mut sample = Sample { label: String::from("alpha"), value: 3.0 };
+let a = &mut sample.label;
+let b = &sample;
+a.push_str("!");
+println!("{a} {:?}", b);
+```
+
+:::details Hint
+
+Borrows are of places. Ask whether the two places overlap.
+
+:::
+
+:::details Solution
+
+1. Two mutable loans on one place (E0499). Fixes: use one mutable loan for both operations — `&mut` reborrows when passed onward, so a single loan serves many calls; or take two shared loans if you only read; or restructure so the first loan's last use precedes the second loan's creation.
+2. The places are disjoint: `sample.label` and `sample.value` do not overlap, so a mutable loan on one and a shared loan on the other satisfy the rule.
+3. `&sample` borrows the *whole* struct, which overlaps `sample.label`. Whole-value and field borrows conflict; two disjoint fields do not. Fix: borrow `sample.value` instead of `sample`.
+
+Why it matters: "same variable" is the wrong granularity. "Overlapping place" is the right one.
+
+:::
+
+## Exercise 6 ★★★ — Assignment and moves under a loan (prediction)
+
+Predict compile or refuse for each, and name the hazard the refusal prevents.
+
+1.
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+s = String::from("y");
+println!("{r}");
+```
+
+2.
+
+```rust
+let s = String::from("x");
+let r = &s;
+let t = s;
+println!("{r}");
+```
+
+3.
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+println!("{r}");
+s = String::from("y");
+println!("{s}");
+```
+
+4.
+
+```rust
+let s = String::from("x");
+let r = &s;
+println!("{r}");
+let t = s;
+println!("{t}");
+```
+
+:::details Hint
+
+Assignment drops the old value (03.02). A move transfers the responsibility to drop it (03.03). Both are fatal to a live reader.
+
+:::
+
+:::details Solution
+
+1. Refused (E0506). Assignment would drop the buffer `r` reads — use-after-free.
+2. Refused (E0505). Ownership would move to `t`, which drops the buffer at its own scope end while `r` is still live — again use-after-free.
+3. Compiles. Output:
+
+```text
+x
+y
+```
+
+4. Compiles. Output:
+
+```text
+x
+x
+```
+
+Why it matters: patterns 3 and 4 are the same hazard from two directions, and both are prevented by the same region reasoning.
+
+:::
+
+## Exercise 7 ★★★★ — The held reference (debugging)
+
+This program is refused. The author wanted to find the longest word, then decorate the first word.
+
+```rust
+fn main() {
+    let mut words = [String::from("a"), String::from("bb"), String::from("ccc")];
+    let mut longest = &words[0];
+    for w in &words {
+        if w.len() > longest.len() {
+            longest = w;
+        }
+    }
+    words[0].push_str("!");
+    println!("{longest}");
+}
+```
+
+1. Explain the conflict: which loan is live, and where is its later use?
+2. Why does making `longest` a `usize` index fix it?
+3. Write the corrected program using an index, and give the output.
+4. The reference version, if it were accepted, would print the same text. Explain why the index version is nevertheless the better design here.
+
+:::details Hint
+
+A reference is a loan; an index is `Copy` data. The mutation needs exclusive access to the array.
+
+:::
+
+:::details Solution
+
+1. `longest` holds a shared loan on `words`, created before the loop and kept live by the final `println!`. `words[0].push_str("!")` needs a mutable loan on the same array while that shared loan is live (E0502).
+2. A `usize` is an ordinary `Copy` value, not a loan. Holding a position places no restriction on the array, so the mutation is free; the element is re-read at print time.
+3.
+
+```rust
+fn main() {
+    let mut words = [String::from("a"), String::from("bb"), String::from("ccc")];
+    let mut best = 0;
+    for i in 1..words.len() {
+        if words[i].len() > words[best].len() {
+            best = i;
+        }
+    }
+    words[0].push_str("!");
+    println!("{}", words[best]);
+}
+```
+
+Output:
+
+```text
+ccc
+```
+
+4. The index version separates "which element" from "access to the array". It survives mutation of the array, it can be stored, copied and returned without lifetime questions, and it makes the algorithm's two phases explicit. Holding a reference across a mutation is what created the conflict.
+
+Why it matters: indices are the standard escape from borrow conflicts in algorithms — free, and usually clearer.
+
+:::
+
+## Exercise 8 ★★★★ — Remove the defensive clone (refactoring)
+
+A previous author added a clone to silence a borrow error.
+
+```rust
+fn main() {
+    let mut s = String::from("hello");
+    let r = s.clone();
+    s.push_str("!");
+    println!("{r}");
+    println!("{s}");
+}
+```
+
+1. What error was the clone silencing, and what did it cost?
+2. Refactor to eliminate the clone with identical output.
+3. State the acceptance criteria, including the allocation count.
+4. Describe a requirement under which the clone would be the *correct* answer.
+
+:::details Hint
+
+The clone produced an independent value so the read would not be a loan. Ask whether the read needs to happen after the mutation at all.
+
+:::
+
+:::details Solution
+
+1. It silenced the shared-loan-across-mutation conflict (E0502) by making `r` an owned value instead of a borrow. Cost: one extra allocation plus a copy of the bytes.
+2.
+
+```rust
+fn main() {
+    let mut s = String::from("hello");
+    let r = &s;
+    println!("{r}");
+    s.push_str("!");
+    println!("{s}");
+}
+```
+
+3. Acceptance: output identical —
+
+```text
+hello
+hello!
+```
+
+— zero `clone()` calls; one heap allocation (the original `String::from`) instead of two, ignoring any reallocation inside `push_str`, which is an implementation detail.
+4. If the program genuinely needs the pre-mutation text *after* the mutation — a log line, an undo record, a diff — then an independent snapshot is required and `clone()` is the honest answer. The smell is cloning without that requirement.
+
+Why it matters: the same code shape is right or wrong depending on the requirement. Read the spans first, then decide.
+
+:::
+
+## Exercise 9 ★★★★ — Select the maximum to the front (algorithmic)
+
+```rust
+fn main() {
+    let mut values = [3, 1, 4, 1, 5];
+    let mut best = 0;
+    for i in 1..values.len() {
+        if values[i] > values[best] {
+            best = i;
+        }
+    }
+    values.swap(0, best);
+    println!("{:?}", values);
+}
+```
+
+1. Give the exact output.
+2. Why is `let x = &mut values[0]; let y = &mut values[best];` refused, even when `best` is not 0?
+3. Why is `values.swap(0, best)` accepted?
+4. Name the slice tool that gives two disjoint mutable views of one sequence, and the page that covers it.
+5. This is one pass of selection sort. Write the outer loop that sorts the whole array in descending order, using only indices.
+
+:::details Hint
+
+`swap` takes one mutable borrow of the whole array and two `usize` positions. Positions are data, not loans.
+
+:::
+
+:::details Solution
+
+1. The maximum is 5 at index 4; swapping indices 0 and 4 gives:
+
+```text
+[5, 1, 4, 1, 3]
+```
+
+2. The checker treats `values[i]` as one place regardless of index, so it sees two mutable loans on the same place (E0499). It cannot prove the indices differ — a completeness limit, not a real bug.
+3. `swap` takes a single `&mut` loan on the array and two `usize` arguments. One loan, no conflict; the positions are ordinary data.
+4. `split_at_mut` — the slice API, 03.07 and 06.06.
+5.
+
+```rust
+fn main() {
+    let mut values = [3, 1, 4, 1, 5];
+    for start in 0..values.len() {
+        let mut best = start;
+        for i in (start + 1)..values.len() {
+            if values[i] > values[best] {
+                best = i;
+            }
+        }
+        values.swap(start, best);
+    }
+    println!("{:?}", values);
+}
+```
+
+Output:
+
+```text
+[5, 4, 3, 1, 1]
+```
+
+Why it matters: index-based algorithms avoid borrow conflicts by construction. This is why the standard library's own sorting and swapping APIs take positions.
+
+:::
+
+## Exercise 10 ★★★★ — Diagnose and redesign (integrated, open-ended)
+
+This program contains three distinct conflicts.
+
+```rust
+fn main() {
+    let mut buf = String::from("data");
+    let view = &buf;
+    buf.push_str("!");        // 1
+    let owned = buf;          // 2
+    println!("{view}");
+    println!("{owned}");
+
+    let mut a = [1, 2];
+    let x = &mut a[0];
+    let y = &mut a[1];        // 3
+    *x += 1;
+    *y += 1;
+    println!("{a:?}");
+}
+```
+
+1. For each numbered line, name the rule violated and the code you would expect.
+2. For each, give two fixes with their trade-offs.
+3. Produce one corrected program and give its exact output.
+4. Which of the three is a completeness limit rather than a genuine hazard? Justify.
+5. A colleague proposes wrapping the array in a cell type so both mutable borrows become possible. Evaluate that proposal, naming the page where the tool is covered.
+
+:::details Hint
+
+Two of the three are real hazards the rule exists to prevent. One is safe code the analysis cannot prove.
+
+:::
+
+:::details Solution
+
+A model answer — other defensible redesigns exist:
+
+1. Line 1: a shared loan is live across a mutable access (E0502). Line 2: ownership moves while a shared loan is live (E0505). Line 3: two mutable loans on one place (E0499).
+2. Fixes and trade-offs:
+   1. Move `println!("{view}")` above the mutation — free, but the printed text is the pre-mutation value. Or clone a snapshot — costs an allocation, gives independence.
+   2. Finish reading before the move — free, requires reordering. Or keep `buf` and borrow it later instead of moving — free, changes who owns the buffer afterwards (03.10).
+   3. Use indices and assign directly — free, no loans held. Or `split_at_mut` for two disjoint mutable views (03.07) — free, but needs the slice API.
+3.
+
+```rust
+fn main() {
+    let mut buf = String::from("data");
+    let view = &buf;
+    println!("{view}");
+    buf.push_str("!");
+    println!("{buf}");
+
+    let mut a = [1, 2];
+    a[0] += 1;
+    a[1] += 1;
+    println!("{a:?}");
+}
+```
+
+Output:
+
+```text
+data
+data!
+[2, 3]
+```
+
+4. Conflict 3. Distinct array indices are genuinely disjoint, so the program is safe; the checker cannot prove it because it does not track individual elements. Conflicts 1 and 2 are real use-after-free hazards.
+5. Interior mutability (`Cell`, `RefCell` — 08.05) does permit mutation through shared references, and for a `Copy` type like `i32` a `Cell` would work. But it is the wrong tool here: it adds a wrapper and, for `RefCell`, moves the check to runtime with a possible panic, all to avoid writing `a[0] += 1`. Reach for it when the *design* requires shared mutation, not to route around a proof limitation.
+
+Why it matters: the checker's refusals are not all the same kind. Distinguishing a real hazard from a completeness limit tells you whether to reorder, redesign, or use a different tool.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain places, loans and regions, and why a loan ends at its last use;
+- [ ] state that borrow checking is compile-time analysis with no runtime layer;
+- [ ] read a diagnostic's three spans and identify the line to move;
+- [ ] recognize the seven conflict patterns and name the rule each violates;
+- [ ] predict compile or refuse for short snippets in both borrow directions;
+- [ ] repair conflicts by shortening regions, splitting borrows or using indices;
+- [ ] decide when a clone is the honest answer and when it is a smell; and
+- [ ] explain sound-but-incomplete and recognize a refusal that is not a real bug.

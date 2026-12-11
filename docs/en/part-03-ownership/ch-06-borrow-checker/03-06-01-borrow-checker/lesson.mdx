@@ -1,0 +1,404 @@
+---
+title: The Borrow Checker in Practice
+description: How the borrow checker tracks places and regions, why a borrow ends at its last use, the common conflict patterns and their diagnostics, and a fix menu that does not default to cloning.
+page_id: 03.06.01
+location: Part 3 · Ownership and Borrowing → 6 · Borrow Checker
+tier: Core
+Prerequisites: 03.05.01 — References and Borrowing
+time: "~55 min lesson + ~65 min exercises"
+format: Diagnosis and repair — annotated diagnostics, conflict patterns, and a fix menu
+---
+
+# The Borrow Checker in Practice
+
+03.05 gave you the rule: many readers or one writer, never both, while a borrow is live. This page turns that rule into a working skill. You will learn what the checker actually tracks, how to read its diagnostics in three passes, the seven conflict patterns you will meet in real code, and a fix menu whose first entry is not "add a clone".
+
+One thing to fix in your mental model before anything else: **the borrow checker is a compile-time analysis.** It does not run in your program. There are no borrow counters, no runtime locks, no checks in the binary. It is a proof attempt about your source code, and when the proof fails you get a diagnostic instead of a program.
+
+**Learning objectives.** After this page and its exercises you can:
+
+1. Explain what the checker tracks — places, loans and regions — and why liveness ends at the last use.
+2. Read a borrow diagnostic in three passes: the conflict, the borrow's origin, and its later use.
+3. Recognize the seven common conflict patterns and name the rule each violates.
+4. Choose a fix from the menu — shorten, split, index, clone, or redesign — and justify the choice.
+5. Explain why the analysis is sound but incomplete, and recognize a refusal that is not a real bug.
+6. Repair refused code without reflexively cloning to silence the compiler.
+
+:::note What you will run
+
+Snippets use Part 2 syntax plus ownership and borrowing from 03.02–03.05. Put them in your own project and run with `cargo run`. Expected output is given where it matters. Diagnostic blocks on this page are **schematics, not compiler output** — trimmed and paraphrased to show structure. Error codes are stable identifiers; their wording changes between releases. For the authoritative explanation of any code, run `rustc --explain CODE`.
+
+:::
+
+## 1. Why this page exists
+
+You can already predict most refusals. What you cannot yet do is work efficiently when the compiler disagrees with you — and that gap is where most learners stall. Two failure modes are common:
+
+1. **Reading only the headline.** "cannot borrow as mutable" tells you the symptom. The spans tell you the cause, and the cause is usually twenty lines earlier.
+2. **Silencing instead of fixing.** Adding `.clone()` until it compiles produces a program that works and allocates on every call. The conflict was information about your design; the clone deleted the information.
+
+Both are avoidable with a procedure. The checker's diagnostics are unusually good — they name the conflicting borrows and point at every relevant location. Learning to read them is a skill worth more than memorizing rules.
+
+## 2. What the checker actually tracks
+
+Three concepts, and they are compiler-internal notions rather than language keywords:
+
+1. **Place** — an expression naming a memory location: a binding (`s`), a field (`sample.label`), an index (`arr[0]`), or a dereference (`*m`). Borrows are of *places*, not of names.
+2. **Loan** — a borrow of a place, shared or mutable, created at a specific point.
+3. **Region** — the span of program points where a loan is *live*: from its creation to its last use.
+
+The rule from 03.05 is checked over regions: at every program point, the set of live loans on overlapping places must be either all shared or exactly one mutable.
+
+### 2.1 Non-lexical lifetimes
+
+The regions are not scopes. **Non-lexical lifetimes (NLL)** is the analysis that computes them from actual use:
+
+```rust
+let mut s = String::from("abc");
+let r = &s;
+println!("{r}");   // last use of r — the shared region ends here
+s.push_str("d");   // no loan live: mutable access allowed
+let m = &mut s;
+m.push_str("e");   // last use of m — the exclusive region ends here
+println!("{s}");   // owner access allowed again
+```
+
+```mermaid
+flowchart TD
+    A["let r = &s: shared region starts"] --> B["println r: shared region ends here"]
+    B --> C["s.push_str: no loan live"]
+    C --> D["let m = &mut s: exclusive region starts"]
+    D --> E["m.push_str: exclusive region ends here"]
+    E --> F["println s: owner access again"]
+```
+
+Under a scope-based rule this would be refused: `r` and `s` share a scope. Under NLL it is accepted, because the regions do not overlap. Nothing was relaxed — the *rule* is unchanged; the *analysis* became more precise about where a borrow is actually used.
+
+### 2.2 Places are precise, with one important gap
+
+Because borrows are of places, disjoint fields do not conflict (03.05):
+
+```rust
+let mut sample = Sample { label: String::from("alpha"), value: 3.0 };
+let a = &mut sample.label;
+let b = &sample.value;
+a.push_str("!");
+println!("{a} {b}");
+```
+
+Indices are the gap. The checker treats `arr[i]` as one place regardless of `i`, so it cannot prove two indices differ:
+
+```rust
+let mut values = [1, 2, 3];
+let x = &mut values[0];
+let y = &mut values[2]; // refused: two mutable loans on the same place
+*x += 1;
+*y += 1;
+```
+
+This program is *actually safe* — the indices are distinct — but the analysis cannot see it. That is the subject of §6.
+
+### 2.3 One refinement worth knowing
+
+:::note Two-phase borrows
+
+For a method call needing `&mut self`, the compiler *reserves* the mutable loan while the arguments are evaluated and activates it at the call. Shared loans during the reservation are permitted. That is why this is accepted even though it looks like a read during a write:
+
+```rust
+let mut s = String::from("hi");
+s.push_str(&s.to_uppercase()); // HI appended: s is now hiHI
+```
+
+The shared loan for `to_uppercase` ends when it returns its owned `String`; the reserved mutable loan activates afterwards. This is compiler behaviour, not a change to the rule. The `&String` to `&str` conversion in the argument is 08.02.
+
+:::
+
+## 3. Reading a borrow diagnostic in three passes
+
+Here is a schematic of the most common diagnostic, trimmed to its structure:
+
+```text
+error[E0502]: cannot borrow `s` as mutable because it is also borrowed as immutable
+  |
+  | let r = &s;         immutable borrow occurs here      (1) origin
+  | s.push_str("!");    mutable borrow occurs here        (2) conflict
+  | println!("{r}");    immutable borrow later used here  (3) later use
+```
+
+Read it in this order:
+
+1. **The conflict** — which operation was refused, and what kind of access it needed. Here: a mutable borrow.
+2. **The origin** — where the competing loan was created. This is the line you may need to move or shorten.
+3. **The later use** — why the loan is still live at the conflict. This is the line that keeps the region open.
+
+The third span is the one beginners miss, and it is the most actionable: **the borrow is live because you use it later.** Move that use earlier, or drop it, and the region shrinks. Most borrow errors are fixed by moving one line, not by restructuring a program.
+
+:::tip Fix the region, not the symptom
+
+Before changing any types, ask: can the later use happen before the conflicting operation? If yes, move it. That is a free fix — no allocation, no API change, no loss of clarity.
+
+:::
+
+Two habits from 01.03.02 still apply. Fix the **first** error and recompile: later errors are often cascades from the same root. And read the spans rather than the headline — the headline names the symptom, the spans name the cause.
+
+## 4. The seven patterns
+
+Each pattern below is a rule from 03.02–03.05 showing up in real code. Codes are stable identifiers; use `rustc --explain CODE` for the full explanation.
+
+| # | Pattern | Rule violated | Code |
+| --- | --- | --- | --- |
+| 1 | Read while writing | shared loan live across a mutable access | E0502 |
+| 2 | Two writers | two mutable loans on one place | E0499 |
+| 3 | Assign while borrowed | assignment drops a value someone is reading | E0506 |
+| 4 | Move out while borrowed | ownership transfer would leave the loan dangling | E0505 |
+| 5 | Use after move | the source is no longer the owner | E0382 |
+| 6 | Temporary dropped while borrowed | the loan would outlive its owner | E0716 |
+| 7 | Reference outlives owner | returning or storing a loan past its owner's life | E0515, E0597 |
+
+### 4.1 Read while writing
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+s.push_str("y");   // refused
+println!("{r}");   // this use keeps the shared loan live
+```
+
+Fixes, cheapest first: move `println!("{r}")` above the mutation; or read through `s` after mutating instead of keeping `r`; or clone if you genuinely need a snapshot of the old value.
+
+### 4.2 Two writers
+
+```rust
+let mut s = String::from("x");
+let a = &mut s;
+let b = &mut s;    // refused
+println!("{a} {b}");
+```
+
+Fixes: use one mutable loan and reuse it — `&mut` reborrows when passed onward (03.05), so one loan can serve many calls; or take two shared loans if you only read; or borrow disjoint *fields* if the data has fields.
+
+### 4.3 Assign while borrowed
+
+```rust
+let mut s = String::from("x");
+let r = &s;
+s = String::from("y"); // refused: assignment drops the value r reads
+println!("{r}");
+```
+
+Assignment runs the old value's destructor (03.02). A live reader would be left pointing at freed memory — exactly the use-after-free from 03.01.01. Fix: end the read first.
+
+### 4.4 Move out while borrowed
+
+```rust
+let s = String::from("x");
+let r = &s;
+let t = s;         // refused: ownership leaves while r is live
+println!("{r}");
+```
+
+Same hazard from the other direction: the new owner will drop the value at *its* scope end, and `r` would dangle. Fix: finish reading, then move.
+
+### 4.5 Use after move
+
+```rust
+let s = String::from("x");
+let t = s;
+println!("{s}");   // refused: s is not the owner (03.03)
+```
+
+Not a borrow conflict but its sibling, and it appears in the same error lists. Fixes: use `t`; or borrow instead of moving; or clone if two owners are genuinely needed.
+
+### 4.6 Temporary dropped while borrowed
+
+```rust
+let view = String::from("  hi  ").trim(); // refused
+println!("{view}");
+```
+
+`trim` returns a borrowed view into the `String` (02.08.01). That `String` is a temporary, dropped at the end of the statement — the view would outlive it. Fix: give the owner a name so it lives long enough:
+
+```rust
+let owned = String::from("  hi  ");
+let view = owned.trim();
+println!("[{view}]"); // [hi]
+```
+
+Views and their owners are 03.07; the region reasoning is 03.08.
+
+### 4.7 Reference outlives owner
+
+```rust
+fn dangling() -> &String {
+    let s = String::from("x");
+    &s              // refused
+}
+```
+
+Two problems: the signature needs a lifetime annotation to say what the returned reference is tied to (03.08), and no annotation can help — `s` is dropped when the function returns. Fixes: return the owned `String`; or accept a reference as a parameter and return a view of *that*, which the caller owns.
+
+## 5. The fix menu
+
+Five moves, in the order you should consider them. The first three are free.
+
+1. **Shorten the region.** Move the later use before the conflicting operation, or introduce a block so a loan ends earlier. Free, and usually correct.
+2. **Split the borrows.** Borrow disjoint fields instead of the whole value; or take shared loans where you only read. Free.
+3. **Use an index instead of a reference.** A `usize` is `Copy` data, not a loan. Store the position and re-read when needed. Free, and it sidesteps the index gap in §2.2 entirely:
+
+```rust
+let mut words = [String::from("a"), String::from("ccc")];
+let mut best = 0;
+for i in 1..words.len() {
+    if words[i].len() > words[best].len() {
+        best = i;
+    }
+}
+words[0].push_str("!");        // no loan held: fine
+println!("{}", words[best]);   // ccc
+```
+
+4. **Clone deliberately.** When you need an independent snapshot, `clone()` is the honest answer and its cost is visible (03.04). When you added it only to silence a conflict you did not understand, it is a smell.
+5. **Redesign the contract.** Change owned parameters to borrows, or return owned values instead of views (03.10). When the data genuinely needs shared mutation or shared ownership, the tools are interior mutability (08.05) and reference counting (08.04) — not more clones.
+
+:::warning Cloning to silence is a design signal, not a fix
+
+A clone added because you could not see the region is a note-to-self that the ownership story is unclear. Sometimes the right answer really is a clone. But make that decision after reading the three spans, not before.
+
+:::
+
+## 6. Sound but incomplete
+
+The analysis has two properties, and only one of them is a promise:
+
+1. **Sound** — if it accepts your program, the borrow rules hold. No accepted safe program has a dangling reference or a data race. This is the guarantee.
+2. **Incomplete** — it refuses some programs that would actually be correct. This is a limitation, not a guarantee, and it is the price of a decidable, fast, local analysis.
+
+The two-mutable-indices case in §2.2 is the canonical example: safe in reality, refused in practice. The checker does not track individual array elements, so it cannot prove the places are disjoint.
+
+The sanctioned answers, all covered later:
+
+| Situation | Tool | Page |
+| --- | --- | --- |
+| two mutable views of one sequence | `split_at_mut` and the slice API | 03.07, 06.06 |
+| many references into one collection | indices instead of references; arenas | 06.01, 08.07 |
+| a struct holding a view of its own data | redesign; ownership-friendly structures | 03.09, 08.07 |
+| shared mutation through shared references | `Cell`, `RefCell` | 08.05 |
+| shared ownership | `Rc`, `Arc` | 08.04, 10.02 |
+
+Two honest notes. First, the analysis is a moving target: it accepts more programs than it once did, and refinements continue. Do not build a design around a refusal being permanent — but do not wait for one either. Second, when you meet a refusal you believe is a false positive, the productive move is to restructure so the proof becomes local (indices, splitting, shorter regions), not to reach for `unsafe`. Unsafe transfers the obligation to you (Part 13); it does not make the argument easier.
+
+## 7. Engineering notes
+
+1. **Budget for design friction.** Your first ownership fights are the fee, not a defect (03.01.01). The friction is front-loaded: it costs hours during design instead of an incident after release.
+2. **Read the spans in the editor.** rust-analyzer (01.02.02) surfaces the same spans inline, so you can see the origin and the later use without leaving the file.
+3. **Fix the first error.** Cascading borrow errors are common: one held loan can produce five diagnostics. Recompile after each fix.
+4. **Prefer indices in algorithms.** Scans, selections and swaps are naturally index-based, and indices are `Copy`. Holding references across a mutation is what creates the conflict; holding a position does not.
+5. **Treat a conflict as design information.** "Who reads this, who writes it, and when" is a question worth answering explicitly. The checker is asking it on your behalf.
+
+## 8. Common misconceptions
+
+:::warning The borrow checker runs at runtime
+
+It does not. It is a compile-time analysis over your source. Your binary contains no borrow checking; the only runtime cost of a borrow is the pointer.
+
+:::
+
+:::warning A borrow lasts to the end of its scope
+
+It lasts to its last use. That is what NLL computes, and it is why moving one line often fixes an error. Scope-based reasoning will make you predict refusals that do not happen.
+
+:::
+
+:::warning If the compiler refuses it, the program is unsafe
+
+The analysis is sound but incomplete. Two mutable borrows of distinct array indices are safe and still refused. A refusal means "I could not prove it", not "this is a bug".
+
+:::
+
+:::warning Adding clone() is the standard fix
+
+It is the fourth item on the menu, not the first. Shortening a region, splitting borrows and using indices are free. Clone when you need independence, not when you need silence.
+
+:::
+
+:::warning The headline tells me what to change
+
+The headline names the symptom. The origin span and the later-use span name the cause, and the later-use span is usually the one to move.
+
+:::
+
+:::warning Two borrows of one value always conflict
+
+Borrows are of places. Disjoint fields are independent. Indices are the exception — the checker cannot distinguish them, which is a completeness limit rather than a rule.
+
+:::
+
+## 9. Summary
+
+1. The checker tracks places, loans and regions. The rule is unchanged from 03.05; NLL makes the regions precise by ending each loan at its last use.
+2. It is a compile-time analysis with no runtime layer, and it is sound but incomplete.
+3. Read a diagnostic in three passes: the conflict, the borrow's origin, and its later use. The later use is usually the line to move.
+4. Seven patterns cover most real refusals: read-while-write, two writers, assign-while-borrowed, move-while-borrowed, use-after-move, temporary-dropped, and reference-outlives-owner.
+5. The fix menu is ordered: shorten the region, split the borrows, use an index, clone deliberately, redesign the contract.
+6. Disjoint fields are independent; disjoint indices are not provable. Restructure so the proof is local rather than reaching for `unsafe`.
+
+### Self-check
+
+1. A shared borrow is created, used, and then the value is mutated. Why is this accepted?
+
+:::details Solution
+
+1. The shared loan's region ends at its last use, which precedes the mutation.
+2. No loan is live at the mutation, so the rule is satisfied.
+3. This is NLL — a compile-time analysis, not a runtime check.
+
+:::
+
+2. Which span in a borrow diagnostic is usually the most actionable, and why?
+
+:::details Solution
+
+1. The "borrow later used here" span.
+2. It explains why the region is still open at the conflict.
+3. Moving or removing that use shrinks the region, which is a free fix.
+
+:::
+
+3. Why is `let x = &mut a[0]; let y = &mut a[2];` refused even though it is safe?
+
+:::details Solution
+
+1. The checker treats `a[i]` as one place regardless of the index.
+2. It cannot prove the two places are disjoint, so it sees two mutable loans on one place.
+3. The analysis is sound but incomplete; use `split_at_mut` (03.07) or indices instead.
+
+:::
+
+4. Why does assignment to a borrowed value get refused?
+
+:::details Solution
+
+1. Assignment drops the old value immediately (03.02).
+2. A live shared loan would then point at freed memory — use-after-free.
+3. End the read before assigning.
+
+:::
+
+5. Name the first three fixes to consider, before cloning.
+
+:::details Solution
+
+1. Shorten the region: move the later use, or use a block.
+2. Split the borrows: disjoint fields, or shared loans where you only read.
+3. Use an index instead of a reference — a `usize` is `Copy` data, not a loan.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Reference — Behavior Considered Undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the aliasing requirements the checker enforces, and why breaking them in `unsafe` code is undefined behaviour.
+2. [The Book, ch. 4.1 — What Is Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) — the ownership and move rules behind patterns 4 and 5.
+3. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — the buffer whose mutation and views produce most of the examples here.
+4. [The error index](https://doc.rust-lang.org/error_codes/) — the authoritative entry for each code; `rustc --explain CODE` shows the same text offline.
