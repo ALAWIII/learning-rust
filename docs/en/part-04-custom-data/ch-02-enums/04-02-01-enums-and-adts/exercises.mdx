@@ -1,0 +1,556 @@
+---
+title: "Exercises: Enums and Algebraic Data Types"
+description: Ten problems on enum forms, sum-type reasoning, the read-only match preview, ownership of payloads, layout observations, refactoring a flag into an enum, and modeling states and shapes.
+page_id: 04.02.01 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 2 · Enums
+tier: Core
+Prerequisites: 04.02.01 lesson — Enums and Algebraic Data Types
+time: "~60 min"
+format: Code practice — declare, predict, diagnose and model snippets in your own project
+---
+
+# Exercises: Enums and Algebraic Data Types
+
+Ten problems, rising difficulty: reading variants → declaring forms → tracing a match → predicting ownership → diagnosing refusals → refactoring a flag into an enum → observing layout → implementing shape methods → modeling a state machine → integrating structs and enums.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Every `match` here uses the read-only preview shape from the lesson: one arm per variant, plain bindings, no guards or wildcards. The full pattern language is 04.04.01.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the variant (comprehension)
+
+Given `enum Measurement { Good(f64), Faulted }`, answer:
+
+1. How many variants does `Measurement` have?
+2. What data does `Good` carry? What does `Faulted` carry?
+3. Can a value be `Good` and `Faulted` at the same time?
+4. Can a `Faulted` value carry an `f64`?
+5. Is `Measurement::Good` a type you can use in a signature?
+
+:::details Hint
+
+An enum value is exactly one variant. A variant constructs and identifies values; the type is the enum.
+
+:::
+
+:::details Solution
+
+1. Two: `Good` and `Faulted`.
+2. `Good` carries one `f64`; `Faulted` carries nothing (a unit variant).
+3. No. A value is exactly one variant; the two are alternatives, not fields.
+4. No. `Faulted` has no payload, so there is nowhere to store a number.
+5. No. The type is `Measurement`; `Good` is a variant, not a type you can name in a signature.
+
+Why it matters: the OR shape is the whole point — it rules out the combinations a struct-with-flag would allow.
+
+:::
+
+## Exercise 2 ★★ — Declare the three forms (syntax)
+
+Declare an enum `Event` with a unit variant `Tick`, a tuple variant `Key(char)`, and a struct-like variant `Resize { width: u32, height: u32 }`. Derive `Debug`. Construct one of each and print them with `{:?}`.
+
+Acceptance: the program compiles and prints three values, one per variant.
+
+:::details Hint
+
+Unit variants are named bare; tuple variants use parentheses; struct-like variants use braces with named fields. All are prefixed with the enum name.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the three variant forms mirror the three struct forms. Each is constructed by naming the variant under the enum.
+
+2. Code:
+
+```rust
+#[derive(Debug)]
+enum Event {
+    Tick,
+    Key(char),
+    Resize { width: u32, height: u32 },
+}
+
+fn main() {
+    let a = Event::Tick;
+    let b = Event::Key('x');
+    let c = Event::Resize { width: 80, height: 24 };
+    println!("{a:?}");
+    println!("{b:?}");
+    println!("{c:?}");
+}
+```
+
+3. Expected output:
+
+```text
+Tick
+Key('x')
+Resize { width: 80, height: 24 }
+```
+
+4. Notes: all three values have type `Event`. `char` and `u32` are `Copy`, so this enum could also derive `Copy, Clone`; `Debug` alone is enough to print.
+
+:::
+
+## Exercise 3 ★★ — Trace the arms (code reading)
+
+Using `Measurement` from the lesson, predict which arm runs for each call and what is printed:
+
+```rust
+fn label(m: Measurement) -> &'static str {
+    match m {
+        Measurement::Good(value) => "good",
+        Measurement::Faulted => "fault",
+    }
+}
+
+fn main() {
+    println!("{}", label(Measurement::Good(3.0)));
+    println!("{}", label(Measurement::Faulted));
+    println!("{}", label(Measurement::Good(-1.0)));
+}
+```
+
+Then answer: does the `value` binding affect which arm runs? Does the sign of the number matter?
+
+:::details Hint
+
+The arm is chosen by the variant, not by the payload's value. The binding just names the payload inside the arm.
+
+:::
+
+:::details Solution
+
+1. `Good(3.0)` matches the `Good` arm → `good`.
+2. `Faulted` matches the `Faulted` arm → `fault`.
+3. `Good(-1.0)` matches the `Good` arm → `good`.
+
+Expected output:
+
+```text
+good
+fault
+good
+```
+
+4. The `value` binding does not affect which arm runs; it only names the payload. The sign is irrelevant — this preview has no guards. Distinguishing `Good(-1.0)` from `Good(3.0)` would need a guard, which is 04.04.01.
+
+:::
+
+## Exercise 4 ★★★ — Predict ownership through a match (prediction)
+
+Predict the output and answer the ownership questions:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Measurement { Good(f64), Faulted }
+
+fn describe(m: Measurement) -> &'static str {
+    match m {
+        Measurement::Good(value) => "good",
+        Measurement::Faulted => "fault",
+    }
+}
+
+fn main() {
+    let m = Measurement::Good(21.5);
+    println!("{}", describe(m));
+    println!("{:?}", m);
+
+    let cmd = Command::Quit(String::from("done"));
+    match cmd {
+        Command::Run(code) => println!("run {code}"),
+        Command::Quit(reason) => println!("quit: {reason}"),
+    }
+    // println!("{:?}", cmd);   // line X
+}
+
+enum Command { Run(u32), Quit(String) }
+```
+
+1. What is printed?
+2. Is `m` still usable after `describe(m)`? Why?
+3. Would line X compile? Why or why not?
+
+:::details Hint
+
+`Measurement` is `Copy`; `Command` is not (it holds a `String`). A by-value binding of a non-`Copy` payload moves it out.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+good
+Good(21.5)
+quit: done
+```
+
+2. `m` is usable: `Measurement` is `Copy`, so `describe(m)` copies it.
+3. Line X is refused: the `Quit` arm binds `reason` by value, moving the `String` out of `cmd` and consuming it. `Command` is not `Copy`.
+
+Why it matters: the receiver-like rule for matches — `Copy` copies, non-`Copy` by-value bindings move — is the same ownership model from Part 3, applied to payloads.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. State the rule and give a minimal fix. Describe the rule in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+enum Light { Red, Yellow, Green }
+fn name(l: Light) -> &'static str {
+    match l {
+        Light::Red => "red",
+        Light::Green => "green",
+    }
+}
+```
+
+Snippet 2:
+
+```rust
+enum E { A(u32), B }
+fn main() {
+    let e = E::A(5);
+    println!("{}", e.0);
+}
+```
+
+Snippet 3:
+
+```rust
+enum E { A { x: u32 }, B }
+fn main() {
+    let e = E::A(5);
+}
+```
+
+:::details Hint
+
+Snippet 1 is about coverage, snippet 2 about reaching a payload, snippet 3 about construction syntax. The variant form decides the last two.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: the `match` is not exhaustive — `Yellow` is uncovered. Fix: add `Light::Yellow => "yellow",`. Exhaustiveness is a language requirement.
+2. Snippet 2: an enum value has no `.0`; the payload belongs to a variant and is reached by matching. Fix: `match e { E::A(n) => println!("{n}"), E::B => {} }` (the empty arm is a preview; the full wildcard and binding rules are 04.04.01).
+3. Snippet 3: `A` is a struct-like variant and needs named-field syntax. Fix: `E::A { x: 5 }`. Tuple syntax is for tuple variants only.
+
+Why it matters: all three are the enum rules — cover every variant, match to reach data, construct with the variant's own form.
+
+:::
+
+## Exercise 6 ★★★ — Refactor a flag into an enum (refactoring)
+
+This struct can represent a "valid" reading with a meaningless value. Refactor it into an enum so that state is unrepresentable, keeping the same reported output for the valid and invalid cases.
+
+```rust
+struct Reading { value: f64, is_valid: bool }
+
+fn report(r: Reading) -> String {
+    if r.is_valid {
+        format!("{:.1}", r.value)
+    } else {
+        String::from("n/a")
+    }
+}
+
+fn main() {
+    println!("{}", report(Reading { value: 21.5, is_valid: true }));
+    println!("{}", report(Reading { value: 0.0, is_valid: false }));
+}
+```
+
+Acceptance: an enum replaces the flag; a valid reading reports its value, an invalid one reports `n/a`; there is no way to construct a "valid but valueless" reading.
+
+:::details Hint
+
+Make the valid case carry the `f64` and the invalid case carry nothing. The `is_valid` field disappears — the variant is the flag.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the flag and the value are alternatives, not independent fields. `Good(f64)` carries a value; `Faulted` carries none, so the invalid-but-valueless and valid-but-meaningless combinations cannot be written.
+
+2. Code:
+
+```rust
+enum Reading { Good(f64), Faulted }
+
+fn report(r: Reading) -> String {
+    match r {
+        Reading::Good(value) => format!("{value:.1}"),
+        Reading::Faulted => String::from("n/a"),
+    }
+}
+
+fn main() {
+    println!("{}", report(Reading::Good(21.5)));
+    println!("{}", report(Reading::Faulted));
+}
+```
+
+3. Expected output:
+
+```text
+21.5
+n/a
+```
+
+4. Notes: the `is_valid` field is gone; the variant encodes it. This is the design pressure from Part 3 resolved, and the pattern 04.05 generalizes. The `match` is the read-only preview; the full pattern language is 04.04.01.
+
+:::
+
+## Exercise 7 ★★★ — Observe the layout (abstraction)
+
+Run this and record the four numbers. Then explain, in one sentence each, why `Big` is at least 64 bytes and why `Option<&str>` equals `&str`. Do not claim the numbers are guaranteed.
+
+```rust
+use std::mem::size_of;
+
+enum Small { A, B }
+enum Big { A([u8; 64]), B }
+
+fn main() {
+    println!("Small: {}", size_of::<Small>());
+    println!("Big: {}", size_of::<Big>());
+    println!("&str: {}", size_of::<&str>());
+    println!("Option<&str>: {}", size_of::<Option<&str>>());
+}
+```
+
+:::details Hint
+
+An enum must be able to hold its largest variant. A reference is never null, so `Option` can use the null pattern as its `None` marker.
+
+:::
+
+:::details Solution
+
+1. Record the four numbers from your run. On a typical 64-bit target you will see `Small` small (a tag), `Big` at least 64, `&str` 16, and `Option<&str>` 16 — but record your own, since sizes are implementation details.
+2. `Big` is at least 64 because its `A` variant holds a 64-byte array, and the enum must be large enough for any variant.
+3. `Option<&str>` equals `&str` because a reference is never null, so the compiler uses the null pattern to mark `None` — niche optimization, no separate tag.
+4. These are observations about the current compiler, not language guarantees. Exact layout and niche filling are 13.03.
+
+Why it matters: the tag-plus-payload model predicts the size relationship; the optimizer may beat it. Knowing which is which keeps you from relying on a byte count.
+
+:::
+
+## Exercise 8 ★★★★ — Implement shape methods (algorithmic)
+
+Declare `enum Shape { Circle { radius: f64 }, Rect { w: f64, h: f64 } }` and give it two methods using the match preview: `area(&self) -> f64` and `perimeter(&self) -> f64`. Use `std::f64::consts::PI` and the `sqrt` method. Then run:
+
+```rust
+fn main() {
+    let c = Shape::Circle { radius: 1.0 };
+    let r = Shape::Rect { w: 3.0, h: 4.0 };
+    println!("{:.2} {:.2}", c.area(), c.perimeter());
+    println!("{:.2} {:.2}", r.area(), r.perimeter());
+}
+```
+
+Acceptance: the program compiles and prints the expected output. State why both methods take `&self`.
+
+:::details Hint
+
+Circle area is `PI * r * r`, circumference `2 * PI * r`. Rectangle area is `w * h`, perimeter `2 * (w + h)`. Match on `self` with the preview shape; the payloads are `f64`, so they are `Copy`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: each method reads the shape and computes a number, so both take `&self`. The match preview binds the `f64` payloads; because they are `Copy`, binding them copies and the borrow is unaffected.
+
+2. Code:
+
+```rust
+use std::f64::consts::PI;
+
+enum Shape {
+    Circle { radius: f64 },
+    Rect { w: f64, h: f64 },
+}
+
+impl Shape {
+    fn area(&self) -> f64 {
+        match self {
+            Shape::Circle { radius } => PI * radius * radius,
+            Shape::Rect { w, h } => w * h,
+        }
+    }
+
+    fn perimeter(&self) -> f64 {
+        match self {
+            Shape::Circle { radius } => 2.0 * PI * radius,
+            Shape::Rect { w, h } => 2.0 * (w + h),
+        }
+    }
+}
+
+fn main() {
+    let c = Shape::Circle { radius: 1.0 };
+    let r = Shape::Rect { w: 3.0, h: 4.0 };
+    println!("{:.2} {:.2}", c.area(), c.perimeter());
+    println!("{:.2} {:.2}", r.area(), r.perimeter());
+}
+```
+
+3. Expected output:
+
+```text
+3.14 6.28
+12.00 14.00
+```
+
+4. Notes: `PI` is `3.14159…`, so the circle's area rounds to `3.14` and circumference to `6.28`. The rectangle is exact. Matching `self` (a `&Shape`) with the preview works because the payloads are `Copy`; matching non-`Copy` payloads behind a reference uses binding modes from 04.04.01.
+
+:::
+
+## Exercise 9 ★★★★ — Model a download state machine (integrated, open-ended)
+
+Model a download as `enum Download { Queued, Downloading(u32), Finished, Failed(String) }`. Write two transition methods that consume `self` and return `Self`: `start` (Queued → Downloading(0)) and `finish` (Downloading → Finished). For any other input state, return the state unchanged. Then trace a happy path and a failure.
+
+Acceptance: a `Queued` download can start and finish; a `Failed` download cannot start; each state carries only its own data. Several designs for the "wrong state" case are valid — argue yours.
+
+:::details Hint
+
+Consuming `self` and returning `Self` lets a transition replace the state. Use the match preview to branch on the current state. Returning the input unchanged is one honest way to reject an illegal transition.
+
+:::
+
+:::details Solution
+
+1. Reasoning: each variant carries only its state's data (`Downloading` a percentage, `Failed` a reason). Transitions consume the old state, so it cannot be reused. Returning the input unchanged for a wrong-state call is a simple, total policy; an alternative is to return a `Result` (Part 05) or to make illegal transitions uncallable.
+
+2. Code (one valid design):
+
+```rust
+#[derive(Debug)]
+enum Download {
+    Queued,
+    Downloading(u32),
+    Finished,
+    Failed(String),
+}
+
+impl Download {
+    fn start(self) -> Self {
+        match self {
+            Download::Queued => Download::Downloading(0),
+            other => other,
+        }
+    }
+
+    fn finish(self) -> Self {
+        match self {
+            Download::Downloading(_) => Download::Finished,
+            other => other,
+        }
+    }
+}
+
+fn main() {
+    let d = Download::Queued;
+    let d = d.start();
+    let d = d.finish();
+    println!("{d:?}");
+
+    let f = Download::Failed(String::from("timeout"));
+    let f = f.start();
+    println!("{f:?}");
+}
+```
+
+3. Expected output:
+
+```text
+Finished
+Failed("timeout")
+```
+
+4. Notes: the `other => other` arm is a catch-all binding — a preview of the wildcard and binding rules fully covered in 04.04.01; here it simply returns the unchanged state. `Failed` carries a reason and cannot start, so it stays `Failed`. A richer design would track progress in `Downloading` and reject `finish` below 100; that is a policy choice, and the acceptance table is the contract.
+
+:::
+
+## Exercise 10 ★★★★ — Integrate structs and enums (integrated)
+
+Model an inventory item as a struct with a name and a status enum: `struct Item { name: String, status: Status }` where `enum Status { InStock(u32), Reserved, Sold }`. Give `Item` a `report(&self) -> String` method that names the item and describes its status. Store three items in a fixed array and print each report.
+
+Acceptance: the three reports distinguish in-stock (with a count), reserved, and sold; the status is an enum, not a flag; no `Vec` is used (06.01).
+
+:::details Hint
+
+The struct bundles the name AND the status; the enum is the status's alternatives. Match on the status with the preview shape; the `InStock` payload is `Copy`. Build the report with `format!`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `Item` is a product (name and status together); `Status` is a sum (one of three states). `report` reads both, so it takes `&self`. A fixed array holds the items; iterating it with `for` copies the references, no `Vec` needed.
+
+2. Code:
+
+```rust
+#[derive(Debug)]
+enum Status { InStock(u32), Reserved, Sold }
+
+struct Item { name: String, status: Status }
+
+impl Item {
+    fn report(&self) -> String {
+        let detail = match &self.status {
+            Status::InStock(n) => format!("in stock ({n})"),
+            Status::Reserved => String::from("reserved"),
+            Status::Sold => String::from("sold"),
+        };
+        format!("{}: {}", self.name, detail)
+    }
+}
+
+fn main() {
+    let items = [
+        Item { name: String::from("widget"), status: Status::InStock(3) },
+        Item { name: String::from("gadget"), status: Status::Reserved },
+        Item { name: String::from("doohickey"), status: Status::Sold },
+    ];
+    for item in &items {
+        println!("{}", item.report());
+    }
+}
+```
+
+3. Expected output:
+
+```text
+widget: in stock (3)
+gadget: reserved
+doohickey: sold
+```
+
+4. Notes: matching `&self.status` (a reference) with the preview works because the only payload is `Copy`; the general borrowed-match rules are 04.04.01. This is the shape the mini-project (04.06) expands into a full state machine. The array is fixed-size; a growable collection is `Vec` (06.01).
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] declare enums with unit, tuple-like, and struct-like variants and construct each;
+- [ ] explain an enum as a sum type and contrast it with a struct as a product type;
+- [ ] inspect a variant with the read-only match preview and state the exhaustiveness guarantee;
+- [ ] predict whether a match copies or consumes the matched value;
+- [ ] describe the conceptual tag-plus-payload layout and identify niche optimization as an implementation detail;
+- [ ] refactor a flag-based struct into an enum that rules out illegal states; and
+- [ ] model a small state machine where each state carries only its own data.

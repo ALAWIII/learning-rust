@@ -1,0 +1,386 @@
+---
+title: Enums and Algebraic Data Types
+description: Declare enums with unit, tuple, and struct-like variants; read them as sum types; inspect variants with a read-only match preview; and separate the conceptual tag-plus-payload layout from compiler optimizations.
+page_id: 04.02.01
+location: Part 4 · Custom Data and Pattern Matching → 2 · Enums
+tier: Core
+Prerequisites: 04.01.02 — Associated Functions and Builders
+time: "~40 min lesson + ~60 min exercises"
+format: Code and modeling — you declare alternatives, then read what each value can and cannot hold
+---
+
+# Enums and Algebraic Data Types
+
+A struct says "this value holds all of these fields at once." An enum says "this value is exactly one of these alternatives." That single word — *one* — is the whole feature. An enum value is a single variant, chosen from a closed list, and each variant may carry its own data.
+
+This is the complement of the struct you just learned, and it is the tool that lets you make whole categories of bugs unrepresentable. Where a struct with a flag can describe a "valid reading with no value," an enum simply has no such value to describe.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Declare enums with unit, tuple-like, and struct-like variants, and construct values of each.
+2. Explain an enum as a sum type (OR) and contrast it with a struct as a product type (AND).
+3. Inspect a variant with a read-only `match` preview, and state the exhaustiveness guarantee.
+4. Predict what happens to the matched value for `Copy` and non-`Copy` payloads.
+5. Describe the conceptual tag-plus-payload layout, and identify niche optimization as an implementation detail.
+6. Model a small state machine so that each state carries only the data that state can have.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. This page introduces new enums; the `Reading` struct from earlier pages appears only as the contrast that motivates them. The `match` blocks here are a deliberately limited preview — the full pattern language is 04.04.01.
+
+:::
+
+## 1. Why enums
+
+You have carried `struct Reading { value: f64, is_valid: bool }` since Part 2. It bundles a measurement with a flag saying whether to trust it. But the struct is an AND: it always holds both fields, so it can represent a reading flagged valid whose value is meaningless, or a reading flagged invalid that still carries a number. Nothing stops the combination; your code has to keep checking the flag and remembering what the value means in each case.
+
+The honest shape is an OR: a measurement is *either* a good number *or* a fault. An enum states that directly:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Measurement {
+    Good(f64),
+    Faulted,
+}
+```
+
+Now there is no value that is "good but meaningless." `Good` always carries a number; `Faulted` carries none, because there is nowhere to put one. The invalid combination is not rejected at runtime — it cannot be written. This is the design pressure Part 3 pointed at, and 04.05 makes it a method.
+
+Enums are not a Rust novelty; many languages have a version of them. What Rust adds is that each variant can carry data of its own, and the compiler checks that you handle every variant when you inspect one. That combination — alternatives with payloads, checked exhaustively — is what makes them a modeling tool rather than a list of constants.
+
+## 2. The mental model: an enum is an OR
+
+A struct value contains every field simultaneously: a product of its field types, an AND. An enum value contains exactly one variant: a sum of its variant types, an OR.
+
+| | Struct (AND) | Enum (OR) |
+| --- | --- | --- |
+| A value holds | every field at once | exactly one variant |
+| You declare | fields | variants |
+| Possible values | product of the field choices | sum of the variant choices |
+| You inspect | `.field` directly | by matching the variant (04.04) |
+| Grows by | adding a field | adding a variant |
+
+Read `Measurement` as "a `Good` carrying an `f64`, OR a `Faulted` carrying nothing." The set of values it can hold is the union of the values each variant can hold. That is why the family is called a *sum type*, and why structs and tuples — which combine values multiplicatively — are *product types*. Together they are the algebraic data types: you build a domain by adding alternatives (sums) and bundling fields (products).
+
+Keep the two shapes straight when you model. "A name AND a value AND a flag" is a struct. "A reading OR a fault OR a calibration" is an enum. Reaching for a struct with a "which kind?" flag when the data is really alternatives is the most common modeling mistake, and it is exactly what the `Reading` flag was.
+
+## 3. Declaring variants
+
+An enum lists its variants. Each variant is one of three forms, mirroring the three struct forms:
+
+```rust
+enum Message {
+    Quit,                       // unit variant: no data
+    Move(i32, i32),             // tuple variant: positional data
+    Write(String),              // tuple variant with one field
+    Change { r: u8, g: u8, b: u8 }, // struct-like variant: named fields
+}
+```
+
+Construct a value by naming the variant:
+
+```rust
+let q = Message::Quit;
+let m = Message::Move(10, 20);
+let w = Message::Write(String::from("hello"));
+let c = Message::Change { r: 255, g: 128, b: 0 };
+```
+
+Three points:
+
+1. **The variant name is a constructor.** `Message::Move(10, 20)` calls the tuple variant's constructor; `Message::Change { … }` fills its named fields; `Message::Quit` is a unit value. The enum is the type; the variant is how you build one of its values.
+2. **All variants share the enum's type.** `q`, `m`, `w`, and `c` are all `Message`, even though they carry different data. A function taking `Message` accepts any of them.
+3. **A variant is not a type.** You cannot write a binding of type `Message::Move`; the type is `Message`. The variant is a way of constructing and identifying values, not a separate type you can name in a signature.
+
+Derives work on enums as on structs. `#[derive(Debug)]` lets you print any variant with `{:?}`; `Copy` and `Clone` apply when every payload is `Copy`. `Measurement` above derives all three because its only payload is `f64`. An enum holding a `String` cannot be `Copy`, for the same structural reason as a struct (03.04).
+
+## 4. Values, ownership, and moves
+
+An enum value is owned, moved, copied, and borrowed exactly like a struct value. The variant does not change the ownership rules; it only changes what data is present.
+
+```rust
+let a = Measurement::Good(21.5);
+let b = a;                    // Copy: a is still usable
+println!("{:?} {:?}", a, b);
+
+let w1 = Message::Write(String::from("hi"));
+let w2 = w1;                  // move: w1 is unusable (String is not Copy)
+// println!("{:?}", w1);      // refused: value moved
+println!("{:?}", w2);
+```
+
+A non-`Copy` enum moves as a whole, and you can move a payload out of it the same way you move a field out of a struct — by consuming the value. You cannot move a payload out of a borrowed enum, just as you cannot move a field out of a borrowed struct (03.05). The variant's data lives inside the enum value, owned by it.
+
+## 5. Inspecting variants: a read-only match preview
+
+To use the data in a variant you must first find out which variant you have. The tool for that is `match`. The full pattern language — guards, wildcards, nested patterns, bindings modes — is 04.04.01. Here you use a fixed, minimal shape, only to read enums:
+
+:::note This is a read-only preview of match
+
+Every `match` on this page uses one arm per variant, plain identifier bindings listed in full, and arms that are expressions. No guards, no `|`, no `@`, no ranges, no `_`, no nested patterns. The matched value is `Copy` or consumed. The complete treatment, including matching borrowed data and the exhaustiveness rules in depth, is 04.04.01. Treat these blocks as a borrowed shape, not as the full feature.
+
+:::
+
+```rust
+fn describe(m: Measurement) -> &'static str {
+    match m {
+        Measurement::Good(value) => "a good reading",
+        Measurement::Faulted => "a fault",
+    }
+}
+
+fn main() {
+    println!("{}", describe(Measurement::Good(21.5)));
+    println!("{}", describe(Measurement::Faulted));
+}
+```
+
+```text
+a good reading
+a fault
+```
+
+Read the shape: `match` takes a value, each arm names one variant and binds its payload to a plain identifier (`value`), and the arm's right-hand side is an expression whose value becomes the value of the whole `match`. One arm runs — the one whose variant matches.
+
+Two facts about this shape are language guarantees, not conventions:
+
+1. **Exhaustiveness is required.** The compiler refuses a `match` that does not cover every variant. Remove the `Faulted` arm and the program does not compile. This is the check that makes enums safe to extend: add a variant, and every `match` that forgot it is flagged.
+2. **Exactly one arm runs.** The arms are tried against the value's variant; the matching arm's expression is the result. There is no fall-through.
+
+Because `Measurement` is `Copy`, `describe` copies it and the caller keeps the original. With a non-`Copy` payload, binding the payload by value moves it out, consuming the enum:
+
+```rust
+enum Command {
+    Run(u32),
+    Quit(String),
+}
+
+fn main() {
+    let cmd = Command::Quit(String::from("done"));
+    match cmd {
+        Command::Run(code) => println!("run {code}"),
+        Command::Quit(reason) => println!("quit: {reason}"),
+    }
+    // println!("{:?}", cmd);   // refused: the String payload was moved out
+}
+```
+
+The `Quit` arm binds `reason` by value, moving the `String` out of `cmd`; the enum is consumed. This is the partial-move rule from 03.03 applied to a variant's payload. Matching a borrowed enum without consuming it — the common case in real code — uses binding modes covered in 04.04.01; the preview deliberately stays to `Copy` or consumed values.
+
+## 6. Layout: tag plus payload, conceptually
+
+An enum value must record two things: which variant it is, and that variant's data. The conceptual model is a *discriminant* (a tag identifying the variant) plus a *payload* region large enough for the largest variant's data. Only the active variant's payload is meaningful.
+
+```mermaid
+flowchart TD
+    A["An enum value in memory"] --> B["Discriminant: which variant is active"]
+    A --> C["Payload region sized for the largest variant"]
+    C --> D["Unit variant: no payload bytes"]
+    C --> E["Tuple variant: its fields"]
+    C --> F["Struct-like variant: its named fields"]
+    B --> G["Only the active variant's payload is meaningful"]
+```
+
+For `Message`, the payload region must be able to hold the largest variant — `Change` with three `u8` fields, or `Write` with a `String`, whichever is larger. A `Quit` value uses the same region but stores nothing in it.
+
+:::important The exact size is an implementation detail
+
+The tag-pluspayload model is conceptual. The compiler may reorder, pack, or eliminate the tag when a variant has an unused bit pattern — a *niche*. For example, a reference is never null, so `Option<&str>` can use the null pattern to mark `None` and store the reference directly, with no separate tag. That is niche optimization, a compiler behavior, not a language guarantee. Exact sizes, alignment, and niche filling are covered in 13.03; do not rely on a particular byte count in portable code.
+
+:::
+
+You can observe the model without depending on it. `std::mem::size_of` reports a type's size in bytes:
+
+```rust
+use std::mem::size_of;
+
+enum Small { A, B }
+enum Big { A([u8; 64]), B }
+
+fn main() {
+    println!("Small: {}", size_of::<Small>());
+    println!("Big: {}", size_of::<Big>());
+    println!("&str: {}", size_of::<&str>());
+    println!("Option<&str>: {}", size_of::<Option<&str>>());
+}
+```
+
+Run it and observe two things: `Big` is at least as large as its largest variant (the 64-byte array), and `Option<&str>` is the same size as `&str` — the niche optimization above. These are observations about the current compiler, not promises; the language only guarantees that an enum can hold any of its variants.
+
+## 7. Algebraic data types: sums of products
+
+The phrase "algebraic data type" sounds abstract; the arithmetic is literal. A struct or tuple multiplies its fields' possibilities (a product); an enum adds its variants' possibilities (a sum). Combine them and you can count the values a type admits.
+
+```rust
+enum Shape {
+    Circle { radius: f64 },
+    Rect { w: f64, h: f64 },
+}
+```
+
+`Circle` is a product of one `f64`; `Rect` is a product of two; `Shape` is their sum. A `Shape` value is a radius OR a width-and-height pair — never both, never neither. Each variant bundles exactly the fields that case needs, and the enum bundles the cases.
+
+This is why the combination is so expressive: you model a domain as a tree of sums and products, and the compiler tracks which case you are in. The `Option` and `Result` types you meet next are just two particularly useful enums from the standard library — `Option` is "a value OR nothing," `Result` is "success OR failure." They are not special syntax; they are the same feature you are using here.
+
+## 8. Modeling states so illegal ones cannot exist
+
+The payoff of sums is state modeling. Consider a job that is queued, then running with a progress percentage, then done. As a struct you might write `struct Job { progress: u32, done: bool }` — but then a "done" job still carries a progress field, and a "not done" job could carry `progress = 100`. The fields outlive their meaning.
+
+As an enum, each state carries only its own data:
+
+```rust
+#[derive(Debug)]
+enum Job {
+    Queued,
+    Running(u32),
+    Done,
+}
+
+fn describe(job: Job) -> &'static str {
+    match job {
+        Job::Queued => "queued",
+        Job::Running(percent) => "running",
+        Job::Done => "done",
+    }
+}
+
+fn main() {
+    println!("{}", describe(Job::Queued));
+    println!("{}", describe(Job::Running(40)));
+    println!("{}", describe(Job::Done));
+}
+```
+
+```text
+queued
+running
+done
+```
+
+A `Done` job has no progress field to be wrong about; a `Queued` job has none either. The illegal states are not checked for — they are unrepresentable. (The `percent` binding is unused in this preview; prefix it with `_` to silence the lint, or use it. The full binding rules are 04.04.01.)
+
+Transitions become functions that consume one state and return the next: `fn start(job: Job) -> Job` turns `Queued` into `Running(0)`. Because the input is consumed, you cannot keep using the old state after the transition — the type system enforces the state machine's direction. The mini-project in 04.06 builds a whole inventory this way.
+
+## 9. Engineering notes
+
+**Enums have methods too.** An `impl` block works on an enum exactly as on a struct, and the receiver contracts are identical:
+
+```rust
+impl Measurement {
+    fn is_good(&self) -> bool {
+        match self {
+            Measurement::Good(value) => true,
+            Measurement::Faulted => false,
+        }
+    }
+}
+```
+
+Here the matched value is a reference (`self` is `&Self`), and the preview binds the payload without using it; matching borrowed data in general is 04.04.01. The point is that behavior attaches to the enum, not to each variant.
+
+**Adding a variant is a breaking change for exhaustive matches.** That is usually what you want: the compiler points at every `match` that must now handle the new case. Within your own crate this is a feature, not a nuisance; for a public API it is a semver consideration (09.01).
+
+**An enum is a closed set.** You cannot add a variant from another crate. When you need an open set of cases that downstream code can extend, that is a trait (07.02), not an enum. Choose an enum when the alternatives are known and fixed; choose a trait when they are open.
+
+**Choose the shape by the question.** "All of these at once" is a struct; "exactly one of these" is an enum; "one of these, or none" is `Option` (04.03); "success or failure" is `Result` (04.03). The modeling page (04.05) turns these choices into a procedure.
+
+## 10. Common misconceptions
+
+:::warning An enum is just a set of named integers
+
+The discriminant is an implementation detail. An enum is a distinct type whose variants may carry data; you pattern-match it, not do arithmetic on it. Treating it as an integer throws away the payload and the exhaustiveness check.
+
+:::
+
+:::warning I can read a variant's payload without matching
+
+The payload only exists in the context of its variant. To reach it you must match (or use a combinator on `Option`/`Result`, 04.03). There is no `.0` on an enum value that might be a different variant.
+
+:::
+
+:::warning Adding a variant is harmless
+
+Every exhaustive `match` on the enum must handle the new variant or fail to compile. Within a crate that is the safety net working; across a public API it is a breaking change to plan for.
+
+:::
+
+:::warning An enum is always tag plus largest payload
+
+That is the conceptual model. Niche optimization can remove the tag, and the compiler may pack fields. Exact size is an implementation detail (13.03), not something to rely on.
+
+:::
+
+:::warning Variants are subtypes
+
+A variant is not a type you can name in a signature. `Message::Move` constructs and identifies values; the type is `Message`. There is no inheritance here.
+
+:::
+
+## 11. Summary
+
+- An enum is an OR: a value is exactly one variant from a closed list; each variant may carry unit, tuple-like, or struct-like data.
+- Structs and tuples are product types (AND); enums are sum types (OR); together they are algebraic data types, and you can count a type's values by adding variants and multiplying fields.
+- Inspecting a variant requires `match`; the preview here uses one arm per variant with plain bindings. Exhaustiveness is a language guarantee: every variant must be covered.
+- A `Copy` enum is copied by a match; a non-`Copy` payload bound by value is moved out, consuming the enum. Matching borrowed data is 04.04.01.
+- Conceptually an enum is a discriminant plus a payload region sized for the largest variant; niche optimization and exact size are implementation details (13.03).
+- Modeling states as variants makes illegal states unrepresentable: each state carries only the data it can have, and transitions consume the old state.
+
+### Self-check
+
+1. Can a `Measurement` value be both `Good` and `Faulted` at once? Why not?
+
+:::details Solution
+
+1. No. An enum value is exactly one variant.
+2. `Good` and `Faulted` are alternatives (a sum), not fields (a product).
+3. There is no value that is both, just as there is no `Faulted` value carrying a number.
+
+:::
+
+2. What does the compiler require of a `match` on an enum, and what happens if you omit a variant?
+
+:::details Solution
+
+1. Exhaustiveness: every variant must be covered by an arm.
+2. Omitting a variant is a compile error, not a runtime surprise.
+3. This is what makes adding a variant safe within a crate: forgotten cases are flagged.
+
+:::
+
+3. After `match cmd { Command::Quit(reason) => … }` where `cmd` holds a `String`, is `cmd` still usable?
+
+:::details Solution
+
+1. No, if the arm binds `reason` by value.
+2. Binding the `String` payload by value moves it out of `cmd`, consuming the enum.
+3. A `Copy` payload would be copied instead, leaving the enum usable.
+
+:::
+
+4. Is `Option<&str>` guaranteed to be the same size as `&str`?
+
+:::details Solution
+
+1. It is the same size on the current compiler, via niche optimization.
+2. That is a compiler behavior, not a language guarantee.
+3. Exact layout and niche filling are implementation details covered in 13.03.
+
+:::
+
+5. Why does modeling a job as `enum Job { Queued, Running(u32), Done }` prevent a "done with progress" bug?
+
+:::details Solution
+
+1. The `Done` variant has no progress field.
+2. Only `Running` carries a percentage, so no other state can hold a stale one.
+3. The illegal combination is unrepresentable, not merely checked.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — enum items, patterns, and match expressions (canonical root; not re-browsed this turn).
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — enums and the `Option` tutorial framing (canonical root; not re-browsed this turn).
+- [The standard library API docs](https://doc.rust-lang.org/std/) — `Option`, `Result`, and `std::mem::size_of` (canonical root; not re-browsed this turn).
