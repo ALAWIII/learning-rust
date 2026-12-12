@@ -1,0 +1,689 @@
+---
+title: "Exercises: Modules and Visibility"
+description: Eight problems on reading a module tree, minimal pub, predicting privacy errors, resolving paths, enforcing an invariant, enum variants and pub(crate), upgrading the test layout, and splitting P2.
+page_id: 05.06.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 6 · Modules
+tier: Core
+Prerequisites: 05.06.01 lesson — Modules and Visibility
+time: "~55 min"
+format: Structure, diagnosis and design — every exercise is a complete program
+---
+
+# Exercises: Modules and Visibility
+
+Eight problems, rising difficulty: read the tree → minimal `pub` → predict privacy errors → resolve paths → enforce the invariant → variants and `pub(crate)` → upgrade the test layout → split P2.
+
+:::note How to work
+
+Every exercise is a complete program: paste it into `src/main.rs` of a scratch project, add your solution, and run it with `cargo run`. Where a suite is involved, it runs exactly as in 05.04.01. Expected output is given in `text` blocks; test order and timing vary.
+
+:::
+
+:::important Diagnostics are described, not quoted
+
+Privacy rejections are explained in prose rather than reproduced as compiler text. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the tree (comprehension)
+
+```rust
+mod catalog {
+    pub mod sku {
+        pub struct Sku(String);
+
+        impl Sku {
+            pub fn new(text: String) -> Result<Self, &'static str> {
+                if text.trim().is_empty() {
+                    return Err("sku is blank");
+                }
+                Ok(Sku(text))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    }
+
+    pub fn count() -> usize {
+        3
+    }
+
+    fn internal() -> usize {
+        7
+    }
+}
+```
+
+Answer, from the crate root (where `main` lives):
+
+1. The full path to the `Sku` type.
+2. The full path to `count`.
+3. Is `internal` callable from `main`? Why?
+4. Is `catalog::sku::Sku(String::from("A-1"))` legal from `main`? Why?
+5. Is `catalog` itself reachable from `main`, given it is not `pub`?
+
+:::details Hint
+
+Apply the two-part rule: is the item visible from here, and is every module on the path reachable from here?
+
+:::
+
+:::details Solution
+
+1. `catalog::sku::Sku`, or absolutely `crate::catalog::sku::Sku`.
+2. `catalog::count`.
+3. No. `internal` is private to `catalog`, and the crate root is `catalog`'s parent, not a descendant. Privacy extends downward, not upward.
+4. No. The type name is public but field `0` is private, so the tuple constructor is unavailable outside `sku`.
+5. Yes. `catalog` is private to the crate root, and `main` is *in* the crate root — the defining module. A private module is reachable from its own module and descendants.
+
+Notes:
+
+1. Items 3 and 5 are the same rule read in two directions: the crate root defines `catalog`, so it sees `catalog`; `catalog` defines `internal`, so the root does not.
+2. Nothing here needs `pub` added — the program is already correctly shaped for its purpose.
+
+:::
+
+## Exercise 2 ★ — Minimal pub (syntax)
+
+This does not compile:
+
+```rust
+mod math {
+    fn double(n: u32) -> u32 {
+        n * 2
+    }
+
+    pub fn quadruple(n: u32) -> u32 {
+        double(double(n))
+    }
+}
+
+fn main() {
+    println!("{}", math::quadruple(3));
+    println!("{}", math::double(3));
+}
+```
+
+1. Describe the rejection in prose.
+2. Give two different repairs.
+3. Which repair keeps the API smaller, and what does the program print after it?
+4. If you wanted `double` shared with other modules in this crate but not public, what would you write?
+
+:::details Hint
+
+One repair changes the module; the other changes the caller. Only one of them adds a public promise.
+
+:::
+
+:::details Solution
+
+1. `double` is private to `math`. `main` is in the crate root, which is not a descendant of `math`, so the path resolves to an item that is not visible there.
+2. Two repairs:
+   1. Delete the second `println!` — `quadruple` is the intended API and `double` is its helper.
+   2. Mark `double` as `pub`, making it part of the module's API.
+3. Repair 1 keeps the API smaller. Output:
+
+```text
+12
+```
+
+With repair 2 the output is:
+
+```text
+12
+6
+```
+
+4. `pub(crate) fn double(...)` — visible throughout this crate, invisible to other crates.
+
+Notes:
+
+1. The default answer is repair 1. Promote a helper only when a caller genuinely needs it.
+2. `pub(crate)` is the middle gear most beginners miss: sharing without commitment.
+
+:::
+
+## Exercise 3 ★★ — Predict the privacy errors (prediction)
+
+For each snippet, say whether it compiles, and why. Each is independent; assume the module shown is the whole program plus a `main` in the crate root.
+
+1.
+
+```rust
+mod a {
+    pub struct S { pub x: u32, y: u32 }
+    impl S {
+        pub fn new() -> S { S { x: 1, y: 2 } }
+    }
+}
+fn main() { let s = a::S::new(); println!("{}", s.x); }
+```
+
+2. The same, but `main` prints `s.y`.
+
+3.
+
+```rust
+mod a {
+    fn helper() -> u32 { 1 }
+    pub mod b {
+        pub fn call() -> u32 { super::helper() }
+    }
+}
+fn main() { println!("{}", a::b::call()); }
+```
+
+4.
+
+```rust
+mod a {
+    pub enum E { One, Two }
+}
+fn main() { let e = a::E::Two; println!("{:?}", e); }
+```
+
+:::details Hint
+
+Check the item's own visibility, then the fields (for structs), then the ancestor chain. Variants follow different rules from fields.
+
+:::
+
+:::details Solution
+
+| # | Compiles? | Why |
+| --- | --- | --- |
+| 1 | Yes | `S` is public, `new` is public, `x` is a public field |
+| 2 | No | `y` is private to `a`; the crate root is not a descendant of `a` |
+| 3 | Yes | `b` is a descendant of `a`, so it may call `a`'s private `helper`; `b` and `call` are public along a reachable path |
+| 4 | No | Variants inherit the enum's visibility, but `E` derives nothing, so `{:?}` has no `Debug` implementation to call |
+
+Notes:
+
+1. Item 4 fails for a *formatting* reason, not a privacy one — `a::E::Two` is perfectly legal. Add `#[derive(Debug)]` to `E` and it compiles, printing `Two`.
+2. Item 3 is the subtree rule doing real work: a public child reaching a private parent item is ordinary, not a loophole.
+
+:::
+
+## Exercise 4 ★★ — Resolve the paths (code reading)
+
+```rust
+mod app {
+    pub mod config {
+        pub fn limit() -> u32 { 10 }
+    }
+
+    pub mod engine {
+        pub mod run {
+            pub fn start() -> u32 {
+                super::super::config::limit()
+            }
+        }
+
+        pub fn check() -> u32 {
+            crate::app::config::limit()
+        }
+    }
+
+    pub fn go() -> u32 {
+        self::engine::run::start()
+    }
+}
+
+fn main() {
+    println!("{}", app::go());
+}
+```
+
+1. Rewrite `super::super::config::limit()` as an absolute `crate::` path.
+2. Rewrite `crate::app::config::limit()` as a `super::` path from inside `engine`.
+3. Rewrite `self::engine::run::start()` as a `crate::` path.
+4. What does the program print?
+5. Which form would survive moving `engine` to a different parent unchanged?
+
+:::details Hint
+
+Count the hops. `super` goes up exactly one module; `self` stays put; `crate` starts at the root regardless of where you are.
+
+:::
+
+:::details Solution
+
+1. `crate::app::config::limit()` — from `run`, up to `engine`, up to `app`, then down into `config`.
+2. `super::config::limit()` — from `engine`, up to `app`, then down into `config`.
+3. `crate::app::engine::run::start()`.
+4. Output:
+
+```text
+10
+```
+
+5. The absolute `crate::` form, provided the destination's location is unchanged. `super::` forms depend on the current module's position and break when the module moves.
+
+Notes:
+
+1. Absolute paths are more verbose and more robust; relative paths are shorter and express "nearby". Both are idiomatic — choose deliberately.
+2. `super::super::` chains are a smell: two hops usually means an absolute path would read better.
+
+:::
+
+## Exercise 5 ★★★ — Enforce the invariant (implementation)
+
+04.05.01's `Label` has an unenforced invariant:
+
+```rust
+#[derive(Debug, Clone)]
+struct Label(String);
+
+impl Label {
+    fn new(text: String) -> Option<Self> {
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(Label(text))
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn main() {
+    let bypass = Label(String::new());
+    println!("{bypass:?}");
+}
+```
+
+1. Restructure so the bypass line cannot compile from `main`, while `new` and `as_str` remain usable.
+2. Give the working program's output for a valid and an empty label.
+3. Add a test module inside the enforcing module that constructs a `Label` directly, and explain why that is legal and desirable.
+4. State the invariant now guaranteed, and one thing it still does not guarantee.
+
+:::details Hint
+
+The type name must be public; the field must not be. The constructor and reader are the API. Tests go in a child module.
+
+:::
+
+:::details Solution
+
+1. The restructured program:
+
+```rust
+mod label {
+    #[derive(Debug, Clone)]
+    pub struct Label(String);
+
+    impl Label {
+        pub fn new(text: String) -> Option<Self> {
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(Label(text))
+            }
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_field_is_reachable_inside() {
+            let raw = Label(String::from("A-1"));
+            assert_eq!(raw.as_str(), "A-1");
+        }
+    }
+}
+
+fn main() {
+    match label::Label::new(String::from("A-1")) {
+        Some(l) => println!("{}", l.as_str()),
+        None => println!("empty label"),
+    }
+    match label::Label::new(String::from("   ")) {
+        Some(l) => println!("{}", l.as_str()),
+        None => println!("empty label"),
+    }
+}
+```
+
+2. Output:
+
+```text
+A-1
+empty label
+```
+
+3. The test module is a descendant of `label`, so private items — including field `0` — are visible to it. It is desirable because the implementation's own tests must be able to build values the public API forbids, in order to test the machinery around them.
+4. Guaranteed: no `Label` obtained from outside `label` has blank text. Not guaranteed: anything about the text's *content* beyond non-blankness — length limits, permitted characters, normalization. Those would need more checks in `new`.
+
+Notes:
+
+1. `label::Label(String::new())` in `main` now fails because field `0` is private and the tuple constructor follows its fields.
+2. The invariant is only as strong as the constructor. Privacy protects the constructor's monopoly; it does not write the checks for you.
+
+:::
+
+## Exercise 6 ★★★ — Variants and pub(crate) (diagnosis, abstraction)
+
+A library publishes:
+
+```rust
+mod errors {
+    #[derive(Debug)]
+    pub enum ConfigError {
+        Missing,
+        Malformed,
+        InternalPlaceholder,
+    }
+}
+```
+
+`InternalPlaceholder` is meant to be an implementation detail that callers never see.
+
+1. Can you mark that one variant private? Explain the rule.
+2. Give two designs that keep the case internal, and say what each costs.
+3. A helper `fn normalize(s: &str) -> String` is needed by three modules in this crate but is not a public promise. Write its visibility.
+4. A caller wants to match `Missing` and `Malformed` but treat everything else uniformly. Write that `match`, and say what happens when you later add a variant.
+
+:::details Hint
+
+Variants inherit the enum's visibility. If a case must be hidden, the *type* has to change shape — or the case has to leave the public enum.
+
+:::
+
+:::details Solution
+
+1. No. Enum variants cannot carry their own visibility; they inherit the enum's. A `pub enum` exposes every variant, constructible and matchable.
+2. Two designs:
+   1. Remove `InternalPlaceholder` from the public enum and keep it in a separate crate-internal enum, converting at the boundary. Cost: a conversion layer and two types to maintain.
+   2. Replace the public enum with a `pub struct ConfigError` holding a private field (the internal enum), plus public associated constants or predicate methods for the cases callers may inspect. Cost: callers lose `match` exhaustiveness on the public type.
+3. `pub(crate) fn normalize(s: &str) -> String` — shared across the crate, not a versioned public promise.
+4. The caller's match:
+
+```rust
+match err {
+    ConfigError::Missing => println!("missing"),
+    ConfigError::Malformed => println!("malformed"),
+    _ => println!("other"),
+}
+```
+
+Adding a variant later does not break this caller, because `_` absorbs it. That is a trade: resilience now, silence later. A caller who enumerates every variant instead gets a compile error on the addition — which is often what you want (04.04.01).
+
+Notes:
+
+1. Design 2 is the "sealed" direction; the full pattern needs traits (07.02.01) and belongs to API design (09.01.01).
+2. The `_` arm is exactly why 05.03.01 preferred variant matching over text comparison — but it also opt out of the exhaustiveness signal. Choose per call site.
+
+:::
+
+## Exercise 7 ★★★★ — Upgrade the test layout (refactoring)
+
+This works, but the helper is compiled into the normal build:
+
+```rust
+fn clamp_port(port: u16) -> u16 {
+    if port < 1024 { 1024 } else { port }
+}
+
+fn sample_ports() -> [u16; 3] {
+    [80, 1024, 8080]
+}
+
+#[test]
+fn privileged_is_raised() {
+    assert_eq!(clamp_port(sample_ports()[0]), 1024);
+}
+
+#[test]
+fn boundary_is_unchanged() {
+    assert_eq!(clamp_port(sample_ports()[1]), 1024);
+}
+
+#[test]
+fn high_is_unchanged() {
+    assert_eq!(clamp_port(sample_ports()[2]), 8080);
+}
+
+fn main() {
+    println!("{}", clamp_port(80));
+}
+```
+
+1. Move the tests and their fixture into the conventional layout.
+2. Explain what `#[cfg(test)]` fixes here that inline `#[test]` functions did not.
+3. Explain why `use super::*;` is needed, and why a glob is acceptable in this one place.
+4. Give the suite's summary line and the program's output.
+5. Move `clamp_port` into a module `ports` and adjust the test module's placement so it keeps working. Where must the tests live now?
+
+:::details Hint
+
+The fixture is an ordinary function, not a test. The attribute excludes the whole module. Tests must stay inside the module whose private items they use.
+
+:::
+
+:::details Solution
+
+1. The upgraded program:
+
+```rust
+fn clamp_port(port: u16) -> u16 {
+    if port < 1024 { 1024 } else { port }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ports() -> [u16; 3] {
+        [80, 1024, 8080]
+    }
+
+    #[test]
+    fn privileged_is_raised() {
+        assert_eq!(clamp_port(sample_ports()[0]), 1024);
+    }
+
+    #[test]
+    fn boundary_is_unchanged() {
+        assert_eq!(clamp_port(sample_ports()[1]), 1024);
+    }
+
+    #[test]
+    fn high_is_unchanged() {
+        assert_eq!(clamp_port(sample_ports()[2]), 8080);
+    }
+}
+
+fn main() {
+    println!("{}", clamp_port(80));
+}
+```
+
+2. `sample_ports` is not a test; it is an ordinary function used only by tests. Without `#[cfg(test)]` it belongs to the normal build, where nothing calls it. The attribute removes the whole module — tests and fixture together — from that build.
+3. A child module does not automatically have its parent's names in scope; paths must be written or imported. `use super::*;` imports them all at once. A glob is acceptable here because the parent is your own module, its contents are known, and the alternative is a long import list that must be edited with every change.
+4. Suite:
+
+```text
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Program output:
+
+```text
+1024
+```
+
+5. The tests must move inside `ports`:
+
+```rust
+mod ports {
+    pub fn clamp_port(port: u16) -> u16 {
+        if port < 1024 { 1024 } else { port }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn privileged_is_raised() {
+            assert_eq!(clamp_port(80), 1024);
+        }
+    }
+}
+
+fn main() {
+    println!("{}", ports::clamp_port(80));
+}
+```
+
+Notes:
+
+1. Placement is not cosmetic. A test module at the crate root is a *sibling* of `ports`, not a descendant, so it loses access to private items.
+2. This is the same viewpoint distinction as 05.05.01: inside sees everything, `tests/` sees only the public API.
+
+:::
+
+## Exercise 8 ★★★★ — Split P2 into modules (integrated, open-ended)
+
+Design and implement the module boundary for the inventory core. Requirements:
+
+1. A module `inventory` holding `Sku`, `Stock`, the `LOW_STOCK` constant and the `needs_restock` policy function.
+2. `Sku`'s invariant enforced: no blank `Sku` obtainable from outside the module.
+3. `Stock` matchable and constructible by callers.
+4. `LOW_STOCK` and `needs_restock` shared within the crate but not part of the public API.
+5. A test module with at least three tests, one of which constructs a `Sku` directly.
+6. A `main` that builds a valid `Sku` and reports the restock policy for `Available(2)`.
+
+Then justify every visibility choice in a table, and name one item you would promote to `pub` later and why.
+
+Several trees are defensible; the justification is the deliverable.
+
+:::details Hint
+
+Type name public, field private. Enum variants come along automatically. `pub(crate)` is the gear between private and public. Tests live inside the module.
+
+:::
+
+:::details Solution
+
+1. One model implementation, complete:
+
+```rust
+mod inventory {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Sku(String);
+
+    impl Sku {
+        pub fn new(text: String) -> Result<Self, &'static str> {
+            if text.trim().is_empty() {
+                return Err("sku is blank");
+            }
+            Ok(Sku(text))
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq)]
+    pub enum Stock {
+        Available(u32),
+        Reserved(u32),
+        Sold(u32),
+    }
+
+    pub(crate) const LOW_STOCK: u32 = 5;
+
+    pub(crate) fn needs_restock(stock: Stock) -> bool {
+        matches!(stock, Stock::Available(n) if n < LOW_STOCK)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn blank_sku_is_rejected() {
+            assert_eq!(Sku::new(String::from("   ")), Err("sku is blank"));
+        }
+
+        #[test]
+        fn low_stock_is_flagged() {
+            assert!(needs_restock(Stock::Available(2)));
+            assert!(!needs_restock(Stock::Available(5)));
+        }
+
+        #[test]
+        fn the_field_is_reachable_inside() {
+            let raw = Sku(String::from("A-1"));
+            assert_eq!(raw.as_str(), "A-1");
+        }
+    }
+}
+
+fn main() {
+    let sku = inventory::Sku::new(String::from("B-2")).expect("literal SKU is non-blank");
+    println!("{}", sku.as_str());
+    println!("{}", inventory::needs_restock(inventory::Stock::Available(2)));
+}
+```
+
+2. Output:
+
+```text
+B-2
+true
+```
+
+Suite:
+
+```text
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+3. Visibility justifications:
+
+| # | Item | Visibility | Reason |
+| --- | --- | --- | --- |
+| 1 | `Sku` | `pub struct`, field private | callers name and hold it; only `new` may build it |
+| 2 | `Sku::new`, `as_str` | `pub` | the sanctioned entry and reader |
+| 3 | `Stock` | `pub enum` | callers construct and match; variants inherit visibility |
+| 4 | `LOW_STOCK` | `pub(crate)` | internal policy threshold, not a versioned promise |
+| 5 | `needs_restock` | `pub(crate)` | shared policy across modules, still internal |
+| 6 | `tests` | private, `#[cfg(test)]` | verification only; descendant access to private items |
+
+4. A later promotion: `needs_restock` to `pub`, if a downstream crate needs to render the same low-stock badge. That is a real API decision — the threshold semantics become a promise — and it belongs with semver (09.01.01), not with a refactor.
+
+Notes:
+
+1. `inventory` itself is private at the crate root, which is fine: `main` is in the defining module. If the module later moves to its own file and another crate uses it, `inventory` becomes `pub` (05.06.02).
+2. A valid alternative splits `sku` and `stock` into sibling submodules. That is cleaner at scale but adds path noise now; defend whichever you choose by asking where the invariants live.
+3. The third test is not a violation of the invariant — it is the implementation checking its own machinery from inside the boundary that enforces it.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] read a module tree and write the full path to any item;
+- [ ] add the minimum `pub` needed, and prefer `pub(crate)` when sharing internally;
+- [ ] predict privacy rejections, including the struct-field and enum-variant asymmetry;
+- [ ] resolve `crate::`, `super::` and `self::` paths and convert between them;
+- [ ] enforce a newtype invariant with a private field and a public validating constructor;
+- [ ] explain why a child module — including a test module — reaches private items;
+- [ ] upgrade inline tests to `#[cfg(test)] mod tests` and place them correctly; and
+- [ ] design a module split for P2 and justify every visibility choice.

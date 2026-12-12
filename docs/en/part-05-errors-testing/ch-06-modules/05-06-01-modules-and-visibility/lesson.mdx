@@ -1,0 +1,565 @@
+---
+title: Modules and Visibility
+description: The module tree as the unit of privacy — paths, use, pub and its restricted forms, and the split that finally makes a validating constructor's invariant a guarantee.
+page_id: 05.06.01
+location: Part 5 · Errors, Testing, Project Structure → 6 · Modules
+tier: Core
+Prerequisites: 05.05.01 — Integration and Doc Tests
+time: "~45 min lesson + ~55 min exercises"
+format: Structure and enforcement — you draw module boundaries and close the invariant hole
+---
+
+# Modules and Visibility
+
+04.05.01 left a hole open in print: "`Label(String::new())` still compiles … What enforces it is privacy." Every validating constructor since then has been a *convention* — a polite request that callers use `new`. This page closes it. You will learn the module tree, the paths that navigate it, and the visibility rules that decide who may touch what; then you will put `Sku` behind a boundary where bypassing its constructor stops compiling. This is also where the `pub`, `use` and `mod` shapes from 05.05.01 stop being previews and become rules.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Declare modules and navigate the tree with `crate::`, `super::` and `self::` paths.
+2. Bring names into scope with `use`, and explain what `use` does not do.
+3. State the privacy rule: an item is visible in its defining module and that module's descendants.
+4. Apply `pub`, `pub(crate)` and `pub(super)` deliberately, and explain the ancestor-chain condition.
+5. Enforce a newtype's invariant with a private field and a public validating constructor.
+6. Upgrade inline tests to the conventional `#[cfg(test)] mod tests` layout and say why it exists.
+
+:::note What you will run
+
+Every example is a complete program: paste it into `src/main.rs` of a fresh scratch project and run it with `cargo run`. Nothing depends on a project from an earlier page. The test-layout section's suite runs exactly as in 05.04.01. File-and-folder modules and re-exports are 05.06.02; conditional-compilation mechanics are 12.03.01.
+
+:::
+
+## 1. Why this page exists
+
+Three problems have been accumulating, and they are all the same problem.
+
+1. **The invariant is unenforced.** `Sku::new` rejects blank text, but the tuple struct's constructor is still callable. One `Sku(String::new())` anywhere in the crate and every downstream guarantee evaporates.
+2. **The namespace is flat.** Every function, type and constant sits in one scope. At P2's size that is tolerable; at P3's size, with errors, tests and modules, it is not.
+3. **The API is accidental.** Everything is reachable from everywhere, so nothing declares what is a promise and what is an implementation detail. 05.05.01's integration tests could only see `pub` items — but in a single-file crate, that distinction barely existed.
+
+Rust's answer is one mechanism serving all three: the **module**. A module is a named container for items, and — crucially — it is the *unit of privacy*. Not the type, not the file: the module. Once you internalize that, the visibility rules become short and the invariant hole closes as a side effect.
+
+## 2. The mental model: a tree, and a rule about ancestors
+
+Every crate has a **crate root** module. `mod name { … }` declares a child module inline; modules nest to any depth. The result is a tree, and every item has an address in it, written with `::`.
+
+```mermaid
+flowchart TD
+    R["crate root"] --> I["inventory: pub module"]
+    R --> MAIN["main: private function"]
+    I --> SKU["Sku: pub struct"]
+    I --> STOCK["Stock: pub enum"]
+    I --> ERR["StockError: pub enum"]
+    I --> TR["transition: pub function"]
+    I --> NR["needs_restock: visible in crate"]
+    I --> TESTS["tests: private, test build only"]
+    SKU --> FIELD["field 0: private"]
+    MAIN --> SKU
+    MAIN -.-> FIELD
+```
+
+The solid edge from `main` to `Sku` is allowed: the type is public and its ancestors are reachable. The dotted edge to `field 0` is rejected: the field is private. Everything below is detail on those two edges.
+
+The privacy rule, stated once:
+
+> An item is visible inside the module that defines it **and inside every descendant of that module**. Outside that subtree, it is visible only if marked `pub` — and then only along a path whose every module is itself reachable.
+
+Three consequences worth memorizing:
+
+1. **Privacy is not per-type.** A child module can use its parent's private items. That is why unit tests placed inside a module can reach private helpers (05.04.01, 05.05.01) — not a special test privilege, just the ordinary rule.
+2. **`pub` is relative to the path.** A `pub` item inside a private module is not reachable from outside that module. Publicity composes down the chain; it does not teleport.
+3. **Fields are separate items.** A `pub struct` says the *type name* is public. Its fields default to private, and a tuple struct's constructor inherits its fields' visibility.
+
+## 3. Mechanics
+
+### Declaring modules and writing paths
+
+```rust
+mod inventory {
+    pub mod stock {
+        pub fn total() -> u32 { 3 }
+    }
+}
+```
+
+Four path forms navigate the tree:
+
+| # | Form | Means |
+| --- | --- | --- |
+| 1 | `crate::a::b` | from the crate root, absolutely |
+| 2 | `self::a::b` | from the current module |
+| 3 | `super::a::b` | from the parent module |
+| 4 | `a::b` | a name already in scope |
+
+Prefer an explicit prefix in `use` declarations. It removes ambiguity about where the path starts and survives moving code between modules.
+
+### use brings a name into scope
+
+```rust
+use crate::inventory::stock::total;
+use crate::inventory::stock::{Stock, Event};
+use crate::inventory::stock::total as sum;
+```
+
+`use` binds the final name locally. Grouped braces import several names from one path; `as` renames to avoid a collision. Two things `use` does **not** do:
+
+1. It does not change visibility. Importing a private item from outside its subtree fails exactly as calling it would.
+2. It does not re-export. Your module's callers do not get the name unless you write `pub use` — that is 05.06.02.
+
+Glob imports (`use path::*;`) pull in every public name. They are discouraged in ordinary code because they make provenance invisible, and idiomatic in one place: a test module importing its parent.
+
+### pub and its restricted forms
+
+| # | Written | Reachable from |
+| --- | --- | --- |
+| 1 | (nothing) | the defining module and its descendants |
+| 2 | `pub` | anywhere the path's modules are reachable |
+| 3 | `pub(crate)` | anywhere in this crate |
+| 4 | `pub(super)` | the parent module and its descendants |
+| 5 | `pub(in path)` | the named ancestor module and its descendants |
+
+`pub(crate)` is the workhorse for internal sharing: it lets other modules use a helper without making it a public promise you must keep across versions (09.01.01).
+
+### Struct fields versus enum variants
+
+This asymmetry surprises people, and it matters for the error enums of 05.03:
+
+1. **Struct fields are private by default**, even in a `pub struct`. Mark each field `pub` if callers should read or write it. A tuple struct can be constructed outside its module only if *all* its fields are public.
+2. **Enum variants inherit the enum's visibility.** You cannot mark a variant private. If the enum is `pub`, every variant is constructible and matchable outside.
+
+So a `pub enum StockError` hands callers every case — which is exactly what you want for errors, and exactly what you must not rely on if you ever need to hide a representation.
+
+### The test module
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_works() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+```
+
+:::note The last fixed shape, now a rule
+
+`#[cfg(test)]` compiles the module only in the test build. `mod tests` is an ordinary private child module, so it can reach its parent's private items. `use super::*` brings the parent's names into scope. Conditional compilation itself — what `cfg` means and how it is evaluated — is 12.03.01; here the attribute is a rule you can apply.
+
+:::
+
+Why the module, when 05.04.01's inline `#[test]` functions already worked? Because tests acquire helpers: fixtures, builders, comparison functions. Those are ordinary items, and without `#[cfg(test)]` they would be compiled into the normal build, where they are unused. The attribute keeps the whole group — tests *and* helpers — out of the shipped binary.
+
+## 4. Worked examples
+
+### Program A — the invariant, enforced
+
+Complete. This is the page 04.05.01 promised.
+
+```rust
+mod sku {
+    #[derive(Debug, Clone)]
+    pub struct Sku(String);
+
+    impl Sku {
+        pub fn new(text: String) -> Result<Self, &'static str> {
+            if text.trim().is_empty() {
+                return Err("sku is blank");
+            }
+            Ok(Sku(text))
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+}
+
+fn main() {
+    match sku::Sku::new(String::from("A-1")) {
+        Ok(sku) => println!("{}", sku.as_str()),
+        Err(e) => println!("{e}"),
+    }
+    match sku::Sku::new(String::from("   ")) {
+        Ok(sku) => println!("{}", sku.as_str()),
+        Err(e) => println!("{e}"),
+    }
+}
+```
+
+```text
+A-1
+sku is blank
+```
+
+Now add this line to `main`:
+
+```rust
+let bypass = sku::Sku(String::new());
+```
+
+It does not compile. The struct name `Sku` is public, but field `0` is not, and a tuple struct's constructor carries its fields' visibility. Outside `sku`, the only way to obtain a `Sku` is `new` — which validates. The invariant "a `Sku` is never blank" has stopped being a comment and become a property the compiler checks.
+
+Three details make it work, and each is a decision:
+
+1. `pub struct Sku` — callers may name the type, hold it, pass it.
+2. field `0` private — callers may not build or destructure it.
+3. `pub fn new` and `pub fn as_str` — the sanctioned way in and the sanctioned way to read.
+
+Inside the module, `Sku(String::new())` still compiles. Privacy is module-based, so the module's own code — including its tests — retains full access. That is a feature: the implementation can be tested precisely because it is trusted.
+
+### Program B — paths and use, all four forms
+
+Complete.
+
+```rust
+mod inventory {
+    pub mod stock {
+        #[derive(Debug, Copy, Clone, PartialEq)]
+        pub enum Stock {
+            Available(u32),
+            Sold(u32),
+        }
+
+        pub fn total(stock: Stock) -> u32 {
+            match stock {
+                Stock::Available(n) => n,
+                Stock::Sold(_) => 0,
+            }
+        }
+    }
+
+    pub mod report {
+        use super::stock::{total, Stock};
+
+        pub fn line(stock: Stock) -> String {
+            format!("{:?} counts {}", stock, total(stock))
+        }
+    }
+
+    pub fn headline() -> String {
+        use self::report::line;
+        use crate::inventory::stock::Stock;
+
+        line(Stock::Available(3))
+    }
+}
+
+fn main() {
+    println!("{}", inventory::headline());
+    println!(
+        "{}",
+        inventory::report::line(inventory::stock::Stock::Sold(1))
+    );
+}
+```
+
+```text
+Available(3) counts 3
+Sold(1) counts 0
+```
+
+Read the three `use` lines against the tree:
+
+1. `super::stock::{total, Stock}` — from `report`, go up to `inventory`, then down into `stock`. Two names, one path.
+2. `self::report::line` — from `inventory`, stay here and descend into `report`.
+3. `crate::inventory::stock::Stock` — the absolute route, which works from anywhere in the crate.
+
+`headline` is `pub` inside `inventory`, which is private at the crate root. `main` can still call it, because `main` is *in* the crate root — `inventory`'s defining module. Move `main` into a different crate and the path would fail at `inventory`, not at `headline`.
+
+### Program C — the privacy subtleties, demonstrated
+
+Complete.
+
+```rust
+mod outer {
+    fn private_helper() -> u32 {
+        7
+    }
+
+    pub struct Counter {
+        pub label: String,
+        count: u32,
+    }
+
+    impl Counter {
+        pub fn new(label: String) -> Self {
+            Counter { label, count: 0 }
+        }
+
+        pub fn bump(&mut self) {
+            self.count += 1;
+        }
+
+        pub fn count(&self) -> u32 {
+            self.count
+        }
+    }
+
+    pub mod inner {
+        pub fn peek() -> u32 {
+            super::private_helper()
+        }
+    }
+
+    pub(crate) fn internal() -> u32 {
+        private_helper() + 1
+    }
+}
+
+fn main() {
+    println!("{}", outer::inner::peek());
+    println!("{}", outer::internal());
+
+    let mut c = outer::Counter::new(String::from("A-1"));
+    c.bump();
+    println!("{} {}", c.label, c.count());
+}
+```
+
+```text
+7
+8
+A-1 1
+```
+
+Four rules, visible in one run:
+
+1. `inner::peek` calls `outer::private_helper`. A child module reaches its parent's private items — privacy is a subtree, not a wall around one module.
+2. `outer::internal` is `pub(crate)`, so the crate root may call it even though it is not `pub`.
+3. `c.label` works: the field is `pub`.
+4. `c.count += 1;` would not compile: the field is private, and `bump` is the sanctioned writer. The method can enforce a rule; a bare field cannot.
+
+And the enum asymmetry, in a complete program of its own:
+
+```rust
+mod errors {
+    #[derive(Debug)]
+    pub enum StockError {
+        SoldIsFinal,
+        TransitionNotAllowed,
+    }
+}
+
+fn main() {
+    let e = errors::StockError::SoldIsFinal;
+    println!("{e:?}");
+}
+```
+
+```text
+SoldIsFinal
+```
+
+No variant was marked `pub`, yet the crate root constructs one. Variants inherit the enum's visibility — which is precisely why 05.03.01's error enums work for callers.
+
+### Program D — the test layout, upgraded
+
+Complete. Same `Sku`, now with the conventional test module.
+
+```rust
+mod sku {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Sku(String);
+
+    impl Sku {
+        pub fn new(text: String) -> Result<Self, &'static str> {
+            if text.trim().is_empty() {
+                return Err("sku is blank");
+            }
+            Ok(Sku(text))
+        }
+
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn blank_is_rejected() {
+            assert_eq!(Sku::new(String::from("   ")), Err("sku is blank"));
+        }
+
+        #[test]
+        fn a_literal_is_accepted() {
+            let sku = Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+            assert_eq!(sku.as_str(), "A-1");
+        }
+
+        #[test]
+        fn the_field_is_reachable_in_here() {
+            let raw = Sku(String::from("A-1"));
+            assert_eq!(raw.as_str(), "A-1");
+        }
+    }
+}
+
+fn main() {
+    let item_sku = sku::Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+    println!("{}", item_sku.as_str());
+}
+```
+
+The suite reports three passing tests, exactly as the inline version would:
+
+```text
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The third test is the interesting one. It constructs `Sku` directly, bypassing `new` — legally, because `tests` is a descendant of `sku`. That is not a loophole to close; it is the design. The implementation's own tests may build any value, including ones the public API forbids, in order to check the machinery. The guarantee applies to *outsiders*, and outsiders are who the guarantee is for.
+
+### The P2 split, decided
+
+Applying this to the inventory program is a design exercise, not a rewrite. The tree:
+
+```text
+crate root
+└── inventory                  pub module
+    ├── Sku                    pub struct, private field
+    ├── Stock                  pub enum
+    ├── Event                  pub enum
+    ├── StockError             pub enum
+    ├── Item                   pub struct, private fields
+    ├── Store                  pub struct, private items
+    ├── transition             pub function
+    ├── needs_restock          pub(crate) function
+    └── tests                  private module, test build only
+```
+
+| # | Item | Visibility | Reason |
+| --- | --- | --- | --- |
+| 1 | `Sku`, field private | `pub struct` | only `new` may build one; the invariant holds |
+| 2 | `Sku::new`, `as_str` | `pub` | the sanctioned API |
+| 3 | `Stock`, `Event` | `pub enum` | callers construct and match them; variants come along |
+| 4 | `StockError` | `pub enum` | callers match failures instead of comparing text (05.03.01) |
+| 5 | `Item` fields | private | `apply` is the only writer, preserving write-only-on-`Ok` |
+| 6 | `Store.items` | private | `find` and `apply_to` are the only routes in |
+| 7 | `transition` | `pub fn` | the pure core, testable directly |
+| 8 | `needs_restock` | `pub(crate)` | internal policy, not a versioned promise |
+| 9 | `tests` | private, `#[cfg(test)]` | verification, never API |
+
+Row 5 and row 6 are the same move as row 1, applied to a different invariant: if the fields are private, the methods are the only writers, and the methods are where the rules live. Splitting the modules into files is 05.06.02.
+
+## 5. Engineering notes
+
+1. **A module is a privacy boundary first, a folder second.** Draw boundaries where invariants live, not where the file system happens to be convenient.
+2. **Private fields plus a validating constructor is the whole pattern.** Neither half works alone: a public field defeats the constructor, and a private field without a constructor leaves the type unbuildable.
+3. **`pub` is a promise; `pub(crate)` is not.** Every public item is something you must keep working across versions (09.01.01). Default to private, promote to `pub(crate)` for internal sharing, and to `pub` only when a caller genuinely needs it.
+4. **Expose methods, not fields, when a rule exists.** `bump` can maintain a count's invariant; `pub count` cannot. A public field is a decision to have no invariant.
+5. **You cannot hide an enum variant.** If a case must stay internal, the type needs a different shape — a struct with a private field, or a sealed design (07.02.01, 09.01.01). Plan for this before publishing an error enum.
+6. **Avoid glob imports outside tests.** `use path::*;` hides where names came from and breaks silently when upstream adds a name. In a test module the trade is worth it; elsewhere it is not.
+7. **Keep the test module inside the module it tests.** That placement is what grants access to private items, and it is why unit tests and integration tests answer different questions (05.05.01).
+8. **Paths are documentation.** `crate::inventory::stock::Stock` tells a reader where the type lives. An unqualified `Stock` tells them only that someone imported it.
+
+## 6. Common misconceptions
+
+:::warning pub means visible everywhere
+
+It means visible wherever the path to it is reachable. A `pub` item inside a private module stays unreachable from outside that module. Publicity composes along the ancestor chain.
+
+:::
+
+:::warning A pub struct can be constructed anywhere
+
+Its fields are private by default. Outside the defining module you cannot write a struct literal, access a private field, or call a tuple struct's constructor unless every field is `pub`.
+
+:::
+
+:::warning Privacy is per-type, like private in class-based languages
+
+It is per-module. A child module can use its parent's private items. Two types in the same module see each other's private fields; the same type in a different module does not.
+
+:::
+
+:::warning I can mark an enum variant private
+
+Variants inherit the enum's visibility and cannot be restricted individually. A `pub enum` exposes every case to构造 callers — constructible and matchable.
+
+:::
+
+:::warning use re-exports the name to my callers
+
+`use` binds a name locally. Callers get it only through `pub use`, which is a re-export and a public API decision (05.06.02).
+
+:::
+
+:::warning Tests get special access to private items
+
+They get the ordinary rule. A test module is a child of the module it tests, and descendants see private items. Move the same test to `tests/` and the access disappears (05.05.01).
+
+:::
+
+## 7. Summary
+
+1. Modules form a tree rooted at the crate root; `crate::`, `super::` and `self::` navigate it, and `use` binds names locally without changing visibility or re-exporting.
+2. Privacy is module-based: an item is visible in its defining module and all descendants; `pub` extends that along a reachable path.
+3. `pub(crate)` and `pub(super)` share internally without making a versioned public promise.
+4. Struct fields are private by default, and a tuple struct's constructor follows its fields; enum variants inherit the enum's visibility and cannot be hidden.
+5. A private field plus a public validating constructor turns an invariant from convention into a compiler-checked guarantee — the hole 04.05.01 named, closed.
+6. `#[cfg(test)] mod tests { use super::*; }` groups tests with their helpers, keeps them out of the normal build, and retains private access by being a child module.
+
+### Self-check
+
+1. A `pub fn` sits inside a private module. Can another crate call it?
+
+:::details Solution
+
+No. The path fails at the private module. Publicity requires every ancestor on the path to be reachable.
+
+:::
+
+2. Why does `Sku(String::new())` stop compiling outside `mod sku`, but still compile inside it?
+
+:::details Solution
+
+The field is private, and the tuple constructor carries its fields' visibility. Inside the module — and its descendants — private items are visible, so the constructor is available there.
+
+:::
+
+3. Can a child module call its parent's private function?
+
+:::details Solution
+
+Yes. Privacy covers the defining module and every descendant. That is exactly why unit tests placed inside a module can reach private helpers.
+
+:::
+
+4. You want callers to match every error case but never to build a `Store` directly. What visibilities?
+
+:::details Solution
+
+`pub enum` for the error — variants come along automatically. `pub struct Store` with private fields plus a public constructor, so the type is nameable but not buildable from outside.
+
+:::
+
+5. What does `#[cfg(test)]` add that inline `#[test]` functions did not?
+
+:::details Solution
+
+It excludes the whole module — including non-test helpers and fixtures — from the normal build, so they are not compiled or flagged as unused in the shipped binary.
+
+:::
+
+6. Does `use crate::a::b;` make `b` available to code that imports your module?
+
+:::details Solution
+
+No. `use` is a local binding. Re-exporting requires `pub use` (05.06.02).
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Rust Reference — modules](https://doc.rust-lang.org/reference/items/modules.html) — module declarations and the item tree.
+2. [The Rust Reference — visibility and privacy](https://doc.rust-lang.org/reference/visibility-and-privacy.html) — the ancestor rule and the restricted `pub` forms.
+3. [The Rust Reference — paths](https://doc.rust-lang.org/reference/paths.html) — `crate`, `self`, `super` and path resolution.
+4. [The Rust Reference — use declarations](https://doc.rust-lang.org/reference/items/use-declarations.html) — grouped imports, aliases and re-exports.
+5. [The Book, ch. 7.2: Defining Modules](https://doc.rust-lang.org/book/ch07-02-defining-modules-to-control-scope-and-privacy.html) — the tutorial treatment of scope and privacy.
+6. [The Book, ch. 7.4: Bringing Paths into Scope with use](https://doc.rust-lang.org/book/ch07-04-bringing-paths-into-scope-with-the-use-keyword.html) — import idioms and their trade-offs.
