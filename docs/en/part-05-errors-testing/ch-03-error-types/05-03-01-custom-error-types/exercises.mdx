@@ -1,0 +1,675 @@
+---
+title: "Exercises: Custom Error Types"
+description: Seven problems on designing variants, writing Display, predicting the three renderings, repairing text comparison, keeping a cause, migrating a string API, and designing P3's error layer.
+page_id: 05.03.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 3 · Error Types
+tier: Core
+Prerequisites: 05.03.01 lesson — Custom Error Types
+time: "~50 min"
+format: Design, migration and prediction — every exercise is a complete program
+---
+
+# Exercises: Custom Error Types
+
+Seven problems, rising difficulty: choose variant shapes → write `Display` → predict the three renderings → repair text comparison → keep the cause → migrate a string API → design P3's error layer.
+
+:::note How to work
+
+Every exercise is self-contained: paste the given code into `src/main.rs` of a scratch project, add your solution, and run it with `cargo run`. The container below is a complete program you can reuse for Exercises 3 and 4; nothing else needs to be remembered from earlier pages. Expected output is given in `text` blocks.
+
+:::
+
+:::info Shared program for Exercises 3 and 4
+
+```rust
+#[derive(Debug)]
+enum InventoryError {
+    BlankSku,
+    UnknownSku,
+}
+
+impl std::fmt::Display for InventoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InventoryError::BlankSku => write!(f, "sku is blank"),
+            InventoryError::UnknownSku => write!(f, "unknown sku"),
+        }
+    }
+}
+
+impl std::error::Error for InventoryError {}
+
+fn lookup(name: &str) -> Result<usize, InventoryError> {
+    if name.trim().is_empty() {
+        return Err(InventoryError::BlankSku);
+    }
+    if name == "A-1" {
+        return Ok(0);
+    }
+    Err(InventoryError::UnknownSku)
+}
+
+fn main() {
+    println!("{:?}", lookup("A-1"));
+    println!("{:?}", lookup("Z-9"));
+}
+```
+
+:::
+
+:::important Renderings are trimmed
+
+The `Error:` prefix on a `main`-returning-`Result` failure and the exact `Debug` rendering of standard-library error types are implementation details. The zero/non-zero exit contract is documented. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Choose the variant shapes (comprehension)
+
+For each failure, decide: unit variant, or payload? If payload, what data, and why would a handler use it?
+
+| # | Failure |
+| --- | --- |
+| 1 | A SKU string is blank |
+| 2 | A SKU is not in the roster |
+| 3 | A restock amount is zero |
+| 4 | A restock would overflow the count |
+| 5 | A line of a file fails to parse |
+| 6 | An event arrives for an item that is already sold |
+
+:::details Hint
+
+Ask what the handler does next. If it needs to point at something — a line, a value, a cause — that thing belongs in the payload.
+
+:::
+
+:::details Solution
+
+| # | Shape | Reasoning |
+| --- | --- | --- |
+| 1 | Unit | Nothing to point at; the caller re-asks for input |
+| 2 | Payload optional: the SKU text | Useful in a message ("no such SKU: Z-9"); a unit variant is defensible if the caller already has the text |
+| 3 | Unit | The rule is fixed; the amount was zero and nothing else matters |
+| 4 | Payload optional: current count and amount | Lets a handler report the ceiling it hit |
+| 5 | Payload: line number and cause | The handler reports where and why |
+| 6 | Unit | A domain rule, not a data problem |
+
+Notes:
+
+1. Rows 2 and 4 are genuinely open: carrying data is a service to the handler, not an obligation. Several answers are valid if you justify them.
+2. The test is always "will a handler use this?", not "do I have this value handy?".
+
+:::
+
+## Exercise 2 ★ — Write the Display impl (syntax)
+
+Complete this program so both messages print exactly as shown below. Add the `Error` impl too.
+
+```rust
+#[derive(Debug)]
+enum PortError {
+    PrivilegedPort,
+    OutOfRange,
+}
+
+fn check(port: u16) -> Result<u16, PortError> {
+    if port < 1024 {
+        return Err(PortError::PrivilegedPort);
+    }
+    if port > 49151 {
+        return Err(PortError::OutOfRange);
+    }
+    Ok(port)
+}
+
+fn main() {
+    match check(80) {
+        Ok(p) => println!("{p}"),
+        Err(e) => println!("{e}"),
+    }
+    match check(60000) {
+        Ok(p) => println!("{p}"),
+        Err(e) => println!("{e}"),
+    }
+    match check(8080) {
+        Ok(p) => println!("{p}"),
+        Err(e) => println!("{e}"),
+    }
+}
+```
+
+Required output:
+
+```text
+privileged port
+out of range
+8080
+```
+
+:::details Hint
+
+Match on `self`, one `write!` per variant, and let the `match` be the tail expression. The `Error` impl needs no body.
+
+:::
+
+:::details Solution
+
+1. The two impls, inserted above `check`:
+
+```rust
+impl std::fmt::Display for PortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PortError::PrivilegedPort => write!(f, "privileged port"),
+            PortError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+
+impl std::error::Error for PortError {}
+```
+
+2. Output is exactly the required block: `privileged port`, `out of range`, `8080`.
+
+Notes:
+
+1. `write!` returns the formatting result, so each arm is already the right type; no `Ok(())` is needed after the `match`.
+2. `Debug` is derived, so `{:?}` would print `PrivilegedPort` — a different audience, a different rendering.
+
+:::
+
+## Exercise 3 ★★ — Predict the three renderings (prediction)
+
+Using the shared program, replace its `main` with each of the following in turn and predict the output.
+
+1. `fn main() { let e = lookup("Z-9"); match e { Ok(i) => println!("{i}"), Err(e) => println!("{e}") } }`
+2. The same, but printing with `{e:?}`.
+3. `fn main() -> Result<(), InventoryError> { let i = lookup("Z-9")?; println!("{i}"); Ok(()) }`
+
+:::details Hint
+
+Three audiences: the user sentence, the developer rendering, and the entry point's built-in report — which uses one of the first two.
+
+:::
+
+:::details Solution
+
+1. stdout:
+
+```text
+unknown sku
+```
+
+2. stdout:
+
+```text
+UnknownSku
+```
+
+3. stdout empty; stderr:
+
+```text
+Error: UnknownSku
+```
+
+Exit status non-zero; the `println!` never runs.
+
+Notes:
+
+1. Item 3 uses `Debug`, not `Display` — the entry point's report is for developers.
+2. The `Error:` prefix and the exit value are standard-library details; the zero/non-zero contract is the guarantee.
+
+:::
+
+## Exercise 4 ★★ — Repair the text comparison (error diagnosis)
+
+Using the shared program, this `main` compiles and runs:
+
+```rust
+fn main() {
+    match lookup("Z-9") {
+        Ok(i) => println!("found at {i}"),
+        Err(e) => {
+            if e.to_string() == "unknown sku" {
+                println!("ask for another SKU");
+            } else {
+                println!("something else went wrong");
+            }
+        }
+    }
+}
+```
+
+1. Predict its output.
+2. A colleague rewords the `UnknownSku` message to `no such sku`. Predict the new output, and say what the compiler does about it.
+3. Repair the branch so rewording cannot break it, and give the output after both the repair and the reword.
+
+:::details Hint
+
+The branch is keyed on prose. `matches!` keys on the type instead, and the compiler checks that the variant exists.
+
+:::
+
+:::details Solution
+
+1. Before the reword:
+
+```text
+ask for another SKU
+```
+
+2. After the reword:
+
+```text
+something else went wrong
+```
+
+The compiler does nothing: the comparison is a valid string comparison, and no rule connects it to the error type. This is the silent failure 04.06.01 Ex 8 predicted.
+
+3. Repaired branch:
+
+```rust
+fn main() {
+    match lookup("Z-9") {
+        Ok(i) => println!("found at {i}"),
+        Err(e) => {
+            if matches!(e, InventoryError::UnknownSku) {
+                println!("ask for another SKU");
+            } else {
+                println!("something else went wrong");
+            }
+        }
+    }
+}
+```
+
+Output, both before and after the reword:
+
+```text
+ask for another SKU
+```
+
+Notes:
+
+1. If the variant were renamed too, the compiler *would* object — which is exactly the protection you want.
+2. `to_string()` still has legitimate uses: rendering for a person. It is comparison that is forbidden.
+
+:::
+
+## Exercise 5 ★★★ — Keep the cause (implementation)
+
+This program discards the underlying parse failure:
+
+```rust
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber,
+}
+
+impl From<std::num::ParseFloatError> for ReadingError {
+    fn from(_: std::num::ParseFloatError) -> Self {
+        ReadingError::NotANumber
+    }
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+
+fn main() {
+    println!("{:?}", read_value("abc"));
+}
+```
+
+1. Change `NotANumber` to keep the cause, and update the `From` impl.
+2. Add `Display` (messages `empty input` and `not a number`) and the `Error` impl.
+3. Extend `main` to print the user message and then the cause's `Debug`.
+4. Explain why you are not overriding `source()` here.
+
+:::details Hint
+
+A tuple variant holds the cause; `From::from` receives it as a parameter, so stop discarding it. Read it back with `if let`.
+
+:::
+
+:::details Solution
+
+1. The complete program:
+
+```rust
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber(std::num::ParseFloatError),
+}
+
+impl std::fmt::Display for ReadingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadingError::Empty => write!(f, "empty input"),
+            ReadingError::NotANumber(_) => write!(f, "not a number"),
+        }
+    }
+}
+
+impl std::error::Error for ReadingError {}
+
+impl From<std::num::ParseFloatError> for ReadingError {
+    fn from(err: std::num::ParseFloatError) -> Self {
+        ReadingError::NotANumber(err)
+    }
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+
+fn main() {
+    match read_value("abc") {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            println!("{e}");
+            if let ReadingError::NotANumber(cause) = e {
+                println!("cause: {cause:?}");
+            }
+        }
+    }
+}
+```
+
+2. Output:
+
+```text
+not a number
+cause: ParseFloatError { kind: Invalid }
+```
+
+3. `source()` returns a trait object (`dyn Error`), which this book reaches at 07.07.01. Overriding it by hand waits; 05.03.02 generates the override. Until then the cause is data, and matching reads it.
+
+Notes:
+
+1. The `Display` arm ignores the payload with `_` — the user does not need the parser's internals.
+2. `Debug` on the enum now includes the cause automatically, because the derive is structural.
+
+:::
+
+## Exercise 6 ★★★ — Migrate a string API (refactoring, open-ended)
+
+Here is a complete string-based program:
+
+```rust
+fn parse_port(text: &str) -> Result<u16, &'static str> {
+    let value = match text.trim().parse::<u16>() {
+        Ok(v) => v,
+        Err(_) => return Err("out of range"),
+    };
+    if value < 1024 {
+        return Err("privileged port");
+    }
+    Ok(value)
+}
+
+fn main() {
+    println!("{:?}", parse_port("80"));
+    println!("{:?}", parse_port("70000"));
+    println!("{:?}", parse_port("8080"));
+}
+```
+
+1. Give its current output.
+2. Migrate it to a typed error, preserving both messages exactly.
+3. Give the mapping table and the new output, and explain what a caller gains.
+4. Name one further improvement you would make in a *separate* change.
+
+:::details Hint
+
+Change the representation, not the messages. `Display` reproduces the old strings; `Debug` will differ, and that is visible in this exercise's `{:?}` output — account for it.
+
+:::
+
+:::details Solution
+
+1. Current output:
+
+```text
+Err("privileged port")
+Err("out of range")
+Ok(8080)
+```
+
+2. Migrated:
+
+```rust
+#[derive(Debug)]
+enum PortError {
+    PrivilegedPort,
+    OutOfRange,
+}
+
+impl std::fmt::Display for PortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PortError::PrivilegedPort => write!(f, "privileged port"),
+            PortError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+
+impl std::error::Error for PortError {}
+
+fn parse_port(text: &str) -> Result<u16, PortError> {
+    let value = match text.trim().parse::<u16>() {
+        Ok(v) => v,
+        Err(_) => return Err(PortError::OutOfRange),
+    };
+    if value < 1024 {
+        return Err(PortError::PrivilegedPort);
+    }
+    Ok(value)
+}
+
+fn main() {
+    println!("{:?}", parse_port("80"));
+    println!("{:?}", parse_port("70000"));
+    println!("{:?}", parse_port("8080"));
+    match parse_port("80") {
+        Ok(p) => println!("{p}"),
+        Err(e) => println!("{e}"),
+    }
+}
+```
+
+3. Mapping: `privileged port` → `PrivilegedPort`; `out of range` → `OutOfRange`. New output:
+
+```text
+Err(PrivilegedPort)
+Err(OutOfRange)
+Ok(8080)
+privileged port
+```
+
+The `{:?}` lines change because the representation changed — that is expected and must be shown. The user-facing messages, printed with `{}`, are unchanged. A caller gains `matches!(e, PortError::PrivilegedPort)`, which survives rewording.
+
+4. A separate change: keep the parse cause in `OutOfRange`, or split "not a number" from "too large" — both are behavior changes and deserve their own before/after.
+
+Notes:
+
+1. Several designs are valid; the requirement is message preservation and variant matching.
+2. Lumping "not a number" and "too large" into one variant is a real design question: split them only if a handler would treat them differently.
+
+:::
+
+## Exercise 7 ★★★★ — Design P3's error layer (integrated, open-ended)
+
+P3 (05.09.01) reads a line, parses a reading, and looks up a SKU. Design its error layer and demonstrate it in one complete program:
+
+1. Two enums: a reading-layer error and an inventory-layer error, each with the variants its layer owns.
+2. An upper error that wraps either, with `From` impls so `?` works across both layers.
+3. `Display` messages preserved from the migration table (`empty input`, `not a number`, `sku is blank`, `unknown sku`).
+4. A function `fn handle(text: &str, sku: &str) -> Result<f64, TaskError>` that parses and then looks up, using `?` for both steps.
+5. A `main` demonstrating one success and both failure layers, with exact output.
+
+Several designs are valid; justify your layer boundaries.
+
+:::details Hint
+
+The upper enum needs one variant per lower enum, each holding the cause. `From` does the wrapping; `?` does the propagation. The lookup can be a small fixed roster inside the function.
+
+:::
+
+:::details Solution
+
+1. One model design, complete:
+
+```rust
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber,
+}
+
+impl std::fmt::Display for ReadingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadingError::Empty => write!(f, "empty input"),
+            ReadingError::NotANumber => write!(f, "not a number"),
+        }
+    }
+}
+
+impl std::error::Error for ReadingError {}
+
+#[derive(Debug)]
+enum InventoryError {
+    BlankSku,
+    UnknownSku,
+}
+
+impl std::fmt::Display for InventoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InventoryError::BlankSku => write!(f, "sku is blank"),
+            InventoryError::UnknownSku => write!(f, "unknown sku"),
+        }
+    }
+}
+
+impl std::error::Error for InventoryError {}
+
+#[derive(Debug)]
+enum TaskError {
+    Reading(ReadingError),
+    Inventory(InventoryError),
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskError::Reading(e) => write!(f, "{e}"),
+            TaskError::Inventory(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+impl From<ReadingError> for TaskError {
+    fn from(err: ReadingError) -> Self {
+        TaskError::Reading(err)
+    }
+}
+
+impl From<InventoryError> for TaskError {
+    fn from(err: InventoryError) -> Self {
+        TaskError::Inventory(err)
+    }
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(ReadingError::NotANumber),
+    }
+}
+
+fn lookup(sku: &str) -> Result<usize, InventoryError> {
+    if sku.trim().is_empty() {
+        return Err(InventoryError::BlankSku);
+    }
+    let roster = ["A-1", "B-2", "C-3"];
+    let mut i = 0;
+    while i < roster.len() {
+        if roster[i] == sku {
+            return Ok(i);
+        }
+        i += 1;
+    }
+    Err(InventoryError::UnknownSku)
+}
+
+fn handle(text: &str, sku: &str) -> Result<f64, TaskError> {
+    let value = read_value(text)?;
+    let index = lookup(sku)?;
+    Ok(value + index as f64)
+}
+
+fn main() {
+    println!("{:?}", handle("21.5", "B-2"));
+    match handle("abc", "B-2") {
+        Ok(v) => println!("{v}"),
+        Err(e) => println!("{e}"),
+    }
+    match handle("21.5", "Z-9") {
+        Ok(v) => println!("{v}"),
+        Err(e) => println!("{e}"),
+    }
+    println!("{:?}", handle("21.5", "Z-9"));
+}
+```
+
+2. Output:
+
+```text
+Ok(22.5)
+not a number
+unknown sku
+Err(Inventory(UnknownSku))
+```
+
+3. Layer justification: each lower enum owns only the cases its own layer can produce, so its callers match a small closed set. `TaskError` exists at the seam and wraps rather than duplicates; its `Display` delegates so messages stay in one place. The last line shows the developer view — the wrapping is visible in `Debug` and invisible in `Display`, which is exactly the split this page teaches.
+
+Notes:
+
+1. Valid alternatives: a single flat enum for a program this small; or `TaskError` carrying a line number as context. Defend the choice by asking what a handler needs.
+2. `TaskError`'s `source()` would return the wrapped cause; generating that override is 05.03.02. The causes are already reachable by matching today.
+3. The `index as f64` cast keeps the demo arithmetic simple; it is 02.02.01's explicit conversion, not an implicit one.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose between unit and payload variants by asking what a handler needs;
+- [ ] write the `Display` impl and the empty `Error` impl for an error enum;
+- [ ] predict the user, developer and entry-point renderings of one error value;
+- [ ] show a text-comparison branch failing after a reword, and repair it with `matches!`;
+- [ ] keep a cause in a variant and read it back with `if let`;
+- [ ] migrate a string-based API while preserving every printed message; and
+- [ ] design a layered error type with `From` impls that `?` can cross.
