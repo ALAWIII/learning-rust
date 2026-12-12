@@ -1,0 +1,550 @@
+---
+title: Unit Testing
+description: Turn acceptance rows into independent test functions — assertions, should_panic, Result tests, and the runner's contract, so one failure no longer hides the other eight.
+page_id: 05.04.01
+location: Part 5 · Errors, Testing, Project Structure → 4 · Unit Tests
+tier: Core
+Prerequisites: 05.03.02 — thiserror and anyhow
+time: "~45 min lesson + ~60 min exercises"
+format: Verification — you write tests, predict failures, and read the runner's report
+---
+
+# Unit Testing
+
+04.06.01 §7 said the quiet part out loud: the nine acceptance checks "run inside `main` and stop at the first failure." That is a demonstration, not a test suite. If row three breaks, rows four through nine never execute, and you learn nothing about them. This page fixes exactly that. Every row becomes its own function, the runner executes all of them, and a failure is a report rather than a stop sign.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what `cargo test` builds and runs, and why `main` is not called.
+2. Write `#[test]` functions using `assert!`, `assert_eq!` and `assert_ne!` with useful messages.
+3. Test a documented panic with `#[should_panic]` and match its message correctly.
+4. Write a `Result`-returning test and use `?` inside it.
+5. State the runner's guarantees: independence, parallelism, and no ordering promise.
+6. Convert an acceptance table into a suite where every row runs regardless of the others.
+
+:::note What you will run
+
+Every example is a complete program. Add the dependency below to your scratch project's `Cargo.toml`, paste a program into `src/main.rs`, and run the suite with `cargo test`. Nothing depends on a project from an earlier page. Runner transcripts are trimmed: compile lines are omitted, and test order and timing vary between runs.
+
+:::
+
+```toml
+[dependencies]
+thiserror = "2"
+```
+
+## 1. Why this page exists
+
+You have been writing acceptance tables since 02.08.01: input, required output, decided before the code. P2 turned one into nine assertions. That was the right instinct and the wrong mechanism, for three reasons:
+
+1. **First failure hides the rest.** A panic in row three ends the process. You fix it, rerun, and discover row seven was also broken. Each iteration costs a full cycle.
+2. **The checks ship in the binary.** They live in `main`, so every user runs your verification code, and removing it means editing the program.
+3. **You cannot run one check.** Debugging row seven means commenting out the others or waiting through all of them.
+
+A test runner solves all three at once: each check is a separate function, the runner calls every one and collects the results, and you can select which to run. The checks stop being part of the program and become part of its verification.
+
+There is a fourth reason, specific to Rust. The language's guarantees are strong but not total — the compiler proves memory safety and exhaustiveness, not that your state machine matches the specification. Tests are where you check the part the type system cannot.
+
+## 2. The mental model: a test is a function with a contract
+
+A test is an ordinary function marked `#[test]`. It takes no parameters and returns nothing (or a `Result`). Its body arranges data, performs one action, and asserts the expected outcome. The runner discovers these functions and calls each one.
+
+| # | Property | Assertion in `main` | `#[test]` function |
+| --- | --- | --- | --- |
+| 1 | Failure effect | Ends the process | Fails that test; others still run |
+| 2 | Ships in the normal binary | Yes | No — only in the test build |
+| 3 | Selectable individually | No | Yes, by name fragment |
+| 4 | Execution order | Source order | Not guaranteed; parallel by default |
+| 5 | Reports | Whatever you printed | A per-test result and a summary |
+
+Two consequences of row 4 deserve emphasis before you write anything:
+
+1. **Tests must not depend on each other.** No test may assume another has run, or has run first. Each builds its own data. Shared mutable state between tests is a defect, not an optimization.
+2. **Tests run in parallel threads by default.** Output from `println!` interleaves, and the runner captures it unless you ask otherwise. Threads are 10.01.01; here you only need the rule that tests are independent.
+
+:::important What cargo test builds
+
+`cargo test` compiles your crate into a **test binary** with a harness that calls the test functions. Your `main` is not run. The normal build is separate: test functions are not part of it. The attribute that controls this conditional build is shown at 05.06.01, when the conventional test-module layout arrives; the mechanics of conditional compilation are 12.03.01.
+
+:::
+
+## 3. Mechanics
+
+### The test attribute and the assertion macros
+
+```rust
+#[test]
+fn adds_two_numbers() {
+    assert_eq!(2 + 2, 4);
+}
+```
+
+| # | Macro | Passes when | Use for |
+| --- | --- | --- | --- |
+| 1 | `assert!(expr)` | `expr` is `true` | conditions, predicates, ranges |
+| 2 | `assert_eq!(a, b)` | `a == b` | an expected value against an actual one |
+| 3 | `assert_ne!(a, b)` | `a != b` | ruling out a specific wrong answer |
+
+`assert_eq!` and `assert_ne!` require both operands to implement `PartialEq` (for the comparison) and `Debug` (to print them on failure). This is why error enums in this book derive `Debug`, and why an error enum you want to compare in tests also derives `PartialEq`. `Display` is not needed by the runner — it is for your users, not your assertions.
+
+All three accept a custom message with the `format!` grammar (02.06.01):
+
+```rust
+assert_eq!(actual, expected, "row {row}: restock must add to the count");
+```
+
+Write the message you would want to read at 3 a.m. The default already prints both values; the custom text should say which requirement failed, not repeat the values.
+
+### Testing a documented panic
+
+`#[should_panic]` inverts the contract: the test passes only if the body panics.
+
+```rust
+#[test]
+#[should_panic]
+fn indexing_past_the_end_panics() {
+    let readings = [7.0, 21.5, -3.0];
+    let _ = readings[3];
+}
+```
+
+Bare `#[should_panic]` passes on *any* panic, including one from a typo. Add `expected` to match a substring of the panic message:
+
+```rust
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn indexing_past_the_end_panics() {
+    let readings = [7.0, 21.5, -3.0];
+    let _ = readings[3];
+}
+```
+
+The substring is matched against the message the panic actually produces — which, for `unwrap` on a `Result`, is the error's `Debug` rendering, not its `Display` message (05.01.01, 05.03.01). Getting this wrong is Exercise 5.
+
+### Result-returning tests
+
+A test may return `Result<(), E>` where `E` implements `Debug`. Returning `Err` fails the test; returning `Ok(())` passes it. Inside, `?` works exactly as in any other function (05.02.01):
+
+```rust
+#[test]
+fn parses_a_reading() -> Result<(), std::num::ParseFloatError> {
+    let value = "21.5".parse::<f64>()?;
+    assert_eq!(value, 21.5);
+    Ok(())
+}
+```
+
+This removes `unwrap` noise from tests whose whole job is to walk a fallible path. The failure report shows the error's `Debug`, so you see why it failed without a panic transcript.
+
+### Skipping a test
+
+```rust
+#[test]
+#[ignore = "slow: rebuilds the full roster"]
+fn expensive_report() {
+    assert_eq!(2 + 2, 4);
+}
+```
+
+`#[ignore]` keeps the test compiled but skips it by default; the reason string is a documentation habit, not a mechanism. Ignored tests are counted in the summary and can be run explicitly.
+
+### Running the suite
+
+The reminder at the top of this page is `cargo test`. These variants are reference material — you will not be told to run them per exercise:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo test` | build and run every test |
+| 2 | `cargo test restock` | run tests whose names contain `restock` |
+| 3 | `cargo test -- --nocapture` | show output printed by passing tests |
+| 4 | `cargo test -- --ignored` | run only the ignored tests |
+| 5 | `cargo test -- --test-threads=1` | run tests one at a time, in a single thread |
+| 6 | `cargo test --doc` | run doc tests only (05.05.01) |
+
+The `--` separates Cargo's own arguments from those passed to the test binary. Everything after it belongs to the harness, which is why `--nocapture` and `--test-threads` are written there.
+
+## 4. Worked examples
+
+### Program A — the smallest useful suite
+
+Complete. `mean` is reused unchanged from 04.03.01 Ex 8.
+
+```rust
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+
+#[test]
+fn mean_of_three_readings() {
+    assert_eq!(mean(&[7.0, 21.5, -3.0]), Some(8.5));
+}
+
+#[test]
+fn mean_of_empty_is_none() {
+    assert_eq!(mean(&[]), None);
+}
+
+fn main() {
+    println!("{:?}", mean(&[7.0, 21.5, -3.0]));
+}
+```
+
+`cargo test` reports:
+
+```sh
+running 2 tests
+test mean_of_empty_is_none ... ok
+test mean_of_three_readings ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+`main` never ran. The order of the two lines is not guaranteed, and the timing varies.
+
+The data is chosen so the arithmetic is exact: `7.0 + 21.5 - 3.0` is `25.5`, and `25.5 / 3` is `8.5`, all exactly representable (02.02.02). `assert_eq!` on floats is exact equality — see §5 before using it on arbitrary measurements.
+
+### Program B — nine rows, nine tests
+
+Complete and self-contained: P2's pure core, restated in full so this page runs on its own, with the string errors replaced by the typed enum from 05.03. Every printed message is preserved.
+
+```rust
+#[derive(Debug, Copy, Clone, PartialEq)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+#[derive(Debug, Copy, Clone)]
+enum Event {
+    Reserve,
+    Release,
+    Sell,
+    Restock(u32),
+}
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum StockError {
+    #[error("nothing to reserve")]
+    NothingToReserve,
+    #[error("restock must be positive")]
+    RestockMustBePositive,
+    #[error("restock overflows the count")]
+    RestockOverflows,
+    #[error("sold is final")]
+    SoldIsFinal,
+    #[error("transition not allowed")]
+    TransitionNotAllowed,
+}
+
+fn transition(stock: Stock, event: Event) -> Result<Stock, StockError> {
+    match (stock, event) {
+        (Stock::Sold(_), _) => Err(StockError::SoldIsFinal),
+        (Stock::Available(0), Event::Reserve) => Err(StockError::NothingToReserve),
+        (Stock::Available(n), Event::Reserve) => Ok(Stock::Reserved(n)),
+        (Stock::Reserved(n), Event::Release) => Ok(Stock::Available(n)),
+        (Stock::Available(n), Event::Sell) => Ok(Stock::Sold(n)),
+        (Stock::Available(_), Event::Restock(0)) => Err(StockError::RestockMustBePositive),
+        (Stock::Available(n), Event::Restock(k)) => match n.checked_add(k) {
+            Some(total) => Ok(Stock::Available(total)),
+            None => Err(StockError::RestockOverflows),
+        },
+        _ => Err(StockError::TransitionNotAllowed),
+    }
+}
+
+fn main() {
+    match transition(Stock::Available(2), Event::Restock(10)) {
+        Ok(next) => println!("{next:?}"),
+        Err(e) => println!("{e}"),
+    }
+}
+```
+
+The acceptance table, one row per test:
+
+| # | State | Event | Required outcome |
+| --- | --- | --- | --- |
+| 1 | `Available(3)` | `Reserve` | `Ok(Reserved(3))` |
+| 2 | `Available(0)` | `Reserve` | `Err(NothingToReserve)` |
+| 3 | `Reserved(3)` | `Release` | `Ok(Available(3))` |
+| 4 | `Available(2)` | `Sell` | `Ok(Sold(2))` |
+| 5 | `Available(2)` | `Restock(10)` | `Ok(Available(12))` |
+| 6 | `Available(2)` | `Restock(0)` | `Err(RestockMustBePositive)` |
+| 7 | `Available(u32::MAX)` | `Restock(1)` | `Err(RestockOverflows)` |
+| 8 | `Sold(1)` | `Sell` | `Err(SoldIsFinal)` |
+| 9 | `Reserved(3)` | `Reserve` | `Err(TransitionNotAllowed)` |
+
+Append the nine tests:
+
+```rust
+#[test]
+fn reserve_moves_available_to_reserved() {
+    assert_eq!(
+        transition(Stock::Available(3), Event::Reserve),
+        Ok(Stock::Reserved(3))
+    );
+}
+
+#[test]
+fn reserve_nothing_is_rejected() {
+    assert_eq!(
+        transition(Stock::Available(0), Event::Reserve),
+        Err(StockError::NothingToReserve)
+    );
+}
+
+#[test]
+fn release_returns_reserved_to_available() {
+    assert_eq!(
+        transition(Stock::Reserved(3), Event::Release),
+        Ok(Stock::Available(3))
+    );
+}
+
+#[test]
+fn sell_moves_available_to_sold() {
+    assert_eq!(
+        transition(Stock::Available(2), Event::Sell),
+        Ok(Stock::Sold(2))
+    );
+}
+
+#[test]
+fn restock_adds_to_available() {
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(10)),
+        Ok(Stock::Available(12))
+    );
+}
+
+#[test]
+fn restock_zero_is_rejected() {
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(0)),
+        Err(StockError::RestockMustBePositive)
+    );
+}
+
+#[test]
+fn restock_overflow_is_rejected() {
+    assert_eq!(
+        transition(Stock::Available(u32::MAX), Event::Restock(1)),
+        Err(StockError::RestockOverflows)
+    );
+}
+
+#[test]
+fn sold_rejects_every_event() {
+    assert_eq!(
+        transition(Stock::Sold(1), Event::Sell),
+        Err(StockError::SoldIsFinal)
+    );
+}
+
+#[test]
+fn reserving_reserved_stock_is_rejected() {
+    assert_eq!(
+        transition(Stock::Reserved(3), Event::Reserve),
+        Err(StockError::TransitionNotAllowed)
+    );
+}
+```
+
+```sh
+running 9 tests
+test reserve_moves_available_to_reserved ... ok
+test reserve_nothing_is_rejected ... ok
+test release_returns_reserved_to_available ... ok
+test sell_moves_available_to_sold ... ok
+test restock_adds_to_available ... ok
+test restock_zero_is_rejected ... ok
+test restock_overflow_is_rejected ... ok
+test sold_rejects_every_event ... ok
+test reserving_reserved_stock_is_rejected ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Two details worth noticing. The tests call `transition` even though it is not `pub`: items in the same module can see each other, and the privacy rules that make this precise are 05.06.01. And `assert_eq!` compares whole `Result` values, which requires `PartialEq` on both `Stock` and `StockError` — that derive is the only new thing this page adds to the error type.
+
+### The payoff: one failure, eight reports
+
+Change row 5's expectation to `Ok(Stock::Available(11))` — deliberately wrong — and run again:
+
+```sh
+test restock_adds_to_available ... FAILED
+
+failures:
+
+---- restock_adds_to_available stdout ----
+assertion `left == right` failed
+  left: Ok(Available(12))
+ right: Ok(Available(11))
+
+failures:
+    restock_adds_to_available
+
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Eight rows still ran and still passed. That is the whole page in one transcript: the failure is isolated, named, and shown with both values, and the rest of the specification is still verified. `cargo test` also exits non-zero, which is what makes it usable as a CI gate (02.07.01).
+
+### The other two test forms, on the same core
+
+Append to Program B. First, the panic contract — note which rendering `expected` matches:
+
+```rust
+#[test]
+#[should_panic(expected = "SoldIsFinal")]
+fn unwrapping_a_rejection_panics() {
+    transition(Stock::Sold(1), Event::Sell).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "sold items never change")]
+fn expect_reports_the_invariant() {
+    transition(Stock::Sold(1), Event::Sell).expect("sold items never change");
+}
+```
+
+The first matches the variant name, because `unwrap` prints the error with `Debug`. The second matches your own `expect` text, which is the precondition style from 05.01.01. Both are legitimate; the second tells a reader *why* the panic was expected.
+
+Second, the same row as a `Result` test:
+
+```rust
+#[test]
+fn restock_reaches_twelve() -> Result<(), StockError> {
+    let next = transition(Stock::Available(2), Event::Restock(10))?;
+    assert_eq!(next, Stock::Available(12));
+    Ok(())
+}
+```
+
+No `unwrap`, no panic on failure: `?` returns the error and the harness reports it. For a test that walks several fallible steps, this form removes one `unwrap` per step.
+
+## 5. Engineering notes
+
+1. **One behaviour per test.** Nine rows, nine functions. A test named `transitions_work` that checks nine things tells you only that something broke; nine named tests tell you which requirement failed.
+2. **Name the expectation, not the action.** `restock_zero_is_rejected` states the rule. `test_restock_2` states the setup. The name is the first thing you read in a failure report.
+3. **Arrange, act, assert.** Build the data, perform one operation, check the outcome. If a test needs comments to separate its phases, it is probably testing more than one thing.
+4. **Floats need tolerance, not equality.** `assert_eq!` on `f64` is exact. Use exactly representable data (dyadic rationals, 02.02.02) or compare with an explicit tolerance. Never paper over a real difference by rounding inside the assertion.
+5. **No shared mutable state.** Each test constructs its own values. A suite that only passes with `--test-threads=1` has a dependency between tests, and the flag is hiding it rather than fixing it.
+6. **Weak assertions pass for the wrong reason.** `assert!(result.is_ok())` accepts any success, including the wrong value. Assert the value, not just the variant, unless the variant is the whole requirement.
+7. **Tests are code.** They need the same readability and maintenance as the program. A test with logic that itself needs testing verifies nothing you can trust.
+8. **Know what tests cannot prove.** They check the cases you wrote. Exhaustiveness, memory safety and type invariants are the compiler's job; property-based and fuzz testing (14.02.01) attack the cases you did not think of.
+
+## 6. Common misconceptions
+
+:::warning cargo test runs main and checks its assertions
+
+It does not run `main` at all. It builds a separate test binary whose harness calls the `#[test]` functions. Assertions you left in `main` are never evaluated by the runner.
+
+:::
+
+:::warning Tests run in the order I wrote them
+
+Order is not guaranteed and execution is parallel by default. Any test that depends on another having run first is broken, even if it passes today.
+
+:::
+
+:::warning should_panic expected matches my Display message
+
+It matches a substring of the actual panic message. For `unwrap` on a `Result`, that is the error's `Debug` rendering. Your `Display` sentence appears only if you print it yourself or pass it to `expect`.
+
+:::
+
+:::warning A test that does not panic passes should_panic
+
+The opposite: `#[should_panic]` fails if the body completes normally. It is an inverted contract, not a tolerance for panics.
+
+:::
+
+:::warning assert_eq! on floats is fine if the numbers look equal
+
+It is exact equality. `0.1 + 0.2` is not `0.3` in binary floating point. Use exactly representable data or an explicit tolerance.
+
+:::
+
+:::warning Nine passing tests mean the state machine is correct
+
+They mean nine specified rows hold. Rows you did not write are unverified, and the compiler's guarantees cover different ground entirely. Coverage is a design activity, not a number the runner gives you.
+
+:::
+
+## 7. Summary
+
+1. `cargo test` builds a test binary and calls every `#[test]` function; `main` is not run, and test functions are absent from the normal build.
+2. `assert!`, `assert_eq!` and `assert_ne!` cover conditions, expected values and ruled-out values; the comparing forms need `PartialEq` and `Debug`.
+3. `#[should_panic(expected = "…")]` matches a substring of the real panic message — `Debug` for `unwrap`, your own text for `expect`.
+4. A test may return `Result<(), E>` with `E: Debug`; `?` inside it replaces `unwrap` noise, and `Err` fails the test.
+5. Tests are independent and parallel, with no ordering guarantee. Shared mutable state is a defect.
+6. An acceptance table becomes a suite row by row: one named test per row, so a failure isolates the requirement instead of stopping the verification.
+
+### Self-check
+
+1. Why does a failing test no longer hide the other eight?
+
+:::details Solution
+
+The harness calls each test separately and records its result. A panic unwinds that test's thread, not the runner, so the remaining tests still execute.
+
+:::
+
+2. Which two traits must an error enum have for `assert_eq!(result, Err(E::Variant))`?
+
+:::details Solution
+
+`PartialEq` for the comparison and `Debug` for the failure report. `Display` is not required by the runner.
+
+:::
+
+3. `#[should_panic(expected = "sold is final")]` on a body that calls `.unwrap()` fails. Why?
+
+:::details Solution
+
+`unwrap` panics with the error's `Debug` rendering, which contains the variant name, not the `Display` sentence. Match `SoldIsFinal`, or use `expect` with your own message.
+
+:::
+
+4. What does a `Result`-returning test do on `Err`?
+
+:::details Solution
+
+It fails, and the harness reports the error's `Debug`. No panic is required.
+
+:::
+
+5. Two tests pass alone but fail when run together. What is the likely cause?
+
+:::details Solution
+
+Shared mutable state or an ordering dependency. Tests run in parallel with no order guarantee; each must build its own data.
+
+:::
+
+6. Why is `assert!(result.is_ok())` usually a weak test?
+
+:::details Solution
+
+It accepts any success, including a wrong value. Assert the value itself unless the variant is the entire requirement.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 11.1: How to Write Tests](https://doc.rust-lang.org/book/ch11-01-writing-tests.html) — the tutorial treatment of assertions, `should_panic` and `Result` tests.
+2. [The Book, ch. 11.2: Controlling How Tests Are Run](https://doc.rust-lang.org/book/ch11-02-running-tests.html) — the harness flags and their Cargo forms.
+3. [The `std::assert!` macro](https://doc.rust-lang.org/std/macro.assert.html) — the assertion contract and message forms.
+4. [The `std::assert_eq!` macro](https://doc.rust-lang.org/std/macro.assert_eq.html) — the trait requirements and the failure rendering.
+5. [The Rust Reference — attributes](https://doc.rust-lang.org/reference/attributes.html) — where `#[test]` and `#[should_panic]` sit in the attribute system.
+6. [The Cargo Book — cargo test](https://doc.rust-lang.org/cargo/commands/cargo-test.html) — target selection and the `--` argument boundary.

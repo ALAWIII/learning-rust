@@ -1,0 +1,812 @@
+---
+title: "Exercises: Unit Testing"
+description: Ten problems on the runner's contract, writing assertions, predicting failures, should_panic messages, Result tests, diagnosing a suite, float tolerance, testing an invariant, and building an acceptance suite.
+page_id: 05.04.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 4 · Unit Tests
+tier: Core
+Prerequisites: 05.04.01 lesson — Unit Testing
+time: "~60 min"
+format: Verification and diagnosis — every exercise is a complete program
+---
+
+# Exercises: Unit Testing
+
+Ten problems, rising difficulty: the runner's contract → first tests → predict a failure → choose the macro → `should_panic` messages → `Result` tests → diagnose a suite → float tolerance → test an invariant → build an acceptance suite.
+
+:::note How to work
+
+Add `thiserror = "2"` under `[dependencies]` in your scratch project's `Cargo.toml`. Every exercise is a complete program: paste it into `src/main.rs`, add your solution, and run the suite with `cargo test`. Expected reports are given in `text` blocks; test order and timing vary between runs.
+
+:::
+
+:::info Shared core for Exercises 3, 5, 6 and 9
+
+```rust
+#[derive(Debug, Copy, Clone, PartialEq)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+#[derive(Debug, Copy, Clone)]
+enum Event {
+    Reserve,
+    Release,
+    Sell,
+    Restock(u32),
+}
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum StockError {
+    #[error("nothing to reserve")]
+    NothingToReserve,
+    #[error("restock must be positive")]
+    RestockMustBePositive,
+    #[error("restock overflows the count")]
+    RestockOverflows,
+    #[error("sold is final")]
+    SoldIsFinal,
+    #[error("transition not allowed")]
+    TransitionNotAllowed,
+}
+
+fn transition(stock: Stock, event: Event) -> Result<Stock, StockError> {
+    match (stock, event) {
+        (Stock::Sold(_), _) => Err(StockError::SoldIsFinal),
+        (Stock::Available(0), Event::Reserve) => Err(StockError::NothingToReserve),
+        (Stock::Available(n), Event::Reserve) => Ok(Stock::Reserved(n)),
+        (Stock::Reserved(n), Event::Release) => Ok(Stock::Available(n)),
+        (Stock::Available(n), Event::Sell) => Ok(Stock::Sold(n)),
+        (Stock::Available(_), Event::Restock(0)) => Err(StockError::RestockMustBePositive),
+        (Stock::Available(n), Event::Restock(k)) => match n.checked_add(k) {
+            Some(total) => Ok(Stock::Available(total)),
+            None => Err(StockError::RestockOverflows),
+        },
+        _ => Err(StockError::TransitionNotAllowed),
+    }
+}
+
+fn main() {
+    println!("{:?}", transition(Stock::Available(2), Event::Restock(10)));
+}
+```
+
+:::
+
+:::important Reports are trimmed
+
+Compile lines are omitted; test order and the `finished in` timing vary. Assertion-failure wording and panic-message rendering are library details, stable in practice but not guaranteed. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The runner's contract (comprehension)
+
+Mark each statement true or false and give a one-line reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | `cargo test` runs `main` and reports its assertions |
+| 2 | A failing test stops the remaining tests |
+| 3 | Tests run in source order |
+| 4 | A `#[test]` function may take parameters |
+| 5 | `#[should_panic]` passes when the body does not panic |
+| 6 | `assert_eq!` needs `Debug` on both operands |
+| 7 | Test functions are part of the normal `cargo run` binary |
+| 8 | `cargo test -- --test-threads=1` makes tests run sequentially |
+
+:::details Hint
+
+Separate three things: what is built, what the harness does with each test, and what each macro requires.
+
+:::
+
+:::details Solution
+
+| # | Verdict | Reason |
+| --- | --- | --- |
+| 1 | False | A separate test binary is built; the harness calls the test functions, not `main` |
+| 2 | False | Each test is called independently; failures are collected |
+| 3 | False | No ordering guarantee; parallel by default |
+| 4 | False | A test takes no parameters; the harness has nothing to pass |
+| 5 | False | The contract is inverted — no panic means failure |
+| 6 | True | `Debug` prints both values on failure; `PartialEq` does the comparison |
+| 7 | False | They exist only in the test build |
+| 8 | True | It is a harness flag, passed after `--` |
+
+Notes:
+
+1. Rows 1 and 7 are the same fact from two sides: the test build and the normal build are different binaries.
+2. Row 3 is why shared mutable state between tests is a defect rather than a style question.
+
+:::
+
+## Exercise 2 ★ — Write your first tests (syntax)
+
+Complete this program with three tests: a port below the range, one at the boundary, and one above it.
+
+```rust
+fn clamp_port(port: u16) -> u16 {
+    if port < 1024 {
+        1024
+    } else {
+        port
+    }
+}
+
+fn main() {
+    println!("{}", clamp_port(80));
+}
+```
+
+Requirements:
+
+1. Three `#[test]` functions, each named for the expectation it checks.
+2. Use `assert_eq!` in all three.
+3. Predict the summary line before running.
+
+:::details Hint
+
+The boundary is `1024`: below it the function substitutes, at it and above it the function returns the input unchanged. Test all three regions.
+
+:::
+
+:::details Solution
+
+1. The three tests:
+
+```rust
+#[test]
+fn privileged_port_is_raised_to_the_boundary() {
+    assert_eq!(clamp_port(80), 1024);
+}
+
+#[test]
+fn boundary_port_is_unchanged() {
+    assert_eq!(clamp_port(1024), 1024);
+}
+
+#[test]
+fn high_port_is_unchanged() {
+    assert_eq!(clamp_port(8080), 8080);
+}
+```
+
+2. Report:
+
+```sh
+running 3 tests
+test privileged_port_is_raised_to_the_boundary ... ok
+test boundary_port_is_unchanged ... ok
+test high_port_is_unchanged ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Notes:
+
+1. The boundary test is the one people skip, and it is the one that catches an off-by-one (`<` versus `<=`).
+2. `main` is untouched and never runs under the harness.
+
+:::
+
+## Exercise 3 ★★ — Predict the failure (prediction)
+
+Using the shared core, this test is deliberately wrong:
+
+```rust
+#[test]
+fn restock_adds_to_available() {
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(10)),
+        Ok(Stock::Available(11)),
+        "row 5: restock must add to the count"
+    );
+}
+```
+
+1. Which value is `left` and which is `right`?
+2. Predict the failure block.
+3. Predict the summary line if this is the only test in the file.
+4. What does the custom message add that the default report does not?
+
+:::details Hint
+
+`left` is the first argument — the actual result. `right` is the second — your expectation.
+
+:::
+
+:::details Solution
+
+1. `left` is `Ok(Available(12))`, the actual result of `transition`. `right` is `Ok(Available(11))`, the written expectation.
+2. The failure block:
+
+```sh
+---- restock_adds_to_available stdout ----
+row 5: restock must add to the count
+assertion `left == right` failed
+  left: Ok(Available(12))
+ right: Ok(Available(11))
+```
+
+3. Summary:
+
+```sh
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+4. It names the requirement that failed. The values are already printed; the useful addition is which row of the specification this test encodes.
+
+Notes:
+
+1. The custom message appears before the comparison, so a reader sees the requirement first.
+2. `cargo test` exits non-zero, which is what a CI gate keys on.
+
+:::
+
+## Exercise 4 ★★ — Choose the macro (code reading)
+
+For each situation, choose `assert!`, `assert_eq!` or `assert_ne!`, and say why. Then write one of them with a custom message.
+
+| # | Situation |
+| --- | --- |
+| 1 | `transition` must return exactly `Ok(Reserved(3))` |
+| 2 | A computed mean must lie between 0.0 and 100.0 |
+| 3 | A restock must not leave the count at its old value |
+| 4 | A predicate `needs_restock` must be true for `Available(2)` |
+| 5 | Two different SKUs must not produce the same index |
+
+:::details Hint
+
+Exact expected value, condition, and ruled-out value are three different questions. Match the question to the macro.
+
+:::
+
+:::details Solution
+
+| # | Macro | Why |
+| --- | --- | --- |
+| 1 | `assert_eq!` | One exact expected value; prints both on failure |
+| 2 | `assert!` | A range condition, not a single value |
+| 3 | `assert_ne!` | Ruling out one specific wrong answer |
+| 4 | `assert!` | A boolean predicate |
+| 5 | `assert_ne!` | Two values that must differ |
+
+One written out, using the shared core:
+
+```rust
+#[test]
+fn restock_changes_the_count() {
+    let before = Stock::Available(2);
+    let after = transition(before, Event::Restock(10));
+    assert_ne!(after, Ok(before), "row 5: a positive restock must change the count");
+}
+```
+
+Notes:
+
+1. Row 3's `assert_ne!` is a legitimate but weaker test than `assert_eq!(after, Ok(Stock::Available(12)))`: it accepts any change, including a wrong one. Prefer the exact expectation when you know it.
+2. `assert!(x)` is clearer than `assert_eq!(x, true)`; the latter prints `true` twice on failure and says nothing extra.
+
+:::
+
+## Exercise 5 ★★ — should_panic and the message (diagnosis)
+
+Using the shared core, this test fails even though the code panics:
+
+```rust
+#[test]
+#[should_panic(expected = "sold is final")]
+fn rejected_event_panics() {
+    transition(Stock::Sold(1), Event::Sell).unwrap();
+}
+```
+
+1. Explain why it fails.
+2. Give two different repairs, each with a different `expected` string.
+3. Which repair tells a reader more, and why?
+4. What happens if the body stops panicking altogether?
+
+:::details Hint
+
+`unwrap` prints the error with one trait, not the other. `expect` lets you supply the text yourself.
+
+:::
+
+:::details Solution
+
+1. `unwrap` panics with the error's `Debug` rendering, so the message contains `SoldIsFinal`, not the `Display` sentence `sold is final`. The substring does not match, so the test fails despite panicking.
+2. Two repairs:
+
+```rust
+#[test]
+#[should_panic(expected = "SoldIsFinal")]
+fn rejected_event_panics() {
+    transition(Stock::Sold(1), Event::Sell).unwrap();
+}
+```
+
+```rust
+#[test]
+#[should_panic(expected = "sold items never change")]
+fn rejected_event_panics_with_invariant() {
+    transition(Stock::Sold(1), Event::Sell).expect("sold items never change");
+}
+```
+
+3. The second. Its text states the invariant being defended — the precondition style from 05.01.01 — rather than restating the variant name the report already shows.
+4. The test fails: `#[should_panic]` requires a panic. A body that completes normally violates the inverted contract.
+
+Notes:
+
+1. This is the third page in a row where the `Debug`/`Display` split matters: reporting (05.03.01), `main`'s exit report (05.02.01), and now panic matching.
+2. Bare `#[should_panic]` would pass here, but it also passes on an unrelated panic. Always give `expected`.
+
+:::
+
+## Exercise 6 ★★★ — Rewrite as Result tests (implementation)
+
+Using the shared core, rewrite these two tests as `Result`-returning tests that use `?`.
+
+```rust
+#[test]
+fn reserve_then_release_round_trips() {
+    let reserved = transition(Stock::Available(3), Event::Reserve).unwrap();
+    let back = transition(reserved, Event::Release).unwrap();
+    assert_eq!(back, Stock::Available(3));
+}
+
+#[test]
+fn restock_then_sell() {
+    let grown = transition(Stock::Available(2), Event::Restock(10)).unwrap();
+    let sold = transition(grown, Event::Sell).unwrap();
+    assert_eq!(sold, Stock::Sold(12));
+}
+```
+
+1. Give both rewrites.
+2. Say what the harness prints if the first step returns `Err`.
+3. Explain when this form is preferable and when the plain form is.
+4. Add `#[ignore = "…"]` to one of them with a plausible reason, and say what the summary shows.
+
+:::details Hint
+
+The test's error type is the same one the steps return, so `?` needs no conversion. End with `Ok(())`.
+
+:::
+
+:::details Solution
+
+1. Both rewrites:
+
+```rust
+#[test]
+fn reserve_then_release_round_trips() -> Result<(), StockError> {
+    let reserved = transition(Stock::Available(3), Event::Reserve)?;
+    let back = transition(reserved, Event::Release)?;
+    assert_eq!(back, Stock::Available(3));
+    Ok(())
+}
+
+#[test]
+#[ignore = "covered by the single-row tests; kept as a sequence check"]
+fn restock_then_sell() -> Result<(), StockError> {
+    let grown = transition(Stock::Available(2), Event::Restock(10))?;
+    let sold = transition(grown, Event::Sell)?;
+    assert_eq!(sold, Stock::Sold(12));
+    Ok(())
+}
+```
+
+2. The test fails and the harness reports the error's `Debug`, for example `NothingToReserve`. No panic transcript is produced.
+3. Prefer the `Result` form when the test walks several fallible steps: one `?` per step instead of one `unwrap` per step. Prefer the plain form when the failure case *is* the requirement — comparing against `Err(Variant)` with `assert_eq!` says exactly which rejection you expect, while `?` would just fail.
+4. With one test ignored, the summary reads:
+
+```sh
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Notes:
+
+1. `E` must implement `Debug` for the harness to report it; `StockError` derives it.
+2. Ignoring a test is a deliberate, documented decision. An ignored test with no reason is a test someone will delete by accident.
+
+:::
+
+## Exercise 7 ★★★ — Diagnose the suite (debugging)
+
+A colleague writes three checks and reports this:
+
+```rust
+#[test]
+fn reserve_works() {
+    assert_eq!(
+        transition(Stock::Available(3), Event::Reserve),
+        Ok(Stock::Reserved(3))
+    );
+}
+
+fn restock_zero_is_rejected() {
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(0)),
+        Err(StockError::RestockMustBePositive)
+    );
+}
+
+#[test]
+fn sold_is_final() {
+    let result = transition(Stock::Sold(1), Event::Sell);
+    assert!(result.is_err());
+}
+```
+
+```sh
+running 2 tests
+test reserve_works ... ok
+test sold_is_final ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+1. Why does the report say two tests when three checks were written?
+2. Which check is weak, and what wrong implementation would it still accept?
+3. Repair both problems.
+4. Give the corrected summary line.
+
+:::details Hint
+
+Count the attributes, not the functions. Then ask what `is_err()` does not distinguish.
+
+:::
+
+:::details Solution
+
+1. `restock_zero_is_rejected` has no `#[test]` attribute, so the harness never discovers it. It compiles as an ordinary function and is simply not called.
+2. `sold_is_final` is weak: `assert!(result.is_err())` accepts *any* error. An implementation returning `TransitionNotAllowed` for sold items — the wrong reason — would still pass.
+3. Repairs:
+
+```rust
+#[test]
+fn restock_zero_is_rejected() {
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(0)),
+        Err(StockError::RestockMustBePositive)
+    );
+}
+
+#[test]
+fn sold_is_final() {
+    assert_eq!(
+        transition(Stock::Sold(1), Event::Sell),
+        Err(StockError::SoldIsFinal)
+    );
+}
+```
+
+4. Corrected summary:
+
+```sh
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+Notes:
+
+1. A missing `#[test]` is silent: no error, no warning about an uncalled test, just a smaller count. Reading the `running N tests` line is the habit that catches it.
+2. Assert the specific variant when the reason is part of the requirement — the same argument as 05.03.01's case for typed errors over strings.
+
+:::
+
+## Exercise 8 ★★★ — Float assertions (algorithmic)
+
+This test fails:
+
+```rust
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+
+#[test]
+fn mean_of_two_tenths() {
+    assert_eq!(mean(&[0.1, 0.2]), Some(0.15));
+}
+
+fn main() {
+    println!("{:?}", mean(&[0.1, 0.2]));
+}
+```
+
+1. Explain why it fails, in terms of binary representation.
+2. Predict the `left` value the report shows.
+3. Write a tolerance helper and a corrected test.
+4. Give a second valid fix that keeps `assert_eq!` exact, and say when each fix is appropriate.
+
+:::details Hint
+
+`0.1` and `0.2` are not dyadic rationals. Their sum is not the value the decimal literal `0.3` denotes, and dividing by two preserves the discrepancy.
+
+:::
+
+:::details Solution
+
+1. Neither `0.1` nor `0.2` is exactly representable in binary floating point; each is stored as the nearest `f64`. Their sum is slightly above the stored value of `0.3`, and halving it leaves a result slightly above the stored value of `0.15`. `assert_eq!` compares exactly, so it fails.
+2. The report shows:
+
+```text
+  left: Some(0.15000000000000002)
+ right: Some(0.15)
+```
+
+3. Tolerance helper and test:
+
+```rust
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-12
+}
+
+#[test]
+fn mean_of_two_tenths() {
+    let m = mean(&[0.1, 0.2]).expect("two literals are present");
+    assert!(close(m, 0.15), "mean {m} should be within 1e-12 of 0.15");
+}
+```
+
+4. Second fix: choose exactly representable data, as the lesson does — `mean(&[7.0, 21.5, -3.0])` is exactly `Some(8.5)`, so `assert_eq!` is correct. Use exact data when you are testing the algorithm; use a tolerance when the inputs are real measurements you do not control.
+
+Notes:
+
+1. The tolerance is a domain decision, not a universal constant. `1e-12` suits values near one; scaled magnitudes need a relative tolerance (02.02.02).
+2. Never fix this by rounding inside the assertion — that hides real regressions along with the representation noise.
+3. `expect` on a `Some` you constructed is policy rule 3 from 05.01.01: tests may fail loudly.
+
+:::
+
+## Exercise 9 ★★★★ — Test the invariant (abstraction)
+
+04.06.01 promised that a rejected event cannot change an item. Using the shared core, add:
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+struct Item {
+    stock: Stock,
+}
+
+impl Item {
+    fn apply(&mut self, event: Event) -> Result<(), StockError> {
+        self.stock = transition(self.stock, event)?;
+        Ok(())
+    }
+}
+```
+
+1. Write two tests: one proving a successful event updates the item, one proving a rejected event leaves it byte-for-byte unchanged.
+2. Explain why the second test is the important one.
+3. A colleague rewrites `apply` as below. Which of your tests catches it, and what does the report show?
+
+```rust
+fn apply(&mut self, event: Event) -> Result<(), StockError> {
+    let next = transition(self.stock, event);
+    self.stock = Stock::Available(0);
+    next?;
+    Ok(())
+}
+```
+
+4. Name one more test this pair still does not cover.
+
+:::details Hint
+
+Clone the item before the call and compare the whole value afterwards. The broken version writes before it checks.
+
+:::
+
+:::details Solution
+
+1. The two tests:
+
+```rust
+#[test]
+fn accepted_event_updates_the_item() {
+    let mut item = Item { stock: Stock::Available(2) };
+    let outcome = item.apply(Event::Restock(10));
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(item.stock, Stock::Available(12));
+}
+
+#[test]
+fn rejected_event_leaves_the_item_unchanged() {
+    let mut item = Item { stock: Stock::Sold(1) };
+    let before = item.clone();
+    let outcome = item.apply(Event::Sell);
+    assert_eq!(outcome, Err(StockError::SoldIsFinal));
+    assert_eq!(item, before, "a rejection must not modify the item");
+}
+```
+
+2. The second: the first is ordinary happy-path coverage, but the second encodes a *promise to callers*. It is the property other code relies on when it retries or continues after a rejection, and it is invisible in the return value alone.
+3. `rejected_event_leaves_the_item_unchanged` catches it. The broken version assigns `Available(0)` before `next?` returns, so the item is corrupted even though the error is still returned. The report shows:
+
+```sh
+a rejection must not modify the item
+assertion `left == right` failed
+  left: Item { stock: Available(0) }
+ right: Item { stock: Sold(1) }
+```
+
+4. Not covered: that the successful path writes the *right* value for every event (only `Restock` is checked), and that `apply` is idempotent or not for repeated events. One behaviour per test means more tests, not bigger ones.
+
+Notes:
+
+1. Comparing the whole `Item` with `assert_eq!` requires `PartialEq` on `Item` and on `Stock`; both derive it.
+2. `clone()` before the call is the arrange step. It costs one allocation-free copy here and makes the assertion exact rather than approximate.
+3. The lesson's `?` version passes both tests because the assignment's right-hand side must produce a value before the assignment runs (05.02.01).
+
+:::
+
+## Exercise 10 ★★★★ — Build an acceptance suite (integrated, open-ended)
+
+Design and verify a port parser from scratch, in the order this book has taught: table first, then code, then tests.
+
+Specification: a valid port is an integer in `1024..=49151`. Text is trimmed. Failures are: empty input, non-numeric text, a privileged port, and a value outside the range.
+
+1. Write the acceptance table with at least eight rows, including both boundaries and the value just past the upper boundary.
+2. Define an error enum with one variant per failure, preserving the messages `empty input`, `not a number`, `privileged port`, `out of range`.
+3. Implement `fn parse_port(text: &str) -> Result<u16, PortError>`.
+4. Write one test per row, plus one `#[should_panic]` test and one `Result` test.
+5. Say which rows you would add if this were a public API, and why the suite is still not a proof.
+
+Several designs are valid; defend your variant split.
+
+:::details Hint
+
+`u16` parsing already rejects values above 65535, so decide deliberately whether "70000" is `not a number` or `out of range` — and make the table say which.
+
+:::
+
+:::details Solution
+
+1. One acceptance table. Note the deliberate decision in row 4: parsing to `u16` fails before any range check, so `70000` is classified as `not a number`.
+
+| # | Input | Required outcome |
+| --- | --- | --- |
+| 1 | `"8080"` | `Ok(8080)` |
+| 2 | `"1024"` | `Ok(1024)` |
+| 3 | `"49151"` | `Ok(49151)` |
+| 4 | `"70000"` | `Err(NotANumber)` |
+| 5 | `"80"` | `Err(PrivilegedPort)` |
+| 6 | `"49152"` | `Err(OutOfRange)` |
+| 7 | `"abc"` | `Err(NotANumber)` |
+| 8 | `"   "` | `Err(Empty)` |
+
+2. The complete program:
+
+```rust
+#[derive(Debug, PartialEq, thiserror::Error)]
+enum PortError {
+    #[error("empty input")]
+    Empty,
+    #[error("not a number")]
+    NotANumber,
+    #[error("privileged port")]
+    PrivilegedPort,
+    #[error("out of range")]
+    OutOfRange,
+}
+
+fn parse_port(text: &str) -> Result<u16, PortError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(PortError::Empty);
+    }
+    let value = match trimmed.parse::<u16>() {
+        Ok(v) => v,
+        Err(_) => return Err(PortError::NotANumber),
+    };
+    if value < 1024 {
+        return Err(PortError::PrivilegedPort);
+    }
+    if value > 49151 {
+        return Err(PortError::OutOfRange);
+    }
+    Ok(value)
+}
+
+#[test]
+fn ordinary_port_is_accepted() {
+    assert_eq!(parse_port("8080"), Ok(8080));
+}
+
+#[test]
+fn lower_boundary_is_accepted() {
+    assert_eq!(parse_port("1024"), Ok(1024));
+}
+
+#[test]
+fn upper_boundary_is_accepted() {
+    assert_eq!(parse_port("49151"), Ok(49151));
+}
+
+#[test]
+fn above_u16_is_not_a_number() {
+    assert_eq!(parse_port("70000"), Err(PortError::NotANumber));
+}
+
+#[test]
+fn privileged_port_is_rejected() {
+    assert_eq!(parse_port("80"), Err(PortError::PrivilegedPort));
+}
+
+#[test]
+fn just_past_upper_boundary_is_rejected() {
+    assert_eq!(parse_port("49152"), Err(PortError::OutOfRange));
+}
+
+#[test]
+fn non_numeric_text_is_rejected() {
+    assert_eq!(parse_port("abc"), Err(PortError::NotANumber));
+}
+
+#[test]
+fn blank_text_is_empty() {
+    assert_eq!(parse_port("   "), Err(PortError::Empty));
+}
+
+#[test]
+#[should_panic(expected = "port text is pre-validated")]
+fn unwrapping_unvalidated_text_panics() {
+    parse_port("abc").expect("port text is pre-validated");
+}
+
+#[test]
+fn surrounding_whitespace_is_trimmed() -> Result<(), PortError> {
+    let port = parse_port("  8080  ")?;
+    assert_eq!(port, 8080);
+    Ok(())
+}
+
+fn main() {
+    match parse_port("8080") {
+        Ok(p) => println!("{p}"),
+        Err(e) => println!("{e}"),
+    }
+}
+```
+
+3. Report:
+
+```sh
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+4. Rows to add for a public API: a leading `+`, leading zeros, embedded whitespace, a negative number, a non-ASCII digit, and the empty string versus a whitespace-only string. Each is a decision the specification must state before the code can be right.
+5. The suite verifies the rows written, not the input space. Ten passing tests say ten decisions hold; they say nothing about the eleventh. Property-based testing and fuzzing (14.02.01) generate the cases you did not enumerate.
+
+Notes:
+
+1. Row 4 is the design decision worth defending: classifying `70000` as `out of range` would require parsing to a wider type first. Either is valid, but the table must state which, and the test must match.
+2. Splitting `NotANumber` from `OutOfRange` extends 05.03.01's two-variant `PortError` deliberately — a handler can retry a typo but not a policy violation. That is the 05.03.01 rule: split when handlers differ.
+3. The `should_panic` test documents a caller obligation rather than a function behaviour. It is legitimate, but it is not a substitute for the eight rows.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state what `cargo test` builds and why `main` is not run;
+- [ ] write named `#[test]` functions with the right assertion macro and a useful message;
+- [ ] predict an `assert_eq!` failure block including which side is `left`;
+- [ ] match a panic message correctly with `#[should_panic(expected = "…")]`;
+- [ ] write `Result`-returning tests and use `?` inside them;
+- [ ] diagnose a suite from its `running N tests` line and spot a weak assertion;
+- [ ] handle float comparison with exact data or an explicit tolerance;
+- [ ] test a caller-facing invariant by comparing the whole value before and after; and
+- [ ] turn an acceptance table into a suite where every row runs independently.
