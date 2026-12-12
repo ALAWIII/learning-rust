@@ -1,0 +1,459 @@
+---
+title: Option and Result (intro)
+description: Why absence and failure belong in the type; Some/None and Ok/Err; the non-closure combinators; get as the non-panicking route; and Option around a struct that borrows.
+page_id: 04.03.01
+location: Part 4 · Custom Data and Pattern Matching → 3 · Option and Result
+tier: Core
+Prerequisites: 04.02.01 — Enums and Algebraic Data Types
+time: "~40 min lesson + ~55 min exercises"
+format: Code and contracts — you read absence and failure as variants, then extract them without matching
+---
+
+# Option and Result (intro)
+
+You now have the tool that makes absence and failure ordinary: the enum. `Option` and `Result` are not new syntax and not compiler magic. They are two enums from the standard library, built from exactly the feature you learned in 04.02, and they carry the two most common "this might not be a value" situations in all of Rust.
+
+This page opens them in full, gives you the combinators that let you work with them without `match`, and discharges the non-panicking access Part 3 promised. The full pattern treatment is still ahead in 04.04; the error-handling policy and the `?` operator are Part 05.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Explain why absence belongs in the type rather than in a sentinel or a nullable reference.
+2. Read `Option` and `Result` as ordinary library enums, and choose between them by whether a reason is needed.
+3. Construct and query `Some`, `None`, `Ok`, and `Err` with concrete type arguments.
+4. Extract values with the non-closure combinators, and state which ones can panic.
+5. Convert between the two with `ok`, `err`, and `ok_or`, and say what each conversion discards.
+6. Use `get` as the non-panicking alternative to indexing, on slices and on text.
+7. Wrap a borrowing struct in `Option` without loosening its lifetime bound.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. `Excerpt<'a>` carries over from 03.09 unchanged, and the builder from 04.01.02 returns in the exercises. Nothing earlier is re-derived or given new fields.
+
+:::
+
+## 1. Why absence needs a type
+
+A lookup can fail to find anything. A parse can fail on bad input. Every language has to answer the same question: what does the function hand back when there is no value?
+
+One answer is a sentinel inside the normal type: `-999.0` for "no reading", an empty string for "not found", a null reference for "no object". You met the sentinel's cost in 02.05 — it is a convention, not a fact the compiler knows. Nothing stops arithmetic on `-999.0`, and nothing forces the caller to check.
+
+The nullable-reference answer is more structured but has a related weakness: the signature says `T`, while the value may be a special "nothing". The absence is invisible at the call site, so the check is optional and the failure surfaces later, wherever the value is finally used.
+
+Rust takes a third route. In safe code a reference is never null (03.05). Absence is not hidden inside `T`; it is a separate case of the type, and the type says so:
+
+```rust
+fn find(readings: &[f64], target: f64) -> Option<f64> {
+    for r in readings {
+        if *r == target {
+            return Some(*r);
+        }
+    }
+    None
+}
+```
+
+The signature `Option<f64>` tells the caller, before they write a line, that there may be nothing. There is no way to reach the `f64` inside without going through a method or a `match` that acknowledges the empty case.
+
+```mermaid
+flowchart TD
+    A["A lookup may find nothing"] --> B["Nullable reference style"]
+    A --> C["Rust style"]
+    B --> D["Signature says T, absence is a special value"]
+    D --> E["The check is optional at the call site"]
+    E --> F["Failure surfaces at the use site, far from the cause"]
+    C --> G["Signature says Option of T"]
+    G --> H["Absence is a variant the caller must handle"]
+    H --> I["No path reaches the inner value without acknowledging absence"]
+```
+
+:::note This comparison is about defaults, not carelessness
+
+Languages with nullable references are not careless: many add static null checks, annotations, or optional types of their own, and experienced teams use them well. The difference is where the default sits. Rust puts absence in the type by default and has no null reference in safe code. The cost is real too: you write more explicit handling, and `unwrap` is an escape hatch that panics rather than a proof of correctness. Rust forces explicitness, not correctness.
+
+:::
+
+## 2. The mental model: two library enums
+
+Here are the standard library's declarations, essentially as written:
+
+```rust
+enum Option<T> {
+    None,
+    Some(T),
+}
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+```
+
+:::note The type parameters are a forward reference
+
+`<T>` and `<T, E>` are generic parameters — generics are 07.01. You are reading the shape, exactly as in 01.04. Today you use these types with concrete arguments: `Option<f64>`, `Option<String>`, `Result<f64, String>`, `Result<f64, &'static str>`. Everything else about them is the enum you already know.
+
+:::
+
+Both are in the prelude, so `Option`, `Result`, `Some`, `None`, `Ok`, and `Err` need no import. That convenience is the only special treatment they get; the compiler does not check them differently from your own enums.
+
+The choice between them is one question: **does the empty case need to explain itself?**
+
+| Situation | Type | Why |
+| --- | --- | --- |
+| Index past the end of a slice | `Option` | there is simply nothing there |
+| A search finds no match | `Option` | absence is the whole answer |
+| Parsing `"abc"` as a number | `Result` | the caller needs to know why |
+| Opening a file that may not exist | `Result` | the reason changes what you do next |
+| An empty collection has no mean | `Option` | nothing to report, no failure |
+
+Absence is not failure. An empty slice is a perfectly valid input with no first element; a malformed number is a failure with a cause. Reaching for `Result` when there is nothing to say produces error types with one meaningless variant; reaching for `Option` when the caller needs a reason throws that reason away.
+
+## 3. Constructing and querying
+
+Construct the variants directly — they are constructors, exactly like your own enum's:
+
+```rust
+fn main() {
+    let found: Option<f64> = Some(21.5);
+    let missing: Option<f64> = None;
+    let parsed: Result<f64, &'static str> = Ok(7.0);
+    let failed: Result<f64, &'static str> = Err("not a number");
+
+    println!("{} {}", found.is_some(), found.is_none());
+    println!("{} {}", missing.is_some(), missing.is_none());
+    println!("{} {}", parsed.is_ok(), parsed.is_err());
+    println!("{} {}", failed.is_ok(), failed.is_err());
+}
+```
+
+```text
+true false
+false true
+true false
+false true
+```
+
+The annotations matter for `None` and `Err` in particular. `let x = None;` on its own leaves the payload type unknown, and the compiler refuses if nothing later constrains it — the same inference rule as any other generic type. Annotate the binding, or let a later use pin it down.
+
+The four query methods take `&self` and return `bool`. They read without consuming, so you can call them as often as you like. They answer "which variant is this?" without extracting anything, which makes them the cheapest tool when that is all you need.
+
+## 4. Getting the value out
+
+Extraction is where the receiver matters. Every extracting combinator takes `self` — it consumes the option or result, because it hands you the inner value:
+
+| Method | Receiver | Returns | Behaviour |
+| --- | --- | --- | --- |
+| `is_some`, `is_none` | `&self` | `bool` | queries an `Option` |
+| `is_ok`, `is_err` | `&self` | `bool` | queries a `Result` |
+| `unwrap` | `self` | `T` | panics on `None` or `Err` |
+| `expect` | `self` | `T` | panics with your message |
+| `unwrap_or` | `self` | `T` | uses your fallback instead |
+| `unwrap_or_default` | `self` | `T` | uses the type's default value |
+| `ok` | `self` | `Option<T>` | `Result` to `Option`, drops the error |
+| `err` | `self` | `Option<E>` | `Result` to `Option`, drops the success |
+| `ok_or` | `self` | `Result<T, E>` | `Option` to `Result`, supplies the error |
+
+```rust
+fn main() {
+    let found: Option<f64> = Some(21.5);
+    let missing: Option<f64> = None;
+
+    println!("{}", found.unwrap_or(0.0));
+    println!("{}", missing.unwrap_or(0.0));
+    println!("{}", missing.unwrap_or_default());
+
+    let text: Option<String> = None;
+    println!("[{}]", text.unwrap_or_default());
+}
+```
+
+```text
+21.5
+0
+0
+[]
+```
+
+`unwrap_or_default` uses the payload type's default: `0.0` for `f64`, `0` for integers, `false` for `bool`, an empty `String`. That default comes from a standard trait whose contract is 07.04; here you are using it mechanically.
+
+:::important unwrap and expect have a documented panic
+
+`unwrap` and `expect` are library methods with a Panics section in their API docs: `unwrap` panics on `None` or `Err`, `expect` panics with the message you supply. This is a library contract, not a language rule — nothing about `Option` forces a panic. Read that section before calling either (01.04). When to accept a panic versus propagating a failure is a policy decision, covered in 05.01. Until then, use `unwrap` in examples where the value is known present, and prefer `unwrap_or` when a fallback is meaningful.
+
+:::
+
+One ownership subtlety ties straight back to 03.04 and 04.02: `Option<f64>` is itself `Copy`, because its payload is. So a consuming call on it copies, and the binding survives — exactly as `Reading::into_value` did in 04.01.01. An `Option<String>` is not `Copy`, and `unwrap` consumes it for good.
+
+:::note Combinators that take closures come later
+
+`map`, `and_then`, `or_else`, `unwrap_or_else`, `is_some_and`, and `filter` all take a closure, and closures are 06.04. They are the idiomatic way to transform an inner value without extracting it, and they are worth the wait. Everything on this page works without them.
+
+:::
+
+## 5. Converting and reporting
+
+`ok`, `err`, and `ok_or` move between the two types. Each conversion either discards information or supplies it, and knowing which is the whole skill:
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed: Result<f64, _> = trimmed.parse();
+    parsed.ok().ok_or("not a number")
+}
+
+fn main() {
+    println!("{}", parse_reading("  21.5 ").unwrap_or(0.0));
+    println!("{}", parse_reading("").unwrap_or(-999.0));
+    println!("{}", parse_reading("abc").unwrap_or(-999.0));
+
+    let failed = parse_reading("abc");
+    println!("{}", failed.err().unwrap_or("no error"));
+}
+```
+
+```text
+21.5
+-999
+-999
+not a number
+```
+
+Read the chain in `parse_reading`: `str::parse` returns a `Result` whose error type is the standard library's parse error. `.ok()` turns it into `Option<f64>`, **discarding that error**; `.ok_or("not a number")` turns it back into a `Result` with an error of our choosing. That is a deliberate trade: we lose the detailed parse error and gain a simple, stable message. Designing error types that keep the detail is 05.03.
+
+In `main`, `failed.err()` gives `Option<&'static str>` — the error, discarding the success case — and `unwrap_or` supplies a fallback for the `Ok` case. No `match` needed.
+
+:::note The error type here is concrete
+
+`&'static str` and `String` are placeholders for a real error type. Custom error types, `std::error::Error`, and converting between them are 05.03; the `?` operator that removes this ceremony is 05.02.
+
+:::
+
+Sometimes no combinator fits. Formatting the two cases differently — a number one way, an error another — needs to inspect both payloads, and the combinators that would do it take closures. This is the one place a `match` preview earns its keep:
+
+:::note This is a read-only preview of match
+
+One arm per variant, plain identifier bindings, arms as expressions. No guards, no wildcards, no nested patterns. The full pattern language is 04.04.01.
+
+:::
+
+```rust
+fn report(r: Result<f64, &'static str>) -> String {
+    match r {
+        Ok(value) => format!("{value:.2}"),
+        Err(reason) => format!("error: {reason}"),
+    }
+}
+
+fn main() {
+    println!("{}", report(parse_reading("21.5")));
+    println!("{}", report(parse_reading("abc")));
+}
+```
+
+```text
+21.50
+error: not a number
+```
+
+The result is consumed by the `match`: the `Ok` arm copies out an `f64`, the `Err` arm copies out a `&'static str`. Both payloads are `Copy`, so nothing here is a move.
+
+## 6. Non-panicking access: get
+
+Indexing is the panicking route. `a[5]` on a three-element array panics at runtime (02.03); slicing text at a non-boundary panics too (03.07). Both have a non-panicking twin that returns `Option`:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", readings.get(1).unwrap_or(&0.0));
+    println!("{}", readings.get(5).unwrap_or(&0.0));
+
+    let s = "héllo";
+    println!("{}", s.get(0..3).unwrap_or("none"));
+    println!("{}", s.get(0..2).unwrap_or("none"));
+    println!("{}", s.get(1..3).unwrap_or("none"));
+}
+```
+
+```text
+21.5
+0
+hé
+none
+é
+```
+
+Slice `get` takes an index and returns `Option<&T>` — a borrow of the element, or `None` if the index is out of range. Note the fallback is `&0.0`, not `0.0`: the types must match, and `get` gave you a reference.
+
+Text `get` takes a byte range and returns `Option<&str>`. It returns `None` in **two** situations, and the second is the one people forget:
+
+| Range on `"héllo"` | Result | Why |
+| --- | --- | --- |
+| `0..3` | `Some("hé")` | 0 and 3 are boundaries |
+| `1..3` | `Some("é")` | 1 and 3 are boundaries |
+| `0..2` | `None` | 2 is inside the two-byte `é` |
+| `0..7` | `None` | past the six-byte end |
+
+`"héllo"` is six bytes with boundaries at 0, 1, 3, 4, 5, 6 (03.07). An out-of-range index and a non-boundary index both give `None` — `get` does not distinguish them, because for most callers "I cannot give you that view" is the whole answer. Strings in depth are 06.02.
+
+This is the general shape of a non-panicking API: the failure case moves from a runtime abort into the return type, where the caller must handle it.
+
+## 7. Option around a struct that borrows
+
+Part 3 promised `Option<Excerpt<'a>>` for the empty case. It composes exactly as you would expect — an enum payload can be any type, including a struct holding a reference:
+
+```rust
+struct Excerpt<'a> {
+    text: &'a str,
+}
+
+fn first_excerpt(text: &str) -> Option<Excerpt<'_>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Excerpt { text: trimmed })
+    }
+}
+
+fn main() {
+    let owned = String::from("  hello world  ");
+    let found = first_excerpt(&owned);
+    println!("{}", found.is_some());
+    let e = found.unwrap();
+    println!("{}", e.text);
+
+    let missing = first_excerpt("   ");
+    println!("{}", missing.is_none());
+}
+```
+
+```text
+true
+hello world
+true
+```
+
+Three things to read here:
+
+1. **Elision still applies.** One input lifetime assigns the elided output lifetime (03.08), so `Option<Excerpt<'_>>` borrows from `text`. The `Option` wrapper adds a case, not a lifetime.
+2. **The bound is unchanged.** An `Excerpt` inside `Some` still cannot outlive the text it points at. Wrapping in `Option` does not loosen anything; the compiler checks the struct's parameter exactly as before.
+3. **`Excerpt` is not `Copy`**, so `found.unwrap()` consumes `found`. The `is_some()` call before it only borrowed, and that borrow ended at its last use (03.06).
+
+You can supply a fallback struct too: `found.unwrap_or(Excerpt { text: "" })` gives an empty excerpt instead of panicking. Same combinator, a struct-shaped payload.
+
+## 8. Engineering notes
+
+**Choose by the question, not by habit.** Absence with nothing to explain is `Option`. Failure with a reason is `Result`. A sentinel like `-999.0` is neither — it is a convention the compiler cannot check, and 04.05 turns that observation into a modeling method.
+
+**`Option<bool>` is usually a smell.** Three states — true, false, unknown — sometimes genuinely exist, but often the type should be an enum with named cases (04.02). Ask what the third state means before reaching for it.
+
+**A fallback is a policy.** `unwrap_or(0.0)` says "treat missing as zero", which is right for a sum and wrong for a temperature. The value you choose is a domain decision, not a default to accept blindly.
+
+**`expect` messages should state an invariant, not an emotion.** `expect("config must have a title")` tells the next reader which assumption broke. The full policy — when a panic is acceptable at all — is 05.01.
+
+**Conversions lose information deliberately.** `ok()` drops the error, `err()` drops the success. Use them when the discarded side genuinely does not matter; when it does, keep the `Result` and let 05.02's `?` carry it onward.
+
+## 9. Common misconceptions
+
+:::warning Option is Rust's null
+
+There is no null reference in safe Rust. `Option` is an ordinary enum with two variants, and `None` is a value of that enum, not a special pointer. The difference is that the type names the absence, so handling it is not optional.
+
+:::
+
+:::warning Option and Result are compiler magic
+
+They are library enums in the prelude. The compiler checks them like any other enum. Their convenience methods are library contracts, documented on their API pages, with Panics sections you should read.
+
+:::
+
+:::warning unwrap is how you get the value out
+
+`unwrap` is one extractor, and it panics on the empty case. `unwrap_or` and `unwrap_or_default` never panic. Choosing among them is a policy decision (05.01), not a syntax detail.
+
+:::
+
+:::warning get panics on a bad index
+
+`get` is the non-panicking route: it returns `None`. Indexing with `[]` is the one that panics. On text, `get` also returns `None` for a range that is not on a character boundary.
+
+:::
+
+:::warning Wrapping in Option loosens the lifetime
+
+`Option<Excerpt<'a>>` still carries the struct's lifetime bound. The enum adds a case; it does not extend how long the borrowed data lives.
+
+:::
+
+## 10. Summary
+
+- Absence belongs in the type. A sentinel is an unchecked convention; a nullable reference hides the case in the signature; `Option` names it.
+- `Option` and `Result` are ordinary library enums in the prelude, used here with concrete type arguments. Generics are 07.01.
+- Choose by whether the empty case needs a reason: `Option` for absence, `Result` for failure.
+- Queries take `&self`; extractors take `self`. `unwrap` and `expect` panic by documented contract; `unwrap_or` and `unwrap_or_default` do not.
+- `ok`, `err`, and `ok_or` convert between the types, discarding or supplying one side.
+- `get` returns `Option` instead of panicking, on slices and on text; on text a non-boundary range also gives `None`.
+- `Option<Excerpt<'a>>` composes without loosening the struct's lifetime bound. Closure-taking combinators are 06.04; `?` is 05.02; error design is 05.03.
+
+### Self-check
+
+1. A function returns the first element of a slice, or nothing when the slice is empty. `Option` or `Result`?
+
+:::details Solution
+
+1. `Option`. An empty slice is valid input with no first element.
+2. There is no failure to explain, so an error type would have nothing to say.
+3. Absence, not failure.
+
+:::
+
+2. Which of `is_some`, `unwrap`, and `unwrap_or` consume the option, and which can panic?
+
+:::details Solution
+
+1. `is_some` takes `&self`: it does not consume and cannot panic.
+2. `unwrap` and `unwrap_or` take `self`: both consume.
+3. Only `unwrap` panics, on `None`. `unwrap_or` returns your fallback.
+
+:::
+
+3. What does `parsed.ok().ok_or("bad")` do to the original error?
+
+:::details Solution
+
+1. `ok()` converts `Result` to `Option`, discarding the original error value.
+2. `ok_or("bad")` converts back to `Result`, supplying a new error for the `None` case.
+3. The original detail is gone. Keeping it is 05.03's job.
+
+:::
+
+4. Why does `"héllo".get(0..2)` return `None` rather than panicking or returning `"h"`?
+
+:::details Solution
+
+1. Byte 2 falls inside the two-byte `é`, so it is not a character boundary.
+2. `get` is the non-panicking route and reports that it cannot produce a valid view.
+3. Returning `"h"` would silently change the requested range; `None` says the request could not be met.
+
+:::
+
+5. Is `Option<f64>` consumed for good by `unwrap`? What about `Option<String>`?
+
+:::details Solution
+
+1. `Option<f64>` is `Copy`, because `f64` is, so the call copies and the binding survives.
+2. `Option<String>` is not `Copy`, so `unwrap` moves it and the binding is unusable afterwards.
+3. The receiver says "takes ownership"; whether that is a move or a copy depends on the type (03.04).
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The standard library API docs](https://doc.rust-lang.org/std/) — the `Option` and `Result` pages, their combinators and Panics sections; slice and `str` `get` (canonical root; not re-browsed this turn).
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — enum items and expressions, the rules these types are built from (canonical root; not re-browsed this turn).
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — tutorial framing for `Option` and recoverable errors (canonical root; not re-browsed this turn).

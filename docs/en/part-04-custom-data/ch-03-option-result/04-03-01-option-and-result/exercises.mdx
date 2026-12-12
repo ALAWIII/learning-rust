@@ -1,0 +1,493 @@
+---
+title: "Exercises: Option and Result (intro)"
+description: Eight problems on choosing between absence and failure, constructing and querying variants, get on slices and text, combinator traces, diagnosing moves and panics, replacing a sentinel, and upgrading a builder to Option fields.
+page_id: 04.03.01 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 3 · Option and Result
+tier: Core
+Prerequisites: 04.03.01 lesson — Option and Result (intro)
+time: "~55 min"
+format: Code practice — choose, predict, diagnose and refactor snippets in your own project
+---
+
+# Exercises: Option and Result (intro)
+
+Eight problems, rising difficulty: choosing the type → constructing and querying → non-panicking access → tracing combinators → diagnosing refusals and panics → replacing a sentinel → upgrading a builder → designing a summary API.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Only the non-closure combinators from the lesson are needed; the one `match` in Exercise 8 uses the read-only preview shape, whose full treatment is 04.04.01.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Absence or failure (comprehension)
+
+For each situation, choose `Option` or `Result` and say why in one sentence.
+
+| # | Situation |
+| --- | --- |
+| 1 | The first element of a slice that may be empty |
+| 2 | Parsing a user's text as a number |
+| 3 | Looking up a name in a fixed list, where a miss is normal |
+| 4 | Reading a config value that must exist for the program to run |
+| 5 | The mean of a collection that may have no elements |
+
+:::details Hint
+
+Ask one question: does the empty case need to explain itself to the caller? If yes, `Result`; if the absence is the whole answer, `Option`.
+
+:::
+
+:::details Solution
+
+1. `Option` — an empty slice is valid input with no first element; nothing to explain.
+2. `Result` — the caller needs to know why the text was rejected.
+3. `Option` — a miss is an expected outcome, not a failure.
+4. `Result` — the reason matters, and the caller may report or recover differently.
+5. `Option` — no elements means no mean; that is absence, not an error.
+
+Why it matters: choosing wrongly gives you either an error type with one meaningless variant, or a lost reason the caller needed.
+
+:::
+
+## Exercise 2 ★★ — Construct and query (syntax)
+
+Write a program that builds four values — `Some(21.5)`, `None`, `Ok(7.0)`, and `Err("bad input")` — with concrete type annotations, and prints the two relevant queries for each.
+
+Acceptance: it compiles and prints exactly the expected output. State why the annotations on `None` and `Err` are needed.
+
+:::details Hint
+
+`Option<f64>` and `Result<f64, &'static str>` are the concrete types. The queries are `is_some`/`is_none` and `is_ok`/`is_err`; they take `&self`, so repeated use is fine.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the queries only read, so each value can be queried twice. `None` and `Err` need their payload types pinned by an annotation or a later use.
+
+2. Code:
+
+```rust
+fn main() {
+    let some: Option<f64> = Some(21.5);
+    let none: Option<f64> = None;
+    let ok: Result<f64, &'static str> = Ok(7.0);
+    let err: Result<f64, &'static str> = Err("bad input");
+
+    println!("{} {}", some.is_some(), some.is_none());
+    println!("{} {}", none.is_some(), none.is_none());
+    println!("{} {}", ok.is_ok(), ok.is_err());
+    println!("{} {}", err.is_ok(), err.is_err());
+}
+```
+
+3. Expected output:
+
+```text
+true false
+false true
+true false
+false true
+```
+
+4. Notes: without an annotation, `let x = None;` leaves the payload type unconstrained and the compiler refuses if nothing later determines it. `Some(21.5)` infers `f64` from the literal, but `None` has no literal to infer from.
+
+:::
+
+## Exercise 3 ★★ — Non-panicking access (code reading)
+
+Predict the exact output before running. `"héllo"` is six bytes with boundaries at 0, 1, 3, 4, 5, 6.
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", readings.get(1).unwrap_or(&0.0));
+    println!("{}", readings.get(5).unwrap_or(&0.0));
+
+    let s = "héllo";
+    println!("{}", s.get(0..3).unwrap_or("none"));
+    println!("{}", s.get(0..2).unwrap_or("none"));
+    println!("{}", s.get(1..3).unwrap_or("none"));
+    println!("{}", s.get(0..7).unwrap_or("none"));
+}
+```
+
+Then answer: why is the slice fallback `&0.0` rather than `0.0`? Which two different problems both produce `None` on text?
+
+:::details Hint
+
+Slice `get` returns `Option<&T>`; text `get` returns `Option<&str>`. A range must land on character boundaries at both ends and stay inside the string.
+
+:::
+
+:::details Solution
+
+1. `get(1)` is in range → `Some(&21.5)` → prints `21.5`.
+2. `get(5)` is out of range → `None` → the fallback `&0.0` prints `0`.
+3. `0..3` are both boundaries → `Some("hé")`.
+4. `0..2` ends inside `é` → `None` → `none`.
+5. `1..3` are both boundaries → `Some("é")`.
+6. `0..7` is past the six-byte end → `None` → `none`.
+
+Expected output:
+
+```text
+21.5
+0
+hé
+none
+é
+none
+```
+
+7. The fallback is `&0.0` because `get` returned `Option<&f64>`; `unwrap_or` must be given the same type the `Some` would hold.
+8. On text, an out-of-range range and a non-boundary range both give `None`. `get` does not distinguish them.
+
+Why it matters: `get` moves the failure from a runtime panic into the return type, where you must handle it.
+
+:::
+
+## Exercise 4 ★★★ — Trace the combinators (prediction)
+
+Predict the exact output, then answer the ownership question below.
+
+```rust
+fn main() {
+    let a: Option<f64> = Some(21.5);
+    let b: Option<f64> = None;
+    println!("{}", a.unwrap_or(0.0));
+    println!("{}", b.unwrap_or(0.0));
+    println!("{}", b.unwrap_or_default());
+
+    let r1: Result<f64, &'static str> = Err("bad");
+    println!("{}", r1.ok().is_none());
+    let r2: Result<f64, &'static str> = Err("bad");
+    println!("{}", r2.err().unwrap_or("none"));
+
+    let c: Option<f64> = None;
+    println!("{}", c.ok_or("missing").is_err());
+}
+```
+
+Question: `b` is used twice after consuming calls, and `a` survives its own. Why is that legal here, and what would change if the payload were `String`?
+
+:::details Hint
+
+Every extractor takes `self`. Whether that is a move or a copy depends on the type (03.04). `ok` drops the error; `err` drops the success; `ok_or` supplies one.
+
+:::
+
+:::details Solution
+
+1. `a.unwrap_or(0.0)` → `21.5`.
+2. `b.unwrap_or(0.0)` → `0`; `b.unwrap_or_default()` → `0` (the default for `f64`).
+3. `r1.ok()` discards the error and gives `None` → `true`.
+4. `r2.err()` gives `Some("bad")` → `bad`.
+5. `c.ok_or("missing")` gives `Err("missing")` → `true`.
+
+Expected output:
+
+```text
+21.5
+0
+0
+true
+bad
+true
+```
+
+6. `Option<f64>` is `Copy` because `f64` is, so the consuming calls copy and the bindings survive. With `Option<String>` the first consuming call would move, and the second use would be refused.
+
+Why it matters: the receiver tells you the call takes ownership; the type tells you whether that costs you the binding.
+
+:::
+
+## Exercise 5 ★★★ — Two refusals and a panic (error diagnosis)
+
+Each snippet behaves differently. For each, say whether the problem is a compile-time refusal or a runtime panic, state the rule, and give a minimal fix. Describe rules in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+let o = Some(String::from("x"));
+let s = o.unwrap();
+println!("{s} {:?}", o);
+```
+
+Snippet 2:
+
+```rust
+let x = None;
+println!("{}", x.is_some());
+```
+
+Snippet 3:
+
+```rust
+let b: Option<f64> = None;
+println!("{}", b.unwrap());
+```
+
+:::details Hint
+
+One is a move, one is inference, one is a documented library panic. Only two of them stop the build.
+
+:::
+
+:::details Solution
+
+1. Snippet 1 — compile-time refusal. `unwrap` takes `self`, and `Option<String>` is not `Copy`, so `o` is moved and cannot be printed afterwards. Fix: print `o` before unwrapping, or unwrap a clone (`o.clone().unwrap()`), or borrow instead of consuming.
+2. Snippet 2 — compile-time refusal. Nothing determines the payload type of `None`, so inference fails. Fix: `let x: Option<f64> = None;`.
+3. Snippet 3 — compiles, then panics at runtime. `unwrap` documents a panic on `None`. Fix: `b.unwrap_or(0.0)` if a fallback is meaningful, or handle the absence explicitly; whether a panic is acceptable here is 05.01's policy decision.
+
+Why it matters: the first two are the ownership and inference rules you already know; the third is a library contract you read in the Panics section. Confusing them wastes time debugging the wrong layer.
+
+:::
+
+## Exercise 6 ★★★ — Replace a sentinel (refactoring)
+
+This function reports "no readings" with an in-band sentinel. Refactor it to return `Option<f64>` and update the callers, keeping the reported numbers identical for the non-empty case.
+
+```rust
+fn largest(readings: &[f64]) -> f64 {
+    if readings.is_empty() {
+        return -999.0;
+    }
+    let mut best = readings[0];
+    for r in readings {
+        if *r > best {
+            best = *r;
+        }
+    }
+    best
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+    println!("{}", largest(&readings));
+    println!("{}", largest(&empty));
+}
+```
+
+Acceptance: the empty case is `None` rather than a magic number; the caller chooses the fallback; the non-empty result is unchanged.
+
+:::details Hint
+
+Return `Some(best)` at the end and `None` for the empty case. The caller then uses `unwrap_or` with whatever fallback its own domain wants.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `-999.0` is a valid `f64` that means "nothing" only by convention (02.05). Moving that case into the return type makes the caller acknowledge it, and lets different callers choose different fallbacks.
+
+2. Code:
+
+```rust
+fn largest(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut best = readings[0];
+    for r in readings {
+        if *r > best {
+            best = *r;
+        }
+    }
+    Some(best)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+    println!("{}", largest(&readings).unwrap_or(0.0));
+    println!("{}", largest(&empty).unwrap_or(0.0));
+    println!("{}", largest(&empty).is_none());
+}
+```
+
+3. Expected output:
+
+```text
+21.5
+0
+true
+```
+
+4. Notes: the fallback moved from the function to the caller, which is where the policy belongs. A caller that must not silently substitute zero can use `expect` with an invariant message, or propagate a `Result` instead — that decision is 05.01.
+
+:::
+
+## Exercise 7 ★★★★ — Upgrade the builder to Option fields (abstraction)
+
+The builder from 04.01.02 stores plain fields with defaults, so it cannot tell "the caller left this alone" from "the caller chose the default value". Rebuild it with `Option` fields so that distinction exists.
+
+Requirements:
+
+1. `Builder` holds `title: Option<String>` and `precision: Option<usize>`, both `None` at `new`.
+2. Consuming setters `title` and `precision` record `Some(value)`.
+3. `title_was_set(&self) -> bool` reports whether the caller set the title, regardless of its value.
+4. `build(self) -> ReportConfig` applies the defaults `"Report"` and `2` with `unwrap_or`.
+
+Acceptance: a builder that was never given a title and one given the title `"Report"` produce identical configs, but `title_was_set` distinguishes them.
+
+:::details Hint
+
+`is_some` reads without consuming, so `title_was_set` takes `&self`. `build` takes `self`, so it can move the `String` out with `unwrap_or`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `Option` records presence separately from value. The defaults move from `new` into `build`, so the builder retains the information that a field was never set.
+
+2. Code:
+
+```rust
+struct ReportConfig {
+    title: String,
+    precision: usize,
+}
+
+struct Builder {
+    title: Option<String>,
+    precision: Option<usize>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self { title: None, precision: None }
+    }
+
+    fn title(mut self, title: String) -> Self {
+        self.title = Some(title);
+        self
+    }
+
+    fn precision(mut self, precision: usize) -> Self {
+        self.precision = Some(precision);
+        self
+    }
+
+    fn title_was_set(&self) -> bool {
+        self.title.is_some()
+    }
+
+    fn build(self) -> ReportConfig {
+        ReportConfig {
+            title: self.title.unwrap_or(String::from("Report")),
+            precision: self.precision.unwrap_or(2),
+        }
+    }
+}
+
+fn main() {
+    let plain = Builder::new();
+    println!("{}", plain.title_was_set());
+    let a = plain.build();
+    println!("{} {}", a.title, a.precision);
+
+    let explicit = Builder::new().title(String::from("Report"));
+    println!("{}", explicit.title_was_set());
+    let b = explicit.build();
+    println!("{} {}", b.title, b.precision);
+}
+```
+
+3. Expected output:
+
+```text
+false
+Report 2
+true
+Report 2
+```
+
+4. Notes: `build(self)` owns the builder, so `self.title.unwrap_or(...)` moves the `String` out — a partial move of an owned value (03.03), which is allowed. `unwrap_or(String::from("Report"))` allocates the fallback even when it is unused; `unwrap_or_else` avoids that but takes a closure (06.04). This is the upgrade 04.01.02 promised.
+
+:::
+
+## Exercise 8 ★★★★ — Design a summary API (integrated, open-ended)
+
+Design two functions over a slice of readings:
+
+1. `mean(readings: &[f64]) -> Option<f64>` — `None` for an empty slice.
+2. `summarize(readings: &[f64]) -> Result<String, &'static str>` — `Err("no readings")` for an empty slice, otherwise `Ok` with the mean formatted to two decimals as `mean 8.50`.
+
+Acceptance: for `[7.0, 21.5, -3.0]` the summary is `mean 8.50`; for an empty slice the summary is an error and `mean` is `None`. No `Vec`, no iterators, no `?` — those are 06.01, 06.05, and 05.02. Several designs are valid; argue where you put the emptiness check.
+
+:::details Hint
+
+Sum with a `for` loop over the slice and divide by `readings.len() as f64`. `ok_or` turns the `Option` from `mean` into a `Result`. The one place a `match` preview helps is formatting the two cases differently.
+
+:::
+
+:::details Solution
+
+1. Reasoning: emptiness is absence for `mean` and a reportable failure for `summarize`, so the two return types differ deliberately. Checking emptiness once in `summarize` and once in `mean` is a small duplication that 05.02's `?` will remove.
+
+2. Code (one valid design):
+
+```rust
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for r in readings {
+        total += *r;
+    }
+    Some(total / readings.len() as f64)
+}
+
+fn summarize(readings: &[f64]) -> Result<String, &'static str> {
+    let value = mean(readings).ok_or("no readings")?;
+    Ok(format!("mean {value:.2}"))
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+    println!("{}", summarize(&readings).unwrap_or(String::from("unavailable")));
+    println!("{}", summarize(&empty).unwrap_or(String::from("unavailable")));
+    println!("{}", mean(&empty).is_none());
+}
+```
+
+3. Expected output:
+
+```text
+mean 8.50
+unavailable
+true
+```
+
+4. Notes: the total is `7.0 + 21.5 - 3.0 = 25.5`, and `25.5 / 3 = 8.5`, printed as `8.50`. **The `?` above is a forward reference to 05.02** — if you have not read that page, replace the `summarize` body with the preview form below, which uses only what this page taught:
+
+```rust
+fn summarize(readings: &[f64]) -> Result<String, &'static str> {
+    match mean(readings) {
+        Some(value) => Ok(format!("mean {value:.2}")),
+        None => Err("no readings"),
+    }
+}
+```
+
+5. Alternatives: guarding with `if readings.is_empty()` and then `unwrap_or(0.0)` also works and avoids `match`, at the cost of a redundant fallback. Putting the check only in `summarize` and letting `mean` return `0.0` for empty would be wrong — it hides absence behind a number, which is the sentinel problem again.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose between `Option` and `Result` by whether the empty case needs a reason;
+- [ ] construct and query `Some`, `None`, `Ok`, and `Err` with concrete type arguments;
+- [ ] extract with `unwrap`, `expect`, `unwrap_or`, and `unwrap_or_default`, and say which can panic;
+- [ ] convert with `ok`, `err`, and `ok_or`, and state what each discards;
+- [ ] use `get` on slices and text as the non-panicking route, including the boundary case;
+- [ ] wrap a borrowing struct in `Option` without loosening its lifetime bound; and
+- [ ] replace a sentinel with `Option` and upgrade a plain-field builder to `Option` fields.
