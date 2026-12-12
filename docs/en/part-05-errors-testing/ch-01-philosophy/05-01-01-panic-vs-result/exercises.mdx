@@ -1,0 +1,550 @@
+---
+title: "Exercises: panic vs Result"
+description: Eight problems on classifying failures, reading panic transcripts, predicting unwrap and expect messages, auditing unwrap sites, and designing a failure policy for P3.
+page_id: 05.01.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 1 · Philosophy
+tier: Core
+Prerequisites: 05.01.01 lesson — panic vs Result
+time: "~50 min"
+format: Policy, prediction and repair — snippets run in your own project
+---
+
+# Exercises: panic vs Result
+
+Eight problems, rising difficulty: classify failures → read a transcript → predict messages → diagnose a false invariant → audit unwrap sites → propagate by hand → design a policy → draft P3's boundary table.
+
+:::note How to work
+
+Type each solution into your own project and run it with `cargo run`. The helpers below are reused unchanged from Part 04; paste them once above your solutions. Expected output is given in `text` blocks; compare by eye.
+
+:::
+
+:::info Helpers reused from Part 04
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+
+#[derive(Debug, Clone)]
+struct Sku(String);
+
+impl Sku {
+    fn new(text: String) -> Result<Self, &'static str> {
+        if text.trim().is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Sku(text))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+```
+
+:::
+
+:::important Panic transcripts are trimmed
+
+The panic itself is a documented library contract; the exact wording and decorations such as a numeric thread id are implementation details and may differ on your toolchain. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Classify the failure (comprehension)
+
+For each situation, choose the channel — `Option`, `Result`, or panic — and give a one-line reason.
+
+| # | Situation |
+| --- | --- |
+| 1 | A typed SKU is not in the store, at the lookup layer (`Store::find`) |
+| 2 | The same miss at the command layer (`Store::apply_to`), which must report a reason |
+| 3 | A user types `abc` where a reading belongs |
+| 4 | A `Restock(0)` event arrives |
+| 5 | An index one past the end of a fixed array, computed by the caller |
+| 6 | The mean of an empty slice |
+| 7 | A `Sold` item receives a `Sell` event |
+| 8 | A helper receives an empty slice immediately after its caller returned early on empty |
+
+:::details Hint
+
+Ask the two questions in order: is a missing value normal with no reason needed? Can the caller reasonably do something different? Only "no" to both reaches panic.
+
+:::
+
+:::details Solution
+
+| # | Channel | Reason |
+| --- | --- | --- |
+| 1 | `Option` | Absence is normal at the lookup layer; no failure to explain |
+| 2 | `Result` | The command layer owes the caller a reason: `ok_or("unknown sku")` is the bridge |
+| 3 | `Result` | Anticipated input failure; the caller reports and retries |
+| 4 | `Result` | A domain rejection: `"restock must be positive"` |
+| 5 | Panic | A bad index is a caller bug; std indexing panics (02.03.01) |
+| 6 | `Option` | No readings, no mean — absence, not failure |
+| 7 | `Result` | `"sold is final"` is the state machine working correctly |
+| 8 | Panic | The empty case would violate a guarded invariant: `expect` stating it |
+
+Notes:
+
+1. Rows 1 and 2 are the same event at different layers — the channel is a property of the boundary, not of the event.
+2. Row 8 has a second valid answer: restructure so the impossible case cannot be written at all (04.05.01's modeling direction). Several rows admit defensible alternatives if you state the policy.
+
+:::
+
+## Exercise 2 ★ — Read the transcript (code reading)
+
+This complete program (the helper is the same one from the lesson) produces the transcript below:
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+fn main() {
+    let inputs = ["21.5", "abc"];
+    for text in inputs {
+        let value = parse_reading(text).unwrap();
+        println!("{value}");
+    }
+}
+```
+
+```sh
+thread 'main' panicked at src/main.rs:13:41:
+called `Result::unwrap()` on an `Err` value: "not a number"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+```
+
+Answer:
+
+1. What does the program print to stdout before panicking?
+2. Which loop iteration panics, and why?
+3. What does the message tell you about the payload, and how was it printed?
+4. How do you know the failed channel was `Result`, not `Option`?
+5. What does the `note:` line offer, and which page covers reading it?
+
+:::details Hint
+
+The location is line 13, column 41 in this exact file — the `unwrap` call. The payload's quotes are a formatting clue you have seen since 02.06.01.
+
+:::
+
+:::details Solution
+
+1. `21.5` — the first iteration succeeds and prints before the second panics.
+2. The second: `"abc"` fails to parse, so `parse_reading` returns `Err("not a number")` and `unwrap` panics.
+3. The payload is the `&'static str` `"not a number"`, printed with `{:?}` — hence the quotes. `Result::unwrap` requires the error type to be `Debug`.
+4. The message names `Result::unwrap()`; an `Option` panic says `Option::unwrap()` on a `None` value.
+5. A backtrace of the calls behind the panic, via `RUST_BACKTRACE=1`; reading it is 05.08.01.
+
+:::
+
+## Exercise 3 ★★ — Predict the messages (prediction)
+
+For each line, predict either the printed value or the panic message line (the line after `thread 'main' panicked at ...`). All helpers are the ones above.
+
+1. `println!("{}", parse_reading(" 7 ").unwrap());`
+2. `parse_reading("abc").unwrap();`
+3. `parse_reading("abc").expect("input was checked");`
+4. `Sku::new(String::from("   ")).unwrap();`
+5. `mean(&[]).unwrap();`
+
+:::details Hint
+
+`unwrap` uses a fixed wrapper around the payload's `Debug`; `expect` prepends your message and a colon. `Option` has its own wrapper with no payload.
+
+:::
+
+:::details Solution
+
+1. Prints `7` — trimming succeeds, and `f64` display prints `7.0` as `7` (02.02.02).
+2. Panic message:
+
+```text
+called `Result::unwrap()` on an `Err` value: "not a number"
+```
+
+3. Panic message:
+
+```text
+input was checked: "not a number"
+```
+
+4. Panic message:
+
+```text
+called `Result::unwrap()` on an `Err` value: "sku is blank"
+```
+
+5. Panic message:
+
+```text
+called `Option::unwrap()` on a `None` value
+```
+
+Notes:
+
+1. The fact of panicking is the documented contract; this exact wording is a library implementation detail, stable in practice but not guaranteed.
+2. Item 3's message is also a policy violation: it claims a check that never happened (lesson §4, message table, row 5).
+
+:::
+
+## Exercise 4 ★★ — Diagnose the false invariant (error diagnosis)
+
+A colleague writes:
+
+```rust
+fn reading_or_crash(text: &str) -> f64 {
+    parse_reading(text).expect("user input is always a number")
+}
+```
+
+1. What invariant does the message claim?
+2. Why is that claim false?
+3. Repair the design: give the function an honest signature and body, and show a caller that reports the failure and continues. No `?` yet.
+4. Name one context where the original line would be acceptable.
+
+:::details Hint
+
+Who controls `text`? An `expect` message may only claim what your own code guarantees.
+
+:::
+
+:::details Solution
+
+1. That `text` always parses as a number — that the input is guaranteed valid.
+2. The caller controls `text`. Nothing in the signature or the crate enforces the claim; the first user who types `abc` proves it false, at runtime, in production.
+3. The honest design keeps the failure as a value and lets the caller decide:
+
+```rust
+fn reading(text: &str) -> Result<f64, &'static str> {
+    parse_reading(text)
+}
+
+fn main() {
+    let inputs = ["21.5", "abc"];
+    for text in inputs {
+        match reading(text) {
+            Ok(v) => println!("{text:?}: {v}"),
+            Err(e) => println!("{text:?}: {e}"),
+        }
+    }
+}
+```
+
+```text
+"21.5": 21.5
+"abc": not a number
+```
+
+4. A test or prototype with fixed, known-good input (policy rule 3) — or a call site where the argument is a literal (rule 1), in which case the message should name the literal, not "user input".
+
+Notes:
+
+1. The repaired function is a pure delegation; that is fine. Its job is the honest signature, and 05.02.01 will make such plumbing shorter.
+2. The repair moves the decision to the layer that has the context — the application loop — exactly the library/application split from lesson §6.
+
+:::
+
+## Exercise 5 ★★★ — Audit four unwrap sites (debugging)
+
+Audit each numbered site against the policy: keep (upgrading the message where useful) or repair. Then give the repaired program's output.
+
+```rust
+fn main() {
+    let sku = Sku::new(String::from("B-2")).unwrap();      // site 1
+    let samples = ["7.0", "21.5", "-3.0"];
+    let first = parse_reading(samples[0]).unwrap();        // site 2
+    let user = "abc"; // stands in for caller-supplied text
+    let value = parse_reading(user).unwrap();              // site 3
+    let readings = [7.0, 21.5, -3.0];
+    let avg = mean(&readings).unwrap();                    // site 4
+    println!("{} {first} {value} {avg}", sku.as_str());
+}
+```
+
+:::details Hint
+
+Three sites are provably-present literals; one is caller-controlled in disguise. The comment on `user` is the tell.
+
+:::
+
+:::details Solution
+
+1. Site 1: keep, upgrade to `expect("literal SKU is non-blank")` — rule 1, message names the invariant.
+2. Site 2: keep, upgrade to `expect("literal sample parses")` — rule 1.
+3. Site 3: repair — rule 4. The value stands for caller input; handle the `Err` explicitly.
+4. Site 4: keep, upgrade to `expect("three literals are present")` — rule 1; the slice is a non-empty literal.
+
+Repaired program:
+
+```rust
+fn main() {
+    let sku = Sku::new(String::from("B-2")).expect("literal SKU is non-blank");
+    let samples = ["7.0", "21.5", "-3.0"];
+    let first = parse_reading(samples[0]).expect("literal sample parses");
+    let user = "abc"; // stands in for caller-supplied text
+    match parse_reading(user) {
+        Ok(v) => println!("{} {first} {v}", sku.as_str()),
+        Err(e) => println!("{} {first} rejected: {e}", sku.as_str()),
+    }
+    let readings = [7.0, 21.5, -3.0];
+    let avg = mean(&readings).expect("three literals are present");
+    println!("{avg}");
+}
+```
+
+```text
+B-2 7 rejected: not a number
+8.5
+```
+
+Notes:
+
+1. Falling back to `0.0` at site 3 would be a sentinel policy (02.05.01) — defensible only with a documented invalid-value rule; reporting is the safer default here.
+2. The readings are Part 03's datum: sum `25.5`, mean `8.5` — unchanged.
+
+:::
+
+## Exercise 6 ★★★ — Propagate by hand (implementation)
+
+Write this function from scratch:
+
+```rust
+fn parse_all(texts: &[&str]) -> Result<[f64; 3], &'static str>
+```
+
+Requirements:
+
+1. If `texts.len()` is not 3, return `Err("need exactly three readings")`.
+2. Parse each entry with `parse_reading`; on the first failure, return that failure's own reason — do not replace it with a new string.
+3. No `?` (05.02.01 owns it). Use `match` or `let else`.
+4. Predict the output of the three demo calls before running.
+
+:::details Hint
+
+`match` gives you the `Err` payload to return; a `let else` with a fixed string would throw the reason away. Indexing `texts[i]` is safe only because of the length check — comment the invariant.
+
+:::
+
+:::details Solution
+
+1. Check the length first; after that, indices `0..3` are provably in range — a rule-2 invariant worth a comment.
+2. Propagate with `match` so the payload survives:
+
+```rust
+fn parse_all(texts: &[&str]) -> Result<[f64; 3], &'static str> {
+    if texts.len() != 3 {
+        return Err("need exactly three readings");
+    }
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        // invariant: len == 3, so i is always in range
+        match parse_reading(texts[i]) {
+            Ok(v) => out[i] = v,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+```
+
+Demo calls and output:
+
+```rust
+println!("{:?}", parse_all(&["7.0", "21.5", "-3.0"]));
+println!("{:?}", parse_all(&["7.0", "x", "-3.0"]));
+println!("{:?}", parse_all(&["7.0"]));
+```
+
+```text
+Ok([7.0, 21.5, -3.0])
+Err("not a number")
+Err("need exactly three readings")
+```
+
+Notes:
+
+1. The `Err(e) => return Err(e)` arm is exactly the hand-written form 04.04.02 told you to learn and then stop writing: "Learn this form so you know what `?` means; then stop writing it by hand." The next page delivers the one-character version.
+2. A `let else` variant compiles but replaces the reason with a fixed string — the `double` lesson from 04.04.02 again. Preserving the payload is the requirement.
+
+:::
+
+## Exercise 7 ★★★★ — Two defensible policies (design, open-ended)
+
+A batch of readings arrives as `["7.0", "abc", "21.5"]`. Design two policies and implement both:
+
+1. **Interactive**: report each failure and keep going (P1's pattern).
+2. **Batch**: fail fast — report the first failure on the diagnostic channel and stop processing.
+
+For each, give the exact stdout (and stderr where used). Then argue when each policy is right, and name one more defensible variant.
+
+:::details Hint
+
+Both policies are correct; the difference is who the tool serves. stdout is the result channel, stderr the diagnostic channel (02.06.01). `break` exits the loop; `eprintln!` writes to stderr.
+
+:::
+
+:::details Solution
+
+Interactive:
+
+```rust
+fn main() {
+    let inputs = ["7.0", "abc", "21.5"];
+    for text in inputs {
+        match parse_reading(text) {
+            Ok(v) => println!("{v}"),
+            Err(e) => println!("rejected {text:?}: {e}"),
+        }
+    }
+}
+```
+
+```text
+7
+rejected "abc": not a number
+21.5
+```
+
+Batch:
+
+```rust
+fn main() {
+    let inputs = ["7.0", "abc", "21.5"];
+    for text in inputs {
+        match parse_reading(text) {
+            Ok(v) => println!("{v}"),
+            Err(e) => {
+                eprintln!("aborting at {text:?}: {e}");
+                break;
+            }
+        }
+    }
+}
+```
+
+stdout:
+
+```text
+7
+```
+
+stderr:
+
+```text
+aborting at "abc": not a number
+```
+
+Notes:
+
+1. Interactive fits a human at a terminal: every line gets an answer. Batch fits a pipeline: partial output after a known failure is worse than no output, so stop at the first bad record.
+2. A third defensible variant: a deliberate `expect` at the application boundary ("batch input is pre-validated"), accepting a panic as the fail-fast signal. Another: collect all failures and report them together at the end.
+3. The batch version here does not yet signal failure in its exit status; `main` returning `Result` arrives at 05.02.01–05.03.01. Whatever you choose, document it and apply it consistently — the invalid-value policy rule from 02.08.01.
+
+:::
+
+## Exercise 8 ★★★★ — Draft P3's failure policy (integrated)
+
+P3 (05.09.01) will be a multi-module CLI with errors and tests. Before any of that machinery, draft its failure policy and implement its two SKU boundaries:
+
+1. Write `build_roster() -> [Sku; 3]` for the literal roster `A-1`, `B-2`, `C-3`, using `expect` with invariant messages.
+2. Write `user_sku(text: &str) -> Result<Sku, &'static str>` for typed input.
+3. Draft a policy table with columns: input source, failure, channel, message rule — covering at least the roster, typed SKUs, typed readings, rejected events, and a broken internal invariant.
+4. Explain why `build_roster` may panic but `user_sku` must not, and name the pages that will replace the error strings and enforce `Sku`'s invariant.
+
+:::details Hint
+
+The roster is yours; the typed input is the caller's. That single difference decides both channels. The message rule column is where lesson §4's precondition style pays off.
+
+:::
+
+:::details Solution
+
+1. Both boundaries, implemented:
+
+```rust
+fn build_roster() -> [Sku; 3] {
+    [
+        Sku::new(String::from("A-1")).expect("literal SKU is non-blank"),
+        Sku::new(String::from("B-2")).expect("literal SKU is non-blank"),
+        Sku::new(String::from("C-3")).expect("literal SKU is non-blank"),
+    ]
+}
+
+fn user_sku(text: &str) -> Result<Sku, &'static str> {
+    Sku::new(String::from(text))
+}
+```
+
+2. A `main` that exercises them, and its output:
+
+```rust
+fn main() {
+    let roster = build_roster();
+    for sku in &roster {
+        println!("{}", sku.as_str());
+    }
+    println!("{:?}", user_sku("B-2"));
+    println!("{:?}", user_sku("   "));
+}
+```
+
+```text
+A-1
+B-2
+C-3
+Ok(Sku("B-2"))
+Err("sku is blank")
+```
+
+3. A model policy table (several wordings are valid):
+
+| # | Input source | Failure | Channel | Message rule |
+| --- | --- | --- | --- | --- |
+| 1 | Literal roster SKU | Blank literal | `expect` (panic) | Precondition: "literal SKU is non-blank" |
+| 2 | Typed SKU | Blank | `Result` | Reason: "sku is blank"; caller reports |
+| 3 | Typed reading | Empty / not a number | `Result` | Reason preserved; caller's policy decides continue or abort |
+| 4 | State-machine event | Rejected transition | `Result` | Domain reason, e.g. "sold is final" |
+| 5 | Internal count | Guard violated | panic | Precondition naming the guard |
+
+4. `build_roster` owns its inputs: a blank literal would be a bug in this file, so a precondition panic is honest (rules 1–2). `user_sku` does not own its input: blank is an anticipated failure the caller must handle (rule 4). The strings become an error enum at 05.03.01; privacy makes `Sku`'s invariant enforced rather than conventional at 05.06.01; P3 assembles it all at 05.09.01.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] classify a failure as `Result`, `Option`, or panic by asking who can recover;
+- [ ] read a panic transcript: thread, location, payload, and the backtrace offer;
+- [ ] predict `unwrap` and `expect` messages for both `Result` and `Option`;
+- [ ] spot an `expect` message that claims an invariant the code does not guarantee;
+- [ ] audit unwrap sites and justify or repair each against the policy;
+- [ ] propagate an error by hand without losing its reason — and explain what `?` will replace;
+- [ ] design and document a failure policy for an interactive or batch tool; and
+- [ ] draft a boundary table for P3 that later pages will discharge.

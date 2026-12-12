@@ -1,0 +1,351 @@
+---
+title: panic vs Result
+description: Which failures belong in Result, which in Option, and which deserve a panic — plus the unwrap/expect policy that makes Part 04's mechanical usage precise.
+page_id: 05.01.01
+location: Part 5 · Errors, Testing, Project Structure → 1 · Philosophy
+tier: Core
+Prerequisites: "04.06.01 — Mini-project P2: Inventory"
+time: "~40 min lesson + ~50 min exercises"
+format: Policy and diagnosis — you classify failures and audit real unwrap sites
+---
+
+# panic vs Result
+
+Part 04 ended with a working program: P2 Inventory rejects invalid events as `Err` values, stores its reasons as `&'static str`, and uses `unwrap` and `expect` mechanically on values that are known present — and those pages said so explicitly. Part 05 upgrades that program rather than replacing it. The first upgrade is not new syntax; it is a decision procedure. For every failure in your code, which channel does it travel on: a returned value, or a panic? This page gives you that procedure and the policy for the two methods that convert one channel into the other.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Classify a failure as recoverable (`Result`), mere absence (`Option`), or a broken invariant (panic).
+2. State what `panic!` actually does: message, source location, unwinding, process exit.
+3. Apply the unwrap/expect policy: when each is acceptable, and what an `expect` message must say.
+4. Audit existing code — including P2 — for unwrap sites, and justify or repair each one.
+5. Choose a failure policy at the library/application boundary.
+6. Read a panic transcript and locate the failing call.
+
+:::note What you will run
+
+Type the snippets into your own project — a scratch binary from 01.03.01 or your P2 project — and run them with `cargo run`. Every helper this page uses is reprinted here, unchanged from Part 04, so the page is self-contained. Panic transcripts in this book are trimmed: compare the message and the location, not the exact decoration. This page deliberately uses no `?` — that operator is the next page (05.02.01), and everything here works with Part 04 vocabulary.
+
+:::
+
+## 1. Why this page exists
+
+04.03.01 and 04.06.01 promised this page explicitly: when is a panic acceptable versus propagating a failure, and why should an `expect` message state an invariant rather than an emotion? Until now, `unwrap` was a mechanical tool. Mechanical use was fine where the value was provably present — but "provably" was doing quiet work, and it is time to make it loud.
+
+Choosing the wrong channel has a cost in each direction:
+
+1. Panicking on a recoverable failure turns ordinary input into a crash. A user types `abc` where a number belongs, and your tool dies with a stack transcript instead of saying "not a number" and asking again.
+2. Returning `Result` for an impossible case forces every caller to write handling code for something that cannot happen. That dead code is not harmless: it lies about the contract, and readers must study it to learn it is dead.
+
+The standard library's own framing, in the `std::error` module documentation, is that Rust has two complementary systems: the panic runtime represents **bugs detected in your program**; `Result` and error types represent **anticipated runtime failure modes**. The axis is not severity. A failure can be fatal to this request and still be a `Result`, because the caller can report it, retry, or choose a fallback. The axis is: *can the caller reasonably do something different?*
+
+## 2. The mental model: two channels, plus absence
+
+A failure is information. The design question is who receives it and how:
+
+| # | Channel | Who decides what happens next | Mechanism | Typical cases |
+| --- | --- | --- | --- | --- |
+| 1 | `Result<T, E>` | The caller, explicitly, with the reason in hand | An ordinary return value on the normal path | Bad input, rejected event, missing file |
+| 2 | `Option<T>` | The caller, explicitly, with no reason needed | An ordinary return value | Lookup miss, empty input to `mean` |
+| 3 | panic | Nobody — the current thread is done | Emergency exit: message, location, unwinding | Broken invariant, out-of-range index, impossible state |
+
+Absence versus failure is the 04.03.01 distinction: `Option` says "there is no value, and that is normal"; `Result` says "the operation failed, and here is why". Panic says neither — it says "continuing would be a bug".
+
+```mermaid
+flowchart TD
+    A["A step may fail or produce nothing"] --> B["Is a missing value normal, with no reason to report?"]
+    B -- "yes" --> C["Return Option"]
+    B -- "no" --> D["Can the caller reasonably handle the failure?"]
+    D -- "yes" --> E["Return Result with a meaningful error"]
+    D -- "no" --> F["The state is a bug or continuation is impossible"]
+    F --> G["panic! or expect stating the invariant"]
+```
+
+P2 already follows this shape: `Store::find` returns `Option<&mut Item>` because a miss is normal at the lookup layer; `Store::apply_to` turns that miss into `Err("unknown sku")` because at the command layer the caller needs a reason; `transition` returns `Err("sold is final")` because a rejected event is domain behavior, not a bug. Nothing in P2's state machine should panic — every rejection is an anticipated failure mode.
+
+## 3. What panic! actually does
+
+`panic!` is a macro (01.03.01) that uses the `format!` grammar (02.06.01):
+
+```rust
+panic!("sold item restocked");
+
+let n = 3;
+panic!("count {n} violates the invariant");
+```
+
+It diverges: its type is `!` (02.04.01), which is why it is legal in the `else` block of a `let else` (04.04.02). When it runs, on the default configuration:
+
+1. The message is formatted and printed to stderr with the source location of the panic.
+2. The current thread **unwinds**: its live values are dropped and its stack frames are torn down (drop order is 08.03.01; this book still writes no `Drop` impls).
+3. If the panicking thread is the main thread, the process exits with a non-zero status.
+
+Here is a complete program. `parse_reading` is reused unchanged from 04.03.01; paste the whole block into `src/main.rs`:
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+fn main() {
+    let text = "abc";
+    let value = parse_reading(text).unwrap();
+    println!("{value}");
+}
+```
+
+The run prints nothing to stdout and a transcript like this to stderr (trimmed; the location points at the `unwrap` call — line 12, column 37 in this exact file):
+
+```text
+thread 'main' panicked at src/main.rs:12:37:
+called `Result::unwrap()` on an `Err` value: "not a number"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+```
+
+Recent toolchains may also print a numeric thread id after the thread name; it varies per run. The `note:` line offers a backtrace — the full call chain behind the panic. Reading backtraces is 05.08.01.
+
+:::important What is a contract and what is a detail
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `unwrap`/`expect` panic on `Err`/`None` | Documented library contract (the Panics sections, 01.04.01) |
+| 2 | A panic prints a message and source location to stderr | Runtime behavior |
+| 3 | On the unwind path, the thread's live values are dropped | Language/runtime behavior (full treatment 08.03.01) |
+| 4 | Exact message wording, thread-id decoration, the exit status value | Implementation details — commonly 101, but not a guarantee |
+| 5 | Backtrace availability and format | Implementation detail (05.08.01) |
+
+:::
+
+Two boundary facts, so the model is honest:
+
+1. **Unwinding is a build setting.** The default on most targets unwinds; release profiles can select abort, which terminates without running drops (profiles: 09.08.01). Code must not rely on unwinding for correctness.
+2. **A panic is thread-local.** It ends the *current thread*. In a single-threaded program that is the whole process; with spawned threads the blast radius is different (10.01.01). The library offers `std::panic::catch_unwind`, but it takes a closure (06.04.01) and is not a try/catch idiom — Rust has no exceptions, and `Result` is the handling mechanism.
+
+## 4. The unwrap/expect policy
+
+Mechanically, both methods consume the value (03.03.01) and return the payload or panic. With `parse_reading` from §3 in the same file:
+
+```rust
+let a = parse_reading("21.5").unwrap();               // 21.5
+let b = parse_reading(" 7 ").expect("literal parses"); // 7.0
+```
+
+`Result::unwrap` and `Result::expect` require the error type to be `Debug`-printable, because the panic prints the `Err` payload with `{:?}` — one more reason every error enum in this book derives `Debug` (04.02.01). `expect` differs from `unwrap` only in the message: it prepends your text to the payload. It is not safer; it is more informative.
+
+The policy, as numbered rules:
+
+1. **Provably present.** The input is a literal or a value you just constructed, and success is statically known: `unwrap` is acceptable; prefer `expect` naming the reason. The `std::error` docs endorse exactly this case — their example is parsing a literal IP address.
+2. **Guarded invariant.** Violation would be a bug in *your* code, not in the input: `expect` with a message stating the invariant. The panic is then a bug report, not a failure report.
+3. **Tests and prototypes.** Failing loudly is the point. `unwrap` is fine; tests get their own treatment in 05.04.01.
+4. **Caller-controlled data.** User input, files, lookups, anything from outside: never `unwrap`/`expect` in library code. Return `Result` or `Option` and let the caller decide.
+5. **Just checked?** If you tested `is_some`/`is_ok` and then unwrapped, prefer the pattern that carries the value — `match`, `if let`, `let else` (04.04.01, 04.04.02). The check and the unwrap are two places that can drift apart; the pattern is one.
+
+Audited against those rules, typical sites look like this:
+
+| # | Site | Verdict | Why |
+| --- | --- | --- | --- |
+| 1 | `parse_reading("21.5").unwrap()` in an example | Acceptable | Rule 1: literal input, success statically known |
+| 2 | `Sku::new(String::from("A-1")).expect("literal SKU is non-blank")` | Acceptable | Rules 1–2: the invariant is named; violation is a bug in this line |
+| 3 | `parse_reading(user_text).unwrap()` | Unjustified | Rule 4: the caller controls the input |
+| 4 | `store.find(typed_sku).unwrap()` | Unjustified | Rule 4: a lookup miss is normal |
+| 5 | `is_some()` check, then `unwrap()` | Prefer a pattern | Rule 5: carry the value with the check |
+| 6 | Any `unwrap` inside a test | Acceptable | Rule 3: a wrong result should fail loudly |
+
+### What an expect message must say
+
+The `std::error` module documentation names two styles. "Expect as error message" describes what went wrong ("env variable is not set") — it usually repeats what the payload already says. "Expect as precondition" describes what *should* have held ("env variable should be set by the wrapper script") — it adds the assumption a debugger needs. The docs recommend the precondition style, with a memorable hint: phrase it around the word **should**. This book's rule is the same: the message states an invariant, not an emotion.
+
+| # | Message | Assessment |
+| --- | --- | --- |
+| 1 | `"should work"` | Emotion; states nothing |
+| 2 | `"unwrap failed"` | Restates the mechanism |
+| 3 | `"literal SKU is non-blank"` | States the invariant |
+| 4 | `"roster always contains A-1"` | States the invariant |
+| 5 | `"input was checked"` | Claims a check that does not exist — worse than useless |
+
+This is also the answer to the question Part 04 left open. P2 built its roster from literal SKUs and unwrapped values it had just proved present, and said so each time. Under rules 1–2, that was acceptable — this page does not retract it. What it adds is the discipline: name the invariant, audit every site, and never let rule 4 slip in behind a refactor.
+
+## 5. Worked examples on P2
+
+**The boundary.** The same failure changes channel at the layer boundary. `Sku::new` is library code: blank input is an anticipated failure, so it returns `Result`. Here is P2's `Sku`, reused unchanged from 04.06.01:
+
+```rust
+#[derive(Debug, Clone)]
+struct Sku(String);
+
+impl Sku {
+    fn new(text: String) -> Result<Self, &'static str> {
+        if text.trim().is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Sku(text))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+```
+
+The application layer decides what to do with the failure:
+
+```rust
+fn sku_from_user(text: &str) -> Result<Sku, &'static str> {
+    Sku::new(String::from(text))
+}
+
+fn main() {
+    match sku_from_user("A-1") {
+        Ok(sku) => println!("accepted {}", sku.as_str()),
+        Err(e) => println!("rejected: {e}"),
+    }
+    match sku_from_user("   ") {
+        Ok(sku) => println!("accepted {}", sku.as_str()),
+        Err(e) => println!("rejected: {e}"),
+    }
+}
+```
+
+```text
+accepted A-1
+rejected: sku is blank
+```
+
+No panic anywhere: both outcomes are normal for a tool that accepts typed input. Contrast the roster construction inside `main`, where the literals are yours and `expect("literal SKU is non-blank")` is the honest tool.
+
+**Std makes the same choice.** Indexing and `get` are the standard library's own version of this page:
+
+```rust
+let readings = [7.0, 21.5, -3.0];
+let third = readings[2];      // -3.0
+let fourth = readings.get(3); // None — absence as a value
+// readings[3] would panic: an out-of-range index is a caller bug
+```
+
+Indexing panics because a bad index is a bug in the calling code (02.03.01); `get` returns `Option` because "might not be there" is a normal question (04.03.01). Two APIs, two channels, one deliberate policy — and neither is "safer" in the abstract; they answer different questions.
+
+**Rejected events stay values.** In P2, `transition` returns `Err("sold is final")` or `Err("transition not allowed")` for rejected events. It would be wrong to panic there: a rejected event is the state machine working correctly, the domain saying no. `Item::apply` writes only on the `Ok` path — a rejection leaves the item untouched, which is exactly what a caller wants to be able to rely on.
+
+## 6. Engineering notes
+
+1. **Libraries report; applications decide.** Library code almost never panics on input it did not create. Application code may legitimately panic at its own boundary — a violated startup invariant, a provably-present literal — after the policy rules are satisfied.
+2. **Document your panics.** If your function can panic, its documentation says when — the Panics section habit from 01.04.01. A documented panic is a contract; an undocumented one is a trap.
+3. **Panic text is diagnostics, not API.** Never match on a panic message to make decisions. The same warning applies to `Err` strings: 04.06.01 Ex 8 showed that comparing `"unknown sku"` breaks the moment a message is reworded. 05.03.01 replaces P2's strings with an error enum for exactly this reason.
+4. **The policy relaxes deliberately, not accidentally.** Tests and prototypes opt out (rule 3); production paths do not inherit that relaxation when code is copied out of a prototype. Audit at the boundary.
+5. **Know the blast radius.** Unwind versus abort is a build setting (09.08.01); threads change what a panic kills (10.01.01). Neither is a reason to avoid panic for genuine bugs — they are reasons not to build control flow on it.
+6. **Cost, fairly stated.** A `Result` is an ordinary value on the normal path; the panic path is cold. Unwinding support has a binary-size cost — an implementation detail, and not a reason to avoid `Result`.
+
+## 7. Common misconceptions
+
+:::warning panic! is Rust's try/catch
+
+Rust has no exceptions. Unwinding is cleanup, not a handling mechanism; `catch_unwind` exists but is a boundary tool, not everyday control flow. The handling mechanism is `Result`, checked by the compiler at every call site.
+
+:::
+
+:::warning Severe errors should panic
+
+Severity is not the axis; recoverability is. A failure can end this request and still belong in `Result`, because the caller can report it, retry, or fall back. Panic is for bugs and impossible states, not for bad news.
+
+:::
+
+:::warning unwrap is always bad style
+
+On provably-present values, in tests, and in prototypes, `unwrap` is legitimate — the `std::error` docs say so explicitly. The policy is about justification, not prohibition. Part 04's mechanical usage on known-present values passes it.
+
+:::
+
+:::warning expect is safer than unwrap
+
+Both panic on the failure case, identically. `expect` only improves the message. Safety comes from the channel choice and the audit, not from the method name.
+
+:::
+
+:::warning A panic always kills the whole process
+
+A panic ends the current thread. In a single-threaded program that is the process; with spawned threads it is not (10.01.01). And under the abort strategy there is no unwinding at all (09.08.01).
+
+:::
+
+:::warning Returning Result everywhere is always better design
+
+A `Result` for a case that cannot happen forces dead handling code on every caller and misstates the contract. For broken invariants, a panic with a precondition message is the honest report.
+
+:::
+
+## 8. Summary
+
+1. Rust has two failure channels: `Result` (and `Option` for mere absence) on the normal path, panic on the emergency path. The axis is recoverability by the caller, not severity.
+2. `panic!` prints a message and location, unwinds the current thread, and ends the process when that thread is main. The fact of panicking is a contract; the wording and exit value are details.
+3. `unwrap` and `expect` convert a failure value into a panic. Both consume; `expect` only adds your message.
+4. The policy: provably present, guarded invariant, tests/prototypes — acceptable; caller-controlled data — never, in library code. Just-checked values belong in patterns, not a second unwrap.
+5. `expect` messages state the precondition — what *should* hold — not an emotion and not a restatement of the payload.
+6. P2's rejections are domain values, its literal-based unwraps were justified, and its error strings are the next debt: `?` at 05.02.01, an error enum at 05.03.01.
+
+### Self-check
+
+1. A user types an invalid number into your tool. Which channel, and why?
+
+:::details Solution
+
+`Result`. The caller can report it and ask again; this is an anticipated failure mode, not a bug.
+
+:::
+
+2. An internal counter goes negative despite a guard that should make that impossible. Which channel?
+
+:::details Solution
+
+Panic — a broken invariant is a bug in your code. `expect` with a message stating the guard is the honest report.
+
+:::
+
+3. What does `expect` add over `unwrap`?
+
+:::details Solution
+
+Only the message: your text is prepended to the panic. Both consume the value and both panic on the failure case.
+
+:::
+
+4. What must an `expect` message state?
+
+:::details Solution
+
+The precondition — what should hold, phrased so a reader learns the assumption that failed. Not an emotion, not a restatement of the payload.
+
+:::
+
+5. What happens to live values when a panic unwinds?
+
+:::details Solution
+
+They are dropped as the thread's frames unwind (drop order: 08.03.01). Under the abort strategy they are not — which is why correctness must not depend on unwinding.
+
+:::
+
+6. Why did Part 04's `unwrap` on literal SKUs pass this policy?
+
+:::details Solution
+
+Rule 1: the inputs were literals whose validity was statically known, and the pages said so. The upgrade is to name the invariant with `expect` and to keep auditing as the code grows.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The `std::error` module documentation](https://doc.rust-lang.org/std/error/) — "Error Handling in Rust" and "Common Message Styles": the two-systems framing and the expect-message guidance this page's policy follows.
+2. [The Book, ch. 9: Error Handling](https://doc.rust-lang.org/book/ch09-00-error-handling.html) — the recoverable/unrecoverable framing in tutorial form.
+3. [The Book, ch. 9.1: Unrecoverable Errors with `panic!`](https://doc.rust-lang.org/book/ch09-01-unrecoverable-errors-with-panic.html) — transcripts and `RUST_BACKTRACE`.
+4. [The Book, ch. 9.2: Recoverable Errors with `Result`](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) — propagation; its `?` section is next page's topic.
+5. [The `panic!` macro](https://doc.rust-lang.org/std/macro.panic.html) — the macro's own contract.
+6. [The `std::panic` module](https://doc.rust-lang.org/std/panic/) — hooks, `catch_unwind`, and the panic runtime surface.
+7. [`Result` API docs](https://doc.rust-lang.org/std/result/enum.Result.html) — the Panics sections for `unwrap` and `expect`, and the recommended message style.
+8. [`Option` API docs](https://doc.rust-lang.org/std/option/enum.Option.html) — the same contracts for the absence channel.
