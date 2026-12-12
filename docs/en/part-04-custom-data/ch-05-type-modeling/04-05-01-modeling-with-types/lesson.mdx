@@ -1,0 +1,410 @@
+---
+title: Modeling with Types
+description: Make illegal states unrepresentable with per-state enums; give primitives meaning with newtypes; validate once at a constructor; and know exactly where the guarantee stops.
+page_id: 04.05.01
+location: Part 4 · Custom Data and Pattern Matching → 5 · Type Modeling
+tier: Core
+Prerequisites: 04.04.02 — Pattern Conveniences
+time: "~40 min lesson + ~55 min exercises"
+format: Design and contracts — you count the states a type admits, then remove the ones the domain forbids
+---
+
+# Modeling with Types
+
+You now have every tool this Part teaches: struct forms, methods, constructors, enums, `Option`, `Result`, and the whole pattern language. This page is about choosing among them.
+
+Two techniques carry most of the weight. The first removes values your domain forbids from the set your type admits. The second gives a plain number or string a distinct identity, so the compiler can tell a temperature from a duration and a validated name from arbitrary text. Both are applications of one idea: a type is a claim about what values are meaningful, and you get to decide how strong that claim is.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Count the states a model admits and identify the ones the domain forbids.
+2. Replace a flag-plus-optional-field model with an enum whose variants carry exactly their own data.
+3. Explain what "make illegal states unrepresentable" buys, and what it does not.
+4. Use a newtype to give a representation a distinct identity, with accessors and conversions.
+5. Write a validating constructor, and state precisely where its guarantee stops.
+6. Weigh the cost of a stronger model against the bugs it removes.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. The readings array `[7.0, 21.5, -3.0]` returns, and the temperature constants are this example's values. The inventory model here is the small version of what 04.06.01 builds.
+
+:::
+
+## 1. Why model with types
+
+Every program has a domain: the things it talks about and the states those things can be in. Every type admits a set of values. Bugs cluster in the gap between the two — the values your type allows that your domain does not.
+
+You have already met the gap twice. In 02.05 a sentinel `-999.0` stood for "no reading", and nothing stopped arithmetic on it. Since 02.06, `struct Reading { value: f64, is_valid: bool }` has carried a flag, and nothing stopped a reading flagged valid whose value was meaningless. Both are the same defect: the type admits more than the domain does, and your code pays for it in checks, comments and discipline.
+
+Checks are not worthless. But a check runs when it runs, on the paths you remembered, and a reader cannot tell from the signature whether it happened. A type that excludes the bad values is checked everywhere, at compile time, for free — and it documents itself.
+
+This is the design pressure Part 3 kept pointing at. Here it becomes a procedure.
+
+## 2. The mental model: a type is a set of values
+
+Read every type as the set of values it can hold:
+
+| Type | Values it admits |
+| --- | --- |
+| `bool` | exactly two |
+| `u8` | 256 |
+| `Option<String>` | `None`, or any string |
+| a struct | the product of its fields' sets |
+| an enum | the sum of its variants' sets |
+
+That is the algebra from 04.02.01, now used as a design instrument. A model is a mapping from domain states to type values, and you can ask two questions about it:
+
+1. **Is every domain state representable?** If not, the model is too small — you will need sentinels or extra conventions.
+2. **Is every representable value a domain state?** If not, the model is too large — the surplus is where bugs live.
+
+Making illegal states unrepresentable is question two, answered by shrinking the type until the surplus is gone. The enum is the tool that shrinks it, because a sum can exclude combinations that a product cannot.
+
+```mermaid
+flowchart TD
+    A["Model the sold-or-available question"] --> B["Struct with a flag and an optional buyer"]
+    A --> C["Enum with one variant per state"]
+    B --> D["Four flag and buyer combinations"]
+    D --> E["Two are legal, two are illegal"]
+    E --> F["All four can be constructed"]
+    C --> G["Available carries a count"]
+    C --> H["Sold carries a buyer"]
+    G --> I["Only legal states exist"]
+    H --> I
+```
+
+## 3. Illegal states: the flag-and-field smell
+
+Here is the shape to watch for. An item is either on the shelf or sold, and a sale has a buyer:
+
+```rust
+struct Item {
+    quantity: u32,
+    is_sold: bool,
+    buyer: Option<String>,
+}
+```
+
+Three fields, three independent choices. The flag and the buyer give four combinations, and only two of them mean anything:
+
+| `is_sold` | `buyer` | Domain meaning |
+| --- | --- | --- |
+| `false` | `None` | on the shelf — legal |
+| `false` | `Some` | a buyer without a sale — illegal |
+| `true` | `None` | a sale with no buyer — illegal |
+| `true` | `Some` | sold to that buyer — legal |
+
+Half the combinations are illegal, and every one of them compiles:
+
+```rust
+let impossible = Item {
+    quantity: 3,
+    is_sold: true,
+    buyer: None,
+};
+```
+
+Three units still counted, marked sold, bought by nobody. The compiler accepts it because you told it these are three independent facts. They are not independent — that is the domain knowledge the type failed to record.
+
+The smell has a reliable signature: **a boolean or enum flag, plus fields that are only meaningful for some values of that flag.** Optional fields are the loudest version, because `Option` is already admitting "this may be absent" — and the flag is a second, unsynchronised admission of the same thing.
+
+## 4. The enum fix: each state carries its own data
+
+Collapse the flag and its dependent fields into one sum:
+
+```rust
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Sold { buyer: String },
+}
+
+fn describe(stock: &Stock) -> String {
+    match stock {
+        Stock::Available(n) => format!("{n} available"),
+        Stock::Sold { buyer } => format!("sold to {buyer}"),
+    }
+}
+
+fn main() {
+    let shelf = Stock::Available(3);
+    let gone = Stock::Sold { buyer: String::from("Ada") };
+    println!("{}", describe(&shelf));
+    println!("{}", describe(&gone));
+}
+```
+
+```text
+3 available
+sold to Ada
+```
+
+Read what changed:
+
+- `Available` carries a count and **has no buyer field**. There is nowhere to put one.
+- `Sold` carries a buyer and **has no count field**. A sold item cannot still be counted.
+- The `is_sold` flag is gone. The variant *is* the flag, and it cannot disagree with the payload.
+- `buyer` is a plain `String`, not an `Option<String>`. Inside `Sold`, a buyer always exists.
+
+The four-row table collapses to two rows, both legal. The illegal values were not forbidden by a check; they were removed from the type.
+
+:::important What this does and does not guarantee
+
+The guarantee is about **values that exist**: every `Stock` you can construct is meaningful. It is not a guarantee that inputs are valid. Someone will still type an empty name or a negative quantity; that data is rejected at the boundary into `Option` or `Result` (04.03.01), and only then becomes a `Stock`. Strong types move the checking to one place — they do not delete it.
+
+:::
+
+Note also that `describe` needs no fallback arm. In 04.04.01's exercises a status model needed a catch-all for inconsistent combinations; here there are none to catch. The `_` arm you delete is the bug class you removed.
+
+## 5. Newtype: giving a primitive a meaning
+
+The second technique addresses a different gap. `f64` admits every float, and your domain distinguishes Celsius from Fahrenheit, metres from seconds, a raw reading from a calibrated one. Those are all `f64`, so the compiler cannot tell them apart — and mixing them is a silent, expensive class of bug.
+
+A **newtype** is a single-field tuple struct (04.01.01) that gives one representation a distinct identity:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Celsius(f64);
+
+#[derive(Debug, Copy, Clone)]
+struct Fahrenheit(f64);
+
+impl Celsius {
+    fn new(degrees: f64) -> Self {
+        Self(degrees)
+    }
+
+    fn value(&self) -> f64 {
+        self.0
+    }
+
+    fn to_fahrenheit(&self) -> Fahrenheit {
+        Fahrenheit(self.0 * 9.0 / 5.0 + 32.0)
+    }
+}
+
+fn main() {
+    let body = Celsius::new(36.6);
+    println!("{:.1}", body.to_fahrenheit().value());
+
+    let readings = [7.0, 21.5, -3.0];
+    for r in readings {
+        let c = Celsius::new(r);
+        println!("{:.1} -> {:.1}", c.value(), c.to_fahrenheit().value());
+    }
+}
+```
+
+```text
+97.9
+7.0 -> 44.6
+21.5 -> 70.7
+-3.0 -> 26.6
+```
+
+`Celsius` and `Fahrenheit` have identical representations and are entirely different types. A function taking `Celsius` refuses a `Fahrenheit`, and refuses a bare `f64`. Conversion is an explicit, named operation — which is exactly where a unit bug becomes visible instead of plausible.
+
+Three naming conventions make the shape readable, and they are conventions from the API Guidelines rather than language rules (09.01):
+
+| Prefix | Meaning | Example here |
+| --- | --- | --- |
+| `new` | the primary constructor | `Celsius::new` |
+| `value` / `as_*` | cheap access to the inside, borrowing or copying | `value`, `as_str` |
+| `to_*` | a conversion that builds something new | `to_fahrenheit` |
+| `into_*` | a consuming conversion | — |
+
+:::note A newtype is not a type alias
+
+`type Celsius = f64;` introduces another name for the same type and checks nothing; `Celsius` and `f64` would be interchangeable. A newtype introduces a genuinely new type. Type aliases in full are 07.09.
+
+:::
+
+The distinction is compile-time. A newtype adds no tag and no indirection — it is not an enum — and its exact layout is an implementation detail (13.03).
+
+## 6. Validated newtypes, and where the guarantee stops
+
+A newtype can carry an **invariant**: a condition every value must satisfy. A label must not be blank; a port must not be privileged; a quantity must be non-zero. Put the check in the constructor and every value that gets built has passed it:
+
+```rust
+#[derive(Debug, Clone)]
+struct Label(String);
+
+impl Label {
+    fn new(text: String) -> Option<Self> {
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(Self(text))
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn main() {
+    let good = Label::new(String::from("core"));
+    let blank = Label::new(String::from("   "));
+    println!("{}", good.is_some());
+    println!("{}", blank.is_none());
+
+    let label = good.unwrap();
+    println!("[{}]", label.as_str());
+}
+```
+
+```text
+true
+true
+[core]
+```
+
+This is often called a smart constructor: an associated function (04.01.02) that returns `Option<Self>` or `Result<Self, E>` instead of `Self`, because construction can fail. Choose between them by the 04.03.01 rule — `Option` when rejection needs no explanation, `Result` when the caller needs a reason.
+
+`as_str` returns a borrowed view tied to `&self` by elision (04.01.01), so the label keeps ownership of its text. The accessor is the read path; there is no setter, so nothing can invalidate the value afterwards.
+
+:::important The guarantee stops at the module boundary
+
+In a single file, `Label(String::new())` still compiles: the tuple field is reachable from anywhere in the same module, so a caller can bypass the constructor. Here the invariant is a **documented convention**, not an enforced guarantee. What enforces it is privacy — put the type in its own module, keep the field private, and export only the constructor and accessors. Modules and visibility are 05.06. Until then, treat the constructor as the only sanctioned way in, and say so in a comment.
+
+:::
+
+:::warning Deriving Default would bypass the constructor
+
+`#[derive(Default)]` on `Label` produces an empty string without calling `new`, breaking the invariant on the spot. The same applies to any derive or code path that builds the value directly. `Clone` and `Copy` are safe here — duplicating a valid value yields a valid value — but a derive that invents a value from nothing is not. The `Default` contract is 07.04.
+
+:::
+
+Validate once, at the boundary where data enters, and let the types carry the proof afterwards. That is the practical payoff: a function taking `Label` never re-checks for blankness, and a reader of its signature knows why.
+
+## 7. Choosing and costing a model
+
+Stronger models are not free. Each technique buys something and charges something:
+
+| Technique | Buys | Costs |
+| --- | --- | --- |
+| Enum per state | illegal combinations gone; matches checked | more variants to handle; conversions at boundaries |
+| Newtype | meaning checked at every call | wrapping and unwrapping; no operators without methods |
+| Validating constructor | invalid values rejected once | every construction returns `Option` or `Result` |
+
+The newtype cost is real and worth naming: `Celsius + Celsius` does not work, because arithmetic operators are traits you would have to implement (07.05). Until then you write `a.value() + b.value()` and re-wrap, or add a method. That ceremony is the price of the check, and for a unit you mix up once a year it is worth paying.
+
+A procedure you can run on any model:
+
+1. **List the domain states in words.** "On the shelf with a count"; "sold to a named buyer".
+2. **Write the type you would reach for first**, and count its values.
+3. **Mark the surplus.** Every value with no domain meaning is a bug waiting for a path.
+4. **Shrink with a sum.** One variant per state, each carrying only its own data.
+5. **Name the representations that get confused**, and give each a newtype.
+6. **Put the remaining checks in constructors**, at the boundary, once.
+7. **Stop when the surplus is gone.** A model with no illegal values is finished; further splitting is ceremony.
+
+And know when not to bother. Two genuinely independent facts belong in a struct — that is what a product means. A short-lived local record with three fields and one reader does not need three newtypes. Model the states that cross function boundaries and outlive a single call; those are the ones a wrong value travels through.
+
+:::note Growth is where the check pays
+
+Adding a variant breaks every exhaustive `match` (04.04.01), so the compiler points at each site that must decide about the new state. Adding a payload to an existing variant breaks its constructors, so it points at each site that builds one. Both are the model telling you where the domain changed. A flag-based struct tells you nothing.
+
+:::
+
+## 8. Common misconceptions
+
+:::warning A newtype is just an alias with a nicer name
+
+An alias adds no checking; the types stay interchangeable. A newtype is a distinct nominal type, and passing the wrong one is refused. That refusal is the entire feature.
+
+:::
+
+:::warning Illegal states unrepresentable means the program cannot fail
+
+Invalid input still arrives. It is rejected at the boundary into `Option` or `Result`, and only valid data becomes your type. The guarantee is about values that exist, not about the world behaving.
+
+:::
+
+:::warning A validating constructor enforces the invariant
+
+Not within the same module, where the field is reachable. Privacy across module boundaries (05.06) is what turns the convention into a guarantee. Until then it is a documented rule, and derives like `Default` can break it.
+
+:::
+
+:::warning More types always means better design
+
+Every extra type costs conversions, wrapping and reader overhead. Model the states that cross boundaries; leave genuinely independent fields as a struct. A model with no surplus is done.
+
+:::
+
+:::warning A newtype costs a runtime wrapper
+
+The check is compile-time. There is no tag and no indirection; a single-field tuple struct is not an enum. Exact layout is an implementation detail (13.03), not something the distinction changes.
+
+:::
+
+## 9. Summary
+
+- A type is a set of values; bugs live in the surplus between what it admits and what the domain means.
+- The smell is a flag plus fields that only matter for some flag values. The fix is a sum: one variant per state, each carrying only its own data.
+- Removing illegal states removes the catch-all arms that existed to handle them, and makes every constructible value meaningful.
+- A newtype is a single-field tuple struct giving a representation a distinct identity; conversions become named operations, and mixing meanings is refused.
+- A validating constructor returns `Option<Self>` or `Result<Self, E>` and checks once at the boundary. Within one module the invariant is a convention; privacy (05.06) makes it a guarantee.
+- Stronger models cost conversions and ceremony. Pay for the states that cross boundaries, and stop when the surplus is gone.
+
+### Self-check
+
+1. A struct has `is_paid: bool` and `payer: Option<String>`. How many of the four combinations are illegal, and how many compile?
+
+:::details Solution
+
+1. Two are illegal: paid with no payer, and unpaid with a payer.
+2. All four compile — the fields are independent choices.
+3. The gap between two and four is where the bugs live.
+
+:::
+
+2. Why does `Stock::Sold { buyer: String }` use a plain `String` rather than `Option<String>`?
+
+:::details Solution
+
+1. Inside the `Sold` variant a buyer always exists.
+2. The absence case is a different variant, not a different payload.
+3. An `Option` here would reintroduce the illegal "sold to nobody" state.
+
+:::
+
+3. What does a newtype guarantee that `type Celsius = f64;` does not?
+
+:::details Solution
+
+1. A distinct nominal type: `Celsius` and `f64` are not interchangeable.
+2. Passing a `Fahrenheit` or a bare float where `Celsius` is expected is refused.
+3. An alias is only another name for the same type and checks nothing.
+
+:::
+
+4. You wrote `Label::new` returning `Option<Self>`. Can a blank `Label` still exist in the same file?
+
+:::details Solution
+
+1. Yes. `Label(String::new())` builds one directly; the field is reachable in the same module.
+2. The constructor is a documented convention here, not an enforced invariant.
+3. Privacy across modules (05.06) is what enforces it.
+
+:::
+
+5. Does making illegal states unrepresentable remove the need to validate input?
+
+:::details Solution
+
+1. No. Invalid data still arrives from users, files and networks.
+2. It is rejected once at the boundary, into `Option` or `Result`.
+3. After that, functions taking the type can rely on the invariant without re-checking.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — struct and enum items, and the nominal typing rules a newtype relies on (canonical root; not re-browsed this turn).
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — tutorial framing for enums and modelling state (canonical root; not re-browsed this turn).
+- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the `new` / `as_` / `to_` / `into_` naming conventions (canonical root; not re-browsed this turn).
+- [The standard library API docs](https://doc.rust-lang.org/std/) — `Option` and `Result` as the return types of a validating constructor (canonical root; not re-browsed this turn).

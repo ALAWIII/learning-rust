@@ -1,0 +1,535 @@
+---
+title: "Exercises: Modeling with Types"
+description: Eight problems on counting illegal states, writing newtypes, reading a flag-based model, tracing a validating constructor, diagnosing refusals, refactoring a flag into an enum, and designing an invariant.
+page_id: 04.05.01 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 5 · Type Modeling
+tier: Core
+Prerequisites: 04.05.01 lesson — Modeling with Types
+time: "~55 min"
+format: Design practice — count, write, diagnose and refactor models in your own project
+---
+
+# Exercises: Modeling with Types
+
+Eight problems, rising difficulty: counting states → writing a newtype → reading a flag model → tracing validation → diagnosing refusals → refactoring a flag into an enum → designing an invariant → integrating both techniques.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Everything needed was taught in this Part; no trait implementations, generics or collections are required.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Count the surplus (comprehension)
+
+A booking is either held or confirmed, and a confirmation carries a reference code.
+
+```rust
+struct Booking {
+    seats: u32,
+    is_confirmed: bool,
+    confirmation: Option<String>,
+}
+```
+
+Answer:
+
+1. How many combinations do `is_confirmed` and `confirmation` admit?
+2. Which are legal in the domain, and which are not?
+3. How many of the illegal ones does the compiler refuse?
+4. Which field becomes unnecessary once the model is fixed?
+5. Is `seats` part of the surplus? Why or why not?
+
+:::details Hint
+
+Build the four-row table before answering. A field is part of the surplus only if some of its values are meaningless in every state.
+
+:::
+
+:::details Solution
+
+1. Four: two flag values times two payload shapes.
+2. Legal: not confirmed with `None`; confirmed with `Some`. Illegal: not confirmed with `Some` (a code without a confirmation), and confirmed with `None` (a confirmation without a code).
+3. None. All four compile, because the fields are independent.
+4. `is_confirmed` — the variant becomes the flag, so it cannot disagree with the payload.
+5. No. A seat count is meaningful in both states, so it can stay a plain field alongside the enum. Only the flag and its dependent field collapse.
+
+Why it matters: counting the surplus turns "this feels fragile" into a number you can act on.
+
+:::
+
+## Exercise 2 ★★ — Write a newtype (syntax)
+
+Declare `Meters(f64)` and `Centimeters(f64)`, both `#[derive(Debug, Copy, Clone)]`. Give `Meters` a constructor `new`, an accessor `value(&self) -> f64`, and `to_centimeters(&self) -> Centimeters`. Give `Centimeters` an accessor `value`. Then run:
+
+```rust
+fn main() {
+    let m = Meters::new(1.75);
+    println!("{:.0}", m.to_centimeters().value());
+    println!("{:.2}", m.value());
+}
+```
+
+Acceptance: it compiles and prints the expected output. State what the compiler would do with `let c: Centimeters = m;`.
+
+:::details Hint
+
+A tuple struct's field is `self.0`. Both methods only read, so both take `&self`. One metre is one hundred centimetres.
+
+:::
+
+:::details Solution
+
+1. Reasoning: two representations of the same quantity are two meanings, so they get two types. Conversion is a named method rather than an implicit coercion.
+
+2. Code:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Meters(f64);
+
+#[derive(Debug, Copy, Clone)]
+struct Centimeters(f64);
+
+impl Meters {
+    fn new(v: f64) -> Self {
+        Self(v)
+    }
+
+    fn value(&self) -> f64 {
+        self.0
+    }
+
+    fn to_centimeters(&self) -> Centimeters {
+        Centimeters(self.0 * 100.0)
+    }
+}
+
+impl Centimeters {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+fn main() {
+    let m = Meters::new(1.75);
+    println!("{:.0}", m.to_centimeters().value());
+    println!("{:.2}", m.value());
+}
+```
+
+3. Expected output:
+
+```text
+175
+1.75
+```
+
+4. Notes: `1.75` is exactly representable in binary (02.02.02), so `175.0` is exact and `{:.0}` prints `175`. `let c: Centimeters = m;` is refused — the types are distinct despite identical representations. That refusal is the point of the exercise.
+
+:::
+
+## Exercise 3 ★★ — Read a flag model (code reading)
+
+Predict the exact output, then answer the design question.
+
+```rust
+struct Ticket {
+    price: f64,
+    is_paid: bool,
+    payer: Option<String>,
+}
+
+fn describe(t: &Ticket) -> String {
+    match (&t.payer, t.is_paid) {
+        (Some(name), true) => format!("paid by {name}"),
+        (None, false) => format!("unpaid, {:.2}", t.price),
+        _ => String::from("inconsistent"),
+    }
+}
+
+fn main() {
+    let a = Ticket {
+        price: 9.5,
+        is_paid: true,
+        payer: Some(String::from("Ada")),
+    };
+    let b = Ticket { price: 9.5, is_paid: false, payer: None };
+    let c = Ticket { price: 9.5, is_paid: true, payer: None };
+    println!("{}", describe(&a));
+    println!("{}", describe(&b));
+    println!("{}", describe(&c));
+}
+```
+
+Question: what is the third arm for, and would it still be needed after the model is fixed?
+
+:::details Hint
+
+The tuple pattern matches the payload and the flag together. Ask which of the three values the domain actually permits.
+
+:::
+
+:::details Solution
+
+1. `a` matches `(Some, true)` → `paid by Ada`.
+2. `b` matches `(None, false)` → `unpaid, 9.50`.
+3. `c` matches neither → the catch-all → `inconsistent`.
+
+Expected output:
+
+```text
+paid by Ada
+unpaid, 9.50
+inconsistent
+```
+
+4. The third arm exists only to handle values the domain forbids: a sale with no buyer. After collapsing the flag and payer into one enum, that value cannot be constructed, the arm becomes unreachable, and the compiler would warn about it. Deleting the arm is the measurable win.
+
+:::
+
+## Exercise 4 ★★★ — Trace validation (prediction)
+
+Predict the exact output before running.
+
+```rust
+#[derive(Debug, Clone)]
+struct Name(String);
+
+impl Name {
+    fn new(text: String) -> Option<Self> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Self(trimmed.to_string()))
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+fn main() {
+    let a = Name::new(String::from("  Ada  "));
+    let b = Name::new(String::from("   "));
+    let c = Name::new(String::from("héllo"));
+    println!("{}", a.is_some());
+    println!("{}", b.is_none());
+    let a = a.unwrap();
+    println!("[{}] {}", a.as_str(), a.len());
+    let c = c.unwrap();
+    println!("[{}] {}", c.as_str(), c.len());
+}
+```
+
+Then answer: why does this constructor store the trimmed text rather than the original? Is `Name` `Copy`?
+
+:::details Hint
+
+`trim` returns a borrowed view; `to_string` allocates an owned copy. `len` counts bytes, not characters.
+
+:::
+
+:::details Solution
+
+1. `"  Ada  "` trims to `"Ada"`, non-empty → `Some`.
+2. `"   "` trims to `""`, empty → `None`.
+3. `"héllo"` trims to itself, non-empty → `Some`.
+4. `a.len()` is 3; `c.len()` is 6, because `é` occupies two bytes (03.07).
+
+Expected output:
+
+```text
+true
+true
+[Ada] 3
+[héllo] 6
+```
+
+5. Storing the trimmed text normalises at the boundary, so every later reader sees the canonical form and no caller has to trim again. Storing the original is also defensible if the whitespace is meaningful — it is a documented policy choice, as in 04.01.02's normalising builder.
+6. `Name` is not `Copy`: it holds a `String` (03.04). `Clone` is derived, so duplication is available and allocates.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. State the rule and give a minimal fix. Describe rules in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+let f = Fahrenheit(212.0);
+let c: Celsius = f;
+```
+
+Snippet 2:
+
+```rust
+let s = Stock::Sold {};
+```
+
+Snippet 3:
+
+```rust
+fn take_name(l: &Label) -> String {
+    l.0
+}
+```
+
+:::details Hint
+
+One is about nominal typing, one about constructing a struct-like variant, one about ownership behind a reference.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: `Fahrenheit` and `Celsius` are distinct nominal types despite identical representations. Fix: convert explicitly, or accept the value as `Fahrenheit`. There is deliberately no implicit conversion.
+2. Snippet 2: `Sold` is a struct-like variant with a required `buyer` field. Fix: `Stock::Sold { buyer: String::from("Ada") }`.
+3. Snippet 3: `l.0` tries to move a `String` out of a shared reference, which is refused (03.05). Fix: `l.0.clone()`, or `l.as_str().to_string()` if you want to go through the accessor.
+
+Why it matters: the first two refusals are the model working as designed; only the third is a mistake in the code rather than in the call.
+
+:::
+
+## Exercise 6 ★★★★ — Refactor a flag into an enum (refactoring)
+
+Rewrite the `Ticket` model from Exercise 3 so the inconsistent value cannot be constructed. Keep the two legal reports byte-for-byte identical, and delete the code that handled the illegal case.
+
+Acceptance:
+
+1. `Ticket` is an enum with one variant per state, each carrying only its own data.
+2. A paid ticket reports `paid by Ada`; an unpaid one reports `unpaid, 9.50`.
+3. There is no catch-all arm and no `inconsistent` string.
+4. Constructing "paid with no payer" no longer compiles.
+
+:::details Hint
+
+The unpaid state needs a price; the paid state needs a payer and, if you still report it, a price. Use `..` to ignore fields an arm does not use.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the flag and the optional payer are one fact. Two variants remove both illegal combinations, and the catch-all arm has nothing left to catch.
+
+2. Code:
+
+```rust
+#[derive(Debug)]
+enum Ticket {
+    Unpaid { price: f64 },
+    Paid { price: f64, payer: String },
+}
+
+fn describe(t: &Ticket) -> String {
+    match t {
+        Ticket::Unpaid { price } => format!("unpaid, {price:.2}"),
+        Ticket::Paid { payer, .. } => format!("paid by {payer}"),
+    }
+}
+
+fn main() {
+    let a = Ticket::Paid {
+        price: 9.5,
+        payer: String::from("Ada"),
+    };
+    let b = Ticket::Unpaid { price: 9.5 };
+    println!("{}", describe(&a));
+    println!("{}", describe(&b));
+}
+```
+
+3. Expected output:
+
+```text
+paid by Ada
+unpaid, 9.50
+```
+
+4. Notes: `payer` is a plain `String`, not an `Option`, because inside `Paid` it always exists. The third `println!` from Exercise 3 is gone — not suppressed, but unconstructible. Keeping `price` in both variants is a deliberate duplication: it is meaningful in both states, so it is not surplus. Matching `&Ticket` uses default binding modes (04.04.01), so nothing is moved.
+
+:::
+
+## Exercise 7 ★★★★ — Design an invariant (abstraction, open-ended)
+
+Design a `Port` newtype over `u16` whose invariant is "not a privileged port", meaning the value is at least 1024.
+
+Requirements:
+
+1. A constructor that rejects privileged values, returning either `Option<Self>` or `Result<Self, &'static str>` — choose one and justify it.
+2. An accessor `value(&self) -> u16`.
+3. These cases behave correctly: 80 rejected, 1023 rejected, 1024 accepted, 8080 accepted, 65535 accepted.
+
+Then answer: why does the constructor need no upper-bound check? Name one derive that would break this invariant and say why.
+
+:::details Hint
+
+`u16` already has a maximum. Think about what the primitive guarantees before writing a check for it. A derive that builds a value without calling the constructor is the danger.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the caller benefits from knowing *why* a port was rejected, so `Result` with a fixed message is the better contract (04.03.01). `Option` would be defensible if the only question were acceptance.
+
+2. Code (one valid design):
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Port(u16);
+
+impl Port {
+    fn new(value: u16) -> Result<Self, &'static str> {
+        if value < 1024 {
+            Err("privileged port")
+        } else {
+            Ok(Self(value))
+        }
+    }
+
+    fn value(&self) -> u16 {
+        self.0
+    }
+}
+
+fn main() {
+    for p in [80u16, 1023, 1024, 8080, 65535] {
+        match Port::new(p) {
+            Ok(port) => println!("{p}: {}", port.value()),
+            Err(reason) => println!("{p}: {reason}"),
+        }
+    }
+}
+```
+
+3. Expected output:
+
+```text
+80: privileged port
+1023: privileged port
+1024: 1024
+8080: 8080
+65535: 65535
+```
+
+4. No upper-bound check is needed because `u16` cannot exceed 65535 — the primitive already excludes everything above it. Let the representation carry what it already guarantees, and check only the surplus.
+5. `#[derive(Default)]` would produce `Port(0)`, a privileged value, without calling `new`. `Copy` and `Clone` are safe: duplicating a valid port yields a valid port.
+6. Within one module `Port(80)` still compiles, so the invariant is a convention until the field is private (05.06). An alternative design makes privileged ports a separate type rather than an error — legitimate if the domain genuinely handles both.
+
+:::
+
+## Exercise 8 ★★★★ — Integrate both techniques (integrated)
+
+Model an inventory item using a validated newtype for its name and an enum for its stock, then report over a fixed array.
+
+Requirements:
+
+1. `Label` is a newtype over `String` rejecting blank text, with `new` and `as_str`.
+2. `Stock` has `Available(u32)` and `Sold { buyer: String }`.
+3. `Item` holds a `Label` and a `Stock`, with `report(&self) -> String`.
+4. Two items report as shown; a blank name is rejected.
+5. No `Vec` (06.01) and no trait implementations (07.02).
+
+Acceptance: the output below, and no constructible `Item` whose name is blank or whose sold state lacks a buyer.
+
+:::details Hint
+
+The struct is the product — name and stock together. The enum is the sum — one stock state or the other. `report` only reads, so it takes `&self`. Iterate the array by reference.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the two techniques compose. The newtype guards the name's invariant; the enum removes the illegal stock combinations; the struct bundles two facts that genuinely are independent.
+
+2. Code:
+
+```rust
+#[derive(Debug, Clone)]
+struct Label(String);
+
+impl Label {
+    fn new(text: String) -> Option<Self> {
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(Self(text))
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Sold { buyer: String },
+}
+
+struct Item {
+    name: Label,
+    stock: Stock,
+}
+
+impl Item {
+    fn report(&self) -> String {
+        let detail = match &self.stock {
+            Stock::Available(n) => format!("{n} available"),
+            Stock::Sold { buyer } => format!("sold to {buyer}"),
+        };
+        format!("{}: {}", self.name.as_str(), detail)
+    }
+}
+
+fn main() {
+    let items = [
+        Item {
+            name: Label::new(String::from("widget")).unwrap(),
+            stock: Stock::Available(3),
+        },
+        Item {
+            name: Label::new(String::from("gadget")).unwrap(),
+            stock: Stock::Sold { buyer: String::from("Ada") },
+        },
+    ];
+    for item in &items {
+        println!("{}", item.report());
+    }
+    println!("{}", Label::new(String::from("  ")).is_none());
+}
+```
+
+3. Expected output:
+
+```text
+widget: 3 available
+gadget: sold to Ada
+true
+```
+
+4. Notes: the `unwrap` calls are on values known present in this demo; whether that is acceptable in real code is the policy decision of 05.01. `for item in &items` borrows the array, so nothing is consumed. Matching `&self.stock` uses default binding modes, so the `String` buyer is not moved out.
+5. Open question worth arguing: should `Sold` also record a price? Adding it breaks every `Sold` constructor, which the compiler will point at — and it does not reintroduce any illegal state, because a price is meaningful in that state. Adding an `is_sold` flag alongside the enum *would* reintroduce the surplus. That difference is the whole lesson. 04.06.01 builds the full state machine on this shape.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] count the values a model admits and mark the ones the domain forbids;
+- [ ] recognise the flag-plus-dependent-field smell and collapse it into a sum;
+- [ ] state what removing illegal states guarantees, and what it does not;
+- [ ] write a newtype with a constructor, an accessor and a named conversion;
+- [ ] write a validating constructor and choose between `Option` and `Result`;
+- [ ] explain why the invariant is a convention until the field is private; and
+- [ ] weigh a stronger model against its conversion cost, and stop when the surplus is gone.
