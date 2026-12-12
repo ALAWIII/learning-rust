@@ -1,0 +1,533 @@
+---
+title: File Layout and Re-exports
+description: Move modules into files without changing what they mean, and use pub use to publish an API that does not mirror your internal structure.
+page_id: 05.06.02
+location: Part 5 · Errors, Testing, Project Structure → 6 · Modules
+tier: Core
+Prerequisites: 05.06.01 — Modules and Visibility
+time: "~40 min lesson + ~45 min exercises"
+format: Layout and API design — you split a crate into files and flatten its public surface
+---
+
+# File Layout and Re-exports
+
+05.06.01 drew the module tree inline, closed the invariant hole with a private field, and left two promises: modules move into files, and `pub use` publishes a name. Both are here. The first is mostly mechanical once you know that **declarations create modules, not files**. The second is a design decision: your public API and your internal structure are allowed to disagree, and keeping them separate is what lets you refactor without breaking users.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Resolve a `mod name;` declaration to the file or files the compiler will load.
+2. Choose between the two folder layouts and apply one consistently.
+3. Explain why an undeclared `.rs` file is silently ignored.
+4. Publish a flattened API with `pub use`, including from private modules.
+5. Restrict a re-export with `pub(crate) use` and build an optional prelude.
+6. Diagnose the duplicate-module trap between `src/lib.rs` and `src/main.rs`.
+
+:::note What you will run
+
+Create a fresh scratch package (01.03.01) and add the files shown. Every file of each worked package is printed on this page, so nothing depends on an earlier project. Run programs with `cargo run`; test suites run exactly as in 05.04.01. Package and target theory — what a package is, how many targets it may hold, workspaces — is 05.07.01.
+
+:::
+
+## 1. Why this page exists
+
+A single file stops working somewhere around the point where you scroll to find a function. But splitting a crate into files is where three specific mistakes appear, and all three are silent or confusing rather than obvious:
+
+1. **The orphan file.** You create `src/format.rs`, write good code in it, and wonder why nothing can find it. The compiler never read it. No error mentions the file, because as far as the compiler is concerned it does not exist.
+2. **The accidental duplicate.** You add `mod inventory;` to `src/main.rs` because that is how you made it work in `src/lib.rs`. Now the same source is compiled into two different crates, producing two distinct types with the same name, and the error message talks about types that look identical.
+3. **The accidental API.** You make a module `pub` so a caller can reach one function, and in doing so publish the entire internal structure — every future reorganization becomes a breaking change.
+
+The fix for the first two is knowing the resolution rules exactly. The fix for the third is `pub use`, which lets you keep the internal tree private while publishing exactly the names you intend to support.
+
+## 2. The mental model: the tree is declared, the files are loaded
+
+05.06.01's rule stands: the module tree is a tree of *declarations*. A file module is just an inline module whose body was moved to another file:
+
+```rust
+mod readings;
+```
+
+is the same declaration as `mod readings { … }`, with the body relocated. The compiler resolves the name, finds the file, and parses it as that module's contents. Nothing about the file's existence declares anything.
+
+Two consequences follow, and they are the whole page in miniature:
+
+1. **A file with no declaration is not part of the crate.** It is not compiled, not checked, not warned about.
+2. **A file declared twice is compiled twice**, into whichever crates declared it. Two crates means two sets of nominal types.
+
+Re-exports sit on top of this. `pub use` does not move code or change the tree; it adds a *name* to a module's public surface that resolves to an item living elsewhere. The tree stays as it is; the API is a separate, curated list.
+
+## 3. Mechanics
+
+### Where the compiler looks
+
+The directory is derived from the **declaring file's** module path, not from the module name alone.
+
+| # | Declared in | Declaration | Files the compiler accepts |
+| --- | --- | --- | --- |
+| 1 | `src/lib.rs` or `src/main.rs` | `mod readings;` | `src/readings.rs` or `src/readings/mod.rs` |
+| 2 | `src/inventory.rs` | `pub mod sku;` | `src/inventory/sku.rs` or `src/inventory/sku/mod.rs` |
+| 3 | `src/inventory/mod.rs` | `pub mod sku;` | `src/inventory/sku.rs` or `src/inventory/sku/mod.rs` |
+| 4 | any module file | `mod tests { … }` | none — the body is inline |
+
+Providing **both** candidates for the same module is an error: the compiler will not guess which one you meant. Providing neither is also an error, and this one *does* name the module it could not find.
+
+### Two folder layouts
+
+Both of these express the identical tree:
+
+```text
+modern layout            mod.rs layout
+src/                     src/
+├── lib.rs               ├── lib.rs
+├── inventory.rs         └── inventory/
+└── inventory/               ├── mod.rs
+    └── stock.rs             └── stock.rs
+```
+
+The modern layout keeps a module's own code in `inventory.rs` beside the `inventory/` folder holding its children. The `mod.rs` layout puts that code inside the folder. Neither is more correct; consistency across a codebase is what matters. This book uses the modern layout.
+
+:::note The escape hatch
+
+`#[path = "support/helpers.rs"] mod helpers;` overrides the search, with the path taken relative to the declaring file's directory. It exists for unusual situations — sharing one file between test targets, for instance. Use it sparingly: it breaks the useful property that a reader can find a module's file by following its path.
+
+:::
+
+### use, pub use, and pub mod
+
+| # | Written | Effect on your module's public API |
+| --- | --- | --- |
+| 1 | `use p::X;` | none — a private local binding |
+| 2 | `pub use p::X;` | `X` becomes a public name of this module |
+| 3 | `pub(crate) use p::X;` | `X` becomes a crate-visible name of this module |
+| 4 | `pub mod m;` | the module and its path become public |
+| 5 | `mod m;` plus `pub use m::X;` | the path stays private; only `X` is published |
+
+Row 5 is the facade, and it is the reason this page exists. The item being re-exported must be visible **at the re-export site**; the module it lives in does not have to be public. A `pub` item inside a private module is visible to the crate root, so the crate root may republish it.
+
+### What re-exports carry
+
+1. Re-exporting a type also publishes its inherent methods and its public fields — whatever the type itself exposes.
+2. Re-exporting an enum publishes every variant, because variants inherit the enum's visibility (05.06.01).
+3. `pub use p::X as Y;` republishes under a different name, useful for avoiding collisions or for a nicer public spelling.
+4. `pub use p::*;` republishes every public name. It is convenient and fragile: an upstream addition silently changes your API.
+
+## 4. Worked examples
+
+### Program A — the smallest complete split
+
+A package with a private module and a flattened API. Four files, all printed.
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "reading-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+//! Reading helpers, split across files.
+
+mod readings;
+
+pub use crate::readings::{mean, parse_reading};
+```
+
+`src/readings.rs`
+
+```rust
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mean_of_three_readings() {
+        assert_eq!(mean(&[7.0, 21.5, -3.0]), Some(8.5));
+    }
+
+    #[test]
+    fn blank_is_rejected() {
+        assert_eq!(parse_reading("   "), Err("empty input"));
+    }
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    match reading_tools::mean(&[7.0, 21.5, -3.0]) {
+        Some(m) => println!("{m}"),
+        None => println!("no readings"),
+    }
+}
+```
+
+```text
+8.5
+```
+
+The suite reports two passing unit tests. Note what an external caller can and cannot write:
+
+1. `reading_tools::mean` — yes, republished at the root.
+2. `reading_tools::readings::mean` — no. `readings` is private, so the path is not available outside the crate, even though the function inside it is `pub`.
+
+That asymmetry is the facade. You may later split `readings.rs` into three files, rename the module, or move it under another parent, and every caller keeps compiling — because no caller ever named it.
+
+### Program B — the inventory split, nested and flattened
+
+The P2 module plan from 05.06.01, expressed in files. Package `inventory-tools`.
+
+```text
+inventory-tools/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs
+│   ├── main.rs
+│   ├── inventory.rs
+│   └── inventory/
+│       ├── sku.rs
+│       ├── sku/
+│       │   └── tests.rs
+│       └── stock.rs
+└── tests/
+    └── api.rs
+```
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "inventory-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+//! Inventory core: modules split by invariant, API flattened at the root.
+
+mod inventory;
+
+pub use crate::inventory::report;
+pub use crate::inventory::sku::Sku;
+pub use crate::inventory::stock::Stock;
+```
+
+`src/inventory.rs`
+
+```rust
+pub mod sku;
+pub mod stock;
+
+use crate::inventory::stock::{needs_restock, Stock};
+
+pub fn report(stock: Stock) -> String {
+    if needs_restock(stock) {
+        format!("{stock:?}: reorder")
+    } else {
+        format!("{stock:?}: ok")
+    }
+}
+```
+
+`src/inventory/sku.rs`
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sku(String);
+
+impl Sku {
+    pub fn new(text: String) -> Result<Self, &'static str> {
+        if text.trim().is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Sku(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests;
+```
+
+`src/inventory/sku/tests.rs`
+
+```rust
+use super::*;
+
+#[test]
+fn blank_is_rejected() {
+    assert_eq!(Sku::new(String::from("   ")), Err("sku is blank"));
+}
+
+#[test]
+fn the_field_is_reachable_inside() {
+    let raw = Sku(String::from("A-1"));
+    assert_eq!(raw.as_str(), "A-1");
+}
+```
+
+`src/inventory/stock.rs`
+
+```rust
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+pub(crate) const LOW_STOCK: u32 = 5;
+
+pub(crate) fn needs_restock(stock: Stock) -> bool {
+    matches!(stock, Stock::Available(n) if n < LOW_STOCK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_stock_is_flagged() {
+        assert!(needs_restock(Stock::Available(2)));
+        assert!(!needs_restock(Stock::Available(5)));
+    }
+}
+```
+
+`src/main.rs`
+
+```rust
+use inventory_tools::{report, Sku, Stock};
+
+fn main() {
+    let sku = Sku::new(String::from("B-2")).expect("literal SKU is non-blank");
+    println!("{}", sku.as_str());
+    println!("{}", report(Stock::Available(2)));
+    println!("{}", report(Stock::Available(5)));
+}
+```
+
+```text
+B-2
+Available(2): reorder
+Available(5): ok
+```
+
+`tests/api.rs`
+
+```rust
+use inventory_tools::{report, Sku, Stock};
+
+#[test]
+fn the_facade_exposes_the_constructor() {
+    let sku = Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+    assert_eq!(sku.as_str(), "A-1");
+}
+
+#[test]
+fn report_flags_low_stock() {
+    assert_eq!(report(Stock::Available(2)), "Available(2): reorder");
+    assert_eq!(report(Stock::Available(5)), "Available(5): ok");
+}
+```
+
+The suite reports three unit tests (two in `sku/tests.rs`, one in `stock.rs`) and two integration tests. Five details are worth naming:
+
+1. `mod inventory;` is private, yet three names are public. The internal tree is an implementation detail.
+2. `Sku`'s field stays private in its own file. Moving a module between files changes nothing about privacy — the boundary is the module, not the file.
+3. `#[cfg(test)] mod tests;` in `sku.rs` resolves to `src/inventory/sku/tests.rs`. The directory comes from the declaring file's path. This keeps a long test body out of the implementation file while leaving it a *descendant* of `sku`, so private access survives.
+4. `needs_restock` and `LOW_STOCK` are `pub(crate)`. The binary is a **different crate**, so it cannot call them; it goes through `report`, which is the published API. That is the boundary working, not an obstacle.
+5. `src/main.rs` declares no modules. It uses the library by name. §4's last example shows what happens otherwise.
+
+### Adding a prelude
+
+A prelude is an ordinary public module whose only content is re-exports, offered so callers can import the common names in one line. Append to `src/lib.rs`:
+
+```rust
+pub mod prelude {
+    pub use crate::inventory::report;
+    pub use crate::inventory::sku::Sku;
+    pub use crate::inventory::stock::Stock;
+}
+```
+
+A caller may now write `use inventory_tools::prelude::*;` instead of listing three names. Nothing about it is magic — it is a convention plus a glob import. Offer it as an option, keep the flat root names working, and keep it small: a prelude that imports twenty names is a prelude nobody can reason about.
+
+### The duplicate-module trap
+
+Change only `src/main.rs` in Program B, adding a declaration at the top:
+
+```rust
+mod inventory;
+
+use inventory_tools::{report, Sku, Stock};
+
+fn main() {
+    let mine = inventory::sku::Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+    let theirs: Sku = mine;
+    println!("{} {}", theirs.as_str(), report(Stock::Available(2)));
+}
+```
+
+This does not compile, and the reason is not a visibility mistake. `mod inventory;` in the binary's crate root loads `src/inventory.rs` **into the binary crate**, producing a second, independent `Sku` type. `inventory_tools::Sku` and the binary's `inventory::sku::Sku` are two distinct nominal types that happen to share a spelling and a source file. The assignment between them is a type mismatch.
+
+Two further symptoms make this worth recognizing on sight:
+
+1. The unit tests inside those files run **twice** — once in the library's test build, once in the binary's.
+2. Items used only by the library appear as dead code in the binary, because in that crate nothing calls them.
+
+The fix is one deletion: remove `mod inventory;` from `src/main.rs` and use the library by its crate name. A binary that needs its own private helpers may declare modules for them; it must not re-declare the library's.
+
+## 5. Engineering notes
+
+1. **Split by cohesion, not by line count.** A module per invariant — `sku`, `stock` — ages better than a module per hundred lines. The file tree should explain the design.
+2. **Publish names, not structure.** `pub use` at the crate root lets you reorganize files freely. Every `pub mod` you expose is a path you have promised to keep.
+3. **Keep the tree shallow.** Paths four levels deep are usually a sign that a facade is missing, not that the domain is deep.
+4. **One declaration per module.** Library and binary are separate crates; the binary consumes the library rather than rebuilding it.
+5. **Re-exporting a dependency's type is a promise.** If your API returns a type from another crate, that crate's breaking release becomes yours. Versioning consequences are 09.01.01; dependency selection is 05.07.01.
+6. **Prefer explicit re-exports to globs.** `pub use p::*;` changes your public API whenever upstream adds a name, without any edit from you.
+7. **Move tests with their module.** `#[cfg(test)] mod tests;` beside the implementation keeps private access and keeps the implementation file readable. Integration tests stay in `tests/` and see only the facade (05.05.01).
+8. **Consistency beats choice.** Both folder layouts are fine. Mixing them within one crate makes files hard to find for no benefit.
+
+## 6. Common misconceptions
+
+:::warning A .rs file in src/ is automatically part of the crate
+
+Only a `mod` declaration brings a file in. An undeclared file is never parsed, so it produces neither code nor warnings. If a module "cannot be found", check that someone declared it.
+
+:::
+
+:::warning pub use is just use with a keyword
+
+`use` binds a name privately for this module. `pub use` adds that name to your public API, which callers may depend on and which you must then keep working.
+
+:::
+
+:::warning You cannot re-export an item from a private module
+
+You can, and it is the standard facade. The item must be visible where you re-export it; the module path does not need to be public. That is exactly how a crate publishes three names while keeping its tree internal.
+
+:::
+
+
+:::warning main.rs should declare the same modules as lib.rs
+
+That compiles the same source into two crates and produces two incompatible sets of types, duplicated tests and phantom dead-code warnings. The binary uses the library by its crate name.
+
+:::
+
+:::warning Module paths follow the filesystem
+
+They follow the declaration tree. The filesystem is where the compiler loads bodies from, and `#[path]` can decouple the two entirely.
+
+:::
+
+:::warning Glob re-exports are free convenience
+
+`pub use p::*;` silently widens your public API when upstream adds a name, and it hides provenance from readers. Prefer a named list; reserve globs for a small, deliberate prelude.
+
+:::
+
+## 7. Summary
+
+1. `mod name;` declares a module whose body lives in another file; the directory is derived from the declaring file's module path.
+2. Two folder layouts express the same tree — `name.rs` beside `name/`, or `name/mod.rs`. Both candidates for one module is an error; an undeclared file is silently ignored.
+3. `pub use` republishes a name without changing the tree, and works from private modules — that is the facade that keeps internal structure refactoring-safe.
+4. Re-exports carry the item's own surface: methods, public fields, and every enum variant. `pub(crate) use` restricts the republished name to the crate.
+5. A prelude is an ordinary module of re-exports offered for glob import; keep it small and keep the flat names working.
+6. Library and binary are separate crates. Declaring the library's modules again in `src/main.rs` duplicates types and tests; consume the library by name instead.
+
+### Self-check
+
+1. `src/inventory.rs` contains `pub mod sku;`. Where does the compiler look?
+
+:::details Solution
+
+`src/inventory/sku.rs` or `src/inventory/sku/mod.rs`. The directory comes from the declaring file's module path, not from the crate root.
+
+:::
+
+2. You add `src/format.rs` and nothing else. What happens?
+
+:::details Solution
+
+Nothing. Without a `mod format;` declaration the file is never compiled, and no diagnostic mentions it.
+
+:::
+
+3. A module is private but its function is `pub`. Can the crate root republish the function?
+
+:::details Solution
+
+Yes. The function is visible at the crate root, so `pub use` works. The module's path stays unavailable to external callers.
+
+:::
+
+4. Why does `mod inventory;` in `src/main.rs` cause a type mismatch?
+
+:::details Solution
+
+It loads the same source into the binary crate, creating a second set of nominal types. The library's type and the binary's type are distinct despite identical names.
+
+:::
+
+5. Does moving a module from an inline block into its own file change its privacy?
+
+:::details Solution
+
+No. Privacy is a property of the module tree. Files only hold the bodies; the declarations and their visibility are unchanged.
+
+:::
+
+6. What does `pub(crate) use` accomplish that `pub use` does not?
+
+:::details Solution
+
+It republishes the name for the whole crate without making it part of the public API — internal sharing with no versioned promise.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Rust Reference — modules](https://doc.rust-lang.org/reference/items/modules.html) — declaration forms and the file-resolution rules.
+2. [The Rust Reference — use declarations](https://doc.rust-lang.org/reference/items/use-declarations.html) — re-exports, renaming and glob forms.
+3. [The Rust Reference — visibility and privacy](https://doc.rust-lang.org/reference/visibility-and-privacy.html) — why a re-export from a private module is legal.
+4. [The Book, ch. 7.5: Separating Modules into Different Files](https://doc.rust-lang.org/book/ch07-05-separating-modules-into-different-files.html) — the tutorial treatment of the split.
+5. [The Cargo Book — package layout](https://doc.rust-lang.org/cargo/guide/project-layout.html) — where `src/lib.rs`, `src/main.rs`, `src/bin/` and `tests/` live.
+6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — public-surface design; full treatment at 09.01.01.

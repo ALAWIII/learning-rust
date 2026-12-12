@@ -1,0 +1,681 @@
+---
+title: "Exercises: File Layout and Re-exports"
+description: Six problems on file resolution, splitting a crate, the orphan file, facade paths, the duplicate-module trap, and restructuring while keeping the public API stable.
+page_id: 05.06.02 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 6 · Modules
+tier: Core
+Prerequisites: 05.06.02 lesson — File Layout and Re-exports
+time: "~45 min"
+format: Layout, diagnosis and refactoring — every file you need is printed
+---
+
+# Exercises: File Layout and Re-exports
+
+Six problems, rising difficulty: resolve file paths → split a crate → find the orphan file → read a facade → diagnose the duplicate-module trap → restructure without breaking the API.
+
+:::note How to work
+
+Create a fresh scratch package (01.03.01). Every exercise prints the files it needs; add them and run with `cargo run`. Suites run exactly as in 05.04.01. Expected output is given in `text` blocks; test order and timing vary.
+
+:::
+
+:::important Diagnostics are described, not quoted
+
+Resolution failures, privacy rejections and type mismatches are explained in prose rather than reproduced as compiler text. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Where does the file go? (comprehension)
+
+For each row, give every file path the compiler would accept. Write "inline" when no file is involved.
+
+| # | Declaring file | Declaration |
+| --- | --- | --- |
+| 1 | `src/lib.rs` | `mod readings;` |
+| 2 | `src/lib.rs` | `mod readings { … }` |
+| 3 | `src/inventory.rs` | `pub mod sku;` |
+| 4 | `src/inventory/mod.rs` | `pub mod sku;` |
+| 5 | `src/inventory/sku.rs` | `#[cfg(test)] mod tests;` |
+| 6 | `src/main.rs` | `mod cli;` |
+
+Then answer:
+
+7. What happens if both candidate files exist for row 3?
+8. What happens if neither exists?
+
+:::details Hint
+
+The directory follows the declaring file's module path. A crate-root file starts at `src/`; a nested file starts at its own directory.
+
+:::
+
+:::details Solution
+
+| # | Accepted paths |
+| --- | --- |
+| 1 | `src/readings.rs` or `src/readings/mod.rs` |
+| 2 | inline — no file |
+| 3 | `src/inventory/sku.rs` or `src/inventory/sku/mod.rs` |
+| 4 | `src/inventory/sku.rs` or `src/inventory/sku/mod.rs` |
+| 5 | `src/inventory/sku/tests.rs` or `src/inventory/sku/tests/mod.rs` |
+| 6 | `src/cli.rs` or `src/cli/mod.rs` |
+
+7. An error: the module is ambiguous, and the compiler will not choose between the two candidates.
+8. An error naming the module it could not find, usually with the paths it tried.
+
+Notes:
+
+1. Rows 3 and 4 accept the same paths — the two folder layouts differ only in where the *parent's* body lives.
+2. Row 5 is the pattern that keeps a long test body out of the implementation file while remaining a descendant module.
+
+:::
+
+## Exercise 2 ★ — Split a crate (syntax)
+
+A single-file binary:
+
+`src/main.rs`
+
+```rust
+mod math {
+    pub fn quadruple(n: u32) -> u32 {
+        fn double(n: u32) -> u32 {
+            n * 2
+        }
+        double(double(n))
+    }
+}
+
+fn main() {
+    println!("{}", math::quadruple(3));
+}
+```
+
+Restructure into a package named `calc-tools` with:
+
+1. A library that declares the module and republishes `quadruple` at the root.
+2. The module in its own file.
+3. A thin binary that uses the library by crate name.
+4. Predict the output, and say whether `calc_tools::math::quadruple` is available to an external caller.
+
+:::details Hint
+
+`mod math;` in `src/lib.rs` loads `src/math.rs`. Keep the module private and republish only the function.
+
+:::
+
+:::details Solution
+
+1. `Cargo.toml`
+
+```toml
+[package]
+name = "calc-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+2. `src/lib.rs`
+
+```rust
+//! Arithmetic helpers.
+
+mod math;
+
+pub use crate::math::quadruple;
+```
+
+3. `src/math.rs`
+
+```rust
+pub fn quadruple(n: u32) -> u32 {
+    fn double(n: u32) -> u32 {
+        n * 2
+    }
+    double(double(n))
+}
+```
+
+4. `src/main.rs`
+
+```rust
+fn main() {
+    println!("{}", calc_tools::quadruple(3));
+}
+```
+
+Output:
+
+```text
+12
+```
+
+`calc_tools::math::quadruple` is **not** available externally: `math` is private, so the path is not published. Only the republished root name is.
+
+Notes:
+
+1. The nested `fn double` stays private inside `quadruple`; moving the module to a file changed nothing about it.
+2. The binary declares no modules. It consumes the library, which is what keeps one set of types.
+
+:::
+
+## Exercise 3 ★★ — The orphan file (diagnosis)
+
+A package named `orphan-demo` contains:
+
+`src/lib.rs`
+
+```rust
+mod readings;
+
+pub use crate::readings::mean;
+```
+
+`src/readings.rs`
+
+```rust
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+```
+
+`src/format.rs`
+
+```rust
+pub fn line(value: f64) -> String {
+    format!("{value:.2}")
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let m = orphan_demo::mean(&[7.0, 21.5, -3.0]).expect("three literals are present");
+    println!("{}", orphan_demo::format::line(m));
+}
+```
+
+1. Describe the failure in prose.
+2. Does the compiler warn about `src/format.rs` itself? Explain.
+3. Repair it so the binary prints the formatted mean, publishing only `line` and not the module path.
+4. Give the output.
+
+:::details Hint
+
+Files do not declare modules. Ask who declared `format`, and what the crate root republishes.
+
+:::
+
+:::details Solution
+
+1. The path `orphan_demo::format` does not resolve: no `mod format;` declaration exists anywhere, so the crate has no such module.
+2. No. `src/format.rs` was never parsed, so nothing is known about it — there is no unused-file diagnostic. Its contents could be anything, including code that would not compile, and the build would still succeed.
+3. Two edits. `src/lib.rs`:
+
+```rust
+mod format;
+mod readings;
+
+pub use crate::format::line;
+pub use crate::readings::mean;
+```
+
+`src/main.rs`:
+
+```rust
+fn main() {
+    let m = orphan_demo::mean(&[7.0, 21.5, -3.0]).expect("three literals are present");
+    println!("{}", orphan_demo::line(m));
+}
+```
+
+4. Output:
+
+```text
+8.50
+```
+
+Notes:
+
+1. `format.rs` needed no changes; its function was already `pub`. The missing piece was a declaration and a re-export.
+2. `{value:.2}` is the precision spec from 02.06.01, applied at the formatting boundary rather than to the stored value.
+
+:::
+
+## Exercise 4 ★★ — Read the facade (code reading)
+
+Package `facade-demo`:
+
+`src/lib.rs`
+
+```rust
+mod internal;
+
+pub mod extra;
+
+pub use crate::internal::api::{make, Thing};
+```
+
+`src/internal.rs`
+
+```rust
+pub mod api;
+```
+
+`src/internal/api.rs`
+
+```rust
+#[derive(Debug)]
+pub struct Thing;
+
+impl Thing {
+    pub fn new() -> Self {
+        Thing
+    }
+}
+
+pub fn make() -> Thing {
+    Thing::new()
+}
+```
+
+`src/extra.rs`
+
+```rust
+pub fn helper() -> u32 {
+    7
+}
+```
+
+From an **external** crate, say which lines compile and why:
+
+1. `use facade_demo::Thing;`
+2. `use facade_demo::internal::api::Thing;`
+3. `use facade_demo::make;`
+4. `use facade_demo::extra::helper;`
+5. `use facade_demo::internal;`
+6. `let t = facade_demo::Thing;`
+
+:::details Hint
+
+Two separate questions per line: is the item public, and is every module on the path reachable from outside?
+
+:::
+
+:::details Solution
+
+| # | Compiles? | Why |
+| --- | --- | --- |
+| 1 | Yes | `Thing` is republished at the crate root |
+| 2 | No | `internal` is private, so the path is unavailable externally |
+| 3 | Yes | `make` is republished at the root |
+| 4 | Yes | `extra` is `pub` and `helper` is `pub`, so the whole path is reachable |
+| 5 | No | `internal` is private; the module itself was never published |
+| 6 | Yes | `Thing` is a public unit struct, so its name is also a value (04.01.01) |
+
+Notes:
+
+1. Rows 1 and 2 are the same type reached by two paths, one published and one not. That is the facade in one comparison.
+2. Row 4 shows the cost of `pub mod`: `extra`'s path is now part of the API, and moving it later is a breaking change.
+3. Renaming `internal` to something else, or splitting `api.rs` into several files, breaks none of rows 1, 3, 4 or 6.
+
+:::
+
+## Exercise 5 ★★★ — The duplicate-module trap (debugging)
+
+Package `dup-demo`:
+
+`src/lib.rs`
+
+```rust
+mod counter;
+
+pub use crate::counter::Counter;
+```
+
+`src/counter.rs`
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct Counter {
+    pub value: u32,
+}
+
+impl Counter {
+    pub fn new() -> Self {
+        Counter { value: 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_at_zero() {
+        assert_eq!(Counter::new().value, 0);
+    }
+}
+```
+
+`src/main.rs`
+
+```rust
+mod counter;
+
+fn main() {
+    let mine = counter::Counter::new();
+    let theirs: dup_demo::Counter = mine;
+    println!("{theirs:?}");
+}
+```
+
+1. Describe the failure in prose. Why do the two types look identical in the message?
+2. Name two other symptoms this mistake produces.
+3. Repair the binary.
+4. Give the output and the test report after the repair.
+
+:::details Hint
+
+Count the crates that declared `counter`. Each declaration loads the file into a different compilation unit.
+
+:::
+
+:::details Solution
+
+1. A type mismatch. `mod counter;` in `src/main.rs` loads `src/counter.rs` into the **binary** crate, so `counter::Counter` and `dup_demo::Counter` are two distinct nominal types. They look identical in the diagnostic because both are spelled `Counter` and both come from a file named `counter.rs`; only the crate differs.
+2. Two more symptoms:
+   1. The unit test `starts_at_zero` runs twice — once in the library's test build, once in the binary's.
+   2. Items used only through the library appear as dead code in the binary, because nothing in that crate calls them.
+3. Repaired `src/main.rs`:
+
+```rust
+fn main() {
+    let theirs = dup_demo::Counter::new();
+    println!("{theirs:?}");
+}
+```
+
+4. Output:
+
+```text
+Counter { value: 0 }
+```
+
+Test report — one unit test, in the library only:
+
+```sh
+running 1 tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Notes:
+
+1. The rule is one declaration per module. A binary may declare modules for its own private helpers; it must not re-declare the library's.
+2. If the binary genuinely needs a helper the library does not publish, the answer is a `pub(crate)` item plus a public function that uses it — not a second copy of the source.
+
+:::
+
+## Exercise 6 ★★★★ — Restructure without breaking the API (integrated, open-ended)
+
+Package `api-demo` currently keeps everything in one file:
+
+`src/lib.rs`
+
+```rust
+mod inventory {
+    pub mod sku {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Sku(String);
+
+        impl Sku {
+            pub fn new(text: String) -> Result<Self, &'static str> {
+                if text.trim().is_empty() {
+                    return Err("sku is blank");
+                }
+                Ok(Sku(text))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+    }
+
+    pub mod stock {
+        #[derive(Debug, Copy, Clone, PartialEq)]
+        pub enum Stock {
+            Available(u32),
+            Reserved(u32),
+            Sold(u32),
+        }
+
+        pub(crate) const LOW_STOCK: u32 = 5;
+
+        pub(crate) fn needs_restock(stock: Stock) -> bool {
+            matches!(stock, Stock::Available(n) if n < LOW_STOCK)
+        }
+    }
+
+    pub fn report(stock: stock::Stock) -> String {
+        if stock::needs_restock(stock) {
+            format!("{stock:?}: reorder")
+        } else {
+            format!("{stock:?}: ok")
+        }
+    }
+}
+
+pub use crate::inventory::report;
+pub use crate::inventory::sku::Sku;
+pub use crate::inventory::stock::Stock;
+```
+
+`src/main.rs`
+
+```rust
+use api_demo::{report, Sku, Stock};
+
+fn main() {
+    let sku = Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+    println!("{}", sku.as_str());
+    println!("{}", report(Stock::Available(2)));
+}
+```
+
+Requirements:
+
+1. Split into files using the modern layout, with `sku` and `stock` as separate module files under `inventory`.
+2. Move the `Sku` tests into their own file, keeping private access.
+3. Add a prelude module.
+4. **The existing `src/main.rs` must keep compiling unchanged.** That is the acceptance test for the refactor.
+5. Add one integration test that uses the prelude.
+6. Give the tree, the output, and one sentence on what a caller could never have depended on.
+
+Several file arrangements satisfy this; the unchanged binary is the check.
+
+:::details Hint
+
+The three root re-exports are the contract. As long as they still resolve to the same items, the internal tree can change freely. Tests stay descendants of `sku`.
+
+:::
+
+:::details Solution
+
+1. The tree:
+
+```text
+api-demo/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs
+│   ├── main.rs
+│   ├── inventory.rs
+│   └── inventory/
+│       ├── sku.rs
+│       ├── sku/
+│       │   └── tests.rs
+│       └── stock.rs
+└── tests/
+    └── prelude.rs
+```
+
+2. `src/lib.rs`
+
+```rust
+//! Inventory core with a stable, flattened API.
+
+mod inventory;
+
+pub use crate::inventory::report;
+pub use crate::inventory::sku::Sku;
+pub use crate::inventory::stock::Stock;
+
+pub mod prelude {
+    pub use crate::inventory::report;
+    pub use crate::inventory::sku::Sku;
+    pub use crate::inventory::stock::Stock;
+}
+```
+
+3. `src/inventory.rs`
+
+```rust
+pub mod sku;
+pub mod stock;
+
+use crate::inventory::stock::{needs_restock, Stock};
+
+pub fn report(stock: Stock) -> String {
+    if needs_restock(stock) {
+        format!("{stock:?}: reorder")
+    } else {
+        format!("{stock:?}: ok")
+    }
+}
+```
+
+4. `src/inventory/sku.rs`
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sku(String);
+
+impl Sku {
+    pub fn new(text: String) -> Result<Self, &'static str> {
+        if text.trim().is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Sku(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests;
+```
+
+5. `src/inventory/sku/tests.rs`
+
+```rust
+use super::*;
+
+#[test]
+fn blank_is_rejected() {
+    assert_eq!(Sku::new(String::from("   ")), Err("sku is blank"));
+}
+
+#[test]
+fn the_field_is_reachable_inside() {
+    let raw = Sku(String::from("A-1"));
+    assert_eq!(raw.as_str(), "A-1");
+}
+```
+
+6. `src/inventory/stock.rs`
+
+```rust
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+pub(crate) const LOW_STOCK: u32 = 5;
+
+pub(crate) fn needs_restock(stock: Stock) -> bool {
+    matches!(stock, Stock::Available(n) if n < LOW_STOCK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_stock_is_flagged() {
+        assert!(needs_restock(Stock::Available(2)));
+        assert!(!needs_restock(Stock::Available(5)));
+    }
+}
+```
+
+7. `tests/prelude.rs`
+
+```rust
+use api_demo::prelude::*;
+
+#[test]
+fn the_prelude_carries_the_api() {
+    let sku = Sku::new(String::from("C-3")).expect("literal SKU is non-blank");
+    assert_eq!(sku.as_str(), "C-3");
+    assert_eq!(report(Stock::Available(2)), "Available(2): reorder");
+}
+```
+
+8. `src/main.rs` is unchanged. Output:
+
+```text
+A-1
+Available(2): reorder
+```
+
+Suite: three unit tests and one integration test.
+
+9. A caller could never have depended on `api_demo::inventory::…`: the module was private before the split and is private after it. Every published name resolves through a root re-export, so the internal arrangement is free to change again.
+
+Notes:
+
+1. The acceptance test is deliberately external to the refactor: an unchanged consumer is the strongest evidence that a restructuring preserved the API.
+2. A valid alternative uses the `mod.rs` layout, or keeps `report` in `src/inventory/mod.rs`. Both satisfy the contract; mixing layouts within the crate is the choice to avoid.
+3. `LOW_STOCK` and `needs_restock` stay `pub(crate)`. Publishing them would turn a policy threshold into a versioned promise (09.01.01) — a separate decision, not part of a refactor.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] resolve any `mod` declaration to the file paths the compiler accepts;
+- [ ] choose a folder layout and apply it consistently;
+- [ ] explain why an undeclared file is silently ignored, and fix it;
+- [ ] publish a flattened API with `pub use` from private modules;
+- [ ] predict which paths an external caller can write, and which the facade hides;
+- [ ] diagnose the duplicate-module trap between library and binary; and
+- [ ] restructure a crate's files while an unchanged consumer keeps compiling.
