@@ -1,0 +1,640 @@
+---
+title: "Exercises: Debugging"
+description: Eight problems on choosing a tool, reading dbg! output and panic transcripts, predicting an overflow panic, localizing defects, choosing assertion strength, triaging a backtrace, and running the full debugging loop.
+page_id: 05.08.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 8 · Debugging
+tier: Core
+Prerequisites: 05.08.01 lesson — Debugging
+time: "~50 min"
+format: Diagnosis and repair — every exercise is a complete program
+---
+
+# Exercises: Debugging
+
+Eight problems, rising difficulty: choose the tool → read `dbg!` output → read a transcript → predict an overflow → localize a defect → choose assertion strength → triage a backtrace → run the whole loop.
+
+:::note How to work
+
+Every exercise is a complete program: paste it into `src/main.rs` of a scratch project, add your solution, and run it with `RUST_BACKTRACE=1 cargo run`. Suites run as in 05.04.01. Expected output is given in `text` blocks; stderr and stdout are labelled separately because their interleaving is not guaranteed.
+
+:::
+
+:::important Transcripts are trimmed
+
+Panic wording, `dbg!` formatting, backtrace symbols and frame numbers are implementation details and vary by toolchain and profile. Backtrace listings here are explicitly schematic. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Choose the tool (comprehension)
+
+For each symptom, name the first tool you would reach for and give a one-line reason.
+
+| # | Symptom |
+| --- | --- |
+| 1 | A test fails; the expected and actual numbers differ and you do not know which step is wrong |
+| 2 | The program panics deep inside a call chain you did not expect |
+| 3 | A value is wrong, no panic, and you suspect one iteration of a loop |
+| 4 | The program stops producing output and never exits |
+| 5 | An expensive precondition should be checked on every call during development only |
+| 6 | You need a permanent, levelled record of what a shipped service did |
+
+:::details Hint
+
+Sort by the question: value, path, state over time, or permanence. The cheapest tool that answers the question wins.
+
+:::
+
+:::details Solution
+
+| # | Tool | Reason |
+| --- | --- | --- |
+| 1 | `dbg!` on the intermediates | The question is a value; one edit narrows it to a step |
+| 2 | `RUST_BACKTRACE=1` | The question is the path; the transcript plus frames answers it directly |
+| 3 | `dbg!` inside the loop, or a test on a minimal input | Cheap observation beats re-reading code you already misread |
+| 4 | Debugger — attach and read the stack | No panic will arrive; you need the current state, not a transcript |
+| 5 | `debug_assert!` | Checked in dev and test builds, compiled out in release |
+| 6 | A logging or tracing layer (09.03.01) | `dbg!` is unconditional scaffolding, not a permanent record |
+
+Notes:
+
+1. Rows 1 and 3 are the same question at different granularity; both start with observation, not inspection.
+2. Row 4 is the clearest case where the debugger earns its setup: there is no transcript to read.
+
+:::
+
+## Exercise 2 ★ — Read the dbg! output (code reading)
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let sum = 28.5;
+    dbg!(sum);
+    dbg!(readings.len());
+    let name = String::from("A-1");
+    let name = dbg!(name);
+    println!("{name}");
+    println!("{:?}", sum / readings.len() as f64);
+}
+```
+
+1. Which lines go to stderr and which to stdout?
+2. Predict the stderr lines, including the expression text.
+3. Predict the stdout lines.
+4. Why does line 7 rebinding matter? What would happen if it were `dbg!(name);` and line 8 used `name`?
+5. Does any of this output disappear in a release build?
+
+:::details Hint
+
+`dbg!` prints the source text of its argument, not just the value. It returns the value; a bare statement discards it.
+
+:::
+
+:::details Solution
+
+1. Lines 4, 5 and 7 write to stderr. Lines 8 and 9 write to stdout.
+2. stderr:
+
+```sh
+[src/main.rs:4:5] sum = 28.5
+[src/main.rs:5:5] readings.len() = 3
+[src/main.rs:7:16] name = "A-1"
+```
+
+3. stdout:
+
+```text
+A-1
+9.5
+```
+
+4. `dbg!` takes ownership and returns the value. Rebinding keeps it. With a bare `dbg!(name);` the returned `String` is dropped at the end of that statement, so line 8's use of `name` would be a use-after-move and would not compile.
+5. No. `dbg!` is unconditional and runs in release too. Only `debug_assert!` and the overflow checks are profile-dependent.
+
+Notes:
+
+1. `28.5 / 3` is exactly `9.5`, so the printed value is exact (02.02.02).
+2. The relative order of the two streams is not guaranteed when they are redirected to the same place; compare each stream separately.
+
+:::
+
+## Exercise 3 ★★ — Read the transcript (code reading)
+
+This program:
+
+```rust
+fn first(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(readings[0])
+}
+
+fn report(readings: &[f64]) -> f64 {
+    first(readings).expect("batch always has a first reading")
+}
+
+fn main() {
+    let readings: [f64; 0] = [];
+    println!("{}", report(&readings));
+}
+```
+
+produces this stderr transcript (trimmed):
+
+```sh
+thread 'main' panicked at src/main.rs:9:21:
+batch always has a first reading: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+```
+
+1. Which thread panicked, and what does that imply for this program?
+2. What does the location name, and why is it in your file rather than the standard library's?
+3. Where did each half of the message come from?
+4. Is the panic site the bug site? Explain.
+5. What does the note line offer, and what would it still not tell you?
+
+:::details Hint
+
+`expect` prepends your text to the payload's rendering. The location is the caller's because of an attribute on the method.
+
+:::
+
+:::details Solution
+
+1. The main thread. In a single-threaded program that ends the process with a non-zero status; the `println!` never runs.
+2. Line 9, column 21 — the `expect` call in `report`. It is your file because `expect` is marked `#[track_caller]`, so the reported location is the caller's.
+3. `batch always has a first reading` is the message you passed to `expect`. `None` is the payload rendered with `Debug`. The colon between them is `expect`'s formatting.
+4. No. The panic site is where you asserted presence. The defect is the caller's assumption that the batch is non-empty — `first` behaved exactly as documented by returning `None`.
+5. A backtrace of the call stack at the panic. It would show `main` → `report` → the panic machinery, but it would not tell you *why* the slice was empty; that is a value question for `dbg!` or a test.
+
+Notes:
+
+1. The message is a precondition claim in the 05.01.01 style — and it is false here, which is precisely what the transcript exposes.
+2. `Display` never appears in this transcript. The developer rendering is what the panic machinery prints.
+
+:::
+
+## Exercise 4 ★★ — Predict the overflow (prediction)
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..readings.len() - 1 {
+        sum += readings[i];
+    }
+    sum
+}
+
+fn main() {
+    println!("{}", total(&[7.0, 21.5, -3.0]));
+    println!("{}", total(&[]));
+}
+```
+
+1. What does the first call print, and why is it wrong?
+2. What happens on the second call in a dev build? Give the message line.
+3. What changes in a release build with overflow checks off, and why is that worse?
+4. Give one fix that removes both defects, and explain why it does.
+
+:::details Hint
+
+`readings.len()` is `usize`. Consider what `0usize - 1` means, and what the range excludes even when it does not underflow.
+
+:::
+
+:::details Solution
+
+1. `28.5`. The range is `0..len() - 1`, which excludes the final index, so `-3.0` is never added: `7.0 + 21.5 = 28.5`.
+2. `readings.len()` is `0`, so `0usize - 1` underflows and the debug overflow check panics. The message line is:
+
+```text
+attempt to subtract with overflow
+```
+
+3. With overflow checks off the subtraction wraps to the largest `usize`, so the range becomes enormous and the first indexing operation panics with an index-out-of-bounds message instead — or, in a build where that check is also absent, reads out of bounds. The failure moves further from its cause and becomes harder to attribute.
+4. Iterate the slice:
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    sum
+}
+```
+
+No index arithmetic exists, so nothing can underflow, and every element is visited. Output becomes `25.5` then `0`.
+
+Notes:
+
+1. One bound produced two distinct symptoms — a wrong value and a panic. Boundary cases belong in the reproduction for exactly this reason.
+2. This is the 02.02.01 overflow policy in the wild: the dev check turned a silent wrap into an immediate, located failure.
+
+:::
+
+## Exercise 5 ★★★ — Localize with dbg! (debugging)
+
+The specification: return the mean of the **positive** readings, or `None` if there are none.
+
+```rust
+fn positive_mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut count = 0;
+    for &r in readings {
+        if r > 0.0 {
+            sum += r;
+        }
+        count += 1;
+    }
+    Some(sum / count as f64)
+}
+
+fn main() {
+    println!("{:?}", positive_mean(&[7.0, 21.5, -3.0]));
+    println!("{:?}", positive_mean(&[-3.0]));
+}
+```
+
+1. Predict the current output.
+2. Insert the minimum `dbg!` calls to localize the defect, and say what observation identifies it.
+3. Fix it.
+4. Your fix introduces a new edge case. Find it, and handle it.
+5. Give the final output and one regression test.
+
+:::details Hint
+
+Two accumulators travel together; only one of them is conditional. After the fix, ask what the divisor is when nothing was positive.
+
+:::
+
+:::details Solution
+
+1. Current output:
+
+```text
+Some(9.5)
+Some(0)
+```
+
+`sum` is `28.5` and `count` is `3`, giving `9.5`; for `[-3.0]`, `sum` is `0` and `count` is `1`, giving `0`.
+
+2. One call before the division is enough:
+
+```rust
+    dbg!(sum, count);
+    Some(sum / count as f64)
+```
+
+stderr shows `sum = 28.5` with `count = 3`. The sum filtered correctly; the count did not. That single observation localizes the defect to the placement of `count += 1`.
+
+3. Move the increment inside the branch:
+
+```rust
+    for &r in readings {
+        if r > 0.0 {
+            sum += r;
+            count += 1;
+        }
+    }
+```
+
+4. With no positive readings, `count` is now `0`, and `0.0 / 0.0` is `NaN` — so the function would return `Some(NaN)`, which violates the specification. Guard it:
+
+```rust
+fn positive_mean(readings: &[f64]) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut count = 0;
+    for &r in readings {
+        if r > 0.0 {
+            sum += r;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(sum / count as f64)
+}
+```
+
+The initial `is_empty` guard is now redundant: an empty slice leaves `count` at zero and takes the same path.
+
+5. Final output:
+
+```text
+Some(14.25)
+None
+```
+
+Regression test:
+
+```rust
+#[test]
+fn mean_counts_only_positive_readings() {
+    assert_eq!(positive_mean(&[7.0, 21.5, -3.0]), Some(14.25));
+    assert_eq!(positive_mean(&[-3.0]), None);
+    assert_eq!(positive_mean(&[]), None);
+}
+```
+
+Notes:
+
+1. `28.5 / 2` is exactly `14.25`, so `assert_eq!` is correct without a tolerance.
+2. `NaN` is the reason the specification says `None`: `Some(NaN)` is a value that compares unequal to everything, including itself (02.02.02). Returning it would push the failure into every caller.
+3. A fix that introduces a new edge case is normal. The reproduction should grow to cover it — which is what the third assertion does.
+
+:::
+
+## Exercise 6 ★★★ — Choose the assertion strength (diagnosis)
+
+A helper requires sorted input and is called in a hot loop.
+
+```rust
+fn is_sorted(values: &[f64]) -> bool {
+    let mut i = 1;
+    while i < values.len() {
+        if values[i - 1] > values[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn first_at_least(values: &[f64], target: f64) -> Option<usize> {
+    let mut i = 0;
+    while i < values.len() {
+        if values[i] >= target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn main() {
+    println!("{:?}", first_at_least(&[7.0, 21.5, 30.0], 20.0));
+    println!("{:?}", first_at_least(&[21.5, 7.0, 30.0], 20.0));
+}
+```
+
+1. Predict the current output for both calls.
+2. Add a precondition check that runs in dev and test builds but costs nothing in release.
+3. Predict the behaviour of both calls in each profile after your change.
+4. Your change may produce a warning in a release build. Explain it and give the remedy.
+5. Describe a variant of this precondition that should use `assert!` instead, and justify it.
+
+:::details Hint
+
+The check is O(n) and the function is called in a hot loop. Ask what happens to the helper function when its only caller is compiled out.
+
+:::
+
+:::details Solution
+
+1. Current output:
+
+```text
+Some(1)
+Some(0)
+```
+
+The second call receives unsorted input and returns index 0, which is meaningless under the sorted precondition — a silent wrong answer.
+
+2. Add the debug assertion:
+
+```rust
+fn first_at_least(values: &[f64], target: f64) -> Option<usize> {
+    debug_assert!(is_sorted(values), "caller must pass sorted values");
+    let mut i = 0;
+    while i < values.len() {
+        if values[i] >= target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+```
+
+3. Dev and test builds: the first call prints `Some(1)`; the second panics with the assertion message naming the precondition. Release builds with debug assertions off: the check is compiled out and both calls behave as in item 1 — `Some(1)` and `Some(0)`.
+4. In release, `is_sorted` has no remaining caller, so the `dead_code` lint warns about it. Gate the helper the same way as its use:
+
+```rust
+#[cfg(debug_assertions)]
+fn is_sorted(values: &[f64]) -> bool {
+    let mut i = 1;
+    while i < values.len() {
+        if values[i - 1] > values[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+```
+
+`cfg` mechanics are 12.03.01; here it is the fixed shape that keeps helper and check together.
+
+5. If a wrong answer would corrupt stored data rather than merely mislead a caller — for example, the index is used to write into an inventory record — the check is a contract, not a development aid, and must run in release: use `assert!`, or better, return a `Result` so the caller can handle it (05.01.01). Cost is then a deliberate price for correctness.
+
+Notes:
+
+1. The scan is linear because binary search is 06.06.01. The precondition discussion is independent of the search strategy.
+2. `debug_assert!` is not a weaker `assert!`; it is a different decision about *when* the check runs. Choose by consequence, not by habit.
+
+:::
+
+## Exercise 7 ★★★★ — Triage a backtrace (debugging, abstraction)
+
+A program panics. This listing is **schematic** — frame numbers and symbol names vary by toolchain and profile — but its regions are the ones you will see:
+
+```sh
+stack backtrace:
+   0: std::panicking::begin_panic_handler
+   1: core::panicking::panic_fmt
+   2: core::option::unwrap_failed
+   3: core::option::Option<T>::unwrap
+   4: report::summarize
+             at ./src/report.rs:27:18
+   5: report::run
+             at ./src/report.rs:41:5
+   6: report::main
+             at ./src/main.rs:9:5
+   7: core::ops::function::FnOnce::call_once
+```
+
+1. Which frame do you open first, and why that one rather than frame 0?
+2. What are frames 0–3 collectively, and what are frames 5–7?
+3. State the two things this backtrace tells you and the two it does not.
+4. The panic message was ``called `Option::unwrap()` on a `None` value``. Write the next observation you would make, concretely.
+5. Frame 4 is a function you did not write and cannot change. Does that stop you? Explain.
+
+:::details Hint
+
+Frame 0 is innermost. The first frame naming your file is the panic site; the frames below it are the path. Values never appear in a backtrace.
+
+:::
+
+:::details Solution
+
+1. Frame 4, `report::summarize` at `src/report.rs:27:18`. It is the innermost frame naming your own code, so it is where the panic surfaced in a file you can edit. Frame 0 is inside the panic machinery and tells you nothing about your program.
+2. Frames 0–3 are the standard library's panic path: the handler, the formatting, the unwrap failure helper, and `unwrap` itself. Frames 5–7 are your callers plus the runtime entry that invoked `main`.
+3. It tells you: the call path that reached the panic, and the exact source location of the failing call. It does not tell you: which value was `None`, or why it was `None` — a backtrace carries no values and no history.
+4. Observe the operand at that site. In `summarize`, wrap the value being unwrapped:
+
+```rust
+let value = dbg!(mean_of(&batch));
+```
+
+Then rerun with the same input. If it prints `None`, the question moves one level down to `mean_of` and its input; if it prints `Some(..)`, the unwrap you are looking at is not the one that failed.
+
+5. No. A frame you cannot change still tells you where your assumption broke. The fix is usually in the frame below — the caller that supplied the input or asserted presence — which is your code. Read the path, fix the assumption.
+
+Notes:
+
+1. The panic site and the bug site are routinely different frames. Triaging means finding the first *editable* frame, then asking which of its inputs was wrong.
+2. In an optimized build frames may be inlined away or merged, so this tidy listing is a dev-profile artefact (09.08.01).
+
+:::
+
+## Exercise 8 ★★★★ — Run the whole loop (integrated, open-ended)
+
+A defect report says: "the total is always one too high". No panic occurs.
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 1.0;
+    for &r in readings {
+        sum += r;
+    }
+    sum
+}
+
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+fn main() {
+    println!("{:?}", mean(&[7.0, 21.5, -3.0]));
+}
+```
+
+Produce the full debugging loop with concrete artifacts:
+
+1. **Reproduce** — a failing test, with the exact failure block it produces.
+2. **Localize** — the minimum observation that identifies the mechanism, and what it shows.
+3. **Explain** — one sentence naming the mechanism.
+4. **Fix** — the corrected code.
+5. **Keep** — the regression tests you leave behind, including a boundary case.
+6. Say when this defect would have justified a debugger instead, and what you would have inspected.
+
+Several observation strategies are valid; the artifacts are the deliverable.
+
+:::details Hint
+
+The report says "one too high" for every input, including empty-ish cases. A constant offset points at an initial value, not at the loop body.
+
+:::
+
+:::details Solution
+
+1. **Reproduce.** The test:
+
+```rust
+#[test]
+fn total_of_the_reference_batch() {
+    assert_eq!(total(&[7.0, 21.5, -3.0]), 25.5);
+}
+```
+
+Failure block:
+
+```sh
+assertion `left == right` failed
+  left: 26.5
+ right: 25.5
+```
+
+2. **Localize.** One observation before the loop and one after:
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 1.0;
+    dbg!(sum);
+    for &r in readings {
+        sum += r;
+    }
+    dbg!(sum);
+    sum
+}
+```
+
+stderr shows `sum = 1` before any reading is added and `sum = 26.5` after. The accumulation added exactly `25.5`; the offset was present before the loop began.
+
+3. **Explain.** The accumulator is seeded with `1.0` instead of the additive identity `0.0`, so every result carries a constant offset of one.
+
+4. **Fix.**
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    sum
+}
+```
+
+5. **Keep.**
+
+```rust
+#[test]
+fn total_of_the_reference_batch() {
+    assert_eq!(total(&[7.0, 21.5, -3.0]), 25.5);
+}
+
+#[test]
+fn total_of_empty_is_the_identity() {
+    assert_eq!(total(&[]), 0.0);
+}
+
+#[test]
+fn mean_of_empty_is_none() {
+    assert_eq!(mean(&[]), None);
+}
+```
+
+The empty case is the sharpest regression test for this defect: it isolates the seed from the accumulation entirely, so it fails on the old code with `1` against `0` and cannot be masked by a compensating error elsewhere.
+
+6. A debugger would be justified if the offset appeared only after a long chain of transformations — for example, if `total` were correct in isolation but wrong when reached through several callers that mutate shared state. Then you would break at the entry to `total`, inspect `readings` and the initial `sum`, and step to see where the offset enters. For a constant offset visible in two `dbg!` lines, that setup buys nothing.
+
+Notes:
+
+1. The loop's order matters: the reproduction came first, so the fix is demonstrable rather than plausible. Removing the `dbg!` calls before committing is part of step 4.
+2. A valid alternative localization is a single `dbg!` inside the loop, printing `r` and `sum` each iteration; it costs more output and reaches the same conclusion. The before/after pair is cheaper because the defect is a constant, not a per-iteration error.
+3. The explanation sentence is not decoration. "Seeded with the wrong identity" generalizes to product accumulators seeded with `0.0`, and naming the mechanism is what makes the lesson transfer.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose between `dbg!`, a backtrace, an assertion and a debugger by the question being asked;
+- [ ] predict `dbg!` output including its stream, expression text and ownership effect;
+- [ ] read a panic transcript and separate the panic site from the bug site;
+- [ ] predict a debug overflow panic and explain what changes when the check is off;
+- [ ] localize a wrong value with the minimum observation and fix it without introducing a new edge case;
+- [ ] choose `debug_assert!` or `assert!` by consequence, and gate the helper that supports it;
+- [ ] triage a backtrace to the first editable frame and state what it cannot tell you; and
+- [ ] run reproduce → localize → explain → fix → keep, leaving the regression tests behind.

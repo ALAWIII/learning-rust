@@ -1,0 +1,451 @@
+---
+title: Debugging
+description: Find out why a program misbehaves — dbg! for values, panic transcripts and backtraces for control flow, debug assertions for invariants, and a debugger for state over time.
+page_id: 05.08.01
+location: Part 5 · Errors, Testing, Project Structure → 8 · Debugging
+tier: Core
+Prerequisites: 05.07.01 — Packages, Crates, Workspaces
+time: "~40 min lesson + ~50 min exercises"
+format: Diagnosis — you localize a real defect, read a panic, and keep the regression test
+---
+
+# Debugging
+
+05.04 and 05.05 gave you a suite that says *that* something is wrong: `left: Ok(Available(12))`, `right: Ok(Available(11))`. That is a verdict, not an explanation. This page is about the next ten minutes — the ones between a failing test and a fix you can defend. It also collects a debt from 05.01.01, which showed a panic transcript and said "reading backtraces is 05.08.01".
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between `dbg!`, a backtrace, an assertion and a debugger by the question you are asking.
+2. Use `dbg!` correctly, including its ownership behaviour and its output stream.
+3. Read a panic transcript: thread, location, message, and where the message came from.
+4. Read a backtrace and find the first frame that names your own code.
+5. Check invariants with `debug_assert!` and state exactly when those checks vanish.
+6. Run the debugging loop — reproduce, localize, explain, fix, keep the test.
+
+:::note What you will run
+
+Every example is a complete program: paste it into `src/main.rs` of a fresh scratch project and run it with `RUST_BACKTRACE=1 cargo run`. Drop the prefix for a plain run — the variable only affects panic reporting. On PowerShell the equivalent is `$env:RUST_BACKTRACE=1` followed by `cargo run`. Transcripts are trimmed; the panic itself is a contract, its wording and formatting are library details. Debugger commands are collected in one reference table in §3.
+
+:::
+
+## 1. Why this page exists
+
+Rust removes whole categories of bug before you run anything: no dangling references, no data races, no forgotten `null` check that compiles. What remains is the ordinary kind — the loop that stops one element early, the counter incremented in the wrong branch, the accumulator seeded with the wrong value. The compiler cannot help with those, because they are disagreements between your intent and your code, and only you know the intent.
+
+Three habits make those bugs expensive:
+
+1. **Reading the code instead of observing it.** Staring at a function you already misread once is a poor way to find the misreading. Observation beats inspection.
+2. **Misreading the panic.** The transcript names a location, and the location is where the program *gave up*, not necessarily where it went wrong. Treating the panic site as the bug site sends you to the wrong file.
+3. **Fixing without a reproduction.** A fix you cannot demonstrate is a guess. The reproduction is also the regression test, so writing it is not overhead — it is the last step of 05.04.01 arriving early.
+
+The tools on this page are cheap. `dbg!` is one macro. A backtrace is one environment variable. The expensive part is choosing which question to ask.
+
+## 2. The mental model: three questions, three tools
+
+| # | Question | Tool | Cost |
+| --- | --- | --- | --- |
+| 1 | What value did I actually have here? | `dbg!`, `eprintln!` | one line, removed afterwards |
+| 2 | How did control reach this point? | panic transcript + backtrace | one environment variable |
+| 3 | What is the state doing over time? | debugger, or a failing test | setup, or one test function |
+
+Two more tools sit beside them. `debug_assert!` answers "does my invariant still hold?" continuously, at zero cost in release. And a test answers "does it still hold after my fix?" permanently.
+
+The ladder is worth climbing in order. Reach for `dbg!` first because it is one edit; reach for a backtrace when the question is about the path rather than the value; reach for a debugger when the state changes over many steps and printing would drown you. Starting with the debugger for a wrong arithmetic result is like starting a search with a microscope.
+
+## 3. Mechanics
+
+### dbg!
+
+`dbg!` prints the source location, the **source text of the expression**, and the value's `Debug` rendering — then returns the value.
+
+```rust
+let sum = dbg!(total(&readings));
+```
+
+Four properties decide how you use it:
+
+1. **It writes to stderr**, not stdout. Your program's results and your diagnostics stay on separate channels (02.06.01). Under `cargo test` the harness captures both and shows them for failing tests, or with the flag from 05.04.01.
+2. **It evaluates its argument exactly once** and gives it back, so it can wrap a subexpression inline without changing behaviour.
+3. **It takes ownership.** `dbg!(x)` moves `x` in and returns it. As a `let` initializer that is harmless. As a bare statement with a non-`Copy` value, the returned value is dropped at the end of the statement — and your binding is gone.
+4. **It is unconditional.** Unlike `debug_assert!`, `dbg!` runs in release builds too. It is a temporary instrument, not a logging layer (09.03.01).
+
+Variants: `dbg!()` with no argument prints just the location; `dbg!(a, b)` prints both and returns a tuple.
+
+### What happens when a panic fires
+
+```mermaid
+flowchart TD
+    P["panic site: panic!, unwrap, index, or overflow"] --> H["panic hook writes to stderr"]
+    H --> L["thread name and source location"]
+    H --> M["message: your text or the payload Debug"]
+    H --> N["note line offering a backtrace"]
+    N --> B["RUST_BACKTRACE=1 adds the call frames"]
+    H --> S["panic strategy decides what happens next"]
+    S -- "unwind" --> U["values dropped, frames torn down"]
+    S -- "abort" --> A["process ends without running drops"]
+    U --> X["main thread panic ends the process"]
+```
+
+The hook is the piece that prints. It is replaceable — `std::panic::set_hook` installs your own — which is how applications route panics into a logger. The default hook is what produces every transcript in this book.
+
+### Reading a panic transcript
+
+```sh
+thread 'main' panicked at src/main.rs:14:29:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+```
+
+1. **Which thread.** `main` here. A panic ends the current thread; in a single-threaded program that is the process (05.01.01).
+2. **Where.** File, line, column. For `unwrap` the column points at the method name in *your* file, not inside the standard library. That is not an accident: `unwrap` is marked `#[track_caller]`, an attribute that makes the reported location the caller's. Attribute mechanics are 12.03.01; here it explains why the transcript is useful.
+3. **What.** The message. Its wording is a library implementation detail; the fact of panicking is the documented contract.
+4. **The note line.** An offer, printed when a backtrace is not already enabled.
+
+Where the message comes from:
+
+| # | Cause | Message shape |
+| --- | --- | --- |
+| 1 | `panic!("text")` | your text, formatted with the `format!` grammar |
+| 2 | `unwrap()` on `Err` | ``called `Result::unwrap()` on an `Err` value:`` then the payload's `Debug` |
+| 3 | `unwrap()` on `None` | ``called `Option::unwrap()` on a `None` value`` |
+| 4 | `expect("msg")` | your message, a colon, then the payload's `Debug` |
+| 5 | index out of range | `index out of bounds: the len is N but the index is M` |
+| 6 | debug overflow check | `attempt to subtract with overflow` (or add, multiply, …) |
+| 7 | `unreachable!()` | `internal error: entered unreachable code` |
+| 8 | `todo!()` | `not yet implemented` |
+
+Rows 2 and 4 are why 05.03.01 insisted on `Debug` for error types and on `Display` being a separate audience: the transcript shows the developer rendering, never your user-facing sentence.
+
+### Backtraces
+
+| # | Setting | Effect |
+| --- | --- | --- |
+| 1 | `RUST_BACKTRACE=0` | no backtrace; the default |
+| 2 | `RUST_BACKTRACE=1` | a short backtrace, with runtime and std frames filtered where possible |
+| 3 | `RUST_BACKTRACE=full` | every frame, unfiltered |
+
+A backtrace is the **call stack at the moment of the panic**. Frame 0 is innermost. Read it by scanning down until you reach a frame naming a file you wrote — that is the panic site in your code. Frames above it are the library and runtime machinery that carried the panic; frames below it are your callers, which is the path you asked about.
+
+Two limits worth stating plainly:
+
+1. **It is a snapshot, not a history.** It tells you how control arrived, never what values travelled along the way. If the question is "why was this `None`?", the backtrace points at where to ask; `dbg!` answers.
+2. **It depends on debug information.** The dev profile keeps it; optimized builds inline and reorder, so frames may be missing or merged. Profiles are 09.08.01.
+
+For programmatic capture, `std::backtrace::Backtrace` records one on demand; error-reporting and logging crates build on that (09.03.01).
+
+### debug_assert! and the intent macros
+
+```rust
+debug_assert!(sum.is_finite(), "total must stay finite");
+```
+
+`debug_assert!`, `debug_assert_eq!` and `debug_assert_ne!` behave like their plain counterparts when debug assertions are enabled — the dev and test profiles — and are **compiled out** when they are off, which is the release default. This is the same profile switch that controls overflow checks (02.02.01). Use them for invariants that are expensive to verify and that you want checked continuously during development.
+
+Three macros state intent rather than a message:
+
+1. `todo!("…")` — this path is not written yet.
+2. `unimplemented!("…")` — this path is deliberately not supported.
+3. `unreachable!()` — this path cannot be reached; reaching it is a bug.
+
+All three panic. `unreachable!()` is a *claim*, not a proof: the compiler does not verify it. Prefer a `match` the compiler can check for exhaustiveness (04.04.01) and reserve `unreachable!()` for genuinely proven-impossible branches.
+
+### Debugger basics
+
+`rustup` ships `rust-gdb` and `rust-lldb`: wrappers that start the system debugger with Rust-aware value printers loaded. The underlying `gdb` or `lldb` must be installed separately. Build with the dev profile so debug information is present.
+
+| # | Action | `rust-gdb` | `rust-lldb` |
+| --- | --- | --- | --- |
+| 1 | start the program | `run` | `run` |
+| 2 | break at a source line | `break src/main.rs:14` | `breakpoint set --file main.rs --line 14` |
+| 3 | show the call stack | `backtrace` | `backtrace` |
+| 4 | inspect a value | `print sum` | `print sum` |
+| 5 | step over / into | `next` / `step` | `next` / `step` |
+| 6 | resume | `continue` | `continue` |
+
+Editor front-ends drive the same engines. A debugger earns its setup when the state evolves over many steps, when a program hangs rather than panics, or when you need to inspect a value you cannot easily print. For a wrong arithmetic result, `dbg!` is faster.
+
+## 4. Worked examples
+
+### Program A — localize a wrong value
+
+A function that sums readings, and a mean built on it. Both are wrong; nothing panics.
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..readings.len() - 1 {
+        sum += readings[i];
+    }
+    sum
+}
+
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let sum = total(&readings);
+    dbg!(sum);
+    dbg!(readings.len());
+    println!("{:?}", mean(&readings));
+}
+```
+
+stderr:
+
+```text
+[src/main.rs:19:5] sum = 28.5
+[src/main.rs:20:5] readings.len() = 3
+```
+
+stdout:
+
+```text
+Some(9.5)
+```
+
+The observation is immediate: the sum is `28.5`, which is `7.0 + 21.5`. The last reading never arrived. The count is right, so the divisor is right. Two lines of `dbg!` narrowed the defect to the loop, not the division — and the loop's bound is `len() - 1`, which excludes the final index.
+
+The same instrument shows the ownership rule:
+
+```rust
+fn main() {
+    let label = String::from("A-1");
+    dbg!(label);
+    // label was moved into dbg!, returned, and dropped by the statement
+
+    let label = String::from("B-2");
+    let label = dbg!(label);
+    println!("{label}");
+}
+```
+
+stderr:
+
+```text
+[src/main.rs:3:5] label = "A-1"
+[src/main.rs:7:17] label = "B-2"
+```
+
+stdout:
+
+```text
+B-2
+```
+
+Using `label` after the first `dbg!` would not compile: the statement discarded the returned `String`. Rebinding with `let label = dbg!(label);` is the form that keeps the value.
+
+### Program B — a panic, and the path to it
+
+```rust
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    Some(sum / readings.len() as f64)
+}
+
+fn main() {
+    let readings: [f64; 0] = [];
+    let m = mean(&readings).unwrap();
+    println!("{m}");
+}
+```
+
+```sh
+thread 'main' panicked at src/main.rs:14:29:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+```
+
+Read it in the order §3 gives: main thread; line 14, column 29, which is the `unwrap` call in this file; an `Option` unwrap on `None`. The panic site is the `unwrap`. The *cause* is one call earlier — `mean` returned `None` because the slice is empty, which is its documented behaviour. The bug is the caller's assumption, not the function.
+
+With the backtrace enabled, the transcript gains a frame list. Its exact symbols and numbering vary by toolchain and profile; the shape you are looking for is the first frame naming your file:
+
+```text
+   6: panic_demo::main
+             at ./src/main.rs:14:29
+```
+
+Everything above it is the panic machinery; everything below it is the runtime entry path. In a deeper program the first own-code frame might be several layers down, and the frames below it are the callers worth reading.
+
+The same loop bound has a second defect that only appears on empty input. Calling `total(&[])` from Program A evaluates `0usize - 1`, and the debug overflow check fires with:
+
+```text
+attempt to subtract with overflow
+```
+
+One bound, two bugs: a wrong result on non-empty input, a panic on empty input. That is typical — a defect rarely has exactly one symptom, which is why the reproduction should cover the boundary as well as the happy path.
+
+### Program C — fix, guard, and keep the test
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    debug_assert!(sum.is_finite(), "total must stay finite");
+    sum
+}
+
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+#[test]
+fn total_includes_the_last_reading() {
+    assert_eq!(total(&[7.0, 21.5, -3.0]), 25.5);
+}
+
+#[test]
+fn total_of_empty_is_zero() {
+    assert_eq!(total(&[]), 0.0);
+}
+
+fn main() {
+    println!("{:?}", mean(&[7.0, 21.5, -3.0]));
+    println!("{:?}", mean(&[]));
+}
+```
+
+stdout:
+
+```text
+Some(8.5)
+None
+```
+
+The suite reports two passing tests. Iterating the slice instead of an index range removes both defects at once: no excluded last element, no subtraction that can underflow. The `debug_assert!` guards a different property — that the accumulation stayed finite — cheaply during development and not at all in release.
+
+The two tests are the deliverable. The first would have caught the original bug; the second catches the boundary panic. Leaving them in the file is what turns today's diagnosis into tomorrow's guarantee.
+
+## 5. Engineering notes
+
+1. **Run the loop, in order.** Reproduce with a failing test; localize with the cheapest observation; explain the mechanism in one sentence; fix; keep the test. Skipping the explanation step is how a fix becomes a coincidence.
+2. **Remove `dbg!` before committing.** It is unconditional, writes to stderr, and prints internal state. Clippy has an opt-in lint for it (`clippy::dbg_macro`, in the restriction group, allow by default) if your team wants it enforced.
+3. **`debug_assert!` for expensive invariants, `assert!` for contracts.** A sortedness precondition checked on every call is a development aid; a check whose absence would corrupt data is a contract and must run in release too.
+4. **A panic site is not a bug site.** `unwrap` reports where you asserted presence; the defect is usually wherever the value became absent. Read the transcript for the path, then ask about the value.
+5. **Debug the dev profile.** Optimized builds inline, reorder and eliminate; breakpoints land in surprising places and values may be unavailable. Profile control is 09.08.01.
+6. **Diagnostics have a permanent home.** `dbg!` is scaffolding. Output you intend to keep belongs in a logging or tracing layer with levels and structure (09.03.01), not in scattered macros.
+7. **Tests capture output.** A passing test hides your `dbg!` lines; a failing one shows them. That is a feature — it keeps the suite's output readable — and 05.04.01's flag overrides it when you need to see everything.
+8. **A hang is not a panic.** No transcript will arrive. Attach a debugger and read the stack, or add a bounded loop and an assertion. Concurrency-specific hangs are 10.05.01.
+
+## 6. Common misconceptions
+
+:::warning A backtrace shows what my program did
+
+It shows the call stack at the instant of the panic. It carries no history and no values. It answers "how did control get here", never "what was in this variable".
+
+:::
+
+:::warning The top frame is where my bug is
+
+The top frames are the panic machinery inside the standard library. Scan down to the first frame naming your own file — and even that is the panic site, which may be several calls away from the cause.
+
+:::
+
+:::warning dbg! evaluates its argument twice
+
+It evaluates once and returns the value, which is exactly why it can wrap a subexpression inline. The related trap is ownership: as a bare statement it drops a non-`Copy` value.
+
+:::
+
+:::warning dbg! is fine to leave in the code
+
+It runs in release builds, writes to stderr unconditionally, and prints internal state. It is a temporary instrument; permanent diagnostics belong in a logging layer.
+
+:::
+
+:::warning debug_assert! protects production
+
+It is compiled out when debug assertions are disabled, which is the release default. If a check must hold for shipped code, use `assert!` or return an error.
+
+:::
+
+:::warning unreachable!() proves a branch is impossible
+
+It asserts your belief at runtime and panics if the belief is wrong. The compiler checks exhaustiveness of a `match`; it does not check your `unreachable!()`.
+
+:::
+
+## 7. Summary
+
+1. Three questions, three tools: `dbg!` for values, a backtrace for the control path, a debugger for state over time. Climb the ladder in that order.
+2. `dbg!` prints location, expression text and `Debug` value to stderr, evaluates once, returns the value — and takes ownership, so rebind rather than discard.
+3. A panic transcript names the thread, the location (the caller's, thanks to `#[track_caller]`), the message and the backtrace offer. The message's source tells you which contract fired.
+4. A backtrace is a stack snapshot; read down to the first frame naming your own file, and remember it shows the path, not the values.
+5. `debug_assert!` checks invariants in dev and test builds and vanishes in release; `todo!`, `unimplemented!` and `unreachable!` state intent and panic.
+6. The loop is reproduce, localize, explain, fix, keep the test — and the reproduction you wrote is the regression test that outlives the debugging session.
+
+### Self-check
+
+1. Your test fails with a wrong number. What is the cheapest next observation?
+
+:::details Solution
+
+`dbg!` on the intermediate values feeding the calculation. It is one edit, prints the expression text alongside the value, and narrows the defect to a step.
+
+:::
+
+2. `dbg!(my_string);` as a statement. What happens to `my_string`?
+
+:::details Solution
+
+It is moved into the macro, returned, and then dropped at the end of the statement. The binding is unusable afterwards; write `let my_string = dbg!(my_string);` to keep it.
+
+:::
+
+3. A panic reports `src/main.rs:14:29` inside a call to `unwrap`. Why your file and not the standard library's?
+
+:::details Solution
+
+`unwrap` is marked `#[track_caller]`, so the reported location is the caller's. The panic site is your assertion of presence; the cause is wherever the value became absent.
+
+:::
+
+4. Which frames of a backtrace do you read first?
+
+:::details Solution
+
+Scan from frame 0 downward to the first frame naming a file you wrote. Frames above are panic machinery; frames below are your callers, which give the path.
+
+:::
+
+5. An O(n) precondition check must run during development but not in shipped builds. Which macro, and what disables it?
+
+:::details Solution
+
+`debug_assert!`. It is compiled out when debug assertions are off — the release default, the same profile switch that controls overflow checks.
+
+:::
+
+6. You fixed the bug. What artifact must remain?
+
+:::details Solution
+
+The failing test you wrote to reproduce it, now passing. Without it the fix is unverified and the defect can return silently.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The `std::dbg!` macro](https://doc.rust-lang.org/std/macro.dbg.html) — its output format, ownership behaviour and stream.
+2. [The `std::debug_assert!` macro](https://doc.rust-lang.org/std/macro.debug_assert.html) — the debug-assertion condition and the plain counterpart.
+3. [The `std::panic` module](https://doc.rust-lang.org/std/panic/) — hooks, `catch_unwind`, and the panic runtime surface.
+4. [The `std::backtrace::Backtrace` type](https://doc.rust-lang.org/std/backtrace/struct.Backtrace.html) — capturing a backtrace programmatically.
+5. [The Book, ch. 9.1: Unrecoverable Errors with `panic!`](https://doc.rust-lang.org/book/ch09-01-unrecoverable-errors-with-panic.html) — transcripts and `RUST_BACKTRACE` in tutorial form.
+6. [The rustc book — codegen options](https://doc.rust-lang.org/rustc/codegen-options/index.html) — debug information and optimization settings that shape what a debugger can show.
