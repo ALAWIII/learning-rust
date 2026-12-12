@@ -1,0 +1,510 @@
+---
+title: match and Patterns
+description: The full pattern language — literals, bindings, wildcards, ranges, or-patterns, rest and @ bindings; exhaustiveness as a language rule; guards; and what matching does to ownership.
+page_id: 04.04.01
+location: Part 4 · Custom Data and Pattern Matching → 4 · Patterns
+tier: Core
+Prerequisites: 04.03.01 — Option and Result (intro)
+time: "~45 min lesson + ~55 min exercises"
+format: Code and contracts — you test a value's shape, bind its parts, and prove you covered every case
+---
+
+# match and Patterns
+
+An `if` chain asks questions one at a time and never checks whether you asked enough of them. A `match` does something stronger: it tests a value's shape, names the parts you care about, and refuses to compile until every possible case is handled.
+
+You have been using a deliberately narrow `match` since 04.02.01 — one arm per variant, plain bindings, nothing else. This page owns the whole feature: the pattern language, the exhaustiveness rule, guards, and the ownership consequences of binding by value versus by reference.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Read a `match` as scrutinee, arms, patterns, guards and expressions, and predict which arm runs.
+2. Use the pattern catalog: literals, bindings, `_`, tuples, structs, variants, ranges, or-patterns, `..` and `@`.
+3. State the exhaustiveness rule, and explain why guards do not satisfy it.
+4. Predict whether a match copies, moves, or borrows the matched value.
+5. Match a reference correctly using default binding modes, explicit `&` patterns, or `ref`.
+6. Choose between `match`, `matches!`, and the combinators from 04.03.01.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. `Message`, `Measurement` and `Command` carry over from 04.02.01, and the P1 thresholds return in the exercises with their example values. Nothing earlier is re-derived or changed.
+
+:::
+
+## 1. Why match
+
+Part 3 classified temperatures with an `if` chain, and Part 4's early pages inspected enums with a fixed, borrowed `match` shape. Both worked. Neither gave you the thing that makes `match` worth learning properly.
+
+Consider what an `if` chain cannot do. It cannot tell you that you forgot a case. It cannot name the inside of a variant while testing which variant it is. It cannot destructure a tuple, a struct and an enum in one step. And when someone adds a fourth variant to your enum next month, it says nothing at all — the new case silently falls through to whatever your final `else` does.
+
+`match` does all four. It is the construct where Rust's type information turns into a compile-time checklist. That is why the language checks it, and why the check is a rule rather than a lint you can ignore.
+
+The cost is that you must learn the pattern language. It is small, it is uniform — the same patterns work in `let`, in function parameters, and in the conveniences of 04.04.02 — and it is worth the hour.
+
+## 2. The mental model: a pattern is a shape test plus bindings
+
+A `match` has a **scrutinee** — the value being inspected — and a list of **arms**. Each arm has a **pattern**, an optional **guard**, and an expression:
+
+```rust
+match scrutinee {
+    pattern if guard => expression,
+    pattern => expression,
+}
+```
+
+Four rules govern the whole construct:
+
+1. **A pattern tests a shape and may bind parts of it.** `Message::Move(x, y)` tests "is this the `Move` variant with two fields?" and, if so, binds those fields to `x` and `y`.
+2. **Arms are tried top to bottom; the first match wins.** There is no fall-through. Order matters when patterns overlap.
+3. **The whole `match` is an expression.** Every arm's expression must produce the same type, and that type is the value of the `match`. An arm may be a block. An arm that diverges — `return`, `panic!`, `continue` — has the never type and fits anywhere (02.04).
+4. **The arms must be exhaustive.** The compiler proves that every possible value of the scrutinee's type is covered by some pattern. This is a language rule, not a warning.
+
+Compare with the switch-like construct you may know from C-family languages:
+
+| | Switch-style | Rust `match` |
+| --- | --- | --- |
+| Case labels | constant values | patterns: shapes, ranges, alternatives |
+| Fall-through | yes, unless you `break` | never |
+| Produces a value | no | yes, it is an expression |
+| Missing cases | often a warning at most | a compile error |
+| Binds inner data | no | yes |
+
+The exhaustiveness row is the one that changes how you design. It is what makes adding an enum variant safe within your crate (04.02.01).
+
+## 3. The pattern catalog
+
+These are the forms you will use constantly. They compose: a pattern may contain other patterns.
+
+| Form | Example | Matches / binds |
+| --- | --- | --- |
+| Literal | `0`, `'q'`, `"quit"`, `true` | that exact value; binds nothing |
+| Binding | `n` | anything; binds the whole value to `n` |
+| Wildcard | `_` | anything; binds nothing |
+| Tuple | `(a, b)` | a tuple of that arity; binds each element |
+| Struct | `Point { x, y }` | that struct; binds the named fields |
+| Tuple variant | `Message::Move(x, y)` | that variant; binds its fields positionally |
+| Struct variant | `Change { r, g, b }` | that variant; binds its named fields |
+| Unit variant / path | `Message::Quit` | that variant or constant |
+| Inclusive range | `1..=9`, `'a'..='z'` | integers or `char` in the range |
+| Or-pattern | `0 \| 1` | any alternative |
+| Rest | `Point { x, .. }` | ignores the remaining fields or elements |
+| Binding with `@` | `n @ 1..=9` | tests the inner pattern, binds the whole to `n` |
+| Reference | `&Some(v)` | dereferences one level explicitly |
+
+Range patterns use the inclusive form `..=`. They apply to integers and `char`, not to floats.
+
+Here is the catalog doing real work. Notice that two arms match the same variant — the more specific one comes first:
+
+```rust
+#[derive(Debug)]
+enum Message {
+    Quit,
+    Move(i32, i32),
+    Write(String),
+    Change { r: u8, g: u8, b: u8 },
+}
+
+fn summarise(m: Message) -> String {
+    match m {
+        Message::Quit => String::from("quit"),
+        Message::Move(0, 0) => String::from("stay"),
+        Message::Move(x, y) => format!("move to {x},{y}"),
+        Message::Write(text) => format!("write {} bytes", text.len()),
+        Message::Change { r, g, b } => format!("colour {r},{g},{b}"),
+    }
+}
+
+fn main() {
+    println!("{}", summarise(Message::Quit));
+    println!("{}", summarise(Message::Move(0, 0)));
+    println!("{}", summarise(Message::Move(3, -4)));
+    println!("{}", summarise(Message::Write(String::from("héllo"))));
+    println!("{}", summarise(Message::Change { r: 255, g: 128, b: 0 }));
+}
+```
+
+```text
+quit
+stay
+move to 3,-4
+write 6 bytes
+colour 255,128,0
+```
+
+Three things to read:
+
+- `Message::Move(0, 0)` contains **literal sub-patterns**. It matches only that variant with both fields zero. Because it comes first, `Move(0, 0)` never reaches the general `Move(x, y)` arm.
+- `text.len()` counts bytes, so `"héllo"` reports 6 (03.07).
+- The `Write` arm binds a `String` **by value**, which moves it out of `m`. That is the subject of §6.
+
+## 4. Exhaustiveness
+
+The compiler must be able to prove that no value can fall through. For an enum, listing every variant is enough. For `bool`, both values. For an integer, the domain is large, so you either cover it with ranges or finish with a catch-all.
+
+Ranges can cover an integer type completely without a wildcard:
+
+```rust
+fn bucket(n: u8) -> &'static str {
+    match n {
+        0 => "zero",
+        1..=9 => "small",
+        10..=u8::MAX => "large",
+    }
+}
+```
+
+That is exhaustive: zero, one through nine, ten through the maximum. No `_`, so if you later change the ranges and leave a gap, the compiler tells you.
+
+A catch-all is often the right tool — but choose deliberately between the two kinds:
+
+| Catch-all | Binds? | Moves the scrutinee? | Use when |
+| --- | --- | --- | --- |
+| `_` | no | no | you genuinely do not need the value |
+| `other` | yes | yes, if not `Copy` | you need the value in the arm |
+
+:::important Guards do not count toward exhaustiveness
+
+A guard is an arbitrary boolean expression. The compiler does not analyse what it means, so an arm with a guard is treated as *maybe not taking* that case. Two guarded arms plus nothing else is not exhaustive, even if the guards are logically complementary:
+
+```rust
+fn sign(n: i32) -> &'static str {
+    match n {
+        n if n < 0 => "negative",
+        n if n > 0 => "positive",
+        _ => "zero",
+    }
+}
+```
+
+The `_` is required. It means "everything the guards did not take" — which you know is zero, but the compiler does not. That gap between what you know and what is checked is a maintenance hazard: change a guard, and the catch-all silently absorbs the difference.
+
+:::
+
+Overlapping arms are allowed, but an arm that can never run produces an `unreachable_patterns` warning. Put specific patterns before general ones; a `_` at the top makes everything below it dead.
+
+## 5. Guards, alternatives, ranges, and `@`
+
+A guard refines a pattern with a condition. An or-pattern offers alternatives. A range covers a span. `@` lets you keep the whole value while testing its shape. Together they replace most nested `if` logic:
+
+```rust
+fn describe(c: char) -> &'static str {
+    match c {
+        'a'..='z' | 'A'..='Z' => "ascii letter",
+        '0'..='9' => "ascii digit",
+        ' ' | '\t' | '\n' => "whitespace",
+        _ => "other",
+    }
+}
+
+fn report(n: i32) -> String {
+    match n {
+        small @ 1..=9 => format!("single digit {small}"),
+        big @ 10..=99 => format!("two digits {big}"),
+        other => format!("out of range: {other}"),
+    }
+}
+
+fn main() {
+    for c in ['q', 'Z', '7', ' ', 'é'] {
+        println!("{c:?}: {}", describe(c));
+    }
+    println!("{}", report(7));
+    println!("{}", report(42));
+    println!("{}", report(500));
+}
+```
+
+```text
+'q': ascii letter
+'Z': ascii letter
+'7': ascii digit
+' ': whitespace
+'é': other
+single digit 7
+two digits 42
+out of range: 500
+```
+
+`'é'` is a Unicode scalar value but not an ASCII letter, so it lands in `other` (02.02.02).
+
+Two rules worth stating:
+
+1. **Every alternative in an or-pattern must bind the same names with the same types.** `Message::Move(x, 0) | Message::Move(0, x)` is fine — both bind one `i32` named `x`. Alternatives that bind different names are refused.
+2. **`@` binds the whole matched value, not the inner part.** `small @ 1..=9` gives you the number itself, which is exactly what you need to print it.
+
+:::note Floats need guards, not literal patterns
+
+Floating-point types cannot be used in patterns. `match c { 0.0 => …, _ => … }` is refused. To branch on a float, bind it and use a guard — which, as §4 explained, means you still need a catch-all. This connects to 02.02.02: with `NaN` unordered against everything, a structural equality test on floats would not mean what a pattern implies.
+
+:::
+
+## 6. What matching does to ownership
+
+This is where most `match` errors live, and it follows rules you already know. The scrutinee is a place; binding by value takes from that place.
+
+| Scrutinee | Binding | Effect |
+| --- | --- | --- |
+| owned, `Copy` payload | by value | copied; the value survives |
+| owned, non-`Copy` payload | by value | payload moved out; the value is consumed |
+| owned | `ref name` | borrowed; nothing moved |
+| owned | `_` | nothing bound, nothing moved |
+| owned | `other` | the whole value moved into `other` |
+| `&value` | plain name | bound as a shared reference (default mode) |
+| `&mut value` | plain name | bound as a mutable reference (default mode) |
+
+Binding a non-`Copy` payload by value consumes the enum, exactly as in 04.02.01:
+
+```rust
+#[derive(Debug)]
+enum Command {
+    Run(u32),
+    Quit(String),
+}
+
+fn main() {
+    let cmd = Command::Quit(String::from("done"));
+    match cmd {
+        Command::Run(code) => println!("run {code}"),
+        Command::Quit(reason) => println!("quit: {reason}"),
+    }
+    // println!("{cmd:?}");   // refused: the String payload was moved out
+}
+```
+
+Use `ref` when you want to inspect without consuming. Neither arm below moves anything the caller still needs:
+
+```rust
+fn main() {
+    let cmd = Command::Quit(String::from("done"));
+    match cmd {
+        Command::Run(code) => println!("run {code}"),
+        Command::Quit(ref reason) => println!("quit: {reason}"),
+    }
+    println!("{cmd:?}");
+}
+```
+
+```text
+quit: done
+Quit("done")
+```
+
+**Default binding modes.** When the scrutinee is a reference and the pattern is not itself a reference pattern, the compiler dereferences it for you and binds by reference instead of by value. This is why matching `&self` in a method works without ceremony:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Measurement {
+    Good(f64),
+    Faulted,
+}
+
+impl Measurement {
+    fn is_positive(&self) -> bool {
+        match self {
+            Measurement::Good(v) => *v > 0.0,
+            Measurement::Faulted => false,
+        }
+    }
+
+    fn value_or_zero(&self) -> f64 {
+        match *self {
+            Measurement::Good(v) => v,
+            Measurement::Faulted => 0.0,
+        }
+    }
+}
+```
+
+Read the difference carefully:
+
+- `match self` — the scrutinee is `&Measurement`. The default binding mode makes `v` a `&f64`, so the body writes `*v`.
+- `match *self` — the scrutinee is the value itself, behind a borrow. Binding by value would move out of a borrow, which is refused (03.05) — **except** that `Measurement` is `Copy`, so it copies instead. With a non-`Copy` payload, this second form would not compile.
+
+An explicit reference pattern does the dereference yourself: `match r { &Measurement::Good(v) => v, … }` with `r: &Measurement` binds `v` by value, again copying here. All three forms are correct; the default mode is the one you will write most.
+
+## 7. Destructuring structs, tuples, and nesting
+
+Patterns compose, so one arm can take apart several layers at once. `..` skips what you do not need:
+
+```rust
+struct Point { x: i32, y: i32 }
+
+fn quadrant(p: Point) -> &'static str {
+    match p {
+        Point { x: 0, y: 0 } => "origin",
+        Point { x, y } if x > 0 && y > 0 => "first",
+        Point { x: 0, .. } => "on the y axis",
+        Point { y: 0, .. } => "on the x axis",
+        Point { .. } => "elsewhere",
+    }
+}
+
+fn combine(a: Option<i32>, b: Option<i32>) -> i32 {
+    match (a, b) {
+        (Some(x), Some(y)) => x + y,
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => 0,
+    }
+}
+
+fn main() {
+    println!("{}", quadrant(Point { x: 0, y: 0 }));
+    println!("{}", quadrant(Point { x: 2, y: 3 }));
+    println!("{}", quadrant(Point { x: 0, y: 5 }));
+    println!("{}", quadrant(Point { x: -2, y: 3 }));
+    println!("{} {} {}", combine(Some(2), Some(3)), combine(Some(7), None), combine(None, None));
+}
+```
+
+```text
+origin
+first
+on the y axis
+elsewhere
+5 7 0
+```
+
+`combine` is worth studying: matching a **tuple of two options** turns a four-case truth table into four readable arms, and the or-pattern collapses the two symmetric cases. The compiler checks that all four combinations are covered — something an `if` chain on `is_some()` would leave to your discipline.
+
+The same patterns work in `let`, provided they are **irrefutable** — they cannot fail (02.04). `let (a, b) = pair;` is fine; `let Some(v) = opt;` is refused because it could fail. The constructs that accept a refutable pattern in a binding position are 04.04.02.
+
+## 8. matches! and choosing your tool
+
+`matches!` is a standard macro that answers a yes/no question about a shape. It expands to a `match` returning `bool`, and it accepts guards and or-patterns:
+
+```rust
+fn is_quit(m: &Message) -> bool {
+    matches!(m, Message::Quit)
+}
+
+fn is_large(m: &Measurement) -> bool {
+    matches!(m, Measurement::Good(v) if *v > 100.0)
+}
+```
+
+Use it when the answer is a boolean and nothing needs binding outside. It keeps a predicate to one line without a four-arm `match` full of `false`.
+
+The wider choice, now that you have all three tools:
+
+| Need | Reach for |
+| --- | --- |
+| A boolean shape test | `matches!` |
+| One value out, with a fallback | `unwrap_or` / `unwrap_or_default` (04.03.01) |
+| Convert between `Option` and `Result` | `ok` / `err` / `ok_or` (04.03.01) |
+| Transform the inner value without extracting | `map` and friends — closures, 06.04 |
+| Several cases, different shapes, bindings needed | `match` |
+| Only one case matters | `if let` and friends — 04.04.02 |
+
+A `match` with two arms that both call `unwrap_or`-shaped logic is usually a sign you wanted a combinator. A combinator chain that has grown three nested fallbacks is usually a sign you wanted a `match`.
+
+## 9. Engineering notes
+
+**Prefer exhaustive matches on your own enums.** A `_` arm on an enum you control turns off the checklist that makes adding a variant safe. Reserve `_` for open domains — integers, characters, strings — where listing every value is impossible anyway.
+
+**Keep guards cheap and side-effect-free.** A guard runs only if its pattern matched, and it should read, not mutate. Complex guard logic is often better expressed as a nested `match` inside the arm, where the compiler can check it.
+
+**Order arms from specific to general, and read the warnings.** `unreachable_patterns` is telling you that an earlier arm already took the case. It is usually a real bug in the ordering, not noise to silence.
+
+**Match on the borrowed form when you only read.** Taking `&self` and using default binding modes avoids both the clone and the consumption. Reach for `match *self` only when the type is `Copy` or you genuinely intend to move.
+
+**Destructure at the boundary.** Taking a tuple or struct apart in the arm is clearer than binding the whole value and writing `p.x`, `p.y` repeatedly — and it lets the compiler see which parts you actually used.
+
+## 10. Common misconceptions
+
+:::warning match is a switch statement
+
+It has no fall-through, its arms are expressions producing one common type, its labels are patterns rather than constants, and missing cases are a compile error rather than a warning.
+
+:::
+
+:::warning Complementary guards make a match exhaustive
+
+Guards are not analysed for coverage. Two guarded arms still need a catch-all, and that catch-all will silently absorb any case your guards stop covering.
+
+:::
+
+:::warning _ and a named catch-all are interchangeable
+
+`_` binds nothing and moves nothing. A named catch-all binds the value and, for a non-`Copy` type, moves it. Substituting one for the other can change whether the caller's binding survives.
+
+:::
+
+:::warning Matching always consumes the value
+
+It depends on the scrutinee and the binding mode. Matching a reference with default binding modes borrows; `ref` borrows; `Copy` payloads copy. Only a by-value binding of non-`Copy` data moves.
+
+:::
+
+:::warning I can match a float against a literal
+
+Floating-point types cannot be used in patterns. Bind the value and use a guard, and remember that the guard does not contribute to exhaustiveness.
+
+:::
+
+## 11. Summary
+
+- A `match` inspects a scrutinee against arms tried top to bottom; the first matching arm runs, there is no fall-through, and the whole construct is an expression whose arms share one type.
+- Patterns test shapes and bind parts: literals, bindings, `_`, tuples, structs, variants, inclusive ranges, or-patterns, `..` rest, `@` bindings and reference patterns. They compose.
+- Exhaustiveness is a language rule. Guards do not count toward it, so guarded arms need a catch-all. `_` binds nothing; a named catch-all binds and may move.
+- Binding a non-`Copy` payload by value moves it out and consumes the scrutinee; `ref`, `_` and matching a reference do not. Default binding modes make matching `&self` borrow automatically.
+- The same patterns work in `let` when they are irrefutable. Refutable binding forms are 04.04.02.
+- Choose `matches!` for boolean shape tests, combinators for single-value extraction, and `match` for multi-case logic that needs bindings.
+
+### Self-check
+
+1. Why does `Message::Move(0, 0)` have to come before `Message::Move(x, y)`?
+
+:::details Solution
+
+1. Arms are tried top to bottom and the first match wins.
+2. `Move(x, y)` matches every `Move`, including the zero case.
+3. Placed first, it would make the specific arm unreachable, which the compiler warns about.
+
+:::
+
+2. Is `match n { n if n < 0 => …, n if n >= 0 => … }` exhaustive?
+
+:::details Solution
+
+1. No. Guards are not analysed for coverage.
+2. Both arms are treated as possibly not taking their case.
+3. A catch-all is required, even though the guards are logically complementary.
+
+:::
+
+3. In `match self { Measurement::Good(v) => … }` inside a `&self` method, what is the type of `v`?
+
+:::details Solution
+
+1. `&f64`. The scrutinee is a reference and the pattern is not a reference pattern.
+2. The default binding mode therefore binds by reference.
+3. The body must dereference it, as in `*v > 0.0`.
+
+:::
+
+4. What is the difference between ending a match with `_ => {}` and `other => {}`?
+
+:::details Solution
+
+1. `_` binds nothing and moves nothing; the scrutinee is untouched.
+2. `other` binds the whole value and, for a non-`Copy` type, moves it.
+3. That difference decides whether the caller's binding is still usable afterwards.
+
+:::
+
+5. Why is `let Some(v) = opt;` refused while `let (a, b) = pair;` is accepted?
+
+:::details Solution
+
+1. `let` requires an irrefutable pattern — one that cannot fail.
+2. A tuple pattern of matching arity always succeeds.
+3. `Some(v)` can fail on `None`; the refutable binding forms are 04.04.02.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — the patterns chapter and match expressions: the authoritative pattern grammar and exhaustiveness rules (canonical root; not re-browsed this turn).
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — tutorial framing for `match` and patterns (canonical root; not re-browsed this turn).
+- [The standard library API docs](https://doc.rust-lang.org/std/) — the `matches!` macro (canonical root; not re-browsed this turn).

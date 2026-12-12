@@ -1,0 +1,491 @@
+---
+title: "Exercises: match and Patterns"
+description: Eight problems on the pattern catalog, arm ordering, exhaustiveness, ownership through match, diagnosing refusals, refactoring an if chain, nested destructuring, and designing a state-machine transition table.
+page_id: 04.04.01 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 4 · Patterns
+tier: Core
+Prerequisites: 04.04.01 lesson — match and Patterns
+time: "~55 min"
+format: Code practice — read, predict, diagnose, refactor and design snippets in your own project
+---
+
+# Exercises: match and Patterns
+
+Eight problems, rising difficulty: reading patterns → writing arms → tracing order and guards → predicting ownership → diagnosing refusals → refactoring an `if` chain → nested destructuring → designing a transition table.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. `Message`, `Measurement` and `Command` are the shapes from the lesson. The conveniences of 04.04.02 are not needed here.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the pattern (comprehension)
+
+For each pattern, say what it matches and what it binds. Then mark it refutable or irrefutable when used against a value of the obvious type.
+
+| # | Pattern |
+| --- | --- |
+| 1 | `_` |
+| 2 | `n` |
+| 3 | `(a, b)` against a two-element tuple |
+| 4 | `Point { x, .. }` |
+| 5 | `1..=9` against an `i32` |
+| 6 | `Some(v)` against an `Option<i32>` |
+| 7 | `n @ 10..=99` against an `i32` |
+
+:::details Hint
+
+A pattern is irrefutable if it cannot fail for any value of that type. Bindings and wildcards never fail; literals, ranges and variants can.
+
+:::
+
+:::details Solution
+
+1. `_` matches anything, binds nothing. Irrefutable.
+2. `n` matches anything, binds the whole value. Irrefutable.
+3. `(a, b)` matches any two-element tuple, binds both. Irrefutable at that arity.
+4. `Point { x, .. }` matches any `Point`, binds `x`, ignores the rest. Irrefutable.
+5. `1..=9` matches integers in that inclusive range, binds nothing. Refutable.
+6. `Some(v)` matches only the `Some` variant, binds the payload. Refutable.
+7. `n @ 10..=99` matches integers in the range and binds the whole value to `n`. Refutable.
+
+Why it matters: refutability decides where a pattern is allowed — `let` takes only irrefutable ones, `match` arms take either.
+
+:::
+
+## Exercise 2 ★★ — Write the arms (syntax)
+
+Using `Command` from the lesson (`Run(u32)`, `Quit(String)`), write `fn describe(cmd: &Command) -> String` that returns `run <code>` for `Run`, and `quit: <reason> (<n> bytes)` for `Quit`, where `<n>` is the reason's byte length. Do not consume the command.
+
+Acceptance: it compiles, the caller can still print the command afterwards, and the output matches.
+
+:::details Hint
+
+The scrutinee is a reference, so default binding modes apply. The `String` payload binds as `&String`; `len` works on it directly.
+
+:::
+
+:::details Solution
+
+1. Reasoning: taking `&Command` and matching it uses default binding modes, so the payload binds by reference and nothing moves. No `clone` is needed.
+
+2. Code:
+
+```rust
+#[derive(Debug)]
+enum Command {
+    Run(u32),
+    Quit(String),
+}
+
+fn describe(cmd: &Command) -> String {
+    match cmd {
+        Command::Run(code) => format!("run {code}"),
+        Command::Quit(reason) => format!("quit: {reason} ({} bytes)", reason.len()),
+    }
+}
+
+fn main() {
+    let a = Command::Run(7);
+    let b = Command::Quit(String::from("héllo"));
+    println!("{}", describe(&a));
+    println!("{}", describe(&b));
+    println!("{b:?}");
+}
+```
+
+3. Expected output:
+
+```text
+run 7
+quit: héllo (6 bytes)
+Quit("héllo")
+```
+
+4. Notes: `code` binds as `&u32` and `reason` as `&String`; formatting dereferences both for you. `"héllo"` is six bytes and five scalar values (03.07). The final `println!` proves nothing was consumed.
+
+:::
+
+## Exercise 3 ★★ — Trace order and guards (code reading)
+
+Predict the exact output. Pay attention to arm order.
+
+```rust
+fn classify(n: i32) -> &'static str {
+    match n {
+        0 => "zero",
+        n if n < 0 => "negative",
+        1..=9 => "single",
+        n if n % 2 == 0 => "even",
+        _ => "other",
+    }
+}
+
+fn main() {
+    for n in [0, -4, 7, 12, 15, 4] {
+        println!("{n}: {}", classify(n));
+    }
+}
+```
+
+Then answer: would swapping the `1..=9` and `n if n % 2 == 0` arms change any output? Would moving `_` to the top compile?
+
+:::details Hint
+
+The first arm whose pattern matches *and* whose guard passes wins. A guarded arm that fails falls through to the next one.
+
+:::
+
+:::details Solution
+
+1. `0` → the literal arm → `zero`.
+2. `-4` → not `0`; the guard `n < 0` passes → `negative`.
+3. `7` → in `1..=9` → `single`.
+4. `12` → not in `1..=9`; even → `even`.
+5. `15` → no arm matches → `other`.
+6. `4` → in `1..=9`, which comes first → `single`, not `even`.
+
+Expected output:
+
+```text
+0: zero
+-4: negative
+7: single
+12: even
+15: other
+4: single
+```
+
+7. Swapping the range and the even-guard arms would change `4` to `even` and leave `7` as `single`. Order is part of the semantics.
+8. Moving `_` to the top compiles, but every later arm becomes unreachable and the compiler warns.
+
+:::
+
+## Exercise 4 ★★★ — Predict ownership (prediction)
+
+For each numbered line, say whether it compiles and why. `Command` is not `Copy`; `Measurement` is.
+
+```rust
+fn main() {
+    let cmd = Command::Quit(String::from("done"));
+    match cmd {
+        Command::Run(code) => println!("run {code}"),
+        Command::Quit(reason) => println!("quit: {reason}"),
+    }
+    println!("{cmd:?}");                       // 1
+
+    let cmd2 = Command::Quit(String::from("done"));
+    match cmd2 {
+        Command::Quit(ref reason) => println!("{reason}"),
+        Command::Run(_) => println!("run"),
+    }
+    println!("{cmd2:?}");                      // 2
+
+    let cmd3 = Command::Quit(String::from("done"));
+    match cmd3 {
+        _ => println!("ignored"),
+    }
+    println!("{cmd3:?}");                      // 3
+
+    let m = Measurement::Good(21.5);
+    match m {
+        Measurement::Good(v) => println!("{v}"),
+        Measurement::Faulted => println!("fault"),
+    }
+    println!("{m:?}");                         // 4
+}
+```
+
+:::details Hint
+
+Ask two questions per match: is the scrutinee owned or borrowed, and does any arm bind non-`Copy` data by value? `_` never binds.
+
+:::
+
+:::details Solution
+
+1. Line 1 is refused. The `Quit` arm binds `reason` by value, moving the `String` out of `cmd`.
+2. Line 2 compiles. `ref reason` borrows, and the `Run` arm binds nothing, so `cmd2` survives. Prints `Quit("done")`.
+3. Line 3 compiles. `_` binds nothing and moves nothing, so `cmd3` survives. Prints `Quit("done")`.
+4. Line 4 compiles. `Measurement` is `Copy`, so binding `v` by value copies. Prints `Good(21.5)`.
+
+Why it matters: the receiver-style question from 04.01.01 applies to match too — what does this construct take, and what is left afterwards?
+
+:::
+
+## Exercise 5 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. State the rule and give a minimal fix. Describe rules in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+enum Light { Red, Yellow, Green }
+fn name(l: Light) -> &'static str {
+    match l {
+        Light::Red => "red",
+        Light::Green => "green",
+    }
+}
+```
+
+Snippet 2:
+
+```rust
+fn sign(n: i32) -> &'static str {
+    match n {
+        n if n < 0 => "negative",
+        n if n >= 0 => "non-negative",
+    }
+}
+```
+
+Snippet 3:
+
+```rust
+fn label(cmd: &Command) -> String {
+    match cmd {
+        Command::Run(code) => format!("run {code}"),
+        Command::Quit(reason) => reason,
+    }
+}
+```
+
+:::details Hint
+
+One is coverage, one is what guards do and do not prove, one is arm types plus ownership. The third has two problems.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: the match is not exhaustive — `Yellow` is uncovered. Fix: add `Light::Yellow => "yellow",`. A `_` would also compile but would disable the checklist when a fourth light is added.
+2. Snippet 2: guards do not count toward exhaustiveness, so the compiler still sees an uncovered case. Fix: replace the second arm with `_ => "non-negative",`.
+3. Snippet 3 has two problems. The arms have different types (`String` and `&String`), and the second arm tries to move a `String` out of a borrowed scrutinee. Fix: `Command::Quit(reason) => reason.clone()`, or return `&str` from both arms if an owned `String` is not needed.
+
+Why it matters: coverage, guard semantics and arm-type unification are three separate rules; the diagnostic tells you which one you broke.
+
+:::
+
+## Exercise 6 ★★★ — Refactor an if chain (refactoring)
+
+Part 3 classified temperatures with an `if` chain. Rewrite it as a `match` with guards, keeping the output identical. The thresholds are this example's values.
+
+```rust
+const FREEZING_C: f64 = 0.0;
+const COLD_BELOW_C: f64 = 10.0;
+
+fn classify(c: f64) -> &'static str {
+    if c <= FREEZING_C {
+        "freezing"
+    } else if c < COLD_BELOW_C {
+        "cold"
+    } else {
+        "mild"
+    }
+}
+
+fn main() {
+    for c in [7.0, 21.5, -3.0, 0.0, 10.0] {
+        println!("{c}: {}", classify(c));
+    }
+}
+```
+
+Then answer honestly: does the `match` version gain any compiler-checked safety here? When would it?
+
+:::details Hint
+
+Floats cannot be used in patterns, so bind and guard. Remember what §4 says about guards and coverage.
+
+:::
+
+:::details Solution
+
+1. Reasoning: a float scrutinee needs guards, and guards do not contribute to exhaustiveness, so a catch-all is required.
+
+2. Code:
+
+```rust
+const FREEZING_C: f64 = 0.0;
+const COLD_BELOW_C: f64 = 10.0;
+
+fn classify(c: f64) -> &'static str {
+    match c {
+        t if t <= FREEZING_C => "freezing",
+        t if t < COLD_BELOW_C => "cold",
+        _ => "mild",
+    }
+}
+
+fn main() {
+    for c in [7.0, 21.5, -3.0, 0.0, 10.0] {
+        println!("{c}: {}", classify(c));
+    }
+}
+```
+
+3. Expected output:
+
+```text
+7: cold
+21.5: mild
+-3: freezing
+0: freezing
+10: mild
+```
+
+4. Honest answer: **no safety is gained here.** The guards are unanalysed and the `_` absorbs everything else, exactly as the final `else` did. The `if` chain is equally defensible for a total three-way split on a scalar. The `match` version wins on readability when the cases are many, and wins decisively when the scrutinee is an **enum**, where the compiler can prove coverage. Do not refactor to `match` for its own sake.
+
+:::
+
+## Exercise 7 ★★★★ — Nested destructuring (abstraction)
+
+Write `fn total(a: Option<i32>, b: Option<i32>) -> i32` using a single `match` on the tuple `(a, b)`: both present sums them, exactly one present returns it, neither returns `0`. Then write `fn describe_point(p: Point) -> String` for `struct Point { x: i32, y: i32 }` that reports `origin`, `on an axis at <n>` when exactly one coordinate is zero, and `<x>,<y>` otherwise. Use `..`, or-patterns and `@` where they help.
+
+Acceptance: no `if` chains inside either function; the outputs match.
+
+:::details Hint
+
+Four combinations, collapsed to three arms by an or-pattern. For the point, `Point { x: 0, y }` and `Point { x, y: 0 }` can share an arm if both bind the same name.
+
+:::
+
+:::details Solution
+
+1. Reasoning: a tuple of two options is a four-case table; matching it makes the compiler check all four. The two symmetric cases bind the same name, so an or-pattern merges them. For the point, the two axis cases both bind the non-zero coordinate.
+
+2. Code:
+
+```rust
+struct Point { x: i32, y: i32 }
+
+fn total(a: Option<i32>, b: Option<i32>) -> i32 {
+    match (a, b) {
+        (Some(x), Some(y)) => x + y,
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => 0,
+    }
+}
+
+fn describe_point(p: Point) -> String {
+    match p {
+        Point { x: 0, y: 0 } => String::from("origin"),
+        Point { x: 0, y: n } | Point { x: n, y: 0 } => {
+            format!("on an axis at {n}")
+        }
+        Point { x, y } => format!("{x},{y}"),
+    }
+}
+
+fn main() {
+    println!("{} {} {}", total(Some(2), Some(3)), total(Some(7), None), total(None, None));
+    println!("{}", describe_point(Point { x: 0, y: 0 }));
+    println!("{}", describe_point(Point { x: 0, y: 5 }));
+    println!("{}", describe_point(Point { x: -2, y: 0 }));
+    println!("{}", describe_point(Point { x: 3, y: 4 }));
+}
+```
+
+3. Expected output:
+
+```text
+5 7 0
+origin
+on an axis at 5
+on an axis at -2
+3,4
+```
+
+4. Notes: the origin arm must come first, or the axis arm would take it. `Point { x, y }` is irrefutable, so it also serves as the catch-all — no `_` needed, and the compiler still checks coverage. `i32` is `Copy`, so binding by value costs nothing.
+
+:::
+
+## Exercise 8 ★★★★ — Design a transition table (integrated, open-ended)
+
+Model an inventory status and the events that change it, then write one transition function using a `match` on the tuple `(status, event)`.
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Status { InStock(u32), Reserved, Sold }
+
+#[derive(Debug, Copy, Clone)]
+enum Event { Reserve, Release, Sell, Restock(u32) }
+```
+
+Requirements:
+
+1. `InStock(n)` with `Reserve` becomes `Reserved` only when `n > 0`.
+2. `InStock(n)` with `Sell` becomes `Sold` only when `n > 0`.
+3. `InStock(n)` with `Restock(k)` becomes `InStock(n + k)`.
+4. `Reserved` with `Release` becomes `InStock(1)`; `Reserved` with `Sell` becomes `Sold`.
+5. Any other combination leaves the status unchanged.
+
+Acceptance: the five traces below produce the stated results. Several designs are valid for requirement 5 — argue yours. This is the shape the mini-project (04.06.01) builds on.
+
+:::details Hint
+
+Matching a tuple of two enums lets one arm name both the state and the event. Guards handle the `n > 0` conditions; remember they do not contribute to coverage, so you need a final arm.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the pair `(status, event)` is the whole decision. Guards express the stock conditions, and a final catch-all arm returns the status unchanged for every illegal or unhandled pair. Because both enums are `Copy`, binding by value costs nothing and the caller keeps its values.
+
+2. Code (one valid design):
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Status { InStock(u32), Reserved, Sold }
+
+#[derive(Debug, Copy, Clone)]
+enum Event { Reserve, Release, Sell, Restock(u32) }
+
+fn apply(status: Status, event: Event) -> Status {
+    match (status, event) {
+        (Status::InStock(n), Event::Reserve) if n > 0 => Status::Reserved,
+        (Status::InStock(n), Event::Sell) if n > 0 => Status::Sold,
+        (Status::InStock(n), Event::Restock(k)) => Status::InStock(n + k),
+        (Status::Reserved, Event::Release) => Status::InStock(1),
+        (Status::Reserved, Event::Sell) => Status::Sold,
+        (other, _) => other,
+    }
+}
+
+fn main() {
+    println!("{:?}", apply(Status::InStock(3), Event::Reserve));
+    println!("{:?}", apply(Status::Reserved, Event::Sell));
+    println!("{:?}", apply(Status::Sold, Event::Reserve));
+    println!("{:?}", apply(Status::InStock(0), Event::Reserve));
+    println!("{:?}", apply(Status::InStock(2), Event::Restock(5)));
+}
+```
+
+3. Expected output:
+
+```text
+Reserved
+Sold
+Sold
+InStock(0)
+InStock(7)
+```
+
+4. Notes on the design choice for requirement 5: returning the status unchanged is total and simple, but it silently ignores illegal events. Alternatives with real merit: return `Result<Status, &'static str>` so the caller learns why a transition was refused (04.03.01), or return `Option<Status>` with `None` for "no transition". Both are honest; the unchanged-status version is the weakest contract of the three. Whichever you pick, note that the guards mean the compiler cannot prove the table covers every pair — the catch-all is doing real work, and a new event will land there silently.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] read a pattern and say what it matches, what it binds, and whether it is refutable;
+- [ ] write arms using literals, ranges, or-patterns, `..`, `@` and nested destructuring;
+- [ ] predict which arm runs when patterns overlap or guards fail;
+- [ ] state the exhaustiveness rule and explain why guards do not satisfy it;
+- [ ] predict whether a match copies, moves or borrows the matched value;
+- [ ] match a reference with default binding modes, `ref`, or an explicit `&` pattern; and
+- [ ] choose between `match`, `matches!` and the combinators, and refactor honestly rather than for its own sake.
