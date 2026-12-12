@@ -1,0 +1,439 @@
+---
+title: "Exercises: Associated Functions and Builders"
+description: Six problems on associated functions, constructors, consuming builder chains, diagnosing builder errors, refactoring a positional constructor into a builder, and designing a normalizing builder.
+page_id: 04.01.02 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 1 · Structs
+tier: Core
+Prerequisites: 04.01.02 lesson — Associated Functions and Builders
+time: "~45 min"
+format: Code practice — write, predict, diagnose and refactor snippets in your own project
+---
+
+# Exercises: Associated Functions and Builders
+
+Six problems, rising difficulty: reading associated items → writing constructors → tracing a builder chain → diagnosing refusals → refactoring to a builder → designing a normalizing builder.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. `Reading`, `ReportConfig`, and `Builder` are the shapes from the lesson.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the associated item (comprehension)
+
+For each signature, answer: do you call it on the type or on a value? Does it consume anything? What does it return?
+
+| # | Signature |
+| --- | --- |
+| 1 | `fn new(value: f64) -> Self` |
+| 2 | `fn invalid(value: f64) -> Self` |
+| 3 | `fn title(mut self, title: String) -> Self` |
+| 4 | `fn build(self) -> ReportConfig` |
+| 5 | `fn render(&self, r: Reading) -> String` |
+
+:::details Hint
+
+No `self` means an associated function, called on the type. `self` without `&` consumes; `&self` only reads. `Self` is the implementing type.
+
+:::
+
+:::details Solution
+
+1. `new`: on the type, `Reading::new(21.5)`. No receiver, nothing consumed; returns a new `Reading`.
+2. `invalid`: on the type, `Reading::invalid(-999.0)`. Same shape as `new`, a different named constructor.
+3. `title`: on a value that is consumed. Takes ownership of the builder, returns it changed; the caller's binding is moved.
+4. `build`: on a value that is consumed. Returns the target `ReportConfig`; the builder is gone afterwards.
+5. `render`: on a value, read-only. Nothing consumed; returns a new `String`.
+
+Why it matters: the receiver and the return type predict the whole call before you write it — the same reading skill as 01.04 and 04.01.01.
+
+:::
+
+## Exercise 2 ★★ — Write two constructors (syntax)
+
+Give `Reading` (from the lesson, `#[derive(Debug, Copy, Clone)]`) two constructors: `new(value: f64) -> Self` producing a valid reading, and `invalid(value: f64) -> Self` producing an invalid one. Then run:
+
+```rust
+fn main() {
+    let a = Reading::new(7.0);
+    let b = Reading::invalid(-3.0);
+    println!("{:?} {:?}", a, b);
+}
+```
+
+Acceptance: the program compiles and prints the expected output. State why neither constructor can fail here.
+
+:::details Hint
+
+Both are associated functions returning `Self`. Use the field init shorthand for `value`. A constructor that cannot fail needs no `Result`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: both build a `Reading` from a single `f64`; they differ only in the flag. Neither does anything that can fail, so both return `Self` directly.
+
+2. Code:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Reading {
+    value: f64,
+    is_valid: bool,
+}
+
+impl Reading {
+    fn new(value: f64) -> Self {
+        Self { value, is_valid: true }
+    }
+
+    fn invalid(value: f64) -> Self {
+        Self { value, is_valid: false }
+    }
+}
+
+fn main() {
+    let a = Reading::new(7.0);
+    let b = Reading::invalid(-3.0);
+    println!("{:?} {:?}", a, b);
+}
+```
+
+3. Expected output:
+
+```text
+Reading { value: 7.0, is_valid: true } Reading { value: -3.0, is_valid: false }
+```
+
+4. Notes: `new` is a convention, not a requirement; `invalid` is an equally valid constructor name. A constructor that could fail (for example, parsing text) would return a `Result` — that is Part 05.
+
+:::
+
+## Exercise 3 ★★★ — Trace the chain (prediction)
+
+Using the lesson's `Builder` and `ReportConfig`, predict the exact output and answer the ownership question:
+
+```rust
+fn main() {
+    let builder = Builder::new();
+    let config = builder
+        .title(String::from("Sensor"))
+        .precision(3)
+        .build();
+    println!("{} {} {}", config.title, config.precision, config.include_invalid);
+    // println!("{}", builder.precision);   // line X
+}
+```
+
+1. What is printed?
+2. Would line X compile if uncommented? Why or why not?
+3. If `Builder` were `Copy`, how would the answer to question 2 change?
+
+:::details Hint
+
+Each setter takes `mut self` and returns `Self`. Track what the first setter does to the `builder` binding. Defaults are `title = "Report"`, `precision = 2`, `include_invalid = false`.
+
+:::
+
+:::details Solution
+
+1. The chain overrides `title` to `"Sensor"` and `precision` to `3`; `include_invalid` stays at its default `false`. Output:
+
+```text
+Sensor 3 false
+```
+
+2. Line X is refused. `builder.title(...)` takes `mut self`, moving `builder` at the first call. The binding is unusable afterwards.
+3. If `Builder` were `Copy`, the setter would copy instead of move, and line X would compile. But `Builder` holds a `String`, so it cannot be `Copy` (03.04).
+
+Why it matters: a consuming chain is a sequence of moves. The receiver told you the binding would not survive, before you ran anything.
+
+:::
+
+## Exercise 4 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. State the rule the compiler enforces and give a minimal fix. Describe the rule in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+let b = Builder::new();
+let config = b.title(String::from("X")).build();
+println!("{}", b.precision);
+```
+
+Snippet 2 (using the mutating-setter variant from the lesson):
+
+```rust
+let b = Builder::new();
+b.set_title(String::from("X"));
+```
+
+Snippet 3:
+
+```rust
+impl Builder {
+    fn build(&self) -> ReportConfig {
+        ReportConfig {
+            title: self.title,
+            precision: self.precision,
+            include_invalid: self.include_invalid,
+        }
+    }
+}
+```
+
+:::details Hint
+
+Snippet 1 is about a moved binding, snippet 2 about mutability, snippet 3 about moving out of a reference. The receivers decide all three.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: `title` consumes `b`, so `b.precision` afterwards uses a moved value. Fix: read the precision before the chain, or keep the builder with mutating setters, or read it from `config` after `build`.
+2. Snippet 2: `set_title` takes `&mut self`, needing a mutable borrow; `b` is not `mut`. Fix: `let mut b = Builder::new();`.
+3. Snippet 3: `build(&self)` tries to move `self.title` (a `String`) out of a shared reference, which is not allowed. Fix: clone it (`title: self.title.clone()`), or make `build` consume `self` so it can move the field.
+
+Why it matters: all three are Part 3 ownership rules surfacing through builder receivers. Reading the receiver predicts them.
+
+:::
+
+## Exercise 5 ★★★★ — Refactor a positional constructor into a builder (refactoring)
+
+This constructor works, but callers must remember the order of four arguments and supply values they do not care about. Refactor it into a builder with defaults, keeping the output identical.
+
+```rust
+struct ReportConfig {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+    max_rows: usize,
+}
+
+fn make_config(
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+    max_rows: usize,
+) -> ReportConfig {
+    ReportConfig { title, precision, include_invalid, max_rows }
+}
+
+fn main() {
+    let c = make_config(String::from("Report"), 2, false, 100);
+    println!("{} {} {} {}", c.title, c.precision, c.include_invalid, c.max_rows);
+}
+```
+
+Acceptance: same output; a `Builder` with `new`, one setter per field, and `build`; the caller names only the fields it changes.
+
+:::details Hint
+
+The builder holds the same four fields with the defaults the old call used. Each setter takes `mut self` and returns `Self`; `build(self)` returns `ReportConfig`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the four positional arguments become four named setters over defaults. The caller that wanted all defaults now writes `Builder::new().build()`; the one that wants a different title names only that.
+
+2. Code:
+
+```rust
+struct ReportConfig {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+    max_rows: usize,
+}
+
+struct Builder {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+    max_rows: usize,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            title: String::from("Report"),
+            precision: 2,
+            include_invalid: false,
+            max_rows: 100,
+        }
+    }
+
+    fn title(mut self, title: String) -> Self {
+        self.title = title;
+        self
+    }
+
+    fn precision(mut self, precision: usize) -> Self {
+        self.precision = precision;
+        self
+    }
+
+    fn include_invalid(mut self, include_invalid: bool) -> Self {
+        self.include_invalid = include_invalid;
+        self
+    }
+
+    fn max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = max_rows;
+        self
+    }
+
+    fn build(self) -> ReportConfig {
+        ReportConfig {
+            title: self.title,
+            precision: self.precision,
+            include_invalid: self.include_invalid,
+            max_rows: self.max_rows,
+        }
+    }
+}
+
+fn main() {
+    let c = Builder::new().build();
+    println!("{} {} {} {}", c.title, c.precision, c.include_invalid, c.max_rows);
+}
+```
+
+3. Expected output:
+
+```text
+Report 2 false 100
+```
+
+4. Notes: adding a fifth field later would not break this caller, because it never named the fields. That extensibility is the builder's main payoff. If you wanted to change a setting, you would name just that setter.
+
+:::
+
+## Exercise 6 ★★★★ — Design a normalizing builder (integrated, open-ended)
+
+Extend the lesson's `Builder` and `ReportConfig` with a `footer: String` field (default empty) and a `footer` setter. Then make `build` normalize the assembled config: trim the title's surrounding whitespace and clamp `precision` to at most 6. Keep `render` working.
+
+Acceptance:
+
+1. `Builder::new().build()` yields `title = "Report"`, `precision = 2`, `footer = ""`.
+2. `.footer(String::from("end"))` sets the footer.
+3. `.precision(9)` is clamped to `6` by `build`.
+4. `.title(String::from("  Sensor  "))` is trimmed to `"Sensor"` by `build`.
+5. Rendering a valid `Reading::new(21.5)` with precision 1 prints the value with one decimal.
+
+Several internal designs are valid — decide where normalization lives and argue your choice.
+
+:::details Hint
+
+Normalization belongs in `build`, the single place that produces the target, not in each setter. `trim()` returns a borrowed view; `to_string()` makes it owned. Clamp with an explicit comparison.
+
+:::
+
+:::details Solution
+
+1. Reasoning: put normalization in `build` so every path goes through it once, rather than repeating it in each setter. The builder stores what the caller gave; `build` fixes it up at the boundary. This mirrors the invalid-value policy of 02.08: one documented rule, applied in one place.
+
+2. Code (one valid design):
+
+```rust
+struct ReportConfig {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+    footer: String,
+}
+
+struct Builder {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+    footer: String,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            title: String::from("Report"),
+            precision: 2,
+            include_invalid: false,
+            footer: String::new(),
+        }
+    }
+
+    fn title(mut self, title: String) -> Self {
+        self.title = title;
+        self
+    }
+
+    fn precision(mut self, precision: usize) -> Self {
+        self.precision = precision;
+        self
+    }
+
+    fn footer(mut self, footer: String) -> Self {
+        self.footer = footer;
+        self
+    }
+
+    fn build(self) -> ReportConfig {
+        let precision = if self.precision > 6 { 6 } else { self.precision };
+        ReportConfig {
+            title: self.title.trim().to_string(),
+            precision,
+            include_invalid: self.include_invalid,
+            footer: self.footer,
+        }
+    }
+}
+
+impl ReportConfig {
+    fn render(&self, r: Reading) -> String {
+        if self.include_invalid || r.is_valid {
+            format!("{}: {:.prec$}", self.title, r.value, prec = self.precision)
+        } else {
+            format!("{}: skipped", self.title)
+        }
+    }
+}
+
+fn main() {
+    let d = Builder::new().build();
+    println!("{} {} [{}]", d.title, d.precision, d.footer);
+
+    let c = Builder::new()
+        .title(String::from("  Sensor  "))
+        .precision(9)
+        .footer(String::from("end"))
+        .build();
+    println!("{} {} [{}]", c.title, c.precision, c.footer);
+    println!("{}", c.render(Reading::new(21.5)));
+}
+```
+
+3. Expected output:
+
+```text
+Report 2 []
+Sensor 6 [end]
+Sensor: 21.5
+```
+
+4. Notes: normalization in `build` is the cleanest single place; doing it in setters would also work but repeats the rule and can be bypassed by direct field access within the module. Clamping could also use `self.precision.min(6)`. A real builder might instead reject out-of-range precision with a `Result` at `build` time — that is Part 05's error decision, and this exercise normalizes rather than fails. The `Option`-based "unset versus default" refinement is 04.03.01.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] call an associated function on a type and distinguish it from a method;
+- [ ] write constructors that return owned values and explain the `new` convention;
+- [ ] use `Self` as the implementing-type alias;
+- [ ] build a consuming builder and explain what the chain does to the caller's binding;
+- [ ] contrast consuming chains with mutating setters and their clone cost;
+- [ ] diagnose move, mutability and move-out-of-reference errors in builder code; and
+- [ ] decide where build-time normalization belongs and when a builder is worth it.

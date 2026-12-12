@@ -1,0 +1,366 @@
+---
+title: Associated Functions and Builders
+description: Write associated functions and constructors that return owned values; use the new convention; build a consuming builder with documented defaults; and decide when a builder is worth its ceremony.
+page_id: 04.01.02
+location: Part 4 · Custom Data and Pattern Matching → 1 · Structs
+tier: Core
+Prerequisites: 04.01.01 — Structs and Methods
+time: "~35 min lesson + ~45 min exercises"
+format: Code and contracts — you write constructors and a consuming builder, then read what each call costs
+---
+
+# Associated Functions and Builders
+
+A struct literal gives you a value, but it asks the caller to know every field and to supply them in a valid combination. Two tools soften that: associated functions that construct values for you, and — when configuration grows — a builder that accumulates choices and produces the value in one final step.
+
+This page opens the functions that live on a type rather than on an instance, and uses them to build the first builder of the book. The builder here holds plain fields with documented defaults; the `Option`-based refinement is deferred to 04.03.01, and the page says exactly why.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Write associated functions and call them on the type, and distinguish them from methods.
+2. Write constructors that return owned values, and explain why `new` is a convention rather than a keyword.
+3. Use `Self` as the implementing-type alias in signatures and bodies.
+4. Build a consuming builder: `new`, setters taking `mut self` and returning `Self`, and `build(self)`.
+5. Explain what a consuming chain does to the caller's binding, and contrast it with mutating setters.
+6. Decide when a builder earns its keep over a struct literal or a constructor.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. `Reading` carries over from 04.01.01 with its existing derives. This page adds a small configuration type, `ReportConfig`, and its builder. Nothing earlier is re-derived or changed.
+
+:::
+
+## 1. Why constructors and builders
+
+Consider `Reading { value, is_valid }`. A caller can write `Reading { value: 21.5, is_valid: false }` — a "valid-looking" reading flagged invalid, or the reverse. The literal lets every combination through, including ones your program never intends. A constructor names the combinations you actually want:
+
+- `Reading::new(21.5)` — a valid reading.
+- `Reading::invalid(-999.0)` — a reading you already know to distrust.
+
+The constructor does not make illegal states impossible (that is 04.05's job); it makes the intended states easy and the accidental ones less likely. It also gives the construction a name you can search for and change in one place.
+
+A builder solves a different problem: a value with several optional settings. Instead of a function taking six positional arguments whose order you must memorize, you start from defaults and name each choice: `Builder::new().title("Report").precision(2).build()`. The two tools compose — a builder's `new` is itself a constructor.
+
+## 2. Associated functions: behavior on the type
+
+Every function inside an `impl` block is an associated function. Those with a `self` receiver are methods (04.01.01); those without one are called on the type itself:
+
+```rust
+impl Reading {
+    fn new(value: f64) -> Self {
+        Self { value, is_valid: true }
+    }
+}
+```
+
+Three things to read in that signature:
+
+1. **No receiver.** There is no `self` parameter, so there is no instance to call it on. You write `Reading::new(21.5)`, not `r.new(21.5)`.
+2. **`Self` is the type.** Capital-S `Self` aliases the implementing type, here `Reading`. It works in the return type and in the body. Lowercase `self` is the receiver value; the two are different.
+3. **It can only use its parameters.** With no instance, an associated function has no fields to read. It builds a value from what you pass it.
+
+The call syntax `Type::name` is the same `::` you use for modules and for `String::from`. It names something associated with the type, not something owned by a value.
+
+:::important new is a convention, not a keyword
+
+Rust has no special constructor syntax and no reserved `new`. `Reading::new` is an ordinary associated function that happens to be named `new` and happens to return `Self`. You may give it parameters, provide several constructors with different names, or omit `new` entirely. The ecosystem expects `new` to be the primary, straightforward constructor; that expectation is a convention you can rely on when reading other crates.
+
+:::
+
+## 3. Constructors return owned values
+
+A constructor's job is to hand back a fresh, owned instance. Here are two for `Reading`:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+struct Reading {
+    value: f64,
+    is_valid: bool,
+}
+
+impl Reading {
+    fn new(value: f64) -> Self {
+        Self { value, is_valid: true }
+    }
+
+    fn invalid(value: f64) -> Self {
+        Self { value, is_valid: false }
+    }
+}
+
+fn main() {
+    let good = Reading::new(21.5);
+    let bad = Reading::invalid(-999.0);
+    println!("{:?}", good);
+    println!("{:?}", bad);
+}
+```
+
+```text
+Reading { value: 21.5, is_valid: true }
+Reading { value: -999.0, is_valid: false }
+```
+
+Both return `Self` by value. The caller receives ownership and can move, copy, or borrow the result as usual. This is the 03.08 and 03.10 rule in practice: a constructor returns an owned value, never a reference to something it created locally — there is nothing for such a reference to point at once the constructor returns.
+
+You can offer as many named constructors as the domain needs: `Reading::new`, `Reading::invalid`, and later perhaps a parsing constructor. Each is a distinct associated function; none is privileged by the language. When a construction can fail, the constructor returns a `Result` instead of panicking — but that is Part 05's decision, and this page's constructors do not fail.
+
+## 4. The builder pattern
+
+When a value has several settings with sensible defaults, a builder lets the caller name only the ones they care about. The shape is three parts: a target type, a builder type holding the same fields with defaults, and a `build` step.
+
+```rust
+struct ReportConfig {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+}
+
+struct Builder {
+    title: String,
+    precision: usize,
+    include_invalid: bool,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            title: String::from("Report"),
+            precision: 2,
+            include_invalid: false,
+        }
+    }
+
+    fn title(mut self, title: String) -> Self {
+        self.title = title;
+        self
+    }
+
+    fn precision(mut self, precision: usize) -> Self {
+        self.precision = precision;
+        self
+    }
+
+    fn include_invalid(mut self, include_invalid: bool) -> Self {
+        self.include_invalid = include_invalid;
+        self
+    }
+
+    fn build(self) -> ReportConfig {
+        ReportConfig {
+            title: self.title,
+            precision: self.precision,
+            include_invalid: self.include_invalid,
+        }
+    }
+}
+```
+
+Read the receivers, because they are the whole design:
+
+- `new()` is a constructor returning the builder with defaults.
+- Each setter takes `mut self` — ownership of the builder — changes one field, and returns `self`. The `mut` lets the body reassign the field; it is invisible to the caller (03.05).
+- `build(self)` consumes the builder and returns the target. After `build`, the builder is gone.
+
+Because each setter returns `Self`, calls chain:
+
+```rust
+impl ReportConfig {
+    fn render(&self, r: Reading) -> String {
+        if self.include_invalid || r.is_valid {
+            format!("{}: {:.prec$}", self.title, r.value, prec = self.precision)
+        } else {
+            format!("{}: skipped", self.title)
+        }
+    }
+}
+
+fn main() {
+    let config = Builder::new()
+        .title(String::from("Sensor"))
+        .precision(3)
+        .build();
+    println!("{}", config.render(Reading::new(21.5)));
+
+    let default = Builder::new().build();
+    println!("{}", default.render(Reading::new(21.5)));
+}
+```
+
+```text
+Sensor: 21.500
+Report: 21.50
+```
+
+The first chain overrides two defaults and leaves `include_invalid` at its default. The second takes every default. The caller never had to know the field order or supply values they did not want to change.
+
+:::note Plain defaults cannot say "unset"
+
+This builder stores plain fields, so it cannot distinguish "the caller left this at the default" from "the caller explicitly chose the default value." Production builders usually hold `Option<T>` per field to record that difference, and decide at `build` time what an unset field means. `Option` arrives in 04.03.01, where one exercise upgrades this same builder to `Option<T>` fields. Until then, plain defaults are the honest, dependency-free shape.
+
+:::
+
+## 5. Consuming chains versus mutating setters
+
+The chain works because each setter moves the builder in and hands it back. Written out step by step, the moves are visible:
+
+```rust
+let mut builder = Builder::new();
+builder = builder.title(String::from("Sensor"));
+builder = builder.precision(3);
+let config = builder.build();
+```
+
+Each line moves `builder` into a setter and reassigns the returned `Self`. The one-liner chain is the same thing with the intermediate bindings elided. Two consequences follow directly from the receivers:
+
+1. After the chain begins, the original binding is moved. `let b = Builder::new(); let c = b.title(…);` leaves `b` unusable — the setter took it.
+2. The builder is not `Copy` (it holds a `String`), so nothing is silently duplicated. The chain is a sequence of moves, not copies.
+
+The alternative is mutating setters that borrow instead of consume:
+
+```rust
+impl Builder {
+    fn set_title(&mut self, title: String) {
+        self.title = title;
+    }
+
+    fn build(&self) -> ReportConfig {
+        ReportConfig {
+            title: self.title.clone(),
+            precision: self.precision,
+            include_invalid: self.include_invalid,
+        }
+    }
+}
+```
+
+Now the caller keeps the builder and mutates it in place:
+
+```rust
+let mut builder = Builder::new();
+builder.set_title(String::from("Sensor"));
+let config = builder.build();   // builder is still usable afterwards
+```
+
+The trade-off is explicit. Mutating setters need a `mut` binding and cannot move the builder's fields out through a shared `&self` in `build`, so `build` clones them — an allocation for the `String`. Consuming setters avoid the clone and read fluently, but the builder is single-use. Neither is universally right; the consuming chain is the common default for configuration built once.
+
+| | Consuming (`mut self -> Self`) | Mutating (`&mut self`) |
+| --- | --- | --- |
+| Caller's binding | moved through the chain | kept, must be `mut` |
+| `build` | moves fields out, no clone | clones fields it cannot move |
+| Reuse after build | builder gone | builder still usable |
+| Reads as | one fluent expression | several statements |
+
+## 6. When a builder earns its keep
+
+A builder is ceremony: a second type, a setter per field, a `build` step. It pays for itself when at least one of these is true:
+
+1. **Several optional settings.** Four or more fields with defaults, where most callers change only a few.
+2. **Validation or normalization at build time.** `build` is the one place that checks the assembled choices or fixes them up before producing the value.
+3. **Room to grow.** Adding a field later does not break existing callers, because they never named it.
+
+When a type has one or two required fields and no defaults, a struct literal or a single constructor is clearer and cheaper. Reaching for a builder there is over-engineering. The same judgment as 03.10 applies: choose the shape that matches the contract, not the most elaborate one available.
+
+Two naming conventions help readers recognize the shape: the constructor is `new`, setters are named for the field they set, and the finalizer is `build`. A consuming finalizer that turns one type into another is often named `into_*` instead. These are conventions from the API Guidelines, not language rules.
+
+## 7. Common misconceptions
+
+:::warning new is a keyword Rust requires
+
+It is an ordinary associated function. The language does not generate it, reserve it, or call it automatically. You choose its parameters, its name, and whether to have one at all.
+
+:::
+
+:::warning An associated function can read the instance's fields
+
+Without a `self` receiver there is no instance. An associated function works only with its parameters. If it needs fields, it needs a receiver — it is then a method.
+
+:::
+
+:::warning A builder chain copies the builder at each step
+
+Each consuming setter moves the builder in and returns it. There is no copy, and the original binding is moved as soon as the chain starts. Only a `Copy` builder would be duplicated, and a builder holding a `String` is not `Copy`.
+
+:::
+
+:::warning Every struct should have a builder
+
+Builders are for multi-setting configuration, validation at build time, or future growth. For one or two required fields, a literal or a constructor is simpler. Ceremony without a reason is a cost, not a feature.
+
+:::
+
+:::warning Self and self are interchangeable
+
+`Self` is the implementing type, usable in signatures and bodies. `self` is the receiver value a method is called on. An associated function has `Self` available but no `self`.
+
+:::
+
+## 8. Summary
+
+- Associated functions live on the type and are called with `Type::name`; methods are the subset with a `self` receiver.
+- Constructors return owned values. `new` is the conventional primary constructor, not a keyword; offer others under descriptive names.
+- `Self` aliases the implementing type in signatures and bodies; `self` is the receiver value.
+- A consuming builder is `new` plus setters taking `mut self` and returning `Self`, plus `build(self)`. The chain moves the builder through each call; the original binding is moved, not copied.
+- Mutating setters keep the builder alive but force `build` to clone what it cannot move. Consuming chains avoid the clone and read fluently.
+- Use a builder for several optional settings, build-time validation, or growth; otherwise prefer a literal or a constructor. Plain defaults here cannot record "unset" — `Option` fields (04.03.01) add that.
+
+### Self-check
+
+1. How do you call an associated function, and how does that differ from calling a method?
+
+:::details Solution
+
+1. On the type: `Reading::new(21.5)`.
+2. A method is called on a value: `r.is_usable()`.
+3. The difference is the receiver: an associated function has none, so there is no instance to call it on.
+
+:::
+
+2. Is `new` special to the compiler? What does it conventionally return?
+
+:::details Solution
+
+1. No. It is an ordinary associated function; the name is a convention.
+2. It conventionally returns `Self`, a fresh owned instance.
+3. It may take parameters, and a type may have several differently named constructors or none called `new`.
+
+:::
+
+3. In `Builder::new().title(t).build()`, what happens to a builder binding you stored before the chain?
+
+:::details Solution
+
+1. The first consuming setter (`title`) moves the builder.
+2. The stored binding is unusable after the chain begins.
+3. Nothing is copied: the builder holds a `String`, so it is not `Copy`.
+
+:::
+
+4. Why does a mutating-setter builder's `build(&self)` clone the title instead of moving it?
+
+:::details Solution
+
+1. `build` borrows the builder through `&self`.
+2. You cannot move a field out of a shared reference (03.05).
+3. So it clones the `String` to produce an owned target, paying an allocation.
+
+:::
+
+5. Name two situations where a builder is not worth it.
+
+:::details Solution
+
+1. A type with one or two required fields and no defaults — a literal or constructor is clearer.
+2. A value built once with no optional settings, no validation, and no expected growth.
+3. In both, the extra type and setters add ceremony without a benefit.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Implementations](https://doc.rust-lang.org/reference/items/implementations.html) — inherent impls and associated items.
+- [The Book — Method Syntax](https://doc.rust-lang.org/book/ch05-03-method-syntax.html) — associated functions, the `new` convention, and `Self`.
+- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — builder and naming conventions (canonical root; not re-browsed this turn).
+- [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — `String::from` and `clone`, used by the builder.
