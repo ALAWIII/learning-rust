@@ -1,0 +1,533 @@
+---
+title: Integration and Doc Tests
+description: Test your library the way a user meets it — integration tests in tests/ that see only the public API, doc tests that keep examples honest, and fixtures that make starting state explicit.
+page_id: 05.05.01
+location: Part 5 · Errors, Testing, Project Structure → 5 · Integration and Doc Tests
+tier: Core
+Prerequisites: 05.04.01 — Unit Testing
+time: "~45 min lesson + ~55 min exercises"
+format: Verification and layout — you build a three-layer test suite for one small library
+---
+
+# Integration and Doc Tests
+
+05.04.01 gave you nine independent tests, all living inside the crate, all able to see private items. That is the right place for checking a state machine's rows. It is the wrong place for answering a different question: *can someone actually use this library?* A test that calls a private function proves nothing about the API your users meet. This page adds the two outer layers — integration tests that link your library as a stranger would, and doc tests that compile and run every example you publish.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Place a test in the right layer: unit, integration, or doc.
+2. Explain why integration tests need a library target and only reach `pub` items.
+3. Write an integration test in `tests/`, importing the crate by its normalized name.
+4. Write doc tests, including hidden setup lines and the `should_panic` and `compile_fail` forms.
+5. Build a fixture and share it through a helper module without creating a phantom test target.
+6. Predict what `cargo test` reports across all three layers.
+
+:::note What you will run
+
+Create a fresh scratch package (01.03.01) and add the files shown below — every file of the worked example is printed on this page, so nothing depends on an earlier project. Run everything with `cargo test`. Three shapes appear here before their owning pages: `pub`, `use`, and a file module. Each is flagged where it appears; visibility is 05.06.01, file layout 05.06.02, package and target theory 05.07.01.
+
+:::
+
+## 1. Why this page exists
+
+Inside the crate, your tests are privileged. They can call private helpers, construct values field by field, and reach around the API. That privilege is useful and dangerous in equal measure: a suite that only tests from inside can stay green while the public surface is unusable, misnamed, or missing a constructor.
+
+Three concrete failures motivate the outer layers:
+
+1. **The API is awkward and nobody notices.** Every internal test builds the value by hand, so nobody discovers that a caller cannot build it at all.
+2. **A refactor breaks users but not tests.** You rename a public function; the internal tests used the private helper directly, so they pass.
+3. **The documentation lies.** The example in your doc comment stopped compiling three commits ago. Nobody ran it, because it looked like prose.
+
+Integration tests fix the first two by removing the privilege. Doc tests fix the third by making the examples executable. Neither replaces unit tests; they answer questions unit tests structurally cannot.
+
+## 2. The mental model: three layers, three viewpoints
+
+| # | Layer | Lives in | Can see | Answers |
+| --- | --- | --- | --- | --- |
+| 1 | Unit | `src/`, beside the code | everything in that module, private included | "is this logic right?" |
+| 2 | Integration | `tests/`, at the package root | only the library's public API | "can a caller use this?" |
+| 3 | Doc | `///` and `//!` comments | only the public API | "is this example true?" |
+
+The mechanism behind rows 2 and 3 is the same and is worth stating plainly: **each integration test file, and each doc test, is compiled as its own separate crate that links your library.** They are not modules of your crate. They are clients of it. Everything else — the privacy restriction, the crate-name import, the inability to reach internals — follows from that one fact.
+
+Two consequences you will meet immediately:
+
+1. A package with only `src/main.rs` has no library to link. Integration tests need `src/lib.rs`.
+2. A binary cannot be imported by another crate. Your `main` is not part of the API; the library is.
+
+## 3. Mechanics
+
+### The library target
+
+A package may contain one library target and any number of binary targets. The library lives in `src/lib.rs`; binaries live in `src/main.rs` or `src/bin/`. Both can use the library by the crate's name.
+
+:::note Two fixed shapes ahead of their pages
+
+`pub` marks an item as reachable from outside its module. Everything not marked `pub` is private. That is the whole rule you need here; the full visibility system — module trees, paths, re-exports — is 05.06.01. `use` brings names into scope so you can write `mean` instead of `reading_tools::mean`; its path mechanics are also 05.06.01.
+
+:::
+
+The crate name is the package name with hyphens rewritten as underscores, because hyphens are not valid in identifiers. A package named `reading-tools` is imported as `reading_tools`. This is a Cargo normalization, not a language rule.
+
+### An integration test file
+
+Each `.rs` file directly inside `tests/` becomes its own test crate. It needs no `#[cfg(test)]` and no `main`; the harness supplies both.
+
+```rust
+use reading_tools::mean;
+
+#[test]
+fn mean_of_three_readings() {
+    assert_eq!(mean(&[7.0, 21.5, -3.0]), Some(8.5));
+}
+```
+
+Everything 05.04.01 taught still applies inside: `#[test]`, the assertion macros, `#[should_panic]`, `Result` tests, `#[ignore]`. Only the viewpoint changes.
+
+### Doc tests
+
+A code block inside a doc comment is compiled and run as a test. The fence may carry an attribute:
+
+| # | Fence | Behaviour |
+| --- | --- | --- |
+| 1 | ` ``` ` or ` ```rust ` | compiled and run; must pass |
+| 2 | ` ```should_panic ` | compiled and run; passes only if it panics |
+| 3 | ` ```compile_fail ` | must fail to compile |
+| 4 | ` ```no_run ` | compiled, not run |
+| 5 | ` ```ignore ` | neither compiled nor run |
+
+Lines inside the block beginning with `# ` are **hidden lines**: they are compiled and run, but not rendered in the documentation. They exist to hide boilerplate — a `main` wrapper, an `Ok(())` — so the reader sees only the point being made.
+
+Doc tests are collected from the library target. A binary-only package produces none, which is a second reason to put your logic in `src/lib.rs`.
+
+### Running the layers
+
+The reminder at the top of this page is `cargo test`, which runs all three. These are reference forms, not per-exercise instructions:
+
+| # | Command | Runs |
+| --- | --- | --- |
+| 1 | `cargo test` | unit, integration and doc tests |
+| 2 | `cargo test --lib` | the library's unit tests only |
+| 3 | `cargo test --test api` | the integration target `tests/api.rs` only |
+| 4 | `cargo test --doc` | doc tests only |
+| 5 | `cargo test -- --nocapture` | all of the above, showing captured output |
+
+`--lib`, `--test` and `--doc` are Cargo's target selectors and come before `--`; harness flags come after it (05.04.01).
+
+## 4. Worked examples
+
+The worked package is called `reading-tools`. Every file is printed; create them exactly as shown.
+
+### Program A — one package, three layers
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "reading-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+//! Small reading helpers, used here to demonstrate the three test layers.
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    sum
+}
+
+/// Returns the arithmetic mean of `readings`, or `None` when empty.
+///
+/// # Examples
+///
+/// ```
+/// let m = reading_tools::mean(&[7.0, 21.5, -3.0]);
+/// assert_eq!(m, Some(8.5));
+/// ```
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+/// Parses one reading, trimming surrounding whitespace.
+///
+/// # Errors
+///
+/// Returns `"empty input"` for blank text and `"not a number"` for text that
+/// does not parse.
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+/// Returns the first reading.
+///
+/// # Panics
+///
+/// Panics when `readings` is empty.
+pub fn first(readings: &[f64]) -> f64 {
+    readings[0]
+}
+
+#[test]
+fn total_adds_every_reading() {
+    assert_eq!(total(&[7.0, 21.5, -3.0]), 25.5);
+}
+
+#[test]
+fn mean_of_empty_is_none() {
+    assert_eq!(mean(&[]), None);
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    match reading_tools::mean(&[7.0, 21.5, -3.0]) {
+        Some(m) => println!("{m}"),
+        None => println!("no readings"),
+    }
+}
+```
+
+`tests/api.rs`
+
+```rust
+use reading_tools::{mean, parse_reading};
+
+#[test]
+fn mean_matches_the_acceptance_row() {
+    assert_eq!(mean(&[7.0, 21.5, -3.0]), Some(8.5));
+}
+
+#[test]
+fn parse_trims_and_reports() {
+    assert_eq!(parse_reading(" 7 "), Ok(7.0));
+    assert_eq!(parse_reading("abc"), Err("not a number"));
+    assert_eq!(parse_reading("  "), Err("empty input"));
+}
+```
+
+The layout, in full:
+
+```text
+reading-tools/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs      library: private total, public mean/parse_reading/first, 2 unit tests
+│   └── main.rs     binary: uses the library by crate name
+└── tests/
+    └── api.rs      integration: 2 tests, public API only
+```
+
+`cargo test` reports three sections. Per-test lines are trimmed here; the counts are the part to check.
+
+```sh
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+running 1 tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Two unit tests inside the library, two integration tests in `tests/api.rs`, one doc test from `mean`'s example. The binary contributes none.
+
+Notice what the unit test does that the integration test cannot: `total_adds_every_reading` calls `total`, which is private. Add this line to `tests/api.rs` and the build fails:
+
+```rust
+assert_eq!(reading_tools::total(&[7.0]), 7.0);
+```
+
+The compiler rejects it because `total` is private to the library crate, and `tests/api.rs` is a different crate. No import syntax gets around it; the item is not part of the API. That rejection is the layer working correctly.
+
+### Program B — doc tests that carry their weight
+
+Replace the doc comments on `parse_reading` and `first`, and extend `mean`'s. These are the four shapes you will actually use.
+
+A `Result` example needs a `main` that can use `?`. Supply one, and hide the scaffolding:
+
+```rust
+/// Parses one reading, trimming surrounding whitespace.
+///
+/// # Errors
+///
+/// Returns `"empty input"` for blank text and `"not a number"` for text that
+/// does not parse.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(reading_tools::parse_reading(" 7 "), Ok(7.0));
+/// assert_eq!(reading_tools::parse_reading("abc"), Err("not a number"));
+/// ```
+///
+/// Propagating the failure:
+///
+/// ```
+/// # fn main() -> Result<(), &'static str> {
+/// let value = reading_tools::parse_reading("21.5")?;
+/// assert_eq!(value, 21.5);
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+```
+
+The three `# ` lines are compiled and run but never rendered. A reader sees two lines of intent; the test executes five lines of program. When you supply your own `main`, the doc-test harness uses it instead of wrapping the body.
+
+A documented panic, tested as a contract:
+
+```rust
+/// Returns the first reading.
+///
+/// # Panics
+///
+/// Panics when `readings` is empty.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(reading_tools::first(&[7.0, 21.5]), 7.0);
+/// ```
+///
+/// ```should_panic
+/// reading_tools::first(&[]);
+/// ```
+pub fn first(readings: &[f64]) -> f64 {
+    readings[0]
+}
+```
+
+The `# Panics` section is the documentation habit from 01.04.01, and the `should_panic` example makes it enforceable. A doc comment that promises a panic and an example that proves it are one artifact, not two.
+
+A guarantee about what the API rejects:
+
+```rust
+/// Returns the arithmetic mean of `readings`, or `None` when empty.
+///
+/// # Examples
+///
+/// ```
+/// let m = reading_tools::mean(&[7.0, 21.5, -3.0]);
+/// assert_eq!(m, Some(8.5));
+/// ```
+///
+/// Text is not a reading:
+///
+/// ```compile_fail
+/// reading_tools::mean(&["7.0"]);
+/// ```
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+```
+
+`compile_fail` passes when the block does not compile. It is a blunt instrument — *any* compile error satisfies it, including a typo — so use it for one deliberate claim, not as a general safety net.
+
+After Program B the doc-test section reports six tests: two for `mean`, two for `parse_reading`, two for `first`.
+
+### Program C — a fixture, shared correctly
+
+A **fixture** is the known starting state a test arranges before it acts. Here it is data; a fixture can also be a file or a temporary directory, which arrives with I/O at 09.05.01.
+
+The trap first. A plain helper file dropped into `tests/` is not a helper — it is another test crate:
+
+```text
+tests/
+├── api.rs        2 tests
+└── helpers.rs    compiled as its own test crate: running 0 tests
+```
+
+That phantom target adds a build, a report section, and confusion. The conventional fix is a subdirectory module, which is not treated as a test target.
+
+`tests/common/mod.rs`
+
+```rust
+pub fn roster() -> [f64; 3] {
+    [7.0, 21.5, -3.0]
+}
+```
+
+`tests/api.rs`, extended:
+
+```rust
+use reading_tools::{mean, parse_reading};
+
+mod common;
+
+#[test]
+fn mean_matches_the_acceptance_row() {
+    assert_eq!(mean(&[7.0, 21.5, -3.0]), Some(8.5));
+}
+
+#[test]
+fn parse_trims_and_reports() {
+    assert_eq!(parse_reading(" 7 "), Ok(7.0));
+    assert_eq!(parse_reading("abc"), Err("not a number"));
+    assert_eq!(parse_reading("  "), Err("empty input"));
+}
+
+#[test]
+fn mean_uses_the_fixture() {
+    let readings = common::roster();
+    assert_eq!(mean(&readings), Some(8.5));
+}
+```
+
+:::note The third fixed shape
+
+`mod common;` declares a module whose body lives in another file — here `tests/common/mod.rs`. File-and-folder module layout is 05.06.02. The rule to remember now: a file directly in `tests/` is a test target; a file inside a subdirectory module is not.
+
+:::
+
+Each test file that wants the fixture declares `mod common;` itself, because each file is a separate crate and gets its own copy. If one file uses only part of the helper module, the unused helpers trigger `dead_code` in that crate; a scoped `#[allow(dead_code)]` with a documented reason (02.07.01) is the honest remedy, not deleting the shared helper.
+
+With Program C in place the full suite reports **2 unit, 3 integration, 6 doc** tests.
+
+## 5. Engineering notes
+
+1. **Integration tests are your first user.** If constructing a value or calling a function is clumsy from `tests/`, it is clumsy for everyone. Awkwardness discovered here is API feedback, not test friction.
+2. **Test the contract, not the internals.** An integration suite that breaks on every private refactor is testing the wrong thing. Reach for unit tests when you need to pin an internal detail.
+3. **Do not duplicate every unit test outside.** Unit tests cover edge cases and private logic cheaply; integration tests cover workflows and the public surface. Overlap should be deliberate.
+4. **Keep doc tests short and true.** One idea per example, real assertions, no pseudo-code. A long example is a maintenance burden that will silently rot; `no_run` is a last resort for examples that need a network or a filesystem.
+5. **`compile_fail` proves less than it looks.** It asserts "this does not compile", not "this fails for the reason I intended". Keep the block minimal so the intended reason is the only plausible one.
+6. **Each `tests/` file costs a compile.** Group related tests in one file; split only when a file becomes hard to navigate or needs a different fixture.
+7. **Fixtures must be explicit and independent.** A fixture function returning fresh data keeps 05.04.01's independence rule. Shared mutable state between test files is as unsafe as between tests.
+8. **All three layers are one CI gate.** `cargo test` exits non-zero if any layer fails (02.07.01), which is what makes the doc examples non-optional in practice.
+
+## 6. Common misconceptions
+
+:::warning Integration tests can reach private items with the right import
+
+They cannot. Each file in `tests/` is a separate crate linking your library. Privacy is enforced at that boundary exactly as it is for any third-party user.
+
+:::
+
+:::warning tests/ works with src/main.rs alone
+
+It does not. Integration tests link the library target, and a binary is not importable. Add `src/lib.rs`, move the logic there, and let `main` call it.
+
+:::
+
+:::warning Doc tests are documentation, not tests
+
+They are compiled and executed with the suite. An example that stops being true fails the build — which is precisely why Rust's own API examples are trustworthy (01.04.01).
+
+:::
+
+:::warning A helper file in tests/ is just a helper
+
+A file directly in `tests/` becomes its own test crate and reports `running 0 tests`. Put shared helpers in a subdirectory module such as `tests/common/mod.rs`.
+
+:::
+
+:::warning Hidden lines let me show code that does not really run
+
+Hidden lines are compiled and run; they are only hidden from the rendered page. They remove boilerplate, not responsibility.
+
+:::
+
+:::warning Integration tests replace unit tests
+
+They answer different questions from different viewpoints. Private logic and edge cases belong inside; workflows and the public contract belong outside. Deleting either layer loses coverage the other cannot provide.
+
+:::
+
+## 7. Summary
+
+1. Three layers: unit tests inside `src/` see everything; integration tests in `tests/` and doc tests in comments see only the public API.
+2. Each integration file and each doc test is a separate crate linking your library — that single fact explains the privacy boundary and the crate-name import.
+3. Integration tests need `src/lib.rs`; the crate name is the package name with hyphens as underscores.
+4. Doc tests run the examples in `///` and `//!` comments; `should_panic`, `compile_fail` and `no_run` change the contract, and `# ` lines hide boilerplate while still executing.
+5. A fixture is explicit starting state; share it through a subdirectory module, because a flat file in `tests/` becomes a phantom test target.
+6. `cargo test` runs all three layers and reports them separately; the counts are how you confirm each layer exists.
+
+### Self-check
+
+1. Why can `tests/api.rs` not call a private function in `src/lib.rs`?
+
+:::details Solution
+
+It is compiled as a separate crate that links the library. Private items are not visible across that boundary, exactly as for any external user.
+
+:::
+
+2. Your package has only `src/main.rs`. What must change before `tests/` is useful?
+
+:::details Solution
+
+Add `src/lib.rs` and move the logic there, marking the API `pub`. `main` then calls the library. Binaries cannot be imported by other crates.
+
+:::
+
+3. A package is named `reading-tools`. What does the integration test import?
+
+:::details Solution
+
+`reading_tools` — Cargo normalizes hyphens to underscores because identifiers cannot contain hyphens.
+
+:::
+
+4. What do the `# ` lines in a doc test do?
+
+:::details Solution
+
+They are compiled and executed but omitted from the rendered documentation. They hide scaffolding such as a `main` wrapper.
+
+:::
+
+5. `tests/helpers.rs` reports `running 0 tests`. Why, and what is the fix?
+
+:::details Solution
+
+Every file directly in `tests/` is its own test crate. Move it to `tests/common/mod.rs` and declare `mod common;` in the files that use it.
+
+:::
+
+6. Which layer proves that a documented panic really happens?
+
+:::details Solution
+
+A doc test with the `should_panic` fence, attached to the item whose `# Panics` section makes the promise. A unit test can also prove it, but the doc test keeps promise and proof together.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 11.3: Test Organization](https://doc.rust-lang.org/book/ch11-03-test-organization.html) — unit versus integration tests and the `tests/` convention.
+2. [The rustdoc book — Documentation tests](https://doc.rust-lang.org/rustdoc/write-documentation/documentation-tests.html) — the fence attributes, hidden lines, and how examples are wrapped.
+3. [The rustdoc book — How to write documentation](https://doc.rust-lang.org/rustdoc/how-to-write-documentation.html) — doc comments and the sections readers expect.
+4. [The Cargo Book — cargo test](https://doc.rust-lang.org/cargo/commands/cargo-test.html) — target selection, including `--lib`, `--test` and `--doc`.
+5. [The Rust Reference — testing attributes](https://doc.rust-lang.org/reference/attributes/testing.html) — `test`, `should_panic` and `ignore` in the attribute system.
+6. [The Book, ch. 11.1: How to Write Tests](https://doc.rust-lang.org/book/ch11-01-writing-tests.html) — the assertion and test forms reused in every layer.

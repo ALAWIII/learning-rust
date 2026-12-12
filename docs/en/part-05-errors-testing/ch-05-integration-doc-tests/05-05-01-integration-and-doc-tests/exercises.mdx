@@ -1,0 +1,724 @@
+---
+title: "Exercises: Integration and Doc Tests"
+description: Eight problems on placing tests in the right layer, adding a library target, crate-name imports, privacy from outside, doc-test mechanics, the helper-file trap, test-pyramid design, and a full three-layer package.
+page_id: 05.05.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 5 · Integration and Doc Tests
+tier: Core
+Prerequisites: 05.05.01 lesson — Integration and Doc Tests
+time: "~55 min"
+format: Layout, verification and design — every file you need is printed
+---
+
+# Exercises: Integration and Doc Tests
+
+Eight problems, rising difficulty: place the layers → add a library target → crate-name imports → privacy from outside → doc-test mechanics → the helper-file trap → design the pyramid → build the whole package.
+
+:::note How to work
+
+Create a fresh scratch package (01.03.01). Every exercise prints the files it needs; add them to your package and run the suite with `cargo test`. Expected reports are given in `text` blocks with per-test lines trimmed — the counts are what to check. Doc-test names carry the source line of the example and change whenever you edit the file, so they are not reproduced here.
+
+:::
+
+:::important Reports are trimmed
+
+Compile lines, per-test names and the `finished in` timing are omitted. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Place the layers (comprehension)
+
+For each check, choose unit, integration or doc, and give a one-line reason.
+
+| # | Check |
+| --- | --- |
+| 1 | A private helper sums a slice correctly |
+| 2 | A caller can parse text and then compute a mean using only public functions |
+| 3 | The example in a function's documentation still compiles and returns what it claims |
+| 4 | An internal state machine rejects an illegal transition |
+| 5 | A documented panic really occurs on empty input |
+| 6 | The public constructor rejects blank input with the documented error |
+
+:::details Hint
+
+Ask what the check needs to see. Private logic forces one layer; a published example forces another; everything else is a choice you should justify.
+
+:::
+
+:::details Solution
+
+| # | Layer | Reason |
+| --- | --- | --- |
+| 1 | Unit | The helper is private; only a test inside the crate can call it |
+| 2 | Integration | It is a workflow through the public API, exactly what a caller does |
+| 3 | Doc | The claim lives in the documentation, so the proof belongs there |
+| 4 | Unit | Internal logic; cheap to pin precisely, and it may use private items |
+| 5 | Doc (or unit) | A `should_panic` doc test keeps the `# Panics` promise and its proof together; a unit test also works |
+| 6 | Integration | Rejecting bad input is part of the public contract |
+
+Notes:
+
+1. Row 5 is genuinely open. Choosing doc means a reader sees the guarantee demonstrated; choosing unit means a faster, more targeted check. Both are defensible.
+2. Rows 1 and 4 are not "better tested outside" — outside cannot see them at all.
+
+:::
+
+## Exercise 2 ★ — Add a library target (syntax)
+
+Your package has only this file:
+
+`src/main.rs`
+
+```rust
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+
+fn main() {
+    println!("{:?}", mean(&[7.0, 21.5, -3.0]));
+}
+```
+
+1. Explain why adding `tests/api.rs` that calls `mean` fails today.
+2. Restructure into `src/lib.rs` and a thin `src/main.rs`. The package is named `reading-tools`.
+3. Write `tests/api.rs` with one test.
+4. Predict the section counts `cargo test` reports.
+
+:::details Hint
+
+Integration tests link a library. Move the function, mark it reachable from outside, and let the binary call it by the crate's normalized name.
+
+:::
+
+:::details Solution
+
+1. There is no library target. `tests/api.rs` is a separate crate that must link a library, and a binary cannot be imported.
+2. The two files:
+
+`src/lib.rs`
+
+```rust
+/// Returns the arithmetic mean, or `None` when empty.
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    for &r in readings {
+        total += r;
+    }
+    Some(total / readings.len() as f64)
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    println!("{:?}", reading_tools::mean(&[7.0, 21.5, -3.0]));
+}
+```
+
+3. The integration test:
+
+`tests/api.rs`
+
+```rust
+use reading_tools::mean;
+
+#[test]
+fn mean_of_three_readings() {
+    assert_eq!(mean(&[7.0, 21.5, -3.0]), Some(8.5));
+}
+```
+
+4. Two sections: zero unit tests in the library, one integration test. No doc tests, because the doc comment has no code block.
+
+```sh
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+running 1 tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Notes:
+
+1. `pub` is the fixed shape from the lesson; full visibility rules are 05.06.01.
+2. The binary is now the shell and the library is the logic — the pure-core split from 02.08.01, enforced by the layout.
+
+:::
+
+## Exercise 3 ★★ — Crate name and imports (code reading)
+
+A package's manifest says:
+
+```toml
+[package]
+name = "reading-tools"
+version = "0.1.0"
+edition = "2024"
+```
+
+Its library exports `pub fn mean(...)` and `pub fn parse_reading(...)`.
+
+1. Which of these import lines compiles in `tests/api.rs`, and why do the others fail?
+
+```rust
+use reading-tools::mean;
+```
+
+```rust
+use reading_tools::mean;
+```
+
+```rust
+use crate::mean;
+```
+
+```rust
+use super::mean;
+```
+
+2. Write one import that brings both functions into scope.
+3. Does the answer change for a doc test in `src/lib.rs`? Explain.
+
+:::details Hint
+
+Hyphens are not legal in identifiers. And `crate` and `super` refer to the *current* crate's module tree — which crate is the test file?
+
+:::
+
+:::details Solution
+
+1. Only the second compiles.
+   1. `reading-tools` is not a valid identifier path; Cargo normalizes the package name to `reading_tools`.
+   2. Correct: the normalized crate name.
+   3. `crate::mean` refers to the test crate's own root, which does not define `mean`.
+   4. `super::mean` refers to a parent module of the test crate root; the root has no parent.
+2. Both at once:
+
+```rust
+use reading_tools::{mean, parse_reading};
+```
+
+3. No. A doc test is also compiled as an external crate linking the library, so it uses `reading_tools::` too. Inside `src/lib.rs`'s own unit tests, `crate::mean` or a plain `mean` would work instead — different crate, different answer.
+
+Notes:
+
+1. The grouped `{mean, parse_reading}` form is a fixed shape; `use` path mechanics are 05.06.01.
+2. The normalization is Cargo's, not the language's. The package name may contain hyphens; the crate identifier may not.
+
+:::
+
+## Exercise 4 ★★ — Privacy from outside (diagnosis)
+
+`src/lib.rs`
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    sum
+}
+
+/// Returns the arithmetic mean, or `None` when empty.
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+```
+
+`tests/api.rs`
+
+```rust
+use reading_tools::mean;
+
+#[test]
+fn total_adds_every_reading() {
+    assert_eq!(reading_tools::total(&[7.0, 21.5, -3.0]), 25.5);
+}
+```
+
+1. Describe the compiler's objection in prose.
+2. Give two repairs with different intent, and say when each is right.
+3. Which repair keeps the API smaller, and why does that matter?
+
+:::details Hint
+
+One repair moves the test; the other changes the API. Only one of them is a design decision you should make deliberately.
+
+:::
+
+:::details Solution
+
+1. `total` is private to the library crate. `tests/api.rs` is a separate crate, so the item is not visible there and the path cannot be resolved to a public item. No import form fixes it.
+2. Two repairs:
+   1. Move the test inside the library, where private items are visible — add to `src/lib.rs`:
+
+```rust
+#[test]
+fn total_adds_every_reading() {
+    assert_eq!(total(&[7.0, 21.5, -3.0]), 25.5);
+}
+```
+
+   2. Make `total` part of the API by marking it `pub`, if callers genuinely need a sum. Then the integration test compiles as written.
+3. The first keeps the API smaller. Every `pub` item is a promise you must keep across versions (09.01.01); exposing a helper just to satisfy a test converts an internal detail into a public obligation.
+
+Notes:
+
+1. The default answer is repair 1. Reach for repair 2 only when the function is something users actually want.
+2. This is the same privacy that will make a validating constructor's invariant enforceable at 05.06.01 — here it is protecting an implementation detail rather than an invariant.
+
+:::
+
+## Exercise 5 ★★★ — Doc-test mechanics (implementation)
+
+Given this library:
+
+`src/lib.rs`
+
+```rust
+/// Parses one reading, trimming surrounding whitespace.
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+/// Returns the first reading.
+///
+/// # Panics
+///
+/// Panics when `readings` is empty.
+pub fn first(readings: &[f64]) -> f64 {
+    readings[0]
+}
+```
+
+The package is `reading-tools`. Add doc comments so that:
+
+1. `parse_reading` has a plain example asserting both the success and one failure case.
+2. `parse_reading` has a second example that uses `?`, with the `main` wrapper hidden.
+3. `first` has a passing example and a `should_panic` example.
+4. `first` has a `compile_fail` example showing that text is not a reading.
+5. Predict the doc-test count and the report line.
+
+:::details Hint
+
+Hidden lines start with `# ` inside the doc comment. When you supply `fn main`, the harness does not add one. `should_panic` and `compile_fail` are fence attributes, not Rust attributes.
+
+:::
+
+:::details Solution
+
+1. The documented library:
+
+```rust
+/// Parses one reading, trimming surrounding whitespace.
+///
+/// # Errors
+///
+/// Returns `"empty input"` for blank text and `"not a number"` otherwise.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(reading_tools::parse_reading(" 7 "), Ok(7.0));
+/// assert_eq!(reading_tools::parse_reading("abc"), Err("not a number"));
+/// ```
+///
+/// Propagating the failure:
+///
+/// ```
+/// # fn main() -> Result<(), &'static str> {
+/// let value = reading_tools::parse_reading("21.5")?;
+/// assert_eq!(value, 21.5);
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+/// Returns the first reading.
+///
+/// # Panics
+///
+/// Panics when `readings` is empty.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(reading_tools::first(&[7.0, 21.5]), 7.0);
+/// ```
+///
+/// ```should_panic
+/// reading_tools::first(&[]);
+/// ```
+///
+/// ```compile_fail
+/// reading_tools::first(&["7.0"]);
+/// ```
+pub fn first(readings: &[f64]) -> f64 {
+    readings[0]
+}
+```
+
+2. Five doc tests: two for `parse_reading`, three for `first`.
+
+```sh
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Notes:
+
+1. The `# ` lines are executed, not skipped. They exist so the rendered page shows two lines of intent instead of five lines of scaffolding.
+2. `compile_fail` passes on *any* compile error. Keep the block to one line so the intended reason is the only plausible one.
+3. `# Errors` and `# Panics` are the documentation sections readers look for (01.04.01); the examples make them enforceable.
+
+:::
+
+## Exercise 6 ★★★ — The helper-file trap (debugging)
+
+A colleague adds a shared fixture and reports an unexpected extra section.
+
+`tests/helpers.rs`
+
+```rust
+pub fn roster() -> [f64; 3] {
+    [7.0, 21.5, -3.0]
+}
+```
+
+`tests/api.rs`
+
+```rust
+use reading_tools::mean;
+
+mod helpers;
+
+#[test]
+fn mean_of_the_roster() {
+    assert_eq!(mean(&helpers::roster()), Some(8.5));
+}
+```
+
+The report contains, among others:
+
+```sh
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+1. Where does that empty section come from?
+2. Why does `mod helpers;` still work in `tests/api.rs` despite the problem?
+3. Restructure so no phantom target is built, and give the new file paths.
+4. A second test file uses only one of two helpers in the shared module and warns about the other. Give the documented remedy.
+
+:::details Hint
+
+Every `.rs` file directly in `tests/` is a test target — whether or not you intended it to be. Subdirectory modules are not.
+
+:::
+
+:::details Solution
+
+1. `tests/helpers.rs` is itself compiled as a test crate. It contains no `#[test]` functions, so it reports zero tests. It is also compiled a second time as the `helpers` module of `api.rs`, which is why the import works.
+2. `mod helpers;` declares a module and Cargo's file resolution finds `tests/helpers.rs` for it. The two roles are independent: the same file is both a standalone test target and a module of another crate.
+3. Move it into a subdirectory:
+
+```text
+tests/
+├── api.rs
+└── common/
+    └── mod.rs
+```
+
+`tests/common/mod.rs`
+
+```rust
+pub fn roster() -> [f64; 3] {
+    [7.0, 21.5, -3.0]
+}
+```
+
+`tests/api.rs`
+
+```rust
+use reading_tools::mean;
+
+mod common;
+
+#[test]
+fn mean_of_the_roster() {
+    assert_eq!(mean(&common::roster()), Some(8.5));
+}
+```
+
+Files inside a subdirectory module are not test targets, so the empty section disappears.
+
+4. Each test file gets its own copy of the module, so an unused helper is dead code in that crate. Add a scoped suppression with a reason (02.07.01):
+
+```rust
+#[allow(dead_code)] // shared fixture; not every test file uses every helper
+pub fn spare() -> [f64; 1] {
+    [7.0]
+}
+```
+
+Notes:
+
+1. `mod common;` is the fixed shape from the lesson; file-and-folder module layout is 05.06.02.
+2. Deleting the helper to silence the warning would break the other test file. Suppress with a reason, or split the module.
+
+:::
+
+## Exercise 7 ★★★★ — Design the pyramid (abstraction, open-ended)
+
+A library exposes exactly this API:
+
+```rust
+pub fn parse_reading(text: &str) -> Result<f64, &'static str>;
+pub fn mean(readings: &[f64]) -> Option<f64>;
+pub fn summarize(texts: &[&str]) -> Result<String, &'static str>;
+```
+
+Internally it has a private `fn total(readings: &[f64]) -> f64`.
+
+1. Allocate checks across the three layers: give at least six checks and say which layer each belongs to and why.
+2. Name one check you would deliberately *not* duplicate across layers, and justify it.
+3. Identify which layer would catch each of these regressions: `total` starts skipping the last element; `summarize` is renamed; a doc example's expected string is stale.
+4. State the rule you used to decide placement, in one sentence.
+
+Several allocations are defensible; the justification is the deliverable.
+
+:::details Hint
+
+Ask two questions of each check: what must it see, and who is the audience for its failure? Private access forces a layer; a published claim forces another.
+
+:::
+
+:::details Solution
+
+1. One model allocation:
+
+| # | Check | Layer | Why |
+| --- | --- | --- | --- |
+| 1 | `total` sums every element, including the last | Unit | Private; only reachable inside |
+| 2 | `mean` of an empty slice is `None` | Unit | Cheap edge case on a boundary |
+| 3 | `parse_reading` trims and reports both errors | Integration | Public contract callers depend on |
+| 4 | `summarize` parses a batch and formats the result | Integration | The workflow a user actually runs |
+| 5 | `summarize` on an empty batch returns the documented error | Integration | Public failure contract |
+| 6 | The `mean` example returns `Some(8.5)` | Doc | The published claim must stay true |
+| 7 | The `summarize` example's output string is exact | Doc | A stale string is a documentation bug |
+
+2. Check 1 is not duplicated outside: `total` is private, so an integration test cannot express it, and exposing it purely to test it would enlarge the API for no user benefit.
+3. Regressions:
+   1. `total` skips the last element — the unit test (check 1) catches it directly; the integration and doc checks on `mean` would also fail, but with a less precise message.
+   2. `summarize` renamed — integration tests fail to compile, which is exactly the user-facing breakage you want surfaced.
+   3. Stale doc string — the doc test fails; nothing else reads the documentation.
+4. Rule: place a check in the layer whose viewpoint matches the claim — private logic inside, public contracts outside, published examples in the documentation.
+
+Notes:
+
+1. An allocation that puts check 2 in integration is also defensible; it is a public behaviour. The unit placement is cheaper and pins the boundary next to the code.
+2. Overlap between checks 1 and 4 is not waste: they fail with different precision and localize different faults.
+
+:::
+
+## Exercise 8 ★★★★ — Build the three-layer package (integrated, open-ended)
+
+Build a complete package named `reading-tools` with all three layers, from scratch:
+
+1. `Cargo.toml` with edition 2024 and `rust-version = "1.100"`.
+2. `src/lib.rs` with a private `total`, public `mean` and `parse_reading`, two inline unit tests, and doc examples on both public functions (one of them using hidden lines with `?`).
+3. `src/main.rs` that prints the mean of the fixture batch.
+4. `tests/common/mod.rs` providing the fixture, and `tests/api.rs` with three integration tests using it.
+5. Predict the full report: how many sections, and what count in each.
+
+Several fixture designs are valid; keep the data exactly representable so the assertions are exact (02.02.02).
+
+:::details Hint
+
+Count the layers separately: inline `#[test]` functions in the library, `#[test]` functions in `tests/api.rs`, and code blocks in doc comments. The binary contributes none.
+
+:::
+
+:::details Solution
+
+1. `Cargo.toml`
+
+```toml
+[package]
+name = "reading-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+2. `src/lib.rs`
+
+```rust
+//! Reading helpers with a three-layer test suite.
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &r in readings {
+        sum += r;
+    }
+    sum
+}
+
+/// Returns the arithmetic mean of `readings`, or `None` when empty.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(reading_tools::mean(&[7.0, 21.5, -3.0]), Some(8.5));
+/// ```
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+/// Parses one reading, trimming surrounding whitespace.
+///
+/// # Errors
+///
+/// Returns `"empty input"` for blank text and `"not a number"` otherwise.
+///
+/// # Examples
+///
+/// ```
+/// # fn main() -> Result<(), &'static str> {
+/// let value = reading_tools::parse_reading(" 21.5 ")?;
+/// assert_eq!(value, 21.5);
+/// # Ok(())
+/// # }
+/// ```
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+#[test]
+fn total_adds_every_reading() {
+    assert_eq!(total(&[7.0, 21.5, -3.0]), 25.5);
+}
+
+#[test]
+fn mean_of_empty_is_none() {
+    assert_eq!(mean(&[]), None);
+}
+```
+
+3. `src/main.rs`
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    match reading_tools::mean(&readings) {
+        Some(m) => println!("{m}"),
+        None => println!("no readings"),
+    }
+}
+```
+
+4. `tests/common/mod.rs`
+
+```rust
+pub fn roster() -> [f64; 3] {
+    [7.0, 21.5, -3.0]
+}
+```
+
+`tests/api.rs`
+
+```rust
+use reading_tools::{mean, parse_reading};
+
+mod common;
+
+#[test]
+fn mean_of_the_fixture() {
+    assert_eq!(mean(&common::roster()), Some(8.5));
+}
+
+#[test]
+fn mean_of_empty_is_none_from_outside() {
+    assert_eq!(mean(&[]), None);
+}
+
+#[test]
+fn parse_trims_and_reports() {
+    assert_eq!(parse_reading(" 7 "), Ok(7.0));
+    assert_eq!(parse_reading("abc"), Err("not a number"));
+    assert_eq!(parse_reading("  "), Err("empty input"));
+}
+```
+
+5. Three sections: two unit tests, three integration tests, two doc tests.
+
+```sh
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Notes:
+
+1. The data is dyadic: `7.0 + 21.5 - 3.0` is exactly `25.5`, and `25.5 / 3` is exactly `8.5`, so `assert_eq!` is correct without a tolerance.
+2. `mean_of_empty_is_none` appears in both layers deliberately: inside it pins the boundary next to the code, outside it proves the public contract. That overlap is a choice, not an accident.
+3. The binary prints `8.5` and contributes no tests. Doc tests come from the library only.
+4. A valid alternative fixture returns a `Vec` — but `Vec` is 06.01.01, so the fixed array is the right choice here.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] place a check in the unit, integration or doc layer and justify the choice;
+- [ ] add a library target so integration tests have something to link;
+- [ ] import the crate by its normalized name and explain why `crate::` is wrong in `tests/`;
+- [ ] diagnose a privacy rejection from outside and repair it without enlarging the API by reflex;
+- [ ] write doc tests with hidden lines, `should_panic` and `compile_fail`;
+- [ ] share a fixture through a subdirectory module and avoid the phantom test target;
+- [ ] design a test allocation across the three layers and defend it; and
+- [ ] predict the section counts of a full `cargo test` report.
