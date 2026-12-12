@@ -1,0 +1,402 @@
+---
+title: Pattern Conveniences
+description: if let for a single case, let else for bindings that outlive the check, while let for pattern-driven repetition, and let chains for combining conditions in edition 2024.
+page_id: 04.04.02
+location: Part 4 · Custom Data and Pattern Matching → 4 · Patterns
+tier: Core
+Prerequisites: 04.04.01 — match and Patterns
+time: "~35 min lesson + ~45 min exercises"
+format: Code and contracts — you flatten nested checks and read what each form gives up
+---
+
+# Pattern Conveniences
+
+A full `match` is the right tool when every case matters. It is the wrong size when only one case matters, when you want the bindings for the rest of the function, or when the check drives a loop. Writing five arms of `_ => ()` to extract one value is ceremony, not safety.
+
+Rust has four forms for those situations. Each is a `match` or a `loop` in disguise, and each trades away something specific. Knowing what you give up is the point of this page — the syntax takes ten minutes, the judgement takes longer.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Write `if let` with and without `else`, and say what it desugars to.
+2. Use `let ... else` to bind for the rest of a block, and explain why the `else` must diverge.
+3. Drive a loop with `while let`, and explain why it stops rather than skips.
+4. Combine patterns and booleans with let chains, and predict their short-circuit behaviour.
+5. State which of these forms keep the exhaustiveness check and which opt out of it.
+6. Choose among `match`, `if let`, `let ... else`, `while let`, a let chain, and `matches!`.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. `Measurement` carries over from 04.02.01 and `parse_reading` from 04.03.01, both unchanged. This page adds one small cursor type to drive the loop examples.
+
+:::
+
+## 1. Why these forms exist
+
+By the end of 04.04.01 you could take any value apart. What you could not do was write the common cases without noise. Three shapes come up constantly:
+
+- **One case matters.** You want the number inside `Good`, and nothing else. A four-arm `match` where three arms do nothing hides the one line that matters.
+- **A precondition.** A function cannot proceed without a value. You want to check, bail out on failure, and then use the binding for the remaining twenty lines — not carry it inside a nested block.
+- **Repetition until exhaustion.** Something hands you values until it runs out. The check and the loop are the same construct.
+
+Nested `if let` blocks were the old answer to the second and third, and they push the happy path further and further right. Let chains, available in edition 2024, flatten them.
+
+None of these forms is more powerful than `match`. They are all narrower, and three of them are deliberately less checked. That trade is the subject of §2.
+
+## 2. The mental model: sugar with a cost
+
+Every form here expands to constructs you already know:
+
+```rust
+// if let PAT = expr { then } else { otherwise }
+match expr {
+    PAT => { then }
+    _ => { otherwise }
+}
+
+// while let PAT = expr { body }
+loop {
+    match expr {
+        PAT => { body }
+        _ => break,
+    }
+}
+```
+
+`let ... else` is a `match` whose failure arm must never complete normally, and whose success bindings are placed in the enclosing block rather than in an arm.
+
+The difference that matters is not syntax. It is what the compiler still checks:
+
+| Form | What happens on failure | Coverage checked? |
+| --- | --- | --- |
+| `match` | a named arm runs | yes — every case must be covered |
+| `let ... else` | the `else` block diverges | no, but failure cannot be ignored |
+| `if let ... else` | one lumped `else` runs | no |
+| `if let` without `else` | nothing; execution continues | no |
+| `while let` | the loop ends | no |
+
+Read the third column carefully. When you write `if let Measurement::Good(v) = m`, you have opted out of the checklist that makes adding an enum variant safe (04.02.01). Add `Measurement::Uncalibrated` tomorrow and this line silently treats it as "not good". A `match` on the same enum would refuse to compile until you decided what to do.
+
+That is not a reason to avoid `if let`. It is a reason to reach for it when the type is open or the other cases genuinely do not matter, and to keep `match` for your own closed enums.
+
+## 3. if let — one case, optionally an else
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Measurement {
+    Good(f64),
+    Faulted,
+}
+
+fn main() {
+    let m = Measurement::Good(21.5);
+    if let Measurement::Good(value) = m {
+        println!("reading {value:.1}");
+    } else {
+        println!("no reading");
+    }
+}
+```
+
+```text
+reading 21.5
+```
+
+Four things to read:
+
+1. **The pattern is refutable.** That is the whole point; an `if let` with a pattern that cannot fail is pointless, and the `irrefutable_let_patterns` lint warns about it. Use plain `let` there.
+2. **Bindings live in the then-block only.** `value` does not exist in the `else` block or after the statement. This is the limitation `let ... else` exists to remove.
+3. **The scrutinee is evaluated once.** Unlike `while let`, there is no re-evaluation.
+4. **Everything from 04.04.01 applies.** Or-patterns, nested patterns, guards via a let chain, and default binding modes when the scrutinee is a reference. `Measurement` is `Copy`, so `m` survives the check.
+
+`else if let` chains are allowed, and `else` may be omitted entirely when the failure case genuinely needs no response.
+
+:::note Temporaries in the scrutinee
+
+Temporaries created while evaluating the scrutinee are dropped before the `else` block runs. The full drop rules — including why this matters when a temporary owns a resource — are 08.03.
+
+:::
+
+:::tip A struct literal in the scrutinee needs parentheses
+
+Struct expressions are not allowed directly in the head of an `if` or `loop`, or in the scrutinee of an `if let` or `match`. Wrap one in parentheses: `if let Some(v) = (Wrapper { inner: 1 }).inner_opt()`. The same restriction is why `match (Point { x, y }) { … }` needs the extra pair.
+
+:::
+
+## 4. let else — bindings that outlive the check
+
+`if let` puts the success path inside a block. `let ... else` inverts it: handle the failure, diverge, and keep the bindings.
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed: Result<f64, _> = trimmed.parse();
+    parsed.ok().ok_or("not a number")
+}
+
+fn double(text: &str) -> Result<f64, &'static str> {
+    let Ok(value) = parse_reading(text) else {
+        return Err("could not read a value");
+    };
+    Ok(value * 2.0)
+}
+
+fn main() {
+    println!("{}", double("21.5").unwrap_or(-999.0));
+    println!("{}", double("abc").unwrap_or(-999.0));
+}
+```
+
+```text
+43
+-999
+```
+
+`value` is bound in `double`'s body, not inside a nested block, so the rest of the function reads flat. This is the guard-clause pattern from 02.04 applied to a refutable pattern.
+
+The rules that make it work:
+
+1. **The `else` block must diverge.** Its type is `!` (02.04): `return`, `break`, `continue`, `panic!`, `todo!`. A block that produces a value — `else { 0 }` — is refused. If you want a fallback value rather than an exit, you want `unwrap_or` (04.03.01), not `let ... else`.
+2. **The bindings are not available in the `else` block.** They were never initialised on that path.
+3. **It is a statement, not an expression.** It ends with a semicolon after the block.
+4. **The pattern may be any refutable pattern**, including or-patterns and nested ones, as long as every alternative binds the same names.
+
+:::important This is what the ? operator will do for you
+
+`let Ok(value) = … else { return Err(…) }` is the hand-written form of propagating a failure. The `?` operator (05.02) does the same job in one character and converts the error type on the way. Learn this form so you know what `?` means; then stop writing it by hand.
+
+:::
+
+## 5. while let — repetition driven by a pattern
+
+`while let` re-evaluates its scrutinee each iteration and runs the body while the pattern matches. To drive one without collections, here is a cursor over a slice — a struct with an index and a method that hands back one value at a time:
+
+```rust
+struct Cursor<'a> {
+    items: &'a [f64],
+    pos: usize,
+}
+
+impl Cursor<'_> {
+    fn next_value(&mut self) -> Option<f64> {
+        match self.items.get(self.pos) {
+            Some(value) => {
+                self.pos += 1;
+                Some(*value)
+            }
+            None => None,
+        }
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut cursor = Cursor { items: &readings, pos: 0 };
+    let mut total = 0.0;
+    while let Some(value) = cursor.next_value() {
+        total += value;
+    }
+    println!("{total}");
+}
+```
+
+```text
+25.5
+```
+
+The loop runs three times, then `next_value` returns `None`, the pattern fails, and the loop ends. The total is `7.0 + 21.5 - 3.0 = 25.5`.
+
+Three properties worth naming:
+
+1. **It stops; it does not skip.** A failing pattern ends the loop. It does not move on to the next value looking for one that matches.
+2. **The scrutinee is evaluated on the failing iteration too.** The call that returns `None` still ran, with whatever side effects it has. Here it reads past the end and changes nothing.
+3. **It cannot yield a value.** Only `loop` can produce a value through `break expr` (02.05). `while let` supports `break` and `continue`, but not `break value`.
+
+:::note This is the shape iterators formalise
+
+A cursor with a method returning `Option` is exactly the contract the `Iterator` trait standardises (06.05). Writing it by hand once is worth it: after that, `for` over an iterator is the same loop with the plumbing supplied for you.
+
+:::
+
+## 6. Let chains — several conditions, one condition
+
+A let chain joins conditions with `&&` inside an `if` or `while`, where any of them may be a `let` pattern. Bindings from an earlier link are visible in later links and in the body.
+
+```rust
+fn main() {
+    let a: Option<f64> = Some(7.0);
+    let b: Option<f64> = Some(21.5);
+
+    if let Some(x) = a
+        && let Some(y) = b
+        && x + y > 20.0
+    {
+        println!("sum {:.1}", x + y);
+    } else {
+        println!("not enough");
+    }
+}
+```
+
+```text
+sum 28.5
+```
+
+That replaces two nested `if let` blocks and an inner `if`. The rules:
+
+1. **Left to right, short-circuiting.** The first link that fails ends the chain; later links are not evaluated at all, including any calls they contain.
+2. **Bindings flow forward.** `x` is available in the second link, the third, and the body — but not in the `else`.
+3. **Only `&&`.** You cannot join two `let` conditions with `||`. When the alternatives bind the same names, an or-pattern inside a single `let` does the job (04.04.01).
+4. **Boolean conditions mix freely.** A link may be a plain `bool` expression, which is how you attach a guard to an `if let`.
+
+The same works in `while`. Using the `Cursor` from §5:
+
+```rust
+let readings = [7.0, 21.5, -3.0];
+let mut cursor = Cursor { items: &readings, pos: 0 };
+while let Some(value) = cursor.next_value()
+    && value > 0.0
+{
+    println!("{value}");
+}
+```
+
+```text
+7
+21.5
+```
+
+The loop ends at `-3.0`. Note what happened: `next_value` ran and advanced the cursor past `-3.0`, then the second link failed, so the body never saw it. The value was consumed even though it was not used. With a cursor that is fine; with a source you cannot rewind, it is a design decision.
+
+:::note Let chains require edition 2024
+
+Every crate in this book uses edition 2024, so the chains above compile as written. In a crate on an older edition the same code is refused; the fix is the crate's edition setting, not the syntax.
+
+:::
+
+## 7. Choosing among them, and engineering notes
+
+| Need | Reach for |
+| --- | --- |
+| Every case matters; you want the coverage check | `match` (04.04.01) |
+| One case matters, bindings used only inside the branch | `if let` |
+| One case matters, bindings needed for the rest of the block | `let ... else` |
+| A precondition that must exit on failure | `let ... else` |
+| Repeat while a pattern matches | `while let` |
+| Several conditions, at least one a pattern | a let chain |
+| A boolean shape test with no bindings | `matches!` (04.04.01) |
+| A fallback value rather than an exit | `unwrap_or` (04.03.01) |
+
+Four habits that follow from the table:
+
+**Keep `match` for your own closed enums.** The exhaustiveness check is the reason enums are safe to extend. Reaching for `if let` on a type you control spends that safety to save two lines. On `Option`, `Result`, integers or characters — where the domain is fixed or open — the trade is usually worth it.
+
+**Use `let ... else` for preconditions, at the top.** Two or three guard statements read as a checklist and leave the happy path unindented. The same logic written as nested `if let` pushes the real work three levels right.
+
+**Flatten rather than nest.** Three nested `if let` blocks are a let chain waiting to be written. The chain also makes the short-circuit order explicit, which nesting hides.
+
+**Do not ignore a failure by accident.** `if let` without `else` silently continues. That is correct when the failure genuinely does not matter and wrong when it means "the input was invalid". If the caller needs to know, return a `Result` (04.03.01) instead of dropping the case.
+
+## 8. Common misconceptions
+
+:::warning if let is just a shorter match, so it is always better
+
+It is shorter because it checks less. A `match` proves every case is handled; `if let` lumps everything else together and will not notice a new variant. Shorter is not free.
+
+:::
+
+:::warning let else can supply a fallback value
+
+The `else` block must diverge — `return`, `break`, `continue` or a panic. A block producing a value is refused. For a fallback, use `unwrap_or` or `unwrap_or_default`.
+
+:::
+
+:::warning Bindings from if let are available afterwards
+
+They exist only in the then-block, not in the `else` and not after the statement. Moving them into the enclosing scope is exactly what `let ... else` is for.
+
+:::
+
+:::warning while let skips values that do not match
+
+It stops. The first failing pattern ends the loop, and the scrutinee was still evaluated on that iteration. If you want to skip and continue, filter inside the body.
+
+:::
+
+:::warning Let chains can join conditions with either logical operator
+
+Only `&&` joins `let` conditions. Two alternatives that bind the same names belong in one or-pattern, not in an `||` chain.
+
+:::
+
+## 9. Summary
+
+- All four forms are `match` or `loop` in disguise; they differ in what the compiler still checks, not in power.
+- `if let` handles one case with an optional lumped `else`; its bindings live in the then-block, and it opts out of exhaustiveness.
+- `let ... else` binds for the enclosing block and requires a diverging `else`. It is the guard-clause form of a refutable pattern, and the hand-written shape of `?` (05.02).
+- `while let` re-evaluates its scrutinee each iteration and stops on the first failure; it cannot yield a value.
+- Let chains join `let` patterns and booleans with `&&`, left to right, short-circuiting, with bindings flowing forward but not into `else`. They require edition 2024.
+- Keep `match` where coverage matters, use `let ... else` for preconditions, flatten nesting into chains, and never drop a failure case by accident.
+
+### Self-check
+
+1. What does `if let Some(v) = opt { … }` desugar to, and what does it stop checking?
+
+:::details Solution
+
+1. A `match` with one pattern arm and a wildcard arm.
+2. Without `else`, the wildcard arm does nothing.
+3. Coverage is no longer checked: a new variant is silently absorbed by the wildcard.
+
+:::
+
+2. Why is `let Some(v) = opt else { 0 };` refused?
+
+:::details Solution
+
+1. The `else` block must diverge; its type is `!`.
+2. `0` produces a value and completes normally.
+3. For a fallback value, use `unwrap_or(0)` instead.
+
+:::
+
+3. Where are the bindings of `if let` visible, and where are the bindings of `let ... else` visible?
+
+:::details Solution
+
+1. `if let`: only inside the then-block.
+2. `let ... else`: in the enclosing block, after the statement.
+3. Neither exposes them in the failure branch, where they were never initialised.
+
+:::
+
+4. A `while let` chain reads a value and then tests it. The test fails. Was the value consumed?
+
+:::details Solution
+
+1. Yes. The scrutinee is evaluated before the later links are tested.
+2. Any side effect of producing the value — advancing a cursor, for instance — already happened.
+3. The body does not run, and the loop ends.
+
+:::
+
+5. In `if let Some(x) = a && let Some(y) = b`, `a` is `None`. Is `b` evaluated?
+
+:::details Solution
+
+1. No. Links are evaluated left to right and short-circuit.
+2. The first link fails, so the second is never reached.
+3. Any call inside the second link does not run.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Struct expressions](https://doc.rust-lang.org/reference/expressions/struct-expr.html) — the restriction on struct literals in condition heads and scrutinees.
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — patterns, `if let` and `while let` expressions, and `let` statements with `else` (canonical root; not re-browsed this turn).
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — tutorial framing for `if let` and pattern-driven loops (canonical root; not re-browsed this turn).
+- [Announcing Rust 1.88.0](https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/) — the let-chains rules and their edition requirement.

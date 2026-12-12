@@ -1,0 +1,357 @@
+---
+title: "Exercises: Pattern Conveniences"
+description: Six problems on choosing a convenience form, writing if let and let else, tracing a while let cursor, predicting let-chain short circuits, diagnosing refusals, and flattening nested checks.
+page_id: 04.04.02 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 4 · Patterns
+tier: Core
+Prerequisites: 04.04.02 lesson — Pattern Conveniences
+time: "~45 min"
+format: Code practice — choose, write, trace, diagnose and refactor snippets in your own project
+---
+
+# Exercises: Pattern Conveniences
+
+Six problems, rising difficulty: choosing the form → writing both binding forms → tracing a cursor → predicting short circuits → diagnosing refusals → flattening nested checks.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. `Measurement`, `parse_reading` and `Cursor` are the shapes from the lesson.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Choose the form (comprehension)
+
+For each situation, name the construct you would use and say why in one sentence.
+
+| # | Situation |
+| --- | --- |
+| 1 | Handle every variant of your own enum, and be told when a new one is added |
+| 2 | Extract the payload of one variant, use it only inside the branch |
+| 3 | A function cannot continue without a parsed value; bail out otherwise |
+| 4 | Keep taking values from a cursor until it is exhausted |
+| 5 | Two options must both be present and their sum must be positive |
+| 6 | A yes/no question about a value's shape, with no bindings needed |
+| 7 | A missing value should become `0.0` rather than an exit |
+
+:::details Hint
+
+Ask two questions: how many cases matter, and where do the bindings need to live? The second question separates `if let` from `let ... else`.
+
+:::
+
+:::details Solution
+
+1. `match` — it is the only form that checks coverage.
+2. `if let` — one case, bindings scoped to the branch.
+3. `let ... else` — the bindings are needed for the rest of the function, and the failure must exit.
+4. `while let` — repetition driven by a pattern, stopping at the first failure.
+5. A let chain — two `let` links plus a boolean, short-circuiting left to right.
+6. `matches!` — a boolean shape test with nothing to bind.
+7. `unwrap_or(0.0)` — a fallback value, not a diverging exit.
+
+Why it matters: three of these opt out of the exhaustiveness check. Choosing them is a decision about safety, not about typing.
+
+:::
+
+## Exercise 2 ★★ — Write both binding forms (syntax)
+
+Using `Measurement` from the lesson, print the value with one decimal in two ways: first with `if let` and an `else`, then with `let ... else` whose failure path prints `none` and returns. In the second version, print the binding again after the statement to prove it is still in scope.
+
+Acceptance: both versions compile and the program prints the expected output. State where each binding lives.
+
+:::details Hint
+
+`Measurement` is `Copy`, so the same value can be checked twice. The `else` block of a `let ... else` must diverge — `return` works in `main`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `if let` scopes the binding to its branch; `let ... else` places it in the enclosing block, which is why the second print is legal only in that version.
+
+2. Code:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+enum Measurement {
+    Good(f64),
+    Faulted,
+}
+
+fn main() {
+    let m = Measurement::Good(21.5);
+
+    if let Measurement::Good(v) = m {
+        println!("{v:.1}");
+    } else {
+        println!("none");
+    }
+
+    let Measurement::Good(v) = m else {
+        println!("none");
+        return;
+    };
+    println!("{v:.1}");
+}
+```
+
+3. Expected output:
+
+```text
+21.5
+21.5
+```
+
+4. Notes: the `if let` binding `v` ends at its block; the `let ... else` binding `v` lives to the end of `main`. Both checks copy `m` because `Measurement` is `Copy`. Adding `println!("{v}");` after the `if let` would be refused — the name does not exist there.
+
+:::
+
+## Exercise 3 ★★ — Trace the cursor (code reading)
+
+Using `Cursor` from the lesson, predict the exact output, including the final position.
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut cursor = Cursor { items: &readings, pos: 0 };
+    while let Some(v) = cursor.next_value() {
+        println!("{v}");
+    }
+    println!("pos {}", cursor.pos);
+}
+```
+
+Then answer: how many times was `next_value` called, and what did the last call return? Does `while let` skip the negative value and keep going?
+
+:::details Hint
+
+The loop ends when the pattern fails, and the scrutinee is evaluated on that iteration too. Track `pos` through every call, including the one that returns `None`.
+
+:::
+
+:::details Solution
+
+1. Call 1: `get(0)` is `Some(&7.0)`, `pos` becomes 1, prints `7`.
+2. Call 2: `get(1)` is `Some(&21.5)`, `pos` becomes 2, prints `21.5`.
+3. Call 3: `get(2)` is `Some(&-3.0)`, `pos` becomes 3, prints `-3`.
+4. Call 4: `get(3)` is `None`, `pos` stays 3, the pattern fails and the loop ends.
+
+Expected output:
+
+```text
+7
+21.5
+-3
+pos 3
+```
+
+5. Four calls; the last returned `None`. The loop does not skip anything — a plain `while let Some(v)` accepts every value, including the negative one. Filtering needs a condition inside the body or a let chain, and a chain would *stop* at `-3.0` rather than skip it.
+
+:::
+
+## Exercise 4 ★★★ — Predict the short circuit (prediction)
+
+`probe` prints and then returns its argument. Predict the exact output before running.
+
+```rust
+fn probe(label: &str, value: Option<f64>) -> Option<f64> {
+    println!("probe {label}");
+    value
+}
+
+fn main() {
+    if let Some(x) = probe("a", None)
+        && let Some(y) = probe("b", Some(21.5))
+    {
+        println!("sum {}", x + y);
+    } else {
+        println!("case 1 failed");
+    }
+
+    if let Some(x) = probe("c", Some(7.0))
+        && let Some(y) = probe("d", None)
+    {
+        println!("sum {}", x + y);
+    } else {
+        println!("case 2 failed");
+    }
+}
+```
+
+Then answer: in case 1, was `probe("b", …)` called? Are `x` and `y` usable in the `else` blocks?
+
+:::details Hint
+
+Links run left to right and stop at the first failure. A call inside an unreached link never runs.
+
+:::
+
+:::details Solution
+
+1. Case 1: `probe("a", None)` runs and prints `probe a`, returns `None`, the first link fails.
+2. The second link is never evaluated, so `probe b` is not printed.
+3. Case 1 prints `case 1 failed`.
+4. Case 2: `probe c` prints and returns `Some(7.0)`; `probe d` prints and returns `None`; the second link fails.
+5. Case 2 prints `case 2 failed`.
+
+Expected output:
+
+```text
+probe a
+case 1 failed
+probe c
+probe d
+case 2 failed
+```
+
+6. `probe("b", …)` was not called. Neither `x` nor `y` is usable in the `else` blocks — chain bindings exist only on the success path.
+
+Why it matters: short-circuiting is observable when a link has side effects. Putting an expensive or mutating call in a later link means it may not run at all.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. State the rule and give a minimal fix. Describe rules in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+let opt: Option<f64> = None;
+let Some(v) = opt else { 0.0 };
+println!("{v}");
+```
+
+Snippet 2:
+
+```rust
+let opt: Option<f64> = Some(7.0);
+if let Some(v) = opt {
+    println!("{v}");
+}
+println!("{v}");
+```
+
+Snippet 3:
+
+```rust
+let a: Option<f64> = Some(7.0);
+let b: Option<f64> = Some(21.5);
+if let Some(x) = a || let Some(y) = b {
+    println!("got one");
+}
+```
+
+:::details Hint
+
+One is about divergence, one about scope, one about which operator may join `let` conditions.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: the `else` block of a `let ... else` must diverge, and `0.0` completes normally with a value. Fix: use `let v = opt.unwrap_or(0.0);` for a fallback, or make the block diverge (`else { return; }`) if exiting is the intent.
+2. Snippet 2: `v` is scoped to the `if let` then-block and does not exist afterwards. Fix: move the second print inside the block, or use `let Some(v) = opt else { return; };` so the binding outlives the check.
+3. Snippet 3: `||` cannot join two `let` conditions; only `&&` forms a let chain. Fix: use `&&` if both are required. If either is acceptable, match on the tuple `(a, b)` with an or-pattern, or test each separately — the two alternatives bind different names, so a single or-pattern will not do.
+
+Why it matters: each refusal is a rule about the form itself, not about the pattern language. The diagnostics point at the construct, and the fix is usually a different construct rather than a different pattern.
+
+:::
+
+## Exercise 6 ★★★★ — Flatten and guard (refactoring, open-ended)
+
+This function works, but the happy path is buried three levels deep.
+
+```rust
+fn pair_total(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if let Some(x) = a {
+        if let Some(y) = b {
+            if x + y > 0.0 {
+                return Some(x + y);
+            }
+        }
+    }
+    None
+}
+
+fn main() {
+    println!("{}", pair_total(Some(7.0), Some(21.5)).unwrap_or(-999.0));
+    println!("{}", pair_total(Some(-30.0), Some(21.5)).unwrap_or(-999.0));
+    println!("{}", pair_total(Some(7.0), None).unwrap_or(-999.0));
+    println!("{}", pair_total(None, None).unwrap_or(-999.0));
+}
+```
+
+Deliverables:
+
+1. Rewrite it with a single let chain.
+2. Rewrite it again using `let ... else` guard clauses.
+3. Keep the output identical in both versions.
+4. Argue which version you would ship, and state what safety both flat versions give up compared with a `match` on the tuple `(a, b)`.
+
+:::details Hint
+
+The chain form is one `if` with three links. The guard form is two `let ... else` statements plus one boolean guard, each returning `None`. Think about which reads better when a third option is added.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the three nested conditions are independent tests evaluated in order, which is exactly a let chain. The guard form makes each failure a named exit and leaves the happy path at the function's top level.
+
+2. Code, chain version:
+
+```rust
+fn pair_total(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if let Some(x) = a
+        && let Some(y) = b
+        && x + y > 0.0
+    {
+        Some(x + y)
+    } else {
+        None
+    }
+}
+```
+
+3. Code, guard version:
+
+```rust
+fn pair_total(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let Some(x) = a else { return None };
+    let Some(y) = b else { return None };
+    if x + y <= 0.0 {
+        return None;
+    }
+    Some(x + y)
+}
+```
+
+4. Expected output, identical for both:
+
+```text
+28.5
+-999
+-999
+-999
+```
+
+5. Which to ship: both are defensible. The chain is one expression and states the whole condition in one place; it scales well as conditions are added. The guard form gives each failure its own line, which is easier to extend with a distinct error per failure — and it is the shape that becomes `?` in 05.02. Pick the chain for a pure predicate, the guards when failures will grow reasons.
+
+6. What both give up: a `match` on `(a, b)` would force all four combinations to be named, and the compiler would flag a missing one. Both flat forms treat "anything that failed" as a single case. With two options that is harmless; with three or more it is worth asking whether the tuple `match` — or a dedicated enum (04.05.01) — expresses the domain better.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose among `match`, `if let`, `let ... else`, `while let`, a let chain and `matches!`;
+- [ ] write `if let` with and without `else` and say where its bindings live;
+- [ ] write `let ... else` with a diverging block and use its bindings afterwards;
+- [ ] drive a loop with `while let` and explain why it stops rather than skips;
+- [ ] predict let-chain short circuits, including which calls never run;
+- [ ] state which forms keep the exhaustiveness check and which opt out; and
+- [ ] flatten nested checks into a chain or a guard sequence, and argue the choice.
