@@ -1,0 +1,793 @@
+---
+title: "Mini-project P3: CLI Tool"
+description: Assemble Part 05 into one program — a pure inventory core, a command shell, layered typed errors, privacy-enforced invariants, and tests at all three layers in a workspace.
+page_id: 05.09.01
+location: Part 5 · Errors, Testing, Project Structure → 9 · Mini-project
+tier: Core
+Prerequisites: 05.08.01 — Debugging
+time: "~50 min lesson + ~60 min exercises"
+format: Assembly — you build, run and verify a complete multi-package program
+---
+
+# Mini-project P3: CLI Tool
+
+P2 worked, and its own text listed everything wrong with it: errors were strings, the invariant was a convention, the acceptance checks ran inside `main` and stopped at the first failure, and everything lived in one file. Part 05 fixed each of those in isolation. This page puts them together. P3 is the same inventory domain, rebuilt as a workspace with a pure core library, a command shell, layered error types, and tests at three levels — and every message P2 printed is preserved.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Split a program into a pure core and a thin shell, and say what each owns.
+2. Layer error types across packages, with `From` conversions carrying failures upward.
+3. Keep an invariant enforced by privacy while exposing a usable public API.
+4. Parse and dispatch commands as values, so the shell's logic is testable without a terminal.
+5. Assemble unit, integration and doc tests in one workspace and read the report.
+6. Verify a session against an acceptance table before writing the code.
+
+:::note What you will run
+
+Create the files shown — every file of the workspace is printed on this page. Run the suite with `cargo test`; the binary runs as in 05.07.01, from the `cli` directory. Nothing depends on a project from an earlier page. Session output is given as an input-to-output table so you can check it without reproducing prompt interleaving.
+
+:::
+
+```toml
+[dependencies]
+thiserror = "2"
+```
+
+## 1. Why this page exists
+
+04.06.01 §8 promised that P3 would assemble error handling, tests and modules into one program. That promise is easy to satisfy badly — by writing a new program that happens to use `?` and `#[test]`. The point is stricter: **the same domain, with each named weakness closed, and no message silently changed.**
+
+| # | P2 weakness, named in its own text | Closed by | P3 mechanism |
+| --- | --- | --- | --- |
+| 1 | Errors are `&'static str`; callers compare text | 05.03.01 | `InventoryError` enum, matched by variant |
+| 2 | Hand-written propagation boilerplate | 05.02.01 | `?` with `From` conversions |
+| 3 | `Sku(String::new())` compiles | 05.06.01 | private field, public validating constructor |
+| 4 | Nine checks in `main`, stopping at the first failure | 05.04.01 | independent `#[test]` functions |
+| 5 | Everything reachable from everywhere | 05.06.02 | private modules, a facade of re-exports |
+| 6 | One file, one crate, no reuse | 05.07.01 | workspace, library plus binary, path dependency |
+
+There is one more thing P3 must demonstrate, and it is the reason this is a project rather than an example: **the shell is thin because the core is pure.** Every decision that can be made without I/O is made in a function that takes values and returns values. What remains in `main` is reading, printing and looping. That is the 02.08.01 split, now load-bearing.
+
+## 2. The mental model: three crates, two error layers, three test layers
+
+The workspace holds two packages and three crates:
+
+| # | Package | Crate | Owns |
+| --- | --- | --- | --- |
+| 1 | `p3-core` | library | `Sku`, `Stock`, `Event`, `transition`, `Item`, `Store`, `InventoryError` |
+| 2 | `p3-cli` | library | `Command`, `parse_command`, `apply_command`, `CommandError` |
+| 3 | `p3-cli` | binary | the session loop: read, dispatch, print |
+
+Why the CLI has a library too: integration tests link a library, never a binary (05.05.01). Putting parsing and dispatch in `p3-cli`'s library makes them testable from outside; `main` keeps only what genuinely needs a terminal.
+
+Errors layer the same way the packages do:
+
+| # | Layer | Type | Cases it owns |
+| --- | --- | --- | --- |
+| 1 | Core | `InventoryError` | blank SKU, unknown SKU, rejected transitions |
+| 2 | Shell | `CommandError` | unknown command, wrong arity, unparseable count, plus any core failure |
+
+`CommandError` wraps `InventoryError` through a `From` impl, so `?` lifts a core failure into a shell failure automatically. The source type is foreign to the CLI package; the target type is local — which is exactly the shape the orphan rule permits (05.06.01).
+
+Tests sit at three layers, each answering a different question:
+
+| # | Layer | Location | Question |
+| --- | --- | --- | --- |
+| 1 | Unit | inside each core module, and the CLI library | is this logic right, including private parts? |
+| 2 | Integration | `cli/tests/` | can a caller drive the public API? |
+| 3 | Doc | `///` examples in the core | are the published examples true? |
+
+## 3. Mechanics: the decisions that shape the code
+
+### The acceptance table comes first
+
+Written before the code, as in 02.08.01 and 05.04.01. The roster is P2's: A-1 `Available(3)`, B-2 `Available(2)`, C-3 `Sold(1)`.
+
+| # | Input line | Required output |
+| --- | --- | --- |
+| 1 | `report` | three item lines, then `total available: 5` |
+| 2 | `reserve A-1` | `ok` |
+| 3 | `restock B-2 10` | `ok` |
+| 4 | `report` | updated lines, then `total available: 12` |
+| 5 | `sell Z-9` | `unknown sku` |
+| 6 | `restock B-2 0` | `restock must be positive` |
+| 7 | `sell C-3` | `sold is final` |
+| 8 | `badcmd` | `unknown command` |
+| 9 | `quit` | the session ends |
+
+Rows 5 to 7 are the error messages P2 printed, unchanged. Row 4's total is P2's `5 → 12`, reproduced exactly.
+
+### Parsing produces a value, not an action
+
+`parse_command` returns a `Command`. It does not touch the store, print, or read. That single decision makes the whole command surface testable with `assert_eq!` and no terminal — and it means a malformed line is rejected before any state changes.
+
+### The core stays pure
+
+`transition` is a function from a state and an event to a next state or a rejection. `Item::apply` writes only on the `Ok` path. `Store::apply_to` turns a lookup miss into a named failure. None of them prints. The shell decides what a failure *looks like* to a user.
+
+### Privacy is doing real work
+
+`Sku`'s field is private inside its module, so `Sku(String::new())` does not compile from the CLI package. `Item`'s and `Store`'s fields are private too, which makes `apply` and `apply_to` the only writers — the write-only-on-`Ok` guarantee is now structural, not a promise in prose.
+
+## 4. Worked example: the whole workspace
+
+```text
+p3-workspace/
+├── Cargo.toml
+├── core/
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs
+│       ├── error.rs
+│       ├── sku.rs
+│       └── inventory.rs
+└── cli/
+    ├── Cargo.toml
+    ├── src/
+    │   ├── lib.rs
+    │   └── main.rs
+    └── tests/
+        └── session.rs
+```
+
+`Cargo.toml` (root)
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+p3-core = { path = "core" }
+```
+
+`core/Cargo.toml`
+
+```toml
+[package]
+name = "p3-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+```
+
+`core/src/lib.rs`
+
+```rust
+//! Inventory core: validating types, a pure state machine, and a store.
+
+mod error;
+mod inventory;
+mod sku;
+
+pub use crate::error::InventoryError;
+pub use crate::inventory::{transition, Event, Item, Stock, Store};
+pub use crate::sku::Sku;
+```
+
+`core/src/error.rs`
+
+```rust
+/// Every way an inventory operation can fail.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum InventoryError {
+    #[error("sku is blank")]
+    BlankSku,
+    #[error("unknown sku")]
+    UnknownSku,
+    #[error("nothing to reserve")]
+    NothingToReserve,
+    #[error("restock must be positive")]
+    RestockMustBePositive,
+    #[error("restock overflows the count")]
+    RestockOverflows,
+    #[error("sold is final")]
+    SoldIsFinal,
+    #[error("transition not allowed")]
+    TransitionNotAllowed,
+}
+```
+
+`core/src/sku.rs`
+
+```rust
+use crate::error::InventoryError;
+
+/// A non-blank stock code. The field is private, so `new` is the only way in.
+///
+/// # Examples
+///
+/// ```
+/// let sku = p3_core::Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+/// assert_eq!(sku.as_str(), "A-1");
+/// assert!(p3_core::Sku::new(String::from("   ")).is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sku(String);
+
+impl Sku {
+    pub fn new(text: String) -> Result<Self, InventoryError> {
+        if text.trim().is_empty() {
+            return Err(InventoryError::BlankSku);
+        }
+        Ok(Sku(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_is_rejected() {
+        assert_eq!(Sku::new(String::from("   ")), Err(InventoryError::BlankSku));
+    }
+
+    #[test]
+    fn the_field_is_reachable_inside() {
+        let raw = Sku(String::from("A-1"));
+        assert_eq!(raw.as_str(), "A-1");
+    }
+}
+```
+
+`core/src/inventory.rs`
+
+```rust
+use crate::error::InventoryError;
+use crate::sku::Sku;
+
+pub(crate) const LOW_STOCK: u32 = 5;
+
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+#[derive(Debug, Copy, Clone)]
+pub enum Event {
+    Reserve,
+    Release,
+    Sell,
+    Restock(u32),
+}
+
+/// The pure core: a state and an event produce the next state or a rejection.
+///
+/// # Examples
+///
+/// ```
+/// use p3_core::{transition, Event, Stock};
+/// assert_eq!(
+///     transition(Stock::Available(3), Event::Reserve),
+///     Ok(Stock::Reserved(3))
+/// );
+/// ```
+pub fn transition(stock: Stock, event: Event) -> Result<Stock, InventoryError> {
+    match (stock, event) {
+        (Stock::Sold(_), _) => Err(InventoryError::SoldIsFinal),
+        (Stock::Available(0), Event::Reserve) => Err(InventoryError::NothingToReserve),
+        (Stock::Available(n), Event::Reserve) => Ok(Stock::Reserved(n)),
+        (Stock::Reserved(n), Event::Release) => Ok(Stock::Available(n)),
+        (Stock::Available(n), Event::Sell) => Ok(Stock::Sold(n)),
+        (Stock::Available(_), Event::Restock(0)) => Err(InventoryError::RestockMustBePositive),
+        (Stock::Available(n), Event::Restock(k)) => match n.checked_add(k) {
+            Some(total) => Ok(Stock::Available(total)),
+            None => Err(InventoryError::RestockOverflows),
+        },
+        _ => Err(InventoryError::TransitionNotAllowed),
+    }
+}
+
+pub(crate) fn needs_restock(stock: Stock) -> bool {
+    matches!(stock, Stock::Available(n) if n < LOW_STOCK)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    sku: Sku,
+    stock: Stock,
+}
+
+impl Item {
+    pub fn new(sku: Sku, stock: Stock) -> Self {
+        Item { sku, stock }
+    }
+
+    pub fn apply(&mut self, event: Event) -> Result<(), InventoryError> {
+        self.stock = transition(self.stock, event)?;
+        Ok(())
+    }
+
+    pub fn stock(&self) -> Stock {
+        self.stock
+    }
+
+    pub fn line(&self) -> String {
+        let mut text = format!("{} {:?}", self.sku.as_str(), self.stock);
+        if needs_restock(self.stock) {
+            text.push_str(" reorder");
+        }
+        text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Store {
+    items: [Item; 3],
+}
+
+impl Store {
+    pub fn new(items: [Item; 3]) -> Self {
+        Store { items }
+    }
+
+    pub fn find(&mut self, sku: &str) -> Option<&mut Item> {
+        for item in &mut self.items {
+            if item.sku.as_str() == sku {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    pub fn apply_to(&mut self, sku: &str, event: Event) -> Result<(), InventoryError> {
+        let item = self.find(sku).ok_or(InventoryError::UnknownSku)?;
+        item.apply(event)
+    }
+
+    pub fn total_available(&self) -> u32 {
+        let mut total = 0;
+        for item in &self.items {
+            if let Stock::Available(n) = item.stock {
+                total += n;
+            }
+        }
+        total
+    }
+
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(self.items[i].line().as_str());
+            i += 1;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_moves_available_to_reserved() {
+        assert_eq!(
+            transition(Stock::Available(3), Event::Reserve),
+            Ok(Stock::Reserved(3))
+        );
+    }
+
+    #[test]
+    fn restock_overflow_is_rejected() {
+        assert_eq!(
+            transition(Stock::Available(u32::MAX), Event::Restock(1)),
+            Err(InventoryError::RestockOverflows)
+        );
+    }
+
+    #[test]
+    fn sold_rejects_every_event() {
+        assert_eq!(
+            transition(Stock::Sold(1), Event::Sell),
+            Err(InventoryError::SoldIsFinal)
+        );
+    }
+
+    #[test]
+    fn unknown_sku_is_rejected() {
+        let mut store = Store::new([
+            Item::new(Sku::new(String::from("A-1")).expect("literal SKU"), Stock::Available(3)),
+            Item::new(Sku::new(String::from("B-2")).expect("literal SKU"), Stock::Available(2)),
+            Item::new(Sku::new(String::from("C-3")).expect("literal SKU"), Stock::Sold(1)),
+        ]);
+        assert_eq!(
+            store.apply_to("Z-9", Event::Sell),
+            Err(InventoryError::UnknownSku)
+        );
+    }
+
+    #[test]
+    fn rejection_leaves_the_item_unchanged() {
+        let mut store = Store::new([
+            Item::new(Sku::new(String::from("A-1")).expect("literal SKU"), Stock::Available(3)),
+            Item::new(Sku::new(String::from("B-2")).expect("literal SKU"), Stock::Available(2)),
+            Item::new(Sku::new(String::from("C-3")).expect("literal SKU"), Stock::Sold(1)),
+        ]);
+        let before = store.clone();
+        assert!(store.apply_to("C-3", Event::Sell).is_err());
+        assert_eq!(store, before, "a rejection must not modify the store");
+    }
+}
+```
+
+`cli/Cargo.toml`
+
+```toml
+[package]
+name = "p3-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+p3-core = { workspace = true }
+thiserror = { workspace = true }
+```
+
+`cli/src/lib.rs`
+
+```rust
+//! Command parsing and dispatch. No I/O: every function here is testable.
+
+use p3_core::{Event, InventoryError, Store};
+
+/// Every way a command can fail, including any core failure.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum CommandError {
+    #[error("unknown command")]
+    UnknownCommand,
+    #[error("expected: <command> <sku> [count]")]
+    Usage,
+    #[error("not a count")]
+    NotACount,
+    #[error("{0}")]
+    Inventory(#[from] InventoryError),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Reserve { sku: String },
+    Release { sku: String },
+    Sell { sku: String },
+    Restock { sku: String, count: u32 },
+    Report,
+    Quit,
+}
+
+/// Turns one input line into a command value. Blank input is rejected here;
+/// the session loop skips blank lines before calling.
+pub fn parse_command(line: &str) -> Result<Command, CommandError> {
+    let mut words = [""; 3];
+    let mut n = 0;
+    for word in line.split_whitespace() {
+        if n == 3 {
+            return Err(CommandError::Usage);
+        }
+        words[n] = word;
+        n += 1;
+    }
+
+    match (words[0], n) {
+        ("report", 1) => Ok(Command::Report),
+        ("quit", 1) => Ok(Command::Quit),
+        ("reserve", 2) => Ok(Command::Reserve { sku: String::from(words[1]) }),
+        ("release", 2) => Ok(Command::Release { sku: String::from(words[1]) }),
+        ("sell", 2) => Ok(Command::Sell { sku: String::from(words[1]) }),
+        ("restock", 3) => match words[2].parse::<u32>() {
+            Ok(count) => Ok(Command::Restock { sku: String::from(words[1]), count }),
+            Err(_) => Err(CommandError::NotACount),
+        },
+        ("report" | "quit" | "reserve" | "release" | "sell" | "restock", _) => {
+            Err(CommandError::Usage)
+        }
+        _ => Err(CommandError::UnknownCommand),
+    }
+}
+
+/// Applies a state-changing command. `Report` and `Quit` are the shell's job.
+pub fn apply_command(store: &mut Store, command: Command) -> Result<(), CommandError> {
+    match command {
+        Command::Reserve { sku } => store.apply_to(sku.as_str(), Event::Reserve)?,
+        Command::Release { sku } => store.apply_to(sku.as_str(), Event::Release)?,
+        Command::Sell { sku } => store.apply_to(sku.as_str(), Event::Sell)?,
+        Command::Restock { sku, count } => store.apply_to(sku.as_str(), Event::Restock(count))?,
+        Command::Report | Command::Quit => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_parses() {
+        assert_eq!(parse_command("report"), Ok(Command::Report));
+    }
+
+    #[test]
+    fn restock_requires_a_count() {
+        assert_eq!(parse_command("restock A-1 x"), Err(CommandError::NotACount));
+        assert_eq!(parse_command("restock A-1"), Err(CommandError::Usage));
+    }
+
+    #[test]
+    fn unknown_verb_is_rejected() {
+        assert_eq!(parse_command("badcmd"), Err(CommandError::UnknownCommand));
+    }
+}
+```
+
+`cli/src/main.rs`
+
+```rust
+use p3_cli::{apply_command, parse_command, Command};
+use p3_core::{Item, Sku, Stock, Store};
+use std::io::Write;
+
+fn main() {
+    let roster = [
+        Item::new(
+            Sku::new(String::from("A-1")).expect("literal SKU is non-blank"),
+            Stock::Available(3),
+        ),
+        Item::new(
+            Sku::new(String::from("B-2")).expect("literal SKU is non-blank"),
+            Stock::Available(2),
+        ),
+        Item::new(
+            Sku::new(String::from("C-3")).expect("literal SKU is non-blank"),
+            Stock::Sold(1),
+        ),
+    ];
+    let mut store = Store::new(roster);
+
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+
+    loop {
+        print!("> ");
+        std::io::stdout().flush().expect("stdout is writable");
+
+        line.clear();
+        let read = stdin.read_line(&mut line).expect("stdin is readable");
+        if read == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        match parse_command(&line) {
+            Ok(Command::Quit) => break,
+            Ok(Command::Report) => {
+                println!("{}", store.report());
+                println!("total available: {}", store.total_available());
+            }
+            Ok(command) => match apply_command(&mut store, command) {
+                Ok(()) => println!("ok"),
+                Err(e) => println!("{e}"),
+            },
+            Err(e) => println!("{e}"),
+        }
+    }
+}
+```
+
+`cli/tests/session.rs`
+
+```rust
+use p3_cli::{apply_command, parse_command};
+use p3_core::{Item, Sku, Stock, Store};
+
+fn roster() -> Store {
+    Store::new([
+        Item::new(
+            Sku::new(String::from("A-1")).expect("literal SKU is non-blank"),
+            Stock::Available(3),
+        ),
+        Item::new(
+            Sku::new(String::from("B-2")).expect("literal SKU is non-blank"),
+            Stock::Available(2),
+        ),
+        Item::new(
+            Sku::new(String::from("C-3")).expect("literal SKU is non-blank"),
+            Stock::Sold(1),
+        ),
+    ])
+}
+
+#[test]
+fn reserve_then_restock_moves_the_total() {
+    let mut store = roster();
+    assert_eq!(store.total_available(), 5);
+
+    let first = parse_command("reserve A-1").expect("valid line");
+    apply_command(&mut store, first).expect("known sku");
+
+    let second = parse_command("restock B-2 10").expect("valid line");
+    apply_command(&mut store, second).expect("known sku");
+
+    assert_eq!(store.total_available(), 12);
+}
+
+#[test]
+fn errors_keep_their_messages() {
+    let mut store = roster();
+    let command = parse_command("sell Z-9").expect("valid line");
+    let err = apply_command(&mut store, command).expect_err("Z-9 is not in the roster");
+    assert_eq!(err.to_string(), "unknown sku");
+}
+```
+
+### The session, checked against the table
+
+| # | Input | Output |
+| --- | --- | --- |
+| 1 | `report` | `A-1 Available(3) reorder` / `B-2 Available(2) reorder` / `C-3 Sold(1)` / `total available: 5` |
+| 2 | `reserve A-1` | `ok` |
+| 3 | `restock B-2 10` | `ok` |
+| 4 | `report` | `A-1 Reserved(3)` / `B-2 Available(12)` / `C-3 Sold(1)` / `total available: 12` |
+| 5 | `sell Z-9` | `unknown sku` |
+| 6 | `restock B-2 0` | `restock must be positive` |
+| 7 | `sell C-3` | `sold is final` |
+| 8 | `badcmd` | `unknown command` |
+| 9 | `quit` | session ends |
+
+The `reorder` marker comes from `needs_restock`, which stayed `pub(crate)` — internal policy, not a public promise. It disappears from B-2 once the count reaches 12.
+
+### The test report
+
+`cargo test` at the workspace root builds every member. Section order varies; the counts are the check.
+
+| # | Crate | Layer | Tests |
+| --- | --- | --- | --- |
+| 1 | `p3-core` library | unit | 7 |
+| 2 | `p3-core` library | doc | 2 |
+| 3 | `p3-cli` library | unit | 3 |
+| 4 | `p3-cli` binary | unit | 0 |
+| 5 | `p3-cli` `tests/session.rs` | integration | 2 |
+
+Fourteen tests. The binary contributes none, because everything worth testing was moved out of it — which is the architectural claim of this page, verified by a number.
+
+## 5. Engineering notes
+
+1. **The shell is what is left after the decisions are made.** `main` reads, dispatches and prints. If you find yourself writing an `if` about inventory rules in `main`, that rule belongs in the core.
+2. **Parse into a value, then act.** Two functions, two failure points, one place where state changes. A malformed line cannot half-apply.
+3. **Layer errors by package, convert with `From`.** The core knows nothing about commands; the shell knows nothing about transitions. `?` is the seam.
+4. **Preserve messages when migrating representation.** Every P2 string survives here as a `Display` rendering. The change is that callers now match variants instead of comparing text.
+5. **Keep policy constants internal.** `LOW_STOCK` and `needs_restock` are `pub(crate)`. Publishing them would turn a threshold into a versioned promise (09.01.01).
+6. **A fixture function beats a shared mutable store.** `roster()` returns a fresh value per test, preserving independence (05.04.01).
+7. **What is still missing, deliberately.** Items live in a fixed array because `Vec` is 06.01.01. Input is stdin because files are 09.05.01 and argument parsing is 09.07.01. Errors print rather than being logged because tracing is 09.03.01. Each is a named gap, not an oversight.
+8. **The debugging loop still applies.** When a session row fails, reproduce it as a test first (05.08.01). The suite is where the reproduction lives permanently.
+
+## 6. Common misconceptions
+
+:::warning A CLI is mostly main
+
+The opposite is the goal. `main` here is a loop and three `println!` calls; parsing, dispatch and every rule are elsewhere. A large `main` is a sign the core has not been extracted.
+
+:::
+
+:::warning Integration tests can drive the binary directly
+
+They link a library. That is why `p3-cli` has one: parsing and dispatch are library items, and the binary is a shell over them.
+
+:::
+
+:::warning The shell should catch core errors and rewrite their messages
+
+Rewriting discards information the core worked to produce. `CommandError` wraps the core error and forwards its message; the shell adds context only where it has context to add.
+
+:::
+
+:::warning Typed errors mean the strings no longer matter
+
+They matter more: they are the user-facing rendering, and preserving them is what makes a migration safe. What changed is that code no longer *decides* by comparing them.
+
+:::
+
+:::warning Fourteen passing tests mean the tool is correct
+
+They mean fourteen stated behaviours hold. The session table has nine rows; the input space is unbounded. Property-based testing and fuzzing (14.02.01) attack the cases nobody enumerated.
+
+:::
+
+:::warning The workspace is decoration for a program this size
+
+It is what makes the core reusable and the boundary enforceable. Another front end can link `p3-core` without inheriting a line of the shell — and cannot reach its private modules at all.
+
+:::
+
+## 7. Summary
+
+1. P3 rebuilds P2's domain as a workspace: a pure core library, a CLI library for parsing and dispatch, and a thin binary for the session loop.
+2. Errors layer by package — `InventoryError` in the core, `CommandError` in the shell — joined by a `From` impl that `?` uses automatically.
+3. Privacy enforces the invariants: `Sku`'s field, `Item`'s and `Store`'s fields are private, so the validating constructor and the sanctioned writers are the only routes.
+4. Parsing produces a `Command` value, so the command surface is testable without a terminal and a malformed line changes nothing.
+5. Tests sit at three layers and total fourteen; the binary contributes none, which is the architecture verified numerically.
+6. Every P2 message is preserved, the `5 → 12` total is reproduced, and the remaining gaps — `Vec`, files, argument parsing, logging — are named with their owning pages.
+
+### Self-check
+
+1. Why does `p3-cli` have a library as well as a binary?
+
+:::details Solution
+
+Integration tests link a library, not a binary. Putting parsing and dispatch in the library makes them testable from outside and leaves `main` as a shell.
+
+:::
+
+2. `store.apply_to(...)` returns `InventoryError`; `apply_command` returns `CommandError`. What makes `?` work?
+
+:::details Solution
+
+The `From<InventoryError> for CommandError` impl generated by `#[from]`. The target type is local to the CLI package, which is what the orphan rule requires.
+
+:::
+
+3. Why can the CLI package not write `Sku(String::from("A-1"))`?
+
+:::details Solution
+
+`Sku`'s field is private to its module in `p3-core`. The tuple constructor carries its fields' visibility, so only `Sku::new` is available outside — and it validates.
+
+:::
+
+4. A user types `restock A-1 x`. At which point does the store change?
+
+:::details Solution
+
+It does not. `parse_command` fails with `NotACount` before `apply_command` is called. Parsing and acting are separate steps.
+
+:::
+
+5. Why does the binary report zero tests?
+
+:::details Solution
+
+Everything testable was moved into libraries. What remains in `main` is reading, printing and looping — the parts that need a terminal.
+
+:::
+
+6. Which P2 numeric fact does the session reproduce, and where is it checked?
+
+:::details Solution
+
+The total moving from 5 to 12 after reserving A-1 and restocking B-2 by 10. It is checked in the session table and in the integration test `reserve_then_restock_moves_the_total`.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Book, ch. 12: An I/O Project](https://doc.rust-lang.org/book/ch12-00-an-io-project.html) — the tutorial treatment of separating a CLI's logic from its shell.
+2. [The Book, ch. 11: Writing Automated Tests](https://doc.rust-lang.org/book/ch11-00-testing.html) — the three test layers assembled here.
+3. [The Cargo Book — workspaces](https://doc.rust-lang.org/cargo/guide/workspaces.html) — members, inheritance and the shared lockfile.
+4. [The `std::error` module documentation](https://doc.rust-lang.org/std/error/) — the error contract and message-style guidance the layering follows.
+5. [`thiserror` documentation](https://docs.rs/thiserror) — the attributes generating the impls used in both error layers.
+6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — public-surface design; full treatment at 09.01.01.
