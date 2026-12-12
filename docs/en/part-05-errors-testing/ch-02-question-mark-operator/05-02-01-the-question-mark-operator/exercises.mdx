@@ -1,0 +1,624 @@
+---
+title: "Exercises: The ? Operator"
+description: Ten problems on expanding ?, legal return types, predicting transcripts, refactoring double and apply, writing From impls, bridging Option and Result, and upgrading P2's command layer.
+page_id: 05.02.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 2 · The ? Operator
+tier: Core
+Prerequisites: 05.02.01 lesson — The ? Operator
+time: "~60 min"
+format: Refactoring, prediction and design — snippets run in your own project
+---
+
+# Exercises: The ? Operator
+
+Ten problems, rising difficulty: expand `?` → legal return types → predict transcripts → refactor `double` → diagnose a missing conversion → write a `From` impl → bridge `Option` and `Result` → the `apply` invariant → design a two-layer error API → upgrade P2's `apply_to`.
+
+:::note How to work
+
+Type each solution into your own project and run it with `cargo run`. The helpers below are reused unchanged from the lesson; paste them once above your solutions. Exercises 8 and 10 are methods for your P2 project from 04.06.01, whose types are unchanged. Expected output is given in `text` blocks; compare by eye.
+
+:::
+
+:::info Helpers from the lesson
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber,
+}
+
+impl From<std::num::ParseFloatError> for ReadingError {
+    fn from(_: std::num::ParseFloatError) -> Self {
+        ReadingError::NotANumber
+    }
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+
+#[derive(Debug)]
+enum ReportError {
+    BadReading(ReadingError),
+    NoReadings,
+}
+
+impl From<ReadingError> for ReportError {
+    fn from(err: ReadingError) -> Self {
+        ReportError::BadReading(err)
+    }
+}
+
+fn mean_of(texts: &[&str]) -> Result<f64, ReportError> {
+    if texts.is_empty() {
+        return Err(ReportError::NoReadings);
+    }
+    let mut total = 0.0;
+    for &text in texts {
+        total += read_value(text)?;
+    }
+    Ok(total / texts.len() as f64)
+}
+```
+
+:::
+
+:::important Transcripts are trimmed
+
+The `Error:` prefix and the numeric exit value on a `main`-returning-`Result` failure are standard-library implementation details; the zero/non-zero exit contract is documented. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Expand the ? (comprehension)
+
+Write the `match` that each `?` line stands for.
+
+1. In `fn f() -> Result<i32, MyError>`: `let v = g()?;` where `g` returns `Result<i32, OtherError>`.
+2. In `fn f() -> Option<i32>`: `let v = g()?;` where `g` returns `Option<i32>`.
+
+:::details Hint
+
+The success arm yields the payload. The failure arm returns from the function — converting the error for `Result`, doing nothing for `Option`.
+
+:::
+
+:::details Solution
+
+1. For `Result`, with conversion:
+
+```rust
+let v = match g() {
+    Ok(x) => x,
+    Err(e) => return Err(From::from(e)),
+};
+```
+
+2. For `Option`, no conversion:
+
+```rust
+let v = match g() {
+    Some(x) => x,
+    None => return None,
+};
+```
+
+Notes:
+
+1. The `From::from` call is the only difference between the two shapes; `Option` has no error to convert.
+2. This is the stable semantic model. The compiler's real expansion uses nightly-only library traits (lesson §2).
+
+:::
+
+## Exercise 2 ★ — Where is ? legal? (syntax)
+
+For each row, say whether the `?` compiles, and why. Assume any needed `From` impl exists unless the row is about a missing one.
+
+| # | Function signature | Operand of `?` |
+| --- | --- | --- |
+| 1 | `fn f() -> i32` | `Result<i32, E>` |
+| 2 | `fn f() -> Result<i32, E>` | `Result<i32, E>` |
+| 3 | `fn f() -> Option<i32>` | `Result<i32, E>` |
+| 4 | `fn main() -> Result<(), E>` where `E: Debug` | `Result<(), E>` |
+| 5 | `fn f() -> Result<i32, E>` | `Option<i32>` |
+
+:::details Hint
+
+Match the operand's channel to the function's return channel. `()` is neither. Bridging is required to cross channels.
+
+:::
+
+:::details Solution
+
+| # | Compiles? | Why |
+| --- | --- | --- |
+| 1 | No | The function returns `i32`, not `Result`; there is nowhere to return the `Err` |
+| 2 | Yes | Same channel, same error type; reflexive `From` |
+| 3 | No | A `Result` operand in an `Option` function; bridge with `.ok()` first |
+| 4 | Yes | `main` may return `Result<(), E>` when `E: Debug` (`Termination`) |
+| 5 | No | An `Option` operand in a `Result` function; bridge with `.ok_or(reason)` first |
+
+Notes:
+
+1. Rows 1 and 4 are the same rule applied to `main`: the signature must accept the failure.
+2. The compiler's objection for row 1 is error class E0277 (a required trait is not implemented); wording varies by toolchain.
+
+:::
+
+## Exercise 3 ★★ — Predict the transcripts (prediction)
+
+Each is a complete program using the helpers. Predict stdout, stderr, and whether the exit status is zero or non-zero.
+
+1. `fn main() -> Result<(), ReportError> { let m = mean_of(&["7.0", "21.5", "-3.0"])?; println!("{m}"); Ok(()) }`
+2. The same with `mean_of(&["7.0", "x"])`.
+3. The same with `mean_of(&[])`.
+
+:::details Hint
+
+Trace which `?` fires and what the `From` impls wrap. The datum is Part 03's: sum 25.5, mean 8.5.
+
+:::
+
+:::details Solution
+
+1. stdout:
+
+```text
+8.5
+```
+
+stderr empty; exit zero.
+
+2. stdout empty; stderr:
+
+```text
+Error: BadReading(NotANumber)
+```
+
+exit non-zero. `read_value("x")` gives `ReadingError::NotANumber`; `From<ReadingError> for ReportError` wraps it; `?` returns it from `main`.
+
+3. stdout empty; stderr:
+
+```text
+Error: NoReadings
+```
+
+exit non-zero. The empty check returns `ReportError::NoReadings` directly.
+
+Notes:
+
+1. The `Error:` prefix and the exact exit value are standard-library details; the zero/non-zero contract is the guarantee.
+2. The `Debug` rendering is what the caller sees — a reason to derive `Debug` and name variants well.
+
+:::
+
+## Exercise 4 ★★ — Refactor double (refactoring)
+
+04.04.02's `double` is:
+
+```rust
+fn double(text: &str) -> Result<f64, &'static str> {
+    let Ok(value) = parse_reading(text) else {
+        return Err("could not read a value");
+    };
+    Ok(value * 2.0)
+}
+```
+
+1. Refactor it to `?`.
+2. Give the old and new result for each input: `" 7 "`, `"abc"`, `"  "`.
+3. Explain why the change is desirable and why it must still be shown explicitly.
+
+:::details Hint
+
+`?` propagates `parse_reading`'s own error instead of replacing it. The success path is unchanged.
+
+:::
+
+:::details Solution
+
+1. Refactored:
+
+```rust
+fn double(text: &str) -> Result<f64, &'static str> {
+    let value = parse_reading(text)?;
+    Ok(value * 2.0)
+}
+```
+
+2. Old versus new:
+
+| # | Input | Old | New |
+| --- | --- | --- | --- |
+| 1 | `" 7 "` | `Ok(14.0)` | `Ok(14.0)` |
+| 2 | `"abc"` | `Err("could not read a value")` | `Err("not a number")` |
+| 3 | `"  "` | `Err("could not read a value")` | `Err("empty input")` |
+
+3. The new behavior preserves the reason, so callers can distinguish empty from invalid. It is still a visible contract change: code that matched the old string breaks. Showing both columns is the discipline 05.03.01 will make unnecessary by replacing strings with an enum.
+
+:::
+
+## Exercise 5 ★★ — Diagnose the missing conversion (error diagnosis)
+
+A colleague deletes the `From<ReadingError> for ReportError` impl but keeps `mean_of` exactly as in the helpers.
+
+1. Describe the compiler's objection in prose (no diagnostic text is required).
+2. Which error class does it belong to?
+3. Give the fix.
+4. Does the success path of `mean_of` change after the fix?
+
+:::details Hint
+
+`?` on `read_value(text)` must turn a `ReadingError` into a `ReportError`. Without the impl, that conversion does not exist.
+
+:::
+
+:::details Solution
+
+1. The `?` operator needs to convert `ReadingError` into the function's error type `ReportError`, and no `From<ReadingError> for ReportError` implementation exists, so the required trait bound is not satisfied.
+2. E0277 — a required trait is not implemented. (Wording varies; the class is stable.)
+3. Restore the impl:
+
+```rust
+impl From<ReadingError> for ReportError {
+    fn from(err: ReadingError) -> Self {
+        ReportError::BadReading(err)
+    }
+}
+```
+
+4. No. The conversion runs only on the `Err` path; the success path is unchanged.
+
+:::
+
+## Exercise 6 ★★★ — Write a From impl (implementation)
+
+Given:
+
+```rust
+#[derive(Debug)]
+enum StepError {
+    BadNumber,
+    OutOfRange,
+}
+
+#[derive(Debug)]
+enum JobError {
+    Step(StepError),
+    NoSteps,
+}
+
+fn step(text: &str) -> Result<f64, StepError> {
+    let value = text.trim().parse::<f64>().ok().ok_or(StepError::BadNumber)?;
+    if value > 100.0 {
+        return Err(StepError::OutOfRange);
+    }
+    Ok(value)
+}
+```
+
+1. Write `From<StepError> for JobError`, wrapping the source.
+2. Write `fn run(steps: &[&str]) -> Result<f64, JobError>`: `NoSteps` on empty, otherwise sum each `step` with `?`.
+3. Predict `{:?}` output for `["7.0", "21.5"]`, `["7.0", "x"]`, `["200.0"]`, `[]`.
+
+:::details Hint
+
+The `From` shape is fixed: `fn from(err: StepError) -> Self { JobError::Step(err) }`. In `run`, iterate with `for &text in steps` so `text` is `&str`.
+
+:::
+
+:::details Solution
+
+1. The conversion:
+
+```rust
+impl From<StepError> for JobError {
+    fn from(err: StepError) -> Self {
+        JobError::Step(err)
+    }
+}
+```
+
+2. The pipeline:
+
+```rust
+fn run(steps: &[&str]) -> Result<f64, JobError> {
+    if steps.is_empty() {
+        return Err(JobError::NoSteps);
+    }
+    let mut total = 0.0;
+    for &text in steps {
+        total += step(text)?;
+    }
+    Ok(total)
+}
+```
+
+3. Output:
+
+```text
+Ok(28.5)
+Err(Step(BadNumber))
+Err(Step(OutOfRange))
+Err(NoSteps)
+```
+
+Notes:
+
+1. `step` itself uses same-type `?` (no conversion); `run` uses cross-type `?` (your `From` impl).
+2. Wrapping the source in `Step(err)` keeps the cause — the pattern 05.03.01 names *source*.
+
+:::
+
+## Exercise 7 ★★★ — Bridge Option and Result (code reading)
+
+This function does not compile:
+
+```rust
+fn first_value(texts: &[&str]) -> Result<f64, &'static str> {
+    let text = texts.get(0)?;
+    let value = text.trim().parse::<f64>()?;
+    Ok(value)
+}
+```
+
+1. Name both reasons it fails.
+2. Repair it using `ok_or` and `parse_reading`, keeping the `&'static str` error type.
+3. Predict the result for `["7.0", "x"]`, `[]`, `["x"]`.
+
+:::details Hint
+
+`get` returns `Option`; the function returns `Result`. And `parse` returns a `ParseFloatError`, not a `&str`. Bridge the first; reuse `parse_reading` for the second.
+
+:::
+
+:::details Solution
+
+1. First, `texts.get(0)?` is an `Option` operand in a `Result` function — no automatic conversion. Second, `parse::<f64>()?` produces a `ParseFloatError`, and there is no `From<ParseFloatError> for &'static str`.
+2. Repaired:
+
+```rust
+fn first_value(texts: &[&str]) -> Result<f64, &'static str> {
+    let &text = texts.get(0).ok_or("no readings")?;
+    let value = parse_reading(text)?;
+    Ok(value)
+}
+```
+
+3. Results:
+
+```text
+Ok(7.0)
+Err("no readings")
+Err("not a number")
+```
+
+Notes:
+
+1. `let &text = ...` binds `text: &str` from the `&&str` that `get` yields, avoiding a deref coercion (08.02.01).
+2. `parse_reading` already returns `&'static str`, so its `?` is same-type — no `From` needed.
+
+:::
+
+## Exercise 8 ★★★ — apply and the invariant (code reading)
+
+Two versions of P2's `Item::apply`:
+
+```rust
+// Version A
+fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+    self.stock = transition(self.stock, event)?;
+    Ok(())
+}
+```
+
+```rust
+// Version B (hypothetical)
+fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+    self.stock = Stock::Available(0);
+    let next = transition(self.stock, event)?;
+    self.stock = next;
+    Ok(())
+}
+```
+
+1. Which version preserves P2's guarantee that a rejected event cannot change the item?
+2. Explain using evaluation order and what `?` does on `Err`.
+3. In Version A, what does the caller receive on a rejected event, and what is `self.stock` afterwards?
+
+:::details Hint
+
+An assignment runs only after its right-hand side produces a value. `?` on `Err` returns before that.
+
+:::
+
+:::details Solution
+
+1. Version A preserves the guarantee; Version B violates it.
+2. In A, `transition(self.stock, event)?` must yield a `Stock` before the assignment executes. On `Err`, `?` returns from `apply` first, so `self.stock` is never written. In B, the first statement writes `Available(0)` unconditionally, before any check — a rejected event has already corrupted the item.
+3. The caller receives the `Err` reason from `transition` (for example `"sold is final"`), and `self.stock` is exactly what it was before the call.
+
+Notes:
+
+1. This is the 04.06.01 guarantee, unchanged by the refactor.
+2. The lesson's `?` version is shorter than the original `match` and keeps the same invariant — brevity did not cost correctness.
+
+:::
+
+## Exercise 9 ★★★★ — Design a two-layer error API (abstraction, open-ended)
+
+Design the error types for a small pipeline: parse a reading, validate it is non-negative, then report. Requirements:
+
+1. A lower-layer error enum for parse and validation failures.
+2. An upper-layer error enum that wraps the lower one and adds an "empty batch" case.
+3. `From` impls so a single function can use `?` across both layers.
+4. One function `fn report(texts: &[&str]) -> Result<f64, UpperError>` that returns the mean of the valid readings, propagating any failure with `?`.
+
+Several designs are valid. Give one, with a demo and its output.
+
+:::details Hint
+
+Model the layers on `ReadingError`/`ReportError`. Validation can be a variant in the lower enum; the upper enum wraps it. Keep each variant something the caller can act on.
+
+:::
+
+:::details Solution
+
+1. One model design:
+
+```rust
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber,
+    Negative,
+}
+
+impl From<std::num::ParseFloatError> for ReadingError {
+    fn from(_: std::num::ParseFloatError) -> Self {
+        ReadingError::NotANumber
+    }
+}
+
+fn read_valid(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    if value < 0.0 {
+        return Err(ReadingError::Negative);
+    }
+    Ok(value)
+}
+
+#[derive(Debug)]
+enum UpperError {
+    Reading(ReadingError),
+    EmptyBatch,
+}
+
+impl From<ReadingError> for UpperError {
+    fn from(err: ReadingError) -> Self {
+        UpperError::Reading(err)
+    }
+}
+
+fn report(texts: &[&str]) -> Result<f64, UpperError> {
+    if texts.is_empty() {
+        return Err(UpperError::EmptyBatch);
+    }
+    let mut total = 0.0;
+    for &text in texts {
+        total += read_valid(text)?;
+    }
+    Ok(total / texts.len() as f64)
+}
+```
+
+2. Demo and output:
+
+```rust
+fn main() {
+    println!("{:?}", report(&["7.0", "21.5"]));
+    println!("{:?}", report(&["7.0", "-3.0"]));
+    println!("{:?}", report(&[]));
+}
+```
+
+```text
+Ok(14.25)
+Err(Reading(Negative))
+Err(EmptyBatch)
+```
+
+Notes:
+
+1. Alternatives are valid: validation could live in the upper layer, or `Negative` could carry the offending value. The requirement is that `?` works across the layers via `From`, and that each variant is actionable.
+2. Wrapping the lower error keeps the cause; 05.03.01 will expose it through `std::error::Error::source`.
+
+:::
+
+## Exercise 10 ★★★★ — Upgrade P2's apply_to (integrated)
+
+04.06.01 Ex 8's `Store::apply_to` was written with a `match`:
+
+```rust
+fn apply_to(&mut self, sku: &str, event: Event) -> Result<(), &'static str> {
+    let item = match self.find(sku) {
+        Some(item) => item,
+        None => return Err("unknown sku"),
+    };
+    item.apply(event)
+}
+```
+
+1. Refactor it to `?`, bridging the `Option` from `find` with `ok_or`.
+2. Explain why the final line needs no `?`.
+3. In your P2 project (roster A-1 `Available(3)`, B-2 `Available(2)`, C-3 `Sold(1)`), predict `{:?}` output for: `apply_to("B-2", Event::Restock(10))`, `apply_to("Z-9", Event::Sell)`, `apply_to("C-3", Event::Sell)`.
+4. Name the page that will replace these strings with an enum, and the fragility this refactor still leaves.
+
+:::details Hint
+
+`find` returns `Option<&mut Item>`; `ok_or("unknown sku")` makes it a `Result`. The tail expression `item.apply(event)` already has the function's return type.
+
+:::
+
+:::details Solution
+
+1. Refactored:
+
+```rust
+fn apply_to(&mut self, sku: &str, event: Event) -> Result<(), &'static str> {
+    let item = self.find(sku).ok_or("unknown sku")?;
+    item.apply(event)
+}
+```
+
+2. `item.apply(event)` is the tail expression: its `Result<(), &'static str>` is already the function's return value, so it is returned directly. A `?` there would unwrap the `()` and then need `Ok(())` — more text, same behavior.
+3. Output:
+
+```text
+Ok(())
+Err("unknown sku")
+Err("sold is final")
+```
+
+4. 05.03.01 replaces the strings with an error enum. The remaining fragility: a caller that distinguishes failures by comparing `"unknown sku"` text breaks the moment a message is reworded — exactly the debt 04.06.01 Ex 8 named.
+
+Notes:
+
+1. The `ok_or` + `?` bridge is the standard way to turn a lookup miss into a reported failure.
+2. The refactor preserves every message and every outcome; unlike `double`, nothing visible changes here.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] expand `?` into its `match` for both `Result` and `Option`;
+- [ ] decide whether `?` is legal from the function's return type;
+- [ ] predict the transcript of a `main` returning `Result`;
+- [ ] refactor `double` to `?` and show the message change explicitly;
+- [ ] diagnose a missing `From` conversion and supply the impl;
+- [ ] write a `From` impl that wraps the source error;
+- [ ] bridge `Option` and `Result` with `ok_or` and `ok` before `?`;
+- [ ] explain why `apply`'s `?` preserves write-only-on-`Ok`; and
+- [ ] upgrade P2's `apply_to` to `?` without changing its outcomes.

@@ -1,0 +1,402 @@
+---
+title: The ? Operator
+description: Early return without the boilerplate — what ? means for Result and Option, how From converts the error on the way out, and where the operator is allowed.
+page_id: 05.02.01
+location: Part 5 · Errors, Testing, Project Structure → 2 · The ? Operator
+tier: Core
+Prerequisites: 05.01.01 — panic vs Result
+time: "~45 min lesson + ~60 min exercises"
+format: Refactoring and prediction — you replace hand-written propagation and read the conversions
+---
+
+# The ? Operator
+
+04.04.02 made you write error propagation by hand and then told you: "Learn this form so you know what `?` means; then stop writing it by hand." 05.01.01's sixth exercise had you write `Err(e) => return Err(e)` again, on purpose. This page collects the debt. You will replace that boilerplate with one character, learn the conversion it performs on the way out, and refactor two of P2's methods — `double` and `Item::apply` — without changing what they promise.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State what `?` does for `Result` and for `Option`, and expand it into the equivalent `match`.
+2. Explain the `From::from` conversion on the `Err` path, and why same-type `?` needs no conversion.
+3. Write the fixed `impl From<Source> for Target` shape that lets `?` unify two error types.
+4. Use `?` only where the enclosing function's return type permits it, including `main`.
+5. Bridge `Option` and `Result` with `ok_or` and `ok` before applying `?`.
+6. Refactor P2's `double` and `Item::apply` to `?`, preserving their contracts — and show any visible change.
+
+:::note What you will run
+
+Type the snippets into your own project and run them with `cargo run`. `parse_reading` is reprinted unchanged from 04.03.01; the typed-error stack is built on this page. The `main`-returning-`Result` demos are complete programs. Nothing here uses `cargo test` — that is 05.04.01. Transcripts that come from the standard library's reporting are trimmed and flagged.
+
+:::
+
+## 1. Why this page exists
+
+Hand-written propagation is honest but repetitive. Every fallible step costs you a `match` or a `let else` whose only job is "on failure, return this error to my caller". In a function with three fallible steps, two thirds of the code is plumbing. The plumbing is also where mistakes hide: 04.04.02's `double` used a `let else` that *replaced* the reason with a fixed string, and 05.01.01 Ex 6 showed that preserving the payload takes care.
+
+`?` is the language's answer: one postfix character that says "unwrap the success, or return the failure to my caller". It is not a new control-flow idea — it is exactly the `match` you already wrote, compressed. The compression is safe because the compiler checks the return type for you, and because the error conversion is a documented library call, not magic.
+
+## 2. The mental model: early return, not exception handling
+
+`?` applies to a `Result` or an `Option` value. Two rules:
+
+1. On the success variant (`Ok(v)` or `Some(v)`), the expression **yields `v`** and execution continues.
+2. On the failure variant (`Err(e)` or `None`), the **enclosing function returns early** with that failure.
+
+For `Result`, the returned error is first converted by `From::from` into the function's declared error type. For `Option`, there is nothing to convert — `None` carries no reason.
+
+| # | Operand | On success | On failure | Conversion |
+| --- | --- | --- | --- | --- |
+| 1 | `Result<T, E>` | yields `T` | returns `Err(...)` from the function | `From::from` on the error |
+| 2 | `Option<T>` | yields `T` | returns `None` from the function | none |
+
+```mermaid
+flowchart TD
+    A["Apply ? to a value"] --> B["Result or Option?"]
+    B -- "Result: Ok(v)" --> C["Yield v and continue"]
+    B -- "Result: Err(e)" --> D["Convert e with From::from"]
+    D --> E["Return Err from the function"]
+    B -- "Option: Some(v)" --> C
+    B -- "Option: None" --> F["Return None from the function"]
+```
+
+The semantic model, written out for `Result`:
+
+```rust
+let value = match expr {
+    Ok(v) => v,
+    Err(e) => return Err(From::from(e)),
+};
+```
+
+And for `Option`:
+
+```rust
+let value = match expr {
+    Some(v) => v,
+    None => return None,
+};
+```
+
+That is all `?` means. It never panics, never catches, and never handles the failure — it hands the failure to the caller, which is exactly the propagation decision 05.01.01 taught you to make deliberately.
+
+:::info The real desugaring is a library detail
+
+The compiler's actual expansion goes through the `Try` and `FromResidual` library traits, which the standard library documents mark as nightly-only experimental. The `match` forms above are the stable semantic model; you never write those traits, and their existence does not change what `?` does on stable Rust.
+
+:::
+
+## 3. Mechanics
+
+### Same error type: no conversion needed
+
+When the operand's error type already equals the function's error type, `From::from` is the identity. The standard library provides `From<T> for T` for every type, so `?` compiles with no conversion code from you. This is why 05.01.01 Ex 6's hand-written arm becomes a character. With `parse_reading` (reprinted unchanged from 04.03.01):
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    let parsed = trimmed.parse::<f64>();
+    parsed.ok().ok_or("not a number")
+}
+```
+
+the function you wrote by hand in 05.01.01 Ex 6 refactors to:
+
+```rust
+fn parse_all(texts: &[&str]) -> Result<[f64; 3], &'static str> {
+    if texts.len() != 3 {
+        return Err("need exactly three readings");
+    }
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        out[i] = parse_reading(texts[i])?;
+    }
+    Ok(out)
+}
+```
+
+Same behavior, same messages: `Ok([7.0, 21.5, -3.0])`, `Err("not a number")`, `Err("need exactly three readings")`. The `?` sits where the `match`'s `Err` arm was, and the assignment receives the unwrapped `f64`.
+
+### Different error types: the From shape
+
+When the operand's error type differs from the function's, `?` needs a conversion. You supply it by implementing `From`. Here is a typed successor to `parse_reading` — same trim, same empty check, same parse, but a typed error instead of a string:
+
+```rust
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber,
+}
+
+impl From<std::num::ParseFloatError> for ReadingError {
+    fn from(_: std::num::ParseFloatError) -> Self {
+        ReadingError::NotANumber
+    }
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+```
+
+`trimmed.parse::<f64>()` returns `Result<f64, std::num::ParseFloatError>`. The `?` converts that `ParseFloatError` into `ReadingError` via the `From` impl, then returns it if it is an error. The empty case returns `ReadingError::Empty` directly — same type, no conversion. Two of P2's fourteen error strings (`"empty input"`, `"not a number`) get variants here; the full mapping table arrives at 05.03.01.
+
+:::note One of three fixed impl shapes
+
+This `impl From<Source> for Target` is one of exactly three trait-implementation shapes Part 05 permits (`From` here; `Display` and `std::error::Error` at 05.03.01). The trait system — what a trait is, coherence, the orphan rule — is 07.02.01; standard-trait contracts are 07.04.01. You may implement `From<ForeignType> for YourType` because the target type is local to your crate. The impl is a fixed recipe: `fn from(source: Source) -> Self` builds the target. 05.03.01 will keep the original error as the *source* instead of discarding it.
+
+:::
+
+A second layer shows the conversion wrapping the cause:
+
+```rust
+#[derive(Debug)]
+enum ReportError {
+    BadReading(ReadingError),
+    NoReadings,
+}
+
+impl From<ReadingError> for ReportError {
+    fn from(err: ReadingError) -> Self {
+        ReportError::BadReading(err)
+    }
+}
+
+fn mean_of(texts: &[&str]) -> Result<f64, ReportError> {
+    if texts.is_empty() {
+        return Err(ReportError::NoReadings);
+    }
+    let mut total = 0.0;
+    for &text in texts {
+        total += read_value(text)?;
+    }
+    Ok(total / texts.len() as f64)
+}
+```
+
+`read_value(text)?` produces a `ReadingError` on failure; `From<ReadingError> for ReportError` wraps it in `BadReading`, and `?` returns that. The cause survives inside the variant — the seed of 05.03.01's source chaining.
+
+### Where `?` is allowed
+
+The enclosing function's return type must be compatible with the operand:
+
+1. `?` on a `Result` requires the function to return `Result` (with a matching error type, or a `From` conversion).
+2. `?` on an `Option` requires the function to return `Option`.
+3. You cannot mix them directly. Bridge first: `ok_or(reason)` turns `Option` into `Result`; `ok()` turns `Result` into `Option`. Both are 04.03.01 combinators.
+
+`main` is the special case. It may return `Result<(), E>`; the standard library's `Termination` trait makes that a valid entry-point signature when `E` implements `Debug` — one more reason every error enum here derives `Debug`. On `Ok(())` the process exits zero; on `Err(e)` it prints the error to stderr and exits non-zero.
+
+```rust
+fn main() -> Result<(), ReportError> {
+    let m = mean_of(&["7.0", "21.5", "-3.0"])?;
+    println!("{m}");
+    Ok(())
+}
+```
+
+```text
+8.5
+```
+
+Change the input to `&["7.0", "x"]` and the `println!` never runs; stderr receives a report like `Error: BadReading(NotANumber)` and the exit status is non-zero.
+
+:::important What is a contract and what is a detail
+
+The exit contract — zero for success, non-zero for failure — is documented. The exact `Error:` prefix and the numeric exit value (currently 1) are standard-library implementation details, not guarantees. The `Debug` rendering of your error is what the caller sees; design it to be readable.
+
+:::
+
+### Chaining
+
+`?` is postfix, so it composes with method calls: `source()?.transform()?` unwraps the first result, calls `transform`, then unwraps the second. You already saw `trimmed.parse::<f64>()?` — a chain ending in `?`. Keep chains short; each `?` is an early return, and a long chain hides how many exits a function has.
+
+## 4. Worked examples on P2
+
+### double: the refactor that changes a message
+
+04.04.02's `double` discarded the reason:
+
+```rust
+fn double(text: &str) -> Result<f64, &'static str> {
+    let Ok(value) = parse_reading(text) else {
+        return Err("could not read a value");
+    };
+    Ok(value * 2.0)
+}
+```
+
+With `?`, the reason survives:
+
+```rust
+fn double(text: &str) -> Result<f64, &'static str> {
+    let value = parse_reading(text)?;
+    Ok(value * 2.0)
+}
+```
+
+This is a **visible contract change**, and it must be shown, not hidden:
+
+| # | Input | Old result | New result |
+| --- | --- | --- | --- |
+| 1 | `" 7 "` | `Ok(14.0)` | `Ok(14.0)` |
+| 2 | `"abc"` | `Err("could not read a value")` | `Err("not a number")` |
+| 3 | `"  "` | `Err("could not read a value")` | `Err("empty input")` |
+
+The new behavior is better — the caller learns *why* — but any code that matched on the old string breaks. That is precisely the string-comparison fragility 05.03.01 removes. When you refactor, show the old and new outputs side by side.
+
+### Item::apply: the refactor that preserves an invariant
+
+P2's `apply` writes only on the `Ok` path. The hand-written form:
+
+```rust
+fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+    match transition(self.stock, event) {
+        Ok(next) => {
+            self.stock = next;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+```
+
+With `?` (in your P2 project, whose types are unchanged):
+
+```rust
+fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+    self.stock = transition(self.stock, event)?;
+    Ok(())
+}
+```
+
+The invariant survives, and the reason is evaluation order: the right-hand side `transition(self.stock, event)?` must produce a value before the assignment runs. On `Err`, `?` returns from `apply` *before* `self.stock` is touched. A rejected event still cannot change the item — exactly the guarantee 04.06.01 printed. The `?` version is shorter and keeps the guarantee; it does not weaken it.
+
+## 5. Engineering notes
+
+1. **Propagation is a contract.** A function full of `?` is telling callers "I report failures; you decide". Document that. `?` does not make a failure disappear — it moves the decision up one layer, which is the 05.01.01 boundary principle.
+2. **Conversion runs only on the failure path.** The `From` code exists but is not executed on success. `?` is not slower than the `match` it replaces; it is the same control flow with less text.
+3. **Implement `From`, get `Into` free.** The library provides the reverse conversion automatically when `From` exists. The full conversion-trait story (`From`/`Into`/`TryFrom`) is 07.05.01; here you only write `From`.
+4. **Keep error enums small and meaningful.** One variant per distinct failure the caller can act on. `ReadingError` and `ReportError` are seeds; 05.03.01 owns the design and the full P2 migration.
+5. **Derive `Debug` on every error type.** `unwrap`, `expect`, and `main`'s `Termination` reporting all print it. An error type without `Debug` cannot be reported.
+6. **Show visible changes.** The `double` refactor changed a message callers could see. That is legitimate and desirable — but it is a change, and the page that makes it owes the reader the old and new outputs.
+
+## 6. Common misconceptions
+
+:::warning ? is try/catch
+
+`?` propagates; it does not handle. There is no catch block, no exception object, no unwinding. The failure becomes the function's return value, and the caller decides. Handling is `match`, `unwrap_or`, or a deliberate panic — 05.01.01's channels.
+
+:::
+
+:::warning ? works in any function
+
+It does not. The enclosing function must return `Result` for a `Result` operand, or `Option` for an `Option` operand. A function returning `()` cannot use `?`; the compiler rejects it (error class E0277 — a required trait is not implemented). Change the signature or handle the failure locally.
+
+:::
+
+:::warning ? converts Option to Result automatically
+
+It does not. `None` carries no reason, so there is nothing to convert into an error. Bridge explicitly: `ok_or("reason")` before `?` in a `Result` function, or `ok()` before `?` in an `Option` function.
+
+:::
+
+:::warning ? panics on error like unwrap
+
+`?` never panics. `unwrap` and `expect` convert a failure into a panic (05.01.01); `?` converts a failure into an early return. They are opposite responses to the same `Err`.
+
+:::
+
+:::warning ? is slower than the match it replaces
+
+It is the same control flow. The `From` conversion runs only on the failure path; the success path is a branch and an unwrap, exactly as in the hand-written `match`. The win is readability, not speed.
+
+:::
+
+:::warning main can use ? without changing its signature
+
+A `main` returning `()` cannot use `?`. Give `main` the signature `fn main() -> Result<(), E>` with `E: Debug`, and end with `Ok(())`. The exit status then reflects success or failure.
+
+:::
+
+## 7. Summary
+
+1. `?` is early return: `Ok`/`Some` yields the payload and continues; `Err`/`None` returns from the enclosing function.
+2. For `Result`, the error is converted by `From::from` into the function's error type; same-type `?` uses the library's reflexive `From<T> for T` and needs nothing from you.
+3. The fixed `impl From<Source> for Target` shape lets `?` unify error types; the cause can be wrapped in a variant, the seed of source chaining.
+4. `?` requires return-type compatibility; bridge `Option` and `Result` with `ok_or` and `ok`. `main` may return `Result<(), E>` when `E: Debug`.
+5. P2's `double` refactors to `?` with a visible, deliberate message change; `Item::apply` refactors to `?` while preserving write-only-on-`Ok`, because the assignment's right-hand side evaluates first.
+6. `?` propagates a decision; it does not make one. The caller still owns the policy.
+
+### Self-check
+
+1. Expand `let v = expr?;` in a function returning `Result<i32, E>` into a `match`.
+
+:::details Solution
+
+```rust
+let v = match expr {
+    Ok(x) => x,
+    Err(e) => return Err(From::from(e)),
+};
+```
+
+The `Err` arm converts and returns; the `Ok` arm yields the payload.
+
+:::
+
+2. Why does `?` on `Result<f64, &'static str>` inside a function returning `Result<f64, &'static str>` need no `From` impl from you?
+
+:::details Solution
+
+The error types already match. The library provides `From<T> for T`, so the conversion is the identity.
+
+:::
+
+3. What does `?` on an `Option` return from the function on `None`?
+
+:::details Solution
+
+`None`. There is no reason to convert, so no `From` call.
+
+:::
+
+4. A function returns `Result<f64, ReportError>` and calls `read_value(text)?` where `read_value` returns `Result<f64, ReadingError>`. What must exist?
+
+:::details Solution
+
+`impl From<ReadingError> for ReportError`. `?` calls it on the `Err` path to produce the `ReportError` the function returns.
+
+:::
+
+5. Does `self.stock = transition(self.stock, event)?;` change the item when `transition` returns `Err`?
+
+:::details Solution
+
+No. The right-hand side evaluates first; `?` returns from the function before the assignment runs. The write-only-on-`Ok` invariant holds.
+
+:::
+
+6. What signature lets `main` use `?`, and what does the process do on `Err`?
+
+:::details Solution
+
+`fn main() -> Result<(), E>` with `E: Debug`, ending in `Ok(())`. On `Err` it prints the error to stderr and exits non-zero; on `Ok(())` it exits zero.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Rust Reference — the question mark operator](https://doc.rust-lang.org/reference/expressions/operator-expr.html) — the language rule and desugaring for `?`.
+2. [The Book, ch. 9.2: Recoverable Errors with `Result`](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) — propagation, the `From` conversion, `?` on `Option`, and `main` returning `Result`.
+3. [The `From` trait](https://doc.rust-lang.org/std/convert/trait.From.html) — the conversion `?` calls, the reflexive impl, and the automatic `Into`.
+4. [The `Termination` trait](https://doc.rust-lang.org/std/process/trait.Termination.html) — why `main` may return `Result<(), E>` and how the exit status is chosen.
+5. [`Result` API docs](https://doc.rust-lang.org/std/result/enum.Result.html) — the `ok`/`err`/`ok_or` bridges used before `?`.
+6. [`Option` API docs](https://doc.rust-lang.org/std/option/enum.Option.html) — `ok_or` and the nightly-only `Try`/`FromResidual` impls behind the real desugaring.
