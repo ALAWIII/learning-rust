@@ -1,0 +1,706 @@
+---
+title: "Exercises: Packages, Crates, Workspaces"
+description: Eight problems on the four structure levels, reading manifests, version requirements, targets, building a workspace, feature unification, lockfile reproducibility, and designing a multi-package CLI.
+page_id: 05.07.01 · exercises
+location: Part 5 · Errors, Testing, Project Structure → 7 · Packages
+tier: Core
+Prerequisites: 05.07.01 lesson — Packages, Crates, Workspaces
+time: "~55 min"
+format: Structure, prediction and design — every file you need is printed
+---
+
+# Exercises: Packages, Crates, Workspaces
+
+Eight problems, rising difficulty: the four levels → read a manifest → requirements and semver → targets → build a workspace → feature unification → lockfile reproducibility → design a multi-package CLI.
+
+:::note How to work
+
+Create the packages and files shown; every exercise prints what it needs. Run programs with `cargo run`, from the member directory in a workspace. Suites run as in 05.04.01. Other commands are in the lesson's reference table. Expected output is given in `text` blocks.
+
+:::
+
+:::important Diagnostics and generated files are described, not quoted
+
+Manifest rejections, resolution errors and lockfile layout are explained in prose. Nothing on this page was compiled in the authoring environment.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The four levels (comprehension)
+
+For each row, name the level — workspace, package, crate or module — and say what it is the unit of.
+
+| # | Description |
+| --- | --- |
+| 1 | `src/lib.rs` and everything it declares, compiled as one unit |
+| 2 | a `Cargo.toml` with a name and a version, published to a registry |
+| 3 | `mod sku { … }` inside a library |
+| 4 | several packages sharing one `Cargo.lock` and one `target/` |
+| 5 | one file in `tests/` |
+| 6 | the thing whose version you bump when you remove a `pub fn` |
+
+Then answer:
+
+7. How many library crates may one package contain?
+8. Can a binary crate be linked by another crate?
+
+:::details Hint
+
+Ask what each thing is the unit *of*: coordination, versioning, compilation, or privacy.
+
+:::
+
+:::details Solution
+
+| # | Level | Unit of |
+| --- | --- | --- |
+| 1 | Crate (library) | compilation and linking |
+| 2 | Package | versioning and distribution |
+| 3 | Module | privacy and naming |
+| 4 | Workspace | coordination |
+| 5 | Crate (integration test) | compilation; each file is its own test crate |
+| 6 | Package | versioning — one version covers every crate inside |
+
+7. At most one.
+8. No. Only a library crate can be linked; that is why logic belongs in `src/lib.rs`.
+
+Notes:
+
+1. Row 5 is the 05.05.01 rule seen from this page's vocabulary: a test file is a crate, not a module of your library.
+2. Row 6 is why the facade matters: the promise and the version both attach to the package.
+
+:::
+
+## Exercise 2 ★ — Read a manifest (code reading)
+
+```toml
+[package]
+name = "report-tools"
+version = "0.1"
+edition = "2024"
+
+[dependencies]
+thiserror = "2"
+
+[dev-dependencies]
+thiserror = "2"
+```
+
+The package contains only `src/main.rs`.
+
+1. Which field is malformed, and what does Cargo require instead?
+2. What identifier would a library in this package be imported as?
+3. Which targets exist, and how many crates is that?
+4. Is the `[dev-dependencies]` entry useful here? Explain.
+5. What does `edition = "2024"` apply to — the package, or each crate?
+
+:::details Hint
+
+Count components in the version. Then count crate roots on disk. Then ask who consumes a dev-dependency.
+
+:::
+
+:::details Solution
+
+1. `version = "0.1"`. Cargo requires three components — `0.1.0`. Package versions are full semver.
+2. `report_tools` — hyphens become underscores in the identifier.
+3. One binary target, `src/main.rs`, named after the package: one crate. There is no library.
+4. No. `thiserror` is already a normal dependency, so tests get it anyway. A dev-dependency earns its place only when it is needed *exclusively* by tests, examples or benches.
+5. Each crate. Edition is a per-crate language-rules selection (01.02.02); the manifest field sets it for the package's targets.
+
+Notes:
+
+1. Because there is no library, nothing in this package can be linked by another package or by an integration test.
+2. Adding `src/lib.rs` would create a second crate in the same package, at the same version.
+
+:::
+
+## Exercise 3 ★★ — Requirements and semver (prediction)
+
+A dependency has published versions `0.4.0`, `0.4.7`, `0.5.0`, `1.0.0`, `1.2.3`, `1.9.0`, `2.0.0`.
+
+1. For each requirement, give the highest version it accepts: `"0.4.0"`, `"0.4.7"`, `"~0.4.0"`, `"1.2.3"`, `"1.*"`, `"=1.2.3"`, `">=1.0, <2.0"`.
+2. Your library is at `1.4.2`. Which component do you bump for each change: adding a `pub fn`; renaming a `pub` variant; fixing a rounding bug with no API change; adding an optional feature?
+3. Your library is at `0.4.2` and you rename a `pub` variant. What is the next version, and why not `0.5.0`'s neighbour `0.4.3`?
+
+:::details Hint
+
+Caret is the default. Before `1.0.0`, the leftmost non-zero component is the boundary.
+
+:::
+
+:::details Solution
+
+1. Highest accepted version:
+
+| # | Requirement | Highest accepted |
+| --- | --- | --- |
+| 1 | `"0.4.0"` | `0.4.7` |
+| 2 | `"0.4.7"` | `0.4.7` |
+| 3 | `"~0.4.0"` | `0.4.7` |
+| 4 | `"1.2.3"` | `1.9.0` |
+| 5 | `"1.*"` | `1.9.0` |
+| 6 | `"=1.2.3"` | `1.2.3` |
+| 7 | `">=1.0, <2.0"` | `1.9.0` |
+
+2. Adding a `pub fn`: MINOR → `1.5.0`. Renaming a `pub` variant: MAJOR → `2.0.0`. Fixing a rounding bug with no API change: PATCH → `1.4.3`. Adding an optional feature: MINOR → `1.5.0`.
+3. `0.5.0`. Below `1.0.0` the minor component carries the breaking boundary, so an incompatible change bumps minor. `0.4.3` would promise compatibility that the rename breaks — and Cargo would hand it to users who asked for `"0.4.2"`.
+
+Notes:
+
+1. Rows 1 and 3 accept the same set here because both bound the minor component; they diverge at `1.x`, where caret allows minor upgrades and tilde does not.
+2. A rename is a removal plus an addition. The removal decides the bump.
+
+:::
+
+## Exercise 4 ★★ — Targets and the ambiguous run (syntax)
+
+A package named `report-tools` has:
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "report-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+pub fn double(n: u32) -> u32 {
+    n * 2
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    println!("{}", report_tools::double(21));
+}
+```
+
+`src/bin/report.rs`
+
+```rust
+fn main() {
+    println!("report {}", report_tools::double(2));
+}
+```
+
+1. List every target and its crate kind.
+2. Explain why a bare `cargo run` in this package is ambiguous.
+3. Fix the ambiguity by editing the manifest only — no command-line selection.
+4. Give each binary's output.
+
+:::details Hint
+
+Two binary targets means two candidates. The manifest has a field for choosing a default.
+
+:::
+
+:::details Solution
+
+1. Three targets: the library (`src/lib.rs`), the binary `report-tools` (`src/main.rs`), and the binary `report` (`src/bin/report.rs`). One library crate, two binary crates.
+2. Both binaries could be run, and Cargo will not guess which you meant.
+3. Add `default-run` to `[package]`:
+
+```toml
+[package]
+name = "report-tools"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+default-run = "report-tools"
+
+[dependencies]
+```
+
+4. The default binary prints:
+
+```text
+42
+```
+
+The `report` binary prints:
+
+```text
+report 4
+```
+
+Notes:
+
+1. Both binaries link the same library crate, at the same package version.
+2. Binary target names keep hyphens; only the library's identifier is underscored.
+
+:::
+
+## Exercise 5 ★★★ — Build a workspace (implementation)
+
+Two standalone packages sit side by side, each repeating its settings:
+
+`core/Cargo.toml`
+
+```toml
+[package]
+name = "calc-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+```
+
+`core/src/lib.rs`
+
+```rust
+pub fn double(n: u32) -> u32 {
+    n * 2
+}
+```
+
+`cli/Cargo.toml`
+
+```toml
+[package]
+name = "calc-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+calc-core = { path = "../core" }
+```
+
+`cli/src/main.rs`
+
+```rust
+fn main() {
+    println!("{}", calc_core::double(21));
+}
+```
+
+1. Write the workspace root manifest, with the resolver set explicitly and shared identity fields.
+2. Rewrite both member manifests to inherit those fields and the path dependency.
+3. Give the tree, and say how many lockfiles and `target/` directories exist now.
+4. Give the output when run from `cli`.
+
+:::details Hint
+
+The root has no `[package]`. Members write `field.workspace = true`; the dependency is declared once in `[workspace.dependencies]`.
+
+:::
+
+:::details Solution
+
+1. Root `Cargo.toml`:
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+calc-core = { path = "core" }
+```
+
+2. `core/Cargo.toml`:
+
+```toml
+[package]
+name = "calc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+```
+
+`cli/Cargo.toml`:
+
+```toml
+[package]
+name = "calc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+calc-core = { workspace = true }
+```
+
+3. The tree:
+
+```text
+calc-workspace/
+├── Cargo.toml
+├── Cargo.lock
+├── core/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── cli/
+    ├── Cargo.toml
+    └── src/main.rs
+```
+
+One lockfile and one `target/`, both at the workspace root.
+
+4. Output:
+
+```text
+42
+```
+
+Notes:
+
+1. The source files are unchanged. A workspace reorganizes coordination, not code.
+2. The resolver is set at the root because member editions do not configure it.
+3. `calc-core` has no binary, so a bare run at the root has a single candidate; running from `cli` is unambiguous either way.
+
+:::
+
+## Exercise 6 ★★★ — Feature unification (diagnosis)
+
+A library offers two output formats as features:
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "render-lib"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[features]
+default = []
+json = []
+yaml = []
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+#[cfg(feature = "json")]
+pub fn render() -> String {
+    String::from("{}")
+}
+
+#[cfg(feature = "yaml")]
+pub fn render() -> String {
+    String::from("---")
+}
+```
+
+Two packages in one workspace depend on it: A enables `json`, B enables `yaml`. Each builds alone; building the whole workspace fails.
+
+1. Explain the failure in prose.
+2. Name the rule the design violates.
+3. Give two repairs with different intent.
+4. Explain why `default-features = false` in package B would not be a reliable fix.
+
+:::details Hint
+
+Features unify. Ask what the crate looks like when both are on at once.
+
+:::
+
+:::details Solution
+
+1. Features unify across the graph, so a build containing both A and B compiles `render-lib` with `json` **and** `yaml` enabled. Both `#[cfg]` gates pass, producing two definitions of `render` in the same module — a duplicate-definition error.
+2. Features must be **additive**. These are mutually exclusive modes dressed as features, so enabling both is meaningless.
+3. Two repairs:
+   1. Make them additive by giving each its own name:
+
+```rust
+#[cfg(feature = "json")]
+pub fn render_json() -> String {
+    String::from("{}")
+}
+
+#[cfg(feature = "yaml")]
+pub fn render_yaml() -> String {
+    String::from("---")
+}
+```
+
+   2. Make the format a runtime choice instead of a compile-time one:
+
+```rust
+#[derive(Debug, Copy, Clone)]
+pub enum Format {
+    Json,
+    Yaml,
+}
+
+pub fn render(format: Format) -> String {
+    match format {
+        Format::Json => String::from("{}"),
+        Format::Yaml => String::from("---"),
+    }
+}
+```
+
+4. Because unification is a property of the whole build, not of one dependent. Any other package — including a future one — enabling `yaml` turns it back on. A design that only works when nobody else asks for the other option is not a design.
+
+Notes:
+
+1. Repair 1 keeps compile-time selection and costs two names. Repair 2 removes the features entirely and is usually the better answer for a choice this small.
+2. The same trap appears with `std`/`no_std` feature pairs; the additive formulation is a `std` feature that *adds* std support, with `no_std` as the absence of it.
+
+:::
+
+## Exercise 7 ★★★★ — Lockfile reproducibility (debugging, abstraction)
+
+Two developers build the same application. Both have `thiserror = "2"` in the manifest. Developer A's build works; developer B's fails inside a transitive dependency. B had deleted `Cargo.lock` yesterday to "clear out stale state". The application's repository does commit its lockfile.
+
+1. Explain how two builds of the same manifest can differ.
+2. What exactly does `Cargo.lock` record that the manifest does not?
+3. B wants the working graph back without changing the manifest. What is the mechanism, and why does it work?
+4. Distinguish the effects of `cargo update` and of tightening a requirement.
+5. Write a one-paragraph lockfile policy for an application, and one for a library, and defend the difference.
+
+:::details Hint
+
+The manifest states ranges; the lock records one point in each range. Deleting the lock discards the record, not the ranges.
+
+:::
+
+:::details Solution
+
+1. The manifest states ranges, so many graphs satisfy it. A's build used the recorded graph; deleting the lock forced a fresh resolution, which may select newer versions — including a transitive one whose behaviour changed.
+2. Exact versions for every package in the graph, including transitive dependencies, plus registry sources and checksums. The manifest records none of that.
+3. Restore the committed lockfile from version control. With a lock present that satisfies the requirements, Cargo uses the recorded versions rather than re-resolving, so the working graph returns without any manifest edit.
+4. `cargo update` re-resolves to the newest versions the existing requirements allow and rewrites the lock. Tightening a requirement changes what is *allowed*; the lock is then updated only as far as needed to satisfy the new range. The first is an explicit refresh, the second a change of contract.
+5. Model policy:
+
+Application: commit `Cargo.lock`. It is the record of the graph we tested and shipped; builds must be reproducible across machines and over time. Refresh it deliberately with `cargo update`, review the diff, and let CI run the tests on the new graph before merging.
+
+Library: state honest ranges in the manifest, and make a deliberate lockfile choice. Committing it pins what CI exercises and makes contributor builds reproducible; omitting it lets CI resolve the newest allowed versions and surface upstream breakage earlier. Either is defensible; the failure mode to avoid is not deciding, and then being surprised by which graph CI tested.
+
+Notes:
+
+1. Deleting a lockfile is a diagnosis mistake in general: it changes the dependency graph at the same time as whatever else you were investigating.
+2. The library question is genuinely a trade-off, not a rule with one right answer. Write down which failure you prefer to detect early.
+
+:::
+
+## Exercise 8 ★★★★ — Design a multi-package CLI (integrated, open-ended)
+
+Design the package structure for P3 (05.09.01): a CLI over an inventory core. Requirements:
+
+1. A workspace with two packages: a library core and a binary CLI.
+2. Shared identity fields declared once; the resolver set explicitly.
+3. The core owns a validating `Sku` with a typed error, and an optional `report` capability behind a feature that is **off by default**.
+4. The CLI enables that feature and prints a SKU line plus a report line.
+5. A path dependency declared once and inherited.
+6. At least one unit test in the core.
+
+Give every file, the tree, the output, and justify: why two packages rather than one; why the capability is a feature rather than always compiled; and one change that would force a MAJOR bump.
+
+Several arrangements are defensible; the justifications are the deliverable.
+
+:::details Hint
+
+The library is the reusable unit; the binary is a shell. Inheritance lives at the root. A feature that adds a module is additive by construction.
+
+:::
+
+:::details Solution
+
+1. The tree:
+
+```text
+p3-workspace/
+├── Cargo.toml
+├── Cargo.lock
+├── core/
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs
+│       ├── sku.rs
+│       └── report.rs
+└── cli/
+    ├── Cargo.toml
+    └── src/
+        └── main.rs
+```
+
+2. Root `Cargo.toml`:
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+p3-core = { path = "core" }
+```
+
+3. `core/Cargo.toml`:
+
+```toml
+[package]
+name = "p3-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[features]
+default = []
+report = []
+```
+
+4. `core/src/lib.rs`:
+
+```rust
+//! P3 core: validating types and optional reporting.
+
+mod sku;
+
+pub use crate::sku::{Sku, SkuError};
+
+#[cfg(feature = "report")]
+pub mod report;
+```
+
+5. `core/src/sku.rs`:
+
+```rust
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum SkuError {
+    #[error("sku is blank")]
+    Blank,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sku(String);
+
+impl Sku {
+    pub fn new(text: String) -> Result<Self, SkuError> {
+        if text.trim().is_empty() {
+            return Err(SkuError::Blank);
+        }
+        Ok(Sku(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_is_rejected() {
+        assert_eq!(Sku::new(String::from("   ")), Err(SkuError::Blank));
+    }
+
+    #[test]
+    fn the_field_is_reachable_inside() {
+        let raw = Sku(String::from("A-1"));
+        assert_eq!(raw.as_str(), "A-1");
+    }
+}
+```
+
+6. `core/src/report.rs`:
+
+```rust
+use crate::Sku;
+
+pub fn line(sku: &Sku) -> String {
+    format!("sku {}", sku.as_str())
+}
+```
+
+7. `cli/Cargo.toml`:
+
+```toml
+[package]
+name = "p3-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+p3-core = { workspace = true, features = ["report"] }
+```
+
+8. `cli/src/main.rs`:
+
+```rust
+use p3_core::{report, Sku};
+
+fn main() {
+    let sku = Sku::new(String::from("C-3")).expect("literal SKU is non-blank");
+    println!("{}", sku.as_str());
+    println!("{}", report::line(&sku));
+}
+```
+
+9. Output, run from `cli`:
+
+```text
+C-3
+sku C-3
+```
+
+Suite: two unit tests in the core; the CLI contributes none.
+
+10. Justifications:
+
+Two packages: the core is the reusable, testable unit; the CLI is a shell that parses input and prints. Separating them means another front end — a service, a test harness, a future GUI — can link the core without inheriting the CLI. It also enforces the boundary physically: the CLI cannot reach the core's private modules.
+
+A feature: reporting is optional capability that not every consumer wants, and gating the module declaration keeps it out of their build entirely. It is additive by construction — enabling it adds a module and changes nothing else — so unification is safe.
+
+A MAJOR bump: renaming `SkuError::Blank`, changing `Sku::new`'s signature, or removing `Sku::as_str`. Each breaks a published promise. Moving `report.rs` to a different internal path would **not**, because callers reach it through the re-export.
+
+Notes:
+
+1. A defensible alternative is one package with a library and a binary. It is simpler and fine at this size; the two-package split buys independent reuse and a hard privacy boundary. Defend whichever you choose by asking who else will link the core.
+2. Making `report` a default feature would also be valid, but then every consumer compiles it unless they opt out. Off-by-default is the more conservative promise.
+3. `SkuError` derives `PartialEq` for the test comparison and `thiserror::Error` for the ecosystem contract (05.03.02). Both are needed; neither implies the other.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the four structure levels and say what each is the unit of;
+- [ ] read a manifest and spot a malformed field, a redundant dependency and a missing target;
+- [ ] predict which versions a requirement accepts, including below `1.0.0`;
+- [ ] choose the right semver component for a change to your public API;
+- [ ] resolve an ambiguous run through the manifest rather than a command-line flag;
+- [ ] assemble a workspace with inherited fields and a path dependency;
+- [ ] diagnose a feature-unification failure and redesign the features to be additive;
+- [ ] explain what the lockfile pins and write a lockfile policy you can defend; and
+- [ ] design a multi-package split for P3 and justify its boundaries.

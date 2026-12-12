@@ -1,0 +1,609 @@
+---
+title: Packages, Crates, Workspaces
+description: The four levels of Rust project structure — package, crate, module, workspace — plus manifests, version requirements, lockfiles, and additive features.
+page_id: 05.07.01
+location: Part 5 · Errors, Testing, Project Structure → 7 · Packages
+tier: Core
+Prerequisites: 05.06.02 — File Layout and Re-exports
+time: "~45 min lesson + ~55 min exercises"
+format: Structure and dependency design — you assemble packages and read what Cargo resolved
+---
+
+# Packages, Crates, Workspaces
+
+05.06 gave you a module tree and a public API, and left the outer questions open: what exactly is versioned, where dependencies come from, and how several packages live in one repository. This page answers them. It also fixes a vocabulary problem the book has been carrying since 01.02.01, where "crate" was defined provisionally as "a compilation unit / package". Those are two different things, and the difference matters every time you read a manifest.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Distinguish package, crate, module and workspace, and say what each is the unit of.
+2. Read and write a `Cargo.toml`: identity fields, dependencies, features, workspace tables.
+3. Predict which version a requirement accepts, and which semver component a change bumps.
+4. Explain what `Cargo.lock` pins, when to commit it, and what updating does.
+5. Use features correctly — additive, unified across the graph — and gate code with them.
+6. Assemble a workspace with a path dependency and inherited fields.
+
+:::note What you will run
+
+Create the packages and files shown (01.03.01); every file of each worked example is printed on this page. Run programs with `cargo run` — in a workspace, run it from the member directory whose binary you want. The other Cargo commands you meet are collected in one reference table in §3; they are lookup material, not steps to repeat per exercise. Conditional-compilation mechanics are 12.03.01; profiles are 09.08.01; dependency auditing and publishing are 09.06.01 and 14.06.01.
+
+:::
+
+## 1. Why this page exists
+
+Three questions have been deferred, and they arrive together the moment your program stops being one directory:
+
+1. **Where does code I did not write come from?** 05.03.02 added two dependencies with a two-line manifest edit and moved on. What that edit means — which versions are acceptable, what gets recorded, what a downstream user inherits — is this page.
+2. **What exactly do I version?** A module is not published. A crate is not published. A *package* is published, with one version covering everything inside it. Confusing those levels produces API promises you did not intend.
+3. **How do several packages cooperate?** P3 (05.09.01) is a CLI with a core library. Splitting them into packages is the professional shape, and it needs a workspace, a path dependency, and shared settings.
+
+There is also a fourth, quieter reason. Rust's structure vocabulary is unusually precise, and casual usage — "crate" for everything — makes the documentation hard to read. Fixing the vocabulary now makes every later Cargo question easier.
+
+## 2. The mental model: four levels, four units
+
+| # | Level | What it is | Unit of |
+| --- | --- | --- | --- |
+| 1 | Workspace | a set of packages sharing one lockfile and one `target/` | coordination |
+| 2 | Package | a `Cargo.toml` plus its targets | versioning and distribution |
+| 3 | Crate | one compilation unit: a library or a binary | compilation and linking |
+| 4 | Module | a named namespace inside a crate | privacy and naming |
+
+The counts are the part people get wrong:
+
+1. A package contains **at most one library crate** and **any number of binary crates**.
+2. A crate contains any number of modules. Modules are not crates; `tests/` files are crates (05.05.01).
+3. A workspace contains any number of packages and is **not itself a package** unless its manifest also has a `[package]` table.
+
+```mermaid
+flowchart TD
+    W["workspace: one lockfile, one target directory"] --> P1["package: inventory-core"]
+    W --> P2["package: inventory-cli"]
+    P2 -- "path dependency" --> P1
+    P1 --> C1["library crate: src/lib.rs"]
+    P2 --> C2["binary crate: src/main.rs"]
+    C1 --> M1["module: sku"]
+    C1 --> M2["module: report"]
+    M1 --> I1["item: Sku"]
+    C2 --> M3["items: main"]
+```
+
+Read the arrows as containment except the labelled one. `inventory-cli` does not *contain* `inventory-core`; it depends on it, and Cargo builds both. The library crate is what a dependency links; a binary crate cannot be linked by another crate (05.06.02).
+
+## 3. Mechanics
+
+### The manifest
+
+`Cargo.toml` is the manifest (01.03.01). The identity block is what a registry and your users see:
+
+```toml
+[package]
+name = "inventory-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Inventory core types and policy."
+
+[dependencies]
+```
+
+1. `version` is the **package's** version, in three components. It covers every crate and module inside.
+2. `edition` is per crate and opt-in (01.02.02); this book uses 2024 only.
+3. `rust-version` declares the MSRV — a promise, not a check the compiler performs for you.
+4. `license` and `description` matter for publishing and for the crate-judgement habits of 01.04.01.
+
+### Targets and crate names
+
+Cargo discovers targets by convention:
+
+| # | Location | Target |
+| --- | --- | --- |
+| 1 | `src/lib.rs` | the library crate |
+| 2 | `src/main.rs` | a binary crate named after the package |
+| 3 | `src/bin/name.rs` | an additional binary crate named `name` |
+| 4 | `tests/*.rs` | one integration-test crate per file (05.05.01) |
+| 5 | `examples/*.rs` | one example crate per file |
+| 6 | `benches/*.rs` | one benchmark crate per file |
+
+The library's *identifier* is the package name with hyphens as underscores (05.05.01). Binary target names keep their hyphens; they are file names, not identifiers. When a package has more than one binary, `cargo run` cannot guess which you meant — set `default-run = "name"` in `[package]` to choose one.
+
+### Dependencies and version requirements
+
+```toml
+[dependencies]
+thiserror = "2"
+inventory-core = { path = "../core" }
+
+[dev-dependencies]
+
+[build-dependencies]
+```
+
+1. `[dependencies]` applies to the library and binaries.
+2. `[dev-dependencies]` applies only to tests, examples and benches — it is **not** inherited by downstream users.
+3. `[build-dependencies]` applies to a build script; build scripts are 12.03.01.
+4. A `path` dependency is resolved from the filesystem, which is how packages in one repository use each other.
+
+A version string is a **requirement**, not a pin. The default is a caret requirement:
+
+| # | Written | Accepts |
+| --- | --- | --- |
+| 1 | `"1.2.3"` | `>=1.2.3, <2.0.0` |
+| 2 | `"0.2.3"` | `>=0.2.3, <0.3.0` |
+| 3 | `"0.0.3"` | `>=0.0.3, <0.0.4` |
+| 4 | `"~1.2.3"` | `>=1.2.3, <1.3.0` |
+| 5 | `"1.*"` | `>=1.0.0, <2.0.0` |
+| 6 | `"=1.2.3"` | exactly `1.2.3` |
+| 7 | `">=1.2, <1.5"` | that intersection |
+
+Rows 2 and 3 are the trap: before `1.0.0`, Cargo treats the leftmost non-zero component as the compatibility boundary. `0.2` to `0.3` is a breaking change, not a minor upgrade.
+
+### Semver, in the direction that matters
+
+| # | Change to your public API | Component to bump |
+| --- | --- | --- |
+| 1 | remove or rename a `pub` item, change a signature, tighten a bound | MAJOR |
+| 2 | add a `pub` item, add a feature, widen what is accepted | MINOR |
+| 3 | fix behaviour without changing the API | PATCH |
+
+This is why 05.06.02 insisted on facades: every `pub` path is a promise, and a `pub use` list is the cheapest way to keep the promise while reorganizing internals. Full API-design semver, including the subtle cases, is 09.01.01.
+
+### Cargo.lock and the resolver
+
+`Cargo.toml` states ranges. `Cargo.lock` records the **exact** versions chosen for the whole graph, including transitive dependencies, with registry sources and checksums.
+
+1. If a lockfile exists and satisfies the requirements, Cargo uses it. It does not silently upgrade.
+2. `cargo update` re-resolves within the manifest's ranges and rewrites the lock.
+3. Tightening or widening a requirement changes what resolution may choose; the lock is then updated to match.
+4. The lock is generated. You never hand-edit it.
+
+Commit it for applications: that is what makes a build reproducible across machines and time. For libraries, practice differs — committing it pins what your CI tests, while omitting it lets CI exercise the newest versions your users may resolve. Choose deliberately and write the choice down.
+
+The **resolver** is the algorithm doing that choosing. Edition 2024 implies resolver version 3, which is MSRV-aware: it prefers dependency versions compatible with your `rust-version`. A workspace root does **not** infer this from its members, so set it explicitly:
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+```
+
+### Features
+
+Features are named, **additive** compile-time options:
+
+```toml
+[features]
+default = []
+report = []
+typed-errors = ["dep:thiserror"]
+
+[dependencies]
+thiserror = { version = "2", optional = true }
+```
+
+1. Enabling a feature may only *add* capability. Features must never be mutually exclusive or remove behaviour.
+2. Features **unify** across the graph: if any package enables a feature, every use of that package in the build gets it.
+3. `default` is enabled unless a dependent writes `default-features = false`.
+4. An `optional` dependency is not built unless something enables it; `dep:name` refers to it without also creating a feature named after it.
+5. Code is gated with `#[cfg(feature = "…")]` — on an item, a module declaration, or a statement. The attribute mechanics are 12.03.01; here it is a fixed shape.
+
+### Workspaces
+
+A workspace root manifest may have no `[package]` at all — a *virtual manifest*. It coordinates members and can hold shared settings:
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+thiserror = "2"
+```
+
+Members inherit with `field.workspace = true`. Members may be listed explicitly or by a glob such as `"crates/*"`. `default-members` narrows what a bare command builds. One lockfile and one `target/` are shared, which is why workspace rebuilds are cheaper than N separate projects.
+
+### Command reference
+
+Lookup material — the reminder at the top of this page is `cargo run`.
+
+| # | Command | Purpose |
+| --- | --- | --- |
+| 1 | `cargo add thiserror` | add a dependency to the manifest (equivalent to editing it) |
+| 2 | `cargo build --workspace` | build every member |
+| 3 | `cargo run -p inventory-cli` | select a package by name |
+| 4 | `cargo tree` | print the resolved dependency graph |
+| 5 | `cargo update` | re-resolve within the requirements and rewrite the lock |
+| 6 | `cargo build --features report` | enable a feature |
+| 7 | `cargo build --no-default-features` | disable default features |
+| 8 | `cargo build --all-features` | enable every feature |
+| 9 | `cargo metadata` | machine-readable package, target and dependency data |
+
+## 4. Worked examples
+
+### Program A — one package, two crates
+
+Four files. A library crate and one binary crate in the same package.
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "inventory-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Inventory core types."
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+//! Inventory core types.
+
+mod sku;
+
+pub use crate::sku::Sku;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_is_rejected() {
+        assert_eq!(Sku::new(String::from("   ")), Err("sku is blank"));
+    }
+}
+```
+
+`src/sku.rs`
+
+```rust
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sku(String);
+
+impl Sku {
+    pub fn new(text: String) -> Result<Self, &'static str> {
+        if text.trim().is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Sku(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let sku = inventory_core::Sku::new(String::from("A-1")).expect("literal SKU is non-blank");
+    println!("{}", sku.as_str());
+}
+```
+
+```text
+A-1
+```
+
+One package, one version, two crates. The binary links the library by its identifier `inventory_core`; it declares no modules of its own (05.06.02). The suite reports one unit test, from the library. The binary contributes none.
+
+### Program B — a workspace with a path dependency
+
+Two packages, shared settings, one optional capability. Every file is printed.
+
+```text
+inventory-workspace/
+├── Cargo.toml          workspace manifest, no [package]
+├── Cargo.lock          generated; one for the whole workspace
+├── core/
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs
+│       ├── sku.rs
+│       └── report.rs
+└── cli/
+    ├── Cargo.toml
+    └── src/
+        └── main.rs
+```
+
+`Cargo.toml` (root)
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+inventory-core = { path = "core" }
+```
+
+`core/Cargo.toml`
+
+```toml
+[package]
+name = "inventory-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[features]
+default = []
+report = []
+```
+
+`core/src/lib.rs`
+
+```rust
+//! Inventory core types and optional reporting.
+
+mod sku;
+
+pub use crate::sku::{Sku, SkuError};
+
+#[cfg(feature = "report")]
+pub mod report;
+```
+
+`core/src/sku.rs`
+
+```rust
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum SkuError {
+    #[error("sku is blank")]
+    Blank,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sku(String);
+
+impl Sku {
+    pub fn new(text: String) -> Result<Self, SkuError> {
+        if text.trim().is_empty() {
+            return Err(SkuError::Blank);
+        }
+        Ok(Sku(text))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_is_rejected() {
+        assert_eq!(Sku::new(String::from("   ")), Err(SkuError::Blank));
+    }
+}
+```
+
+`core/src/report.rs`
+
+```rust
+use crate::Sku;
+
+pub fn line(sku: &Sku) -> String {
+    format!("sku {}", sku.as_str())
+}
+```
+
+`cli/Cargo.toml`
+
+```toml
+[package]
+name = "inventory-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+inventory-core = { workspace = true, features = ["report"] }
+```
+
+`cli/src/main.rs`
+
+```rust
+use inventory_core::{report, Sku};
+
+fn main() {
+    let sku = Sku::new(String::from("B-2")).expect("literal SKU is non-blank");
+    println!("{}", sku.as_str());
+    println!("{}", report::line(&sku));
+}
+```
+
+Run from the `cli` directory:
+
+```text
+B-2
+sku B-2
+```
+
+Five things this demonstrates at once:
+
+1. **Inheritance.** Version, edition, MSRV and licence are stated once in `[workspace.package]`. Members cannot drift.
+2. **A path dependency.** `inventory-core = { path = "core" }` is declared once in `[workspace.dependencies]`; the member inherits it and adds `features`.
+3. **Feature unification.** `core`'s `default` does not include `report`. The CLI enables it, so building the CLI builds `core` with `report` on. Build `core` alone and the feature is off.
+4. **A gated module.** `core/src/report.rs` exists on disk in both cases, but `pub mod report;` is only declared when the feature is enabled — so with the feature off, that file is not compiled at all (05.06.02's orphan rule, now deliberate).
+5. **A registry dependency.** `thiserror` comes from the registry, resolved once for the whole workspace and recorded in the shared lockfile.
+
+### Program C — what the lock records
+
+Trimmed schematic of the workspace's `Cargo.lock`, showing only the two local packages:
+
+```toml
+[[package]]
+name = "inventory-core"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "inventory-cli"
+version = "0.1.0"
+dependencies = [
+ "inventory-core",
+]
+```
+
+The real file also contains an entry for every registry package — with its exact `version`, its `source`, and a `checksum` — plus every transitive dependency, including the procedural-macro crates `thiserror` pulls in. Its format version and exact layout are Cargo implementation details; the *contract* is what matters: exact versions, reproducible resolution.
+
+What each action does to it:
+
+| # | Action | Effect on the lock |
+| --- | --- | --- |
+| 1 | build with a satisfying lock present | unchanged; the recorded versions are used |
+| 2 | widen a requirement so the locked version still fits | unchanged |
+| 3 | tighten a requirement so the locked version no longer fits | re-resolved to a satisfying version |
+| 4 | `cargo update` | re-resolved to the newest allowed versions |
+| 5 | delete the lock | re-resolved from scratch; may pick newer versions |
+
+Row 5 is why deleting a lockfile to "fix" a build problem is a diagnosis mistake: it changes the dependency graph at the same time as whatever else you were testing.
+
+## 5. Engineering notes
+
+1. **Version the package, publish the facade.** One version covers every crate inside. The `pub use` list from 05.06.02 is what you are promising to keep.
+2. **One library, many binaries.** Put logic in the library so binaries, tests, examples and other packages can all link it.
+3. **Requirements are ranges; the lock is the pin.** Say what you accept in the manifest, and record what you tested in the lock. Commit the lock for applications.
+4. **Features add, never subtract.** A feature that disables a check, or two features that cannot coexist, will break someone as soon as two dependents unify them.
+5. **`default-features = false` is a downstream decision.** As a library author, do not assume your defaults are active; as an application author, turn off what you do not need.
+6. **Set the workspace resolver explicitly.** Members' editions do not configure the workspace root.
+7. **Inherit shared fields.** Repeating version, edition and MSRV in five manifests is five chances to disagree.
+8. **A path dependency is a development tool.** Published packages resolve from the registry; supply-chain review, auditing and publishing are 09.06.01 and 14.06.01.
+9. **`rust-version` is a promise you must test.** MSRV-aware resolution helps you avoid incompatible dependencies; only CI running that toolchain proves it (14.06.01).
+10. **A shared `target/` is a real speedup.** One workspace means one build cache for all members, and one directory to clean.
+
+## 6. Common misconceptions
+
+:::warning A package and a crate are the same thing
+
+A package is a manifest plus its targets and is the unit of versioning. A crate is one compilation unit. A package holds at most one library crate and any number of binary crates.
+
+:::
+
+:::warning Cargo.toml pins exact dependency versions
+
+It states requirements — ranges. `"1.2.3"` accepts anything below `2.0.0`. The exact versions live in `Cargo.lock`.
+
+:::
+
+:::warning Cargo.lock is redundant because it is generated
+
+It is generated, and it is the only record of what you actually built and tested. Deleting it re-resolves the graph, which changes versions and can change behaviour.
+
+:::
+
+:::warning Features are independent build switches
+
+They unify across the whole graph. If any dependent enables a feature, it is on for every use of that package in that build. Design them as additive options, never as modes.
+
+:::
+
+:::warning Going from 0.2 to 0.3 is a safe minor upgrade
+
+Before `1.0.0`, Cargo treats the leftmost non-zero component as the compatibility boundary. `"0.2.3"` accepts only `0.2.x`, and `0.3.0` is outside it.
+
+:::
+
+:::warning A workspace is a kind of package
+
+A workspace coordinates packages and shares a lockfile and build directory. Its manifest may have no `[package]` table at all, in which case it is not a package and publishes nothing.
+
+:::
+
+## 7. Summary
+
+1. Four levels: workspace coordinates packages; a package versions and distributes; a crate compiles and links; a module names and hides.
+2. A package holds at most one library crate and any number of binaries; the library identifier is the package name with underscores.
+3. Manifest requirements are ranges with caret semantics by default; before `1.0.0` the leftmost non-zero component is the breaking boundary.
+4. `Cargo.lock` records exact versions for the whole graph; builds honour it, `cargo update` rewrites it, and applications should commit it.
+5. Features are additive and unified; optional dependencies and `dep:` control what is built, and `#[cfg(feature = "…")]` gates the code.
+6. A workspace shares one lockfile and one `target/`, inherits identity fields and dependency declarations, and needs its resolver set explicitly.
+
+### Self-check
+
+1. A package has `src/lib.rs`, `src/main.rs` and `src/bin/report.rs`. How many crates, and of what kinds?
+
+:::details Solution
+
+Three: one library crate and two binary crates. All share the package's single version.
+
+:::
+
+2. `"0.4.1"` is the requirement. Is `0.5.0` accepted?
+
+:::details Solution
+
+No. The caret default accepts `>=0.4.1, <0.5.0`. Before `1.0.0`, the minor component is the compatibility boundary.
+
+:::
+
+3. Your manifest allows a newer dependency, but the build keeps using the older one. Why?
+
+:::details Solution
+
+`Cargo.lock` records the older version and it still satisfies the requirement, so Cargo honours it. Updating is an explicit action.
+
+:::
+
+4. Package A enables a dependency's `json` feature; package B does not. What does B get in a build that includes both?
+
+:::details Solution
+
+The feature is on. Features unify across the graph, which is why they must be additive.
+
+:::
+
+5. You add a `pub fn` to your library. Which component do you bump?
+
+:::details Solution
+
+MINOR — a backward-compatible addition. Removing or changing an existing signature would be MAJOR.
+
+:::
+
+6. Two members repeat `edition` and `rust-version`, and one has drifted. What mechanism prevents that?
+
+:::details Solution
+
+`[workspace.package]` with `field.workspace = true` in each member: one declaration, inherited everywhere.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Cargo Book — workspaces](https://doc.rust-lang.org/cargo/guide/workspaces.html) — members, shared lockfile and build directory, inheritance.
+2. [The Cargo Book — specifying dependencies](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html) — requirement syntax, path and registry sources, dev-dependencies.
+3. [The Cargo Book — features](https://doc.rust-lang.org/cargo/reference/features.html) — additivity, unification, optional dependencies and `dep:`.
+4. [The Cargo Book — the manifest](https://doc.rust-lang.org/cargo/reference/manifest.html) — every table and field, including targets and `default-run`.
+5. [The Cargo Book — dependency resolution](https://doc.rust-lang.org/cargo/reference/resolver.html) — resolver versions and MSRV-aware selection.
+6. [Semantic Versioning](https://semver.org/) — the specification Cargo's requirements are built on.
