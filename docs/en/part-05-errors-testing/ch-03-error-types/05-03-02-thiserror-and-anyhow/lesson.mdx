@@ -1,0 +1,393 @@
+---
+title: thiserror and anyhow
+description: Generate the Display, Error, From and source impls you just wrote by hand, add context at application boundaries, and choose the right error strategy for a library versus an application.
+page_id: 05.03.02
+location: Part 5 · Errors, Testing, Project Structure → 3 · Error Types
+tier: Core
+Prerequisites: 05.03.01 — Custom Error Types
+time: "~40 min lesson + ~45 min exercises"
+format: Generation and strategy — you replace boilerplate with derives and add context chains
+---
+
+# thiserror and anyhow
+
+05.03.01 ended with a promise and a complaint. The promise: the uniform `source()` accessor arrives with generated implementations. The complaint: you wrote `Display`, `Error` and `From` by hand, and every new variant means editing three places. This page keeps both halves. `thiserror` generates exactly the impls you just learned to write — which is why you wrote them first. `anyhow` solves the other half of the problem, the one variants cannot: carrying *what you were trying to do* when a failure bubbles up through six layers.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Map each `thiserror` attribute to the implementation it generates.
+2. Replace hand-written `Display`, `Error`, `From` and `source` impls with a derive, preserving every message.
+3. Distinguish `#[from]` from `#[source]` and say which one enables `?`.
+4. Walk a cause chain through `source()` and through `anyhow`'s chain.
+5. Add context with `.context()` and explain what it adds that a variant cannot.
+6. Choose between a typed error and an opaque error by asking who consumes it.
+
+:::note What you will run
+
+Every example is a complete program. Add the two dependencies below to your own scratch project's `Cargo.toml`, paste a program into `src/main.rs`, and run it with `cargo run`. Nothing depends on a project from an earlier page. Two `use` lines appear as fixed shapes; path and import mechanics are 05.06.01. Transcripts that come from library formatting are trimmed and flagged.
+
+:::
+
+```toml
+[dependencies]
+thiserror = "2"
+anyhow = "1"
+```
+
+## 1. Why this page exists
+
+Count what 05.03.01 cost for a two-variant enum: a `Display` impl with one arm per variant, an empty `Error` impl, and a `From` impl per source type. Add a variant and you touch the enum, the `Display` match, and possibly a new `From`. Three places, one concept, and the compiler only catches you if the `Display` match is non-exhaustive — forget a `From` and you find out at the `?` that needed it.
+
+That boilerplate is mechanical, which makes it generatable. A derive macro reads the enum and writes the impls for you. The catch is that generated code is invisible: when a message comes out wrong or a `?` refuses to convert, you debug it by knowing what *should* have been generated. You have that knowledge now, and only now is the derive safe to hand you.
+
+The second problem is different. A variant says *what* failed: `NotANumber`. It does not say *why you cared*: you were reading the third sample of a batch to build a nightly report. That information lives at the call site, not in the error type, and it is exactly what a person reading a log at 3 a.m. needs. Variants cannot carry it, because the library that defines the error has no idea what its callers are doing.
+
+## 2. The mental model: two consumers, two strategies
+
+| # | Consumer | What it needs | Strategy | Tool |
+| --- | --- | --- | --- | --- |
+| 1 | Calling code in another module or crate | a closed set of cases to match | typed error enum | `thiserror` |
+| 2 | A human reading a top-level report | the message plus the chain of intent | opaque error with context | `anyhow` |
+
+These are not rivals. A library exposes typed errors so its callers can decide; an application wraps them with context and reports. The seam between them is one `.context()` call, and §4's third program shows it.
+
+The rule of thumb, stated as a question rather than a slogan: *will anyone need to match on this?* If yes, give them variants. If the only consumer is a log line or an exit status, an opaque error with a good chain is less code and more information.
+
+## 3. Mechanics
+
+### thiserror: attributes and what they generate
+
+```rust
+#[derive(Debug, thiserror::Error)]
+enum ReadingError {
+    #[error("empty input")]
+    Empty,
+    #[error("not a number")]
+    NotANumber(#[from] std::num::ParseFloatError),
+}
+```
+
+| # | Attribute | What it generates |
+| --- | --- | --- |
+| 1 | `#[derive(thiserror::Error)]` | `impl std::error::Error for ReadingError` |
+| 2 | `#[error("…")]` on a variant | that variant's arm in the generated `Display` impl |
+| 3 | `#[from]` on a field | `impl From<FieldType> for ReadingError`, **and** a `source()` override returning that field |
+| 4 | `#[source]` on a field | a `source()` override returning that field, **no** `From` |
+
+`Debug` is still derived separately — `thiserror` does not generate it, and `Error` requires it. The `#[error("…")]` strings are the `Display` messages, so the migration rule from 05.03.01 holds: keep them identical to what the hand-written impl printed.
+
+The derive can also interpolate fields: `#[error("bad line {line}")]` for a named field, `#[error("bad value {0}")]` for a tuple field. Use this sparingly during a migration — it changes the message, and interpolating the cause duplicates what `source()` already reports.
+
+:::note What the derive does not do
+
+It does not invent variants, decide your layering, or write your `From` impls for conversions that need context. `#[from]` works when the conversion is context-free: one source type, one target variant. When the wrapper needs a line number or a field name, construct the variant yourself at the call site, as 05.03.01 did.
+
+:::
+
+### Walking the chain through source()
+
+05.03.01 quoted `source()` but could not call it, because the hand-written impls defaulted to `None`. With a generated override there is a chain to walk. Calling a trait method requires the trait in scope, so one fixed `use` line is needed:
+
+```rust
+use std::error::Error;
+```
+
+Then the walk is a `while let` loop (04.04.02) over `Option`:
+
+```rust
+let mut cause = e.source();
+while let Some(c) = cause {
+    println!("caused by: {c}");
+    cause = c.source();
+}
+```
+
+The walked type is inferred; you never write it. The signature still contains `dyn` (07.07.01) — that has not changed, and you still do not write it.
+
+### anyhow: an opaque error with context
+
+`anyhow` provides one error type that can hold any error, plus a way to annotate it as it travels:
+
+| # | Item | What it does |
+| --- | --- | --- |
+| 1 | `anyhow::Result<T>` | alias for `Result<T, anyhow::Error>` |
+| 2 | `anyhow::anyhow!("…")` | builds an error from a message, using the `format!` grammar |
+| 3 | `anyhow::bail!("…")` | returns that error from the current function immediately |
+| 4 | `.context("…")` | wraps a `Result`'s error with an additional message |
+| 5 | `.chain()` | iterates the error and its causes, outermost first |
+
+`.context()` is a method on the `Context` trait, so it needs `use anyhow::Context;`. The conversion that lets `?` turn *any* standard error into `anyhow::Error` is a library implementation; the blanket-impl mechanism behind it is 07.08.01.
+
+:::important What anyhow::Error is, and is not
+
+`anyhow::Error` is an opaque application error type. Internally it stores the error behind type erasure — an implementation detail, covered at 07.07.01 and 08.01.01. It is not `std::error::Error` itself, and this book does not write `Box<dyn Error>` anywhere in Part 05. You use it through its own API: `context`, `chain`, and the `?` conversions.
+
+:::
+
+## 4. Worked examples
+
+### Program A — the derive replaces the boilerplate
+
+Complete. It is 05.03.01's Program B with the three hand-written impls replaced by attributes, and the cause now reachable through `source()`.
+
+```rust
+use std::error::Error;
+
+#[derive(Debug, thiserror::Error)]
+enum ReadingError {
+    #[error("empty input")]
+    Empty,
+    #[error("not a number")]
+    NotANumber(#[from] std::num::ParseFloatError),
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+
+fn main() {
+    match read_value("21.5") {
+        Ok(v) => println!("{v}"),
+        Err(e) => println!("{e}"),
+    }
+    match read_value("abc") {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            println!("{e}");
+            let mut cause = e.source();
+            while let Some(c) = cause {
+                println!("caused by: {c}");
+                cause = c.source();
+            }
+        }
+    }
+}
+```
+
+```text
+21.5
+not a number
+caused by: invalid float literal
+```
+
+Three things happened without a hand-written impl: `{e}` printed the `Display` message, `?` converted the parse error through the generated `From`, and `source()` returned the cause instead of `None`. The last line's wording is the standard library's `Display` for its parse error — an implementation detail, stable in practice.
+
+Compare the line counts with 05.03.01's Program B. The behavior is identical; the difference is that the enum declaration is now the single place you edit.
+
+### Program B — context at an application boundary
+
+Complete. No parse errors here, so every message in the chain is one this program wrote.
+
+```rust
+use anyhow::{Context, Result};
+
+fn load(count: usize) -> Result<f64> {
+    if count == 0 {
+        anyhow::bail!("no readings");
+    }
+    Ok(25.5 / count as f64)
+}
+
+fn report(count: usize) -> Result<f64> {
+    let value = load(count).context("building the report")?;
+    Ok(value)
+}
+
+fn main() {
+    match report(3) {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            for cause in e.chain() {
+                println!("{cause}");
+            }
+        }
+    }
+    match report(0) {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            for cause in e.chain() {
+                println!("{cause}");
+            }
+        }
+    }
+}
+```
+
+```text
+8.5
+building the report
+no readings
+```
+
+`bail!` produced the inner error; `.context()` wrapped it with the caller's intent; `chain()` walked from the outermost message inward. Nothing was lost — the original message is still there, one line down. That is the property variants cannot give you: `load` has no idea it is being called by `report`, and it does not need to.
+
+The datum is Part 03's: sum `25.5` over three readings, mean `8.5`.
+
+### Program C — the seam
+
+Complete. A library-style typed error, an application-style context wrap, one program.
+
+```rust
+use anyhow::Context;
+
+#[derive(Debug, thiserror::Error)]
+enum ReadingError {
+    #[error("empty input")]
+    Empty,
+    #[error("not a number")]
+    NotANumber(#[from] std::num::ParseFloatError),
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+
+fn main() {
+    match read_value("abc").context("reading the first sample") {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            for cause in e.chain() {
+                println!("{cause}");
+            }
+        }
+    }
+}
+```
+
+```text
+reading the first sample
+not a number
+invalid float literal
+```
+
+Read the chain bottom-up and you have the whole story: the parser rejected the text, the reader classified it, the application said what it was doing. Below the `.context()` call the error is still a `ReadingError` that a caller could match; above it, the type is erased and the audience is a human. That is the boundary, and it is one call wide.
+
+For `.context()` to apply, the error must satisfy the library's requirements — it implements the standard error trait and is safe to move across threads. Every enum in this chapter qualifies, because `thiserror` generates the trait impl and the payloads are owned.
+
+## 5. Engineering notes
+
+1. **Typed errors in libraries, context in applications.** A public API returning `anyhow::Result` forces callers who want to distinguish cases into string inspection or downcasting — the 05.03.01 anti-pattern with extra steps. Give them variants.
+2. **`thiserror` in an application is also fine.** If your top level wants to match — retry this, abort on that — a typed enum is the right tool even in a binary. The split is about consumers, not about crate type.
+3. **Context describes intent, not the failure.** `"reading the first sample"` is useful; `"error occurred"` is noise. Write the phrase you would want to see in a log line at 3 a.m.
+4. **Keep messages stable during migration.** Replacing hand-written impls with a derive should change zero output. Run the old and new programs and diff them; that is the whole acceptance test for this refactor.
+5. **Check the dependency's own requirements.** Both crates declare a minimum supported Rust version (01.02.02) and their own dependencies. Version selection and lockfiles are 05.07.01; supply-chain review is 09.06.01.
+6. **A derive is a procedural macro.** `thiserror::Error` is code that reads your enum and writes Rust. How such macros are built is 12.02.01; using one requires no macro knowledge, but debugging one requires knowing what it should produce.
+7. **Type erasure stays deferred.** The common `Box<dyn Error>` idiom is the manual version of what `anyhow::Error` does. `Box` is 08.01.01 and trait objects are 07.07.01; until then, concrete enums plus `anyhow` cover both strategies without writing `dyn`.
+
+## 6. Common misconceptions
+
+:::warning The derive means I did not need to learn the hand-written impls
+
+Generated code fails in the same ways hand-written code does: a missing conversion, a wrong message, a cause that is not exposed. You debug it by knowing what should have been generated. The hand-written page came first on purpose.
+
+:::
+
+:::warning thiserror and anyhow are alternatives, so pick one
+
+They solve different halves and compose. A library exposes `thiserror` enums; an application wraps them with `anyhow` context. Program C uses both in fifteen lines.
+
+:::
+
+:::warning anyhow is fine for a library's public API
+
+Callers who need to distinguish cases lose the ability to match. They end up inspecting strings or downcasting, which is fragile in exactly the way 05.03.01 demonstrated. Use typed errors where code decides.
+
+:::
+
+:::warning context() replaces the error message
+
+It wraps. The original error survives as the cause and appears in the chain. Nothing is discarded — that is the point of the chain.
+
+:::
+
+:::warning #[from] and #[source] do the same thing
+
+`#[from]` generates a `From` impl *and* exposes the cause; `#[source]` only exposes the cause. Only `#[from]` makes `?` convert automatically.
+
+:::
+
+:::warning I must interpolate the cause into the error message
+
+`#[error("not a number: {0}")]` duplicates what `source()` already reports, and it changes a message that earlier pages printed. Keep the message stable and let the chain carry the cause.
+
+:::
+
+## 7. Summary
+
+1. `thiserror` generates the `Display`, `Error`, `From` and `source` impls you wrote by hand; each attribute maps to one piece of that output.
+2. `#[from]` generates a conversion and exposes the cause; `#[source]` only exposes the cause. `Debug` is still derived separately.
+3. With a generated `source()` override, the cause chain is walkable through `std::error::Error::source` — the trait must be in scope to call it.
+4. `anyhow` supplies an opaque application error, `bail!` for early failure, and `.context()` to record intent as the error travels; `chain()` prints the whole story.
+5. Choose by consumer: variants where code matches, context where humans read. The seam is one `.context()` call.
+6. The migration acceptance test is a diff: replacing hand-written impls with a derive should change no output at all.
+
+### Self-check
+
+1. Which attribute makes `?` convert a parse error into your enum?
+
+:::details Solution
+
+`#[from]` on the field. It generates the `From` impl that `?` calls, and also exposes the field through `source()`.
+
+:::
+
+2. Your `#[error("…")]` strings differ from the hand-written `Display` messages. What has gone wrong?
+
+:::details Solution
+
+The migration changed behavior. Messages must be preserved; a derive refactor should produce an identical transcript.
+
+:::
+
+3. Why does calling `e.source()` need a `use` line?
+
+:::details Solution
+
+`source` is a method on the `std::error::Error` trait, and trait methods require the trait in scope. Hence `use std::error::Error;`.
+
+:::
+
+4. What does `.context("building the report")` add that a variant cannot?
+
+:::details Solution
+
+The caller's intent. The error type is defined in a layer that does not know what its callers are doing, so that information can only be attached at the call site.
+
+:::
+
+5. A library returns `anyhow::Result` from its public API. What do callers lose?
+
+:::details Solution
+
+The ability to match on cases. They must inspect strings or downcast, which is the fragility typed errors exist to remove.
+
+:::
+
+6. In Program C, which layer still has a matchable error, and which has an opaque one?
+
+:::details Solution
+
+Below `.context()`, the error is `ReadingError` and matchable. Above it, the type is erased into `anyhow::Error` and the audience is a human reading the chain.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [`thiserror` documentation](https://docs.rs/thiserror) — the attribute list and the impls each one generates.
+2. [`anyhow` documentation](https://docs.rs/anyhow) — `Result`, `Context`, `bail!`, and the chain API.
+3. [The `std::error::Error` trait](https://doc.rust-lang.org/std/error/trait.Error.html) — the `source()` contract the generated overrides implement.
+4. [The `std::error` module documentation](https://doc.rust-lang.org/std/error/) — the message-style guidance behind keeping messages stable.
+5. [The Book, ch. 9.2: Recoverable Errors with `Result`](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) — propagation and conversion, the mechanics both crates build on.
+6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — error design as part of public API design; full treatment at 09.01.01.
