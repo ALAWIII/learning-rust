@@ -1,0 +1,599 @@
+---
+title: "Exercises: Mini-project P2: Inventory"
+description: Eight problems on reading a transition table, extending the state machine, tracing rejection, predicting output, diagnosing borrow and type errors, extracting a pure core, running a script with while let, and designing a store-level API.
+page_id: 04.06.01 · exercises
+location: Part 4 · Custom Data and Pattern Matching → 6 · Mini-project
+tier: Core
+Prerequisites: "04.06.01 lesson — Mini-project P2: Inventory"
+time: "~60 min"
+format: Project practice — extend, trace, diagnose and refactor the inventory program
+---
+
+# Exercises: Mini-project P2: Inventory
+
+Eight problems, rising difficulty: reading the table → extending the machine → tracing rejection → predicting output → diagnosing refusals → extracting the pure core → running a script → designing a store-level API.
+
+:::note How to work
+
+Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Every exercise assumes the types and `transition` from the lesson are in scope unless it redefines them.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the table (comprehension)
+
+Using the lesson's `transition`, give the outcome for each pair without running anything.
+
+| # | State | Event |
+| --- | --- | --- |
+| 1 | `Available(4)` | `Reserve` |
+| 2 | `Reserved(4)` | `Reserve` |
+| 3 | `Available(4)` | `Release` |
+| 4 | `Sold(4)` | `Restock(1)` |
+| 5 | `Available(4)` | `Restock(0)` |
+| 6 | `Reserved(0)` | `Sell` |
+
+Then answer: which row shows that the machine has no guard on the reserved count, and is that a defect?
+
+:::details Hint
+
+Walk the arms in order. A pair that matches no specific arm reaches the catch-all unless the state is `Sold`.
+
+:::
+
+:::details Solution
+
+1. `Ok(Reserved(4))` — the general available-and-reserve arm.
+2. `Err("transition not allowed")` — reserved items cannot be reserved again.
+3. `Err("transition not allowed")` — release only applies to reserved.
+4. `Err("sold is final")` — the `Sold(_)` arm takes every event.
+5. `Err("restock must be positive")` — the literal `Restock(0)` arm comes first.
+6. `Ok(Sold(0))` — nothing checks that a reserved count is nonzero.
+
+Row 6 is the unguarded one. Whether it is a defect is a specification question: the written rules never forbid reserving zero units, because `Reserve` moves whatever is available and `Available(0)` is already rejected. If your domain forbids zero-count sales, add an arm — and add a row to the acceptance table first.
+
+:::
+
+## Exercise 2 ★★ — Extend the machine (syntax)
+
+Add a `Damaged(u32)` state and a `Damage` event. Rules: an available count can be damaged; a damaged count is final, like sold. Update `transition` and `Item::line`, then run:
+
+```rust
+fn main() {
+    let mut item = Item::new(
+        Sku::new(String::from("D-4")).unwrap(),
+        Stock::Available(6),
+    );
+    println!("{}", item.line());
+    println!("{:?}", item.apply(Event::Damage));
+    println!("{}", item.line());
+    println!("{:?}", item.apply(Event::Restock(1)));
+}
+```
+
+Acceptance: it compiles, the output matches, and the compiler told you which sites needed updating.
+
+:::details Hint
+
+Add the variant, then let the compiler list the non-exhaustive matches. `Damage` on a non-available state falls through to the catch-all.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the new state is final, so it needs one rejecting arm like `Sold`, one transition into it, and one report line. The compiler finds the report site for you.
+
+2. Code — the changed items:
+
+```rust
+#[derive(Debug, Copy, Clone, PartialEq)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+    Damaged(u32),
+}
+
+#[derive(Debug, Copy, Clone)]
+enum Event {
+    Reserve,
+    Release,
+    Sell,
+    Restock(u32),
+    Damage,
+}
+
+fn transition(stock: Stock, event: Event) -> Result<Stock, &'static str> {
+    match (stock, event) {
+        (Stock::Available(0), Event::Reserve) => Err("nothing to reserve"),
+        (Stock::Available(n), Event::Reserve) => Ok(Stock::Reserved(n)),
+        (Stock::Reserved(n), Event::Release) => Ok(Stock::Available(n)),
+        (Stock::Reserved(n), Event::Sell) => Ok(Stock::Sold(n)),
+        (Stock::Available(n), Event::Damage) => Ok(Stock::Damaged(n)),
+        (Stock::Available(_), Event::Restock(0)) => {
+            Err("restock must be positive")
+        }
+        (Stock::Available(n), Event::Restock(k)) => match n.checked_add(k) {
+            Some(total) => Ok(Stock::Available(total)),
+            None => Err("restock overflows the count"),
+        },
+        (Stock::Sold(_), _) => Err("sold is final"),
+        (Stock::Damaged(_), _) => Err("damaged is final"),
+        _ => Err("transition not allowed"),
+    }
+}
+
+impl Item {
+    fn line(&self) -> String {
+        let detail = match self.stock {
+            Stock::Available(n) => format!("{n} available"),
+            Stock::Reserved(n) => format!("{n} reserved"),
+            Stock::Sold(n) => format!("{n} sold"),
+            Stock::Damaged(n) => format!("{n} damaged"),
+        };
+        format!("{}: {}", self.sku.as_str(), detail)
+    }
+}
+```
+
+3. Expected output:
+
+```text
+D-4: 6 available
+Ok(())
+D-4: 6 damaged
+Err("damaged is final")
+```
+
+4. Notes: `total_available` needed no change — its `if let` deliberately ignores other states, which is now quietly correct for `Damaged` too. That is the flip side of opting out of exhaustiveness: no compile error, so you must decide by reading. Keep the `new` and `apply` methods from the lesson in the same `impl` block.
+
+:::
+
+## Exercise 3 ★★ — Trace a rejection (code reading)
+
+Predict the exact output, using the lesson's types and `transition`.
+
+```rust
+fn main() {
+    let mut item = Item::new(
+        Sku::new(String::from("A-1")).unwrap(),
+        Stock::Available(3),
+    );
+    println!("{}", item.line());
+    println!("{:?}", item.apply(Event::Sell));
+    println!("{}", item.line());
+    println!("{:?}", item.apply(Event::Reserve));
+    println!("{}", item.line());
+    println!("{:?}", item.apply(Event::Sell));
+    println!("{}", item.line());
+}
+```
+
+Then answer: how many times did `self.stock` get written, and which line proves the failed event changed nothing?
+
+:::details Hint
+
+`Available` plus `Sell` is not in the table. Only a successful transition writes.
+
+:::
+
+:::details Solution
+
+1. Start: `A-1: 3 available`.
+2. `Sell` on available matches no arm → `Err("transition not allowed")`, no write.
+3. Still `A-1: 3 available`.
+4. `Reserve` succeeds → `Ok(())`, one write.
+5. Now `A-1: 3 reserved`.
+6. `Sell` on reserved succeeds → `Ok(())`, a second write.
+7. Finally `A-1: 3 sold`.
+
+Expected output:
+
+```text
+A-1: 3 available
+Err("transition not allowed")
+A-1: 3 available
+Ok(())
+A-1: 3 reserved
+Ok(())
+A-1: 3 sold
+```
+
+8. Two writes. The third output line, identical to the first, is the evidence that the rejected event left the item untouched.
+
+:::
+
+## Exercise 4 ★★★ — Predict the whole script (prediction)
+
+Predict the exact output before running. This is the lesson's program with a different script.
+
+```rust
+fn main() {
+    let mut store = Store {
+        items: [
+            Item::new(Sku::new(String::from("A-1")).unwrap(), Stock::Reserved(4)),
+            Item::new(Sku::new(String::from("B-2")).unwrap(), Stock::Available(1)),
+            Item::new(Sku::new(String::from("C-3")).unwrap(), Stock::Available(0)),
+        ],
+    };
+    println!("total {}", store.total_available());
+
+    for (sku, event) in [
+        ("A-1", Event::Sell),
+        ("B-2", Event::Reserve),
+        ("C-3", Event::Reserve),
+        ("A-1", Event::Release),
+    ] {
+        let Some(item) = store.find(sku) else {
+            println!("{sku}: unknown");
+            continue;
+        };
+        match item.apply(event) {
+            Ok(()) => println!("{sku}: ok"),
+            Err(reason) => println!("{sku}: {reason}"),
+        }
+    }
+
+    print!("{}", store.report());
+    println!("total {}", store.total_available());
+}
+```
+
+:::details Hint
+
+Track each item's state through the four commands. `for` over an array of tuples destructures each pair; the `let ... else` uses `continue`, which is a legal divergence.
+
+:::
+
+:::details Solution
+
+1. Initial available total: `0 + 1 + 0 = 1`.
+2. A-1 is `Reserved(4)`; `Sell` succeeds → `Sold(4)`.
+3. B-2 is `Available(1)`; `Reserve` succeeds → `Reserved(1)`.
+4. C-3 is `Available(0)`; `Reserve` hits the zero arm → rejected.
+5. A-1 is now `Sold(4)`; `Release` hits the final arm → rejected.
+6. Final available total: `0 + 0 + 0 = 0`.
+
+Expected output:
+
+```text
+total 1
+A-1: ok
+B-2: ok
+C-3: nothing to reserve
+A-1: sold is final
+A-1: 4 sold
+B-2: 1 reserved
+C-3: 0 available
+total 0
+```
+
+7. Each `find` loan ends at that iteration's last use of `item`, so the next iteration and the final `report` borrow freely.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose three refusals (error diagnosis)
+
+Each snippet is rejected independently. State the rule and give a minimal fix. Describe rules in prose; do not invent error codes.
+
+Snippet 1:
+
+```rust
+let item = store.find("A-1").unwrap();
+println!("{}", store.report());
+println!("{}", item.line());
+```
+
+Snippet 2:
+
+```rust
+fn total(store: &Store) -> u32 {
+    let mut sum = 0;
+    for item in &store.items {
+        if let Stock::Available(n) = &item.stock {
+            sum += n;
+        }
+    }
+    sum
+}
+```
+
+Snippet 3:
+
+```rust
+impl Item {
+    fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+        self.stock = transition(self.stock, event);
+        Ok(())
+    }
+}
+```
+
+:::details Hint
+
+One is about competing borrows, one about what a binding's type becomes under a reference pattern, one about confusing a decision with a state.
+
+:::
+
+:::details Solution
+
+1. Snippet 1: `item` holds a mutable loan of `store` that is still live at the last line, so `store.report()` cannot take a shared loan while it is held (03.05). Fix: use `item` before calling `report`, or drop the item binding's last use earlier by reordering.
+2. Snippet 2: matching `&item.stock` makes `n` a `&u32` by default binding mode, and `sum += n` expects a `u32`. Fix: match `item.stock` directly (`Stock` is `Copy`), or write `sum += *n`.
+3. Snippet 3: `transition` returns `Result<Stock, &'static str>`, not `Stock`, so the assignment is a type mismatch. Fix: match the result and assign only in the `Ok` arm — which also restores the "rejection changes nothing" property that this version silently loses.
+
+Why it matters: the third is the most dangerous, because a version that type-checked would still be wrong. Assigning before validating is how partial application creeps in.
+
+:::
+
+## Exercise 6 ★★★ — Extract the pure core (refactoring)
+
+This function computes, mutates and prints in one place. Refactor it into the lesson's shape: a pure `transition`, a mutating `Item::apply`, and printing in the caller. Keep the printed output identical.
+
+```rust
+fn handle(item: &mut Item, event: Event) {
+    match (item.stock, event) {
+        (Stock::Available(0), Event::Reserve) => {
+            println!("{}: nothing to reserve", item.sku.as_str());
+        }
+        (Stock::Available(n), Event::Reserve) => {
+            item.stock = Stock::Reserved(n);
+            println!("{}: reserved", item.sku.as_str());
+        }
+        (Stock::Reserved(n), Event::Sell) => {
+            item.stock = Stock::Sold(n);
+            println!("{}: sold", item.sku.as_str());
+        }
+        _ => println!("{}: not allowed", item.sku.as_str()),
+    }
+}
+```
+
+Acceptance: `transition` prints nothing; `apply` prints nothing; the caller produces the same three kinds of line.
+
+:::details Hint
+
+The pure function returns the next state or a reason. The caller decides what to print, using the SKU it already has.
+
+:::
+
+:::details Solution
+
+1. Reasoning: printing inside the decision makes the rules untestable without capturing output, and mixes two reasons to change. Separating them is the P1 discipline: core computes, shell formats.
+
+2. Code:
+
+```rust
+fn transition(stock: Stock, event: Event) -> Result<Stock, &'static str> {
+    match (stock, event) {
+        (Stock::Available(0), Event::Reserve) => Err("nothing to reserve"),
+        (Stock::Available(n), Event::Reserve) => Ok(Stock::Reserved(n)),
+        (Stock::Reserved(n), Event::Sell) => Ok(Stock::Sold(n)),
+        _ => Err("not allowed"),
+    }
+}
+
+impl Item {
+    fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+        match transition(self.stock, event) {
+            Ok(next) => {
+                self.stock = next;
+                Ok(())
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+}
+
+fn handle(item: &mut Item, event: Event) {
+    let sku = item.sku.as_str().to_string();
+    match item.apply(event) {
+        Ok(()) => match item.stock {
+            Stock::Reserved(_) => println!("{sku}: reserved"),
+            Stock::Sold(_) => println!("{sku}: sold"),
+            _ => println!("{sku}: ok"),
+        },
+        Err(reason) => println!("{sku}: {reason}"),
+    }
+}
+```
+
+3. Notes: the SKU is copied into an owned `String` before the mutable call so the print does not hold a shared loan across it — an alternative is to print `item.sku.as_str()` after `apply` returns, which also works because the loan has ended. This reduced `transition` keeps only the three rules the original had; the lesson's fuller table is a superset. The win is that the rules are now checkable with `assert_eq!` and no output capture.
+
+:::
+
+## Exercise 7 ★★★★ — Run a script until it fails (algorithmic)
+
+Build a cursor over a fixed array of events and a runner that applies events to a stock, stopping at the first rejection.
+
+Requirements:
+
+1. `Script` holds `[Event; 3]` and a position, with `next_event(&mut self) -> Option<Event>`.
+2. `run(stock: Stock, script: &mut Script) -> (Stock, u32)` uses `while let` with a let chain, applying events while they succeed, and returns the final state and the number applied.
+3. A rejected event stops the run; the state stays as it was before that event.
+
+Acceptance: `Available(2)` with `[Reserve, Sell, Restock(5)]` ends at `Sold(2)` with 2 applied; `Available(2)` with `[Restock(3), Reserve, Release]` ends at `Available(5)` with 3 applied.
+
+:::details Hint
+
+`Event` is `Copy`, so the cursor can hand back a value. The chain has two `let` links: one for the next event, one for the transition result.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the cursor supplies values until exhausted; the chain stops on whichever comes first, exhaustion or rejection. Because the transition is pure, a rejection cannot have changed the state.
+
+2. Code:
+
+```rust
+struct Script {
+    events: [Event; 3],
+    pos: usize,
+}
+
+impl Script {
+    fn next_event(&mut self) -> Option<Event> {
+        match self.events.get(self.pos) {
+            Some(e) => {
+                self.pos += 1;
+                Some(*e)
+            }
+            None => None,
+        }
+    }
+}
+
+fn run(stock: Stock, script: &mut Script) -> (Stock, u32) {
+    let mut current = stock;
+    let mut applied = 0;
+    while let Some(event) = script.next_event()
+        && let Ok(next) = transition(current, event)
+    {
+        current = next;
+        applied += 1;
+    }
+    (current, applied)
+}
+
+fn main() {
+    let mut a = Script {
+        events: [Event::Reserve, Event::Sell, Event::Restock(5)],
+        pos: 0,
+    };
+    let (state, n) = run(Stock::Available(2), &mut a);
+    println!("{state:?} after {n}");
+
+    let mut b = Script {
+        events: [Event::Restock(3), Event::Reserve, Event::Release],
+        pos: 0,
+    };
+    let (state, n) = run(Stock::Available(2), &mut b);
+    println!("{state:?} after {n}");
+}
+```
+
+3. Expected output:
+
+```text
+Sold(2) after 2
+Available(5) after 3
+```
+
+4. Notes: in the first run the third event was fetched and rejected, so the cursor advanced past it even though nothing was applied — the scrutinee is evaluated before the second link is tested (04.04.02). The second run ends because the script is exhausted, not because of a rejection. A design that reported *why* it stopped would return a third value or a `Result`; that is a reasonable extension.
+
+:::
+
+## Exercise 8 ★★★★ — Design a store-level API (integrated, open-ended)
+
+The lesson's shell repeats the find-then-apply dance at every call site. Move it into the store and add a totals query.
+
+Requirements:
+
+1. `Store::apply_to(&mut self, sku: &str, event: Event) -> Result<(), &'static str>` looks the item up and applies the event, reporting `unknown sku` when the lookup fails.
+2. `Store::counts(&self) -> (u32, u32, u32)` returns total available, reserved and sold units.
+3. Use `let ... else` for the lookup precondition.
+
+Acceptance, starting from A-1 `Available(3)`, B-2 `Available(2)`, C-3 `Sold(1)`:
+
+| # | Call | Required result |
+| --- | --- | --- |
+| 1 | `counts()` | `(5, 0, 1)` |
+| 2 | `apply_to("A-1", Reserve)` | `Ok(())` |
+| 3 | `apply_to("Z-9", Reserve)` | `Err("unknown sku")` |
+| 4 | `apply_to("C-3", Reserve)` | `Err("sold is final")` |
+| 5 | `counts()` | `(2, 3, 1)` |
+
+Then argue: should "unknown sku" and "sold is final" be distinguishable by the caller without comparing strings?
+
+:::details Hint
+
+`apply_to` can delegate straight to `Item::apply` once the lookup succeeds. For `counts`, match each item's stock and add to one of three accumulators.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the lookup and the transition are two different failures with one contract. Putting them behind one method removes the duplicated shell code and gives every caller the same policy.
+
+2. Code:
+
+```rust
+impl Store {
+    fn apply_to(&mut self, sku: &str, event: Event) -> Result<(), &'static str> {
+        let Some(item) = self.find(sku) else {
+            return Err("unknown sku");
+        };
+        item.apply(event)
+    }
+
+    fn counts(&self) -> (u32, u32, u32) {
+        let mut a = 0;
+        let mut r = 0;
+        let mut s = 0;
+        for item in &self.items {
+            match item.stock {
+                Stock::Available(n) => a += n,
+                Stock::Reserved(n) => r += n,
+                Stock::Sold(n) => s += n,
+            }
+        }
+        (a, r, s)
+    }
+}
+
+fn main() {
+    let mut store = Store {
+        items: [
+            Item::new(Sku::new(String::from("A-1")).unwrap(), Stock::Available(3)),
+            Item::new(Sku::new(String::from("B-2")).unwrap(), Stock::Available(2)),
+            Item::new(Sku::new(String::from("C-3")).unwrap(), Stock::Sold(1)),
+        ],
+    };
+    let (a, r, s) = store.counts();
+    println!("{a} {r} {s}");
+
+    for (sku, event) in [
+        ("A-1", Event::Reserve),
+        ("Z-9", Event::Reserve),
+        ("C-3", Event::Reserve),
+    ] {
+        match store.apply_to(sku, event) {
+            Ok(()) => println!("ok"),
+            Err(reason) => println!("{reason}"),
+        }
+    }
+
+    let (a, r, s) = store.counts();
+    println!("{a} {r} {s}");
+}
+```
+
+3. Expected output:
+
+```text
+5 0 1
+ok
+unknown sku
+sold is final
+2 3 1
+```
+
+4. On the design question: with `&'static str` the only way to tell the two failures apart is to compare text, which breaks the moment a message is reworded. A caller that must react differently — retry a lookup, but never retry a sold item — needs an error enum with a variant per case. That is 05.03, and it is the strongest reason to upgrade this program's error type. An `Option<Result<..>>` split is another honest shape: outer absence for the lookup, inner failure for the transition.
+
+5. Note that `counts` has no catch-all: adding a state breaks it at compile time, which is what you want for a total that must account for every unit. `total_available` in the lesson deliberately does not, and that difference is a decision worth writing down.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] write a transition table from a written specification before coding;
+- [ ] model states and events as enums and implement the table as one pure function;
+- [ ] extend the machine and let the compiler list the sites that must change;
+- [ ] explain why a rejected event cannot change the item;
+- [ ] predict the output of a scripted sequence of transitions;
+- [ ] diagnose borrow, binding-mode and type errors in the store code;
+- [ ] separate a pure core from a mutating layer and a printing shell; and
+- [ ] design a store-level API and argue its error contract.

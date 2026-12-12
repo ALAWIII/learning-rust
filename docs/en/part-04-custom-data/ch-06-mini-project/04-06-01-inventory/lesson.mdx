@@ -1,0 +1,505 @@
+---
+title: "Mini-project P2: Inventory"
+description: Build an inventory state machine from a validated newtype, enum states and events, a pure transition function, and a thin shell — with the acceptance table written before the code.
+page_id: 04.06.01
+location: Part 4 · Custom Data and Pattern Matching → 6 · Mini-project
+tier: Core
+Prerequisites: 04.05.01 — Modeling with Types
+time: "~45 min lesson + ~60 min exercises"
+format: Project — you assemble the whole Part into one program and check it against an acceptance table
+---
+
+# Mini-project P2: Inventory
+
+P1 built a number tool and taught the discipline: write the acceptance table first, keep the computation pure, and let `main` be a thin shell. P2 keeps that discipline and adds the thing Part 4 was for — a model whose illegal states cannot be written down.
+
+The program tracks stock items through a small state machine: available, reserved, sold. Every rule lives in one transition function. Everything else is types and printing. By the end you will have used every tool this Part taught, in one program, with output you can check by running it.
+
+**Learning objectives. After this page and its exercises you can:**
+
+1. Turn a written specification into a transition table before writing code.
+2. Model states and events as two enums, and keep the transition function pure.
+3. Enforce "a rejected event changes nothing" as a structural property, not a discipline.
+4. Combine a validating newtype, an aggregate struct, and `Option`-returning lookup.
+5. Use `match`, `if let`, `let ... else` and a let chain where each is the right size.
+6. Check the result against an acceptance table, and name what the program deliberately leaves out.
+
+:::note What you will run
+
+Snippets go in your own project; run them with `cargo run`. Assemble the blocks from sections 3 to 6 into one file — items are order-free, so the order you paste them does not matter. Section 7 is a separate check program using the same types.
+
+:::
+
+## 1. The specification, and the acceptance table first
+
+The rules, in words:
+
+- An item is **available** with a count, **reserved** with a count, or **sold** with a count.
+- Reserving moves the whole available count into reserve. You cannot reserve nothing.
+- Releasing returns a reserved count to available.
+- Selling turns a reserved count into a sold count.
+- Restocking adds to an available count, must be positive, and must not overflow.
+- Sold is final. Every event on a sold item is rejected.
+- Any pair not listed is rejected, and a rejection leaves the item exactly as it was.
+
+That last sentence is the important one, and §5 shows how the code makes it structural.
+
+Before any code, the acceptance table. These are the rows the program must satisfy:
+
+| # | Start | Event | Required outcome |
+| --- | --- | --- | --- |
+| 1 | `Available(3)` | `Reserve` | `Reserved(3)` |
+| 2 | `Available(0)` | `Reserve` | rejected, nothing to reserve |
+| 3 | `Reserved(3)` | `Release` | `Available(3)` |
+| 4 | `Reserved(3)` | `Sell` | `Sold(3)` |
+| 5 | `Available(2)` | `Restock(10)` | `Available(12)` |
+| 6 | `Available(2)` | `Restock(0)` | rejected, restock must be positive |
+| 7 | `Available(u32::MAX)` | `Restock(1)` | rejected, overflows the count |
+| 8 | `Sold(1)` | any | rejected, sold is final |
+| 9 | `Available(3)` | `Sell` | rejected, transition not allowed |
+
+Nine rows, written before the implementation, and each becomes a check in §7. This is the P1 habit applied to a richer model: the table is the specification, and the code is judged against it rather than the other way round.
+
+## 2. The state machine
+
+Three states and four events. Drawing it first makes the missing transitions visible:
+
+```mermaid
+flowchart TD
+    A["Available, n units on the shelf"] -->|"Reserve"| B["Reserved, n units held"]
+    B -->|"Release"| A
+    B -->|"Sell"| C["Sold, n units gone"]
+    A -->|"Restock k"| A
+    A -->|"Reserve when empty"| X["Rejected, state unchanged"]
+    B -->|"Reserve or Restock"| X
+    C -->|"any event"| X
+```
+
+Two things the picture makes obvious that prose hides. First, `Sold` has no outgoing arrow — it is a final state, so the rejection is a property of the model, not an oversight. Second, every rejection lands in the same place: nothing happens. That is a single policy, applied uniformly, which is exactly what you want from a state machine.
+
+The count travels with the state. `Reserved(3)` means three units are held; there is no separate "quantity" field that could disagree with the state. That is 04.05.01's lesson doing real work: the flag-and-field model would let a reserved item report zero units, and this one cannot.
+
+## 3. The model: newtype, states, events, item
+
+Types first. The SKU is a validated newtype, so a blank identifier is rejected at the boundary rather than discovered in a report:
+
+```rust
+const LOW_STOCK: u32 = 5;
+
+#[derive(Debug, Clone)]
+struct Sku(String);
+
+impl Sku {
+    fn new(text: String) -> Result<Self, &'static str> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+#[derive(Debug, Copy, Clone)]
+enum Event {
+    Reserve,
+    Release,
+    Sell,
+    Restock(u32),
+}
+
+#[derive(Debug, Clone)]
+struct Item {
+    sku: Sku,
+    stock: Stock,
+}
+```
+
+Read the derives as decisions, not decoration:
+
+- `Stock` and `Event` are `Copy` because every payload is `u32`. That lets the transition function take them by value and the caller keep using them — the 03.04 structural rule paying off.
+- `Stock` derives `PartialEq` so §7 can compare outcomes with `assert_eq!`. Deriving is allowed here; implementing traits by hand is 07.02.
+- `Item` is not `Copy`, because `Sku` holds a `String`. It derives `Clone` for the cases where duplication is genuinely wanted.
+- `Sku` has no `Default` derive. As 04.05.01 warned, that would build a blank SKU without calling `new`.
+
+:::note The invariant is still a convention here
+
+`Sku(String::new())` compiles in this single file. Privacy across module boundaries (05.06) is what turns the constructor into the only way in. Until then, the constructor is the sanctioned route and the comment says so.
+
+:::
+
+## 4. The pure core: one transition function
+
+Everything the specification says lives here, and nowhere else. It takes values, returns a value, prints nothing, and mutates nothing:
+
+```rust
+fn transition(stock: Stock, event: Event) -> Result<Stock, &'static str> {
+    match (stock, event) {
+        (Stock::Available(0), Event::Reserve) => Err("nothing to reserve"),
+        (Stock::Available(n), Event::Reserve) => Ok(Stock::Reserved(n)),
+        (Stock::Reserved(n), Event::Release) => Ok(Stock::Available(n)),
+        (Stock::Reserved(n), Event::Sell) => Ok(Stock::Sold(n)),
+        (Stock::Available(_), Event::Restock(0)) => {
+            Err("restock must be positive")
+        }
+        (Stock::Available(n), Event::Restock(k)) => match n.checked_add(k) {
+            Some(total) => Ok(Stock::Available(total)),
+            None => Err("restock overflows the count"),
+        },
+        (Stock::Sold(_), _) => Err("sold is final"),
+        _ => Err("transition not allowed"),
+    }
+}
+
+fn needs_restock(stock: Stock) -> bool {
+    matches!(stock, Stock::Available(n) if n < LOW_STOCK)
+}
+```
+
+Five details worth naming:
+
+1. **Matching the pair** turns the specification's rows into arms. One `match` on `(stock, event)` is the whole table.
+2. **Order is semantics.** `Available(0)` comes before the general `Available(n)`, and `Restock(0)` before `Restock(k)`. Reverse either pair and the specific case becomes unreachable — the compiler warns (04.04.01).
+3. **The nested match handles overflow.** `checked_add` returns `Option<u32>` (02.02.01); converting that to a `Result` here keeps the failure inside the same contract. A plain `n + k` would panic in a dev build and wrap in release — neither is a policy you want in a stock count.
+4. **`Sold(_)` with a wildcard event** expresses "final" in one arm rather than four.
+5. **The catch-all is doing real work.** Guards and literals cannot prove coverage over a pair of enums with payloads, so `_` is required. It means "the specification did not list this", which is exactly the intended reading.
+
+`needs_restock` is a one-line predicate: `matches!` with a guard, no bindings escaping. Writing it as a four-arm `match` returning `true` and `false` would be noise (04.04.01).
+
+## 5. The mutating layer, and the property that matters
+
+The pure core decides; a thin method applies the decision:
+
+```rust
+impl Item {
+    fn new(sku: Sku, stock: Stock) -> Self {
+        Self { sku, stock }
+    }
+
+    fn apply(&mut self, event: Event) -> Result<(), &'static str> {
+        match transition(self.stock, event) {
+            Ok(next) => {
+                self.stock = next;
+                Ok(())
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
+    fn line(&self) -> String {
+        let detail = match self.stock {
+            Stock::Available(n) => format!("{n} available"),
+            Stock::Reserved(n) => format!("{n} reserved"),
+            Stock::Sold(n) => format!("{n} sold"),
+        };
+        format!("{}: {}", self.sku.as_str(), detail)
+    }
+}
+
+struct Store {
+    items: [Item; 3],
+}
+
+impl Store {
+    fn find(&mut self, sku: &str) -> Option<&mut Item> {
+        for item in &mut self.items {
+            if item.sku.as_str() == sku {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn total_available(&self) -> u32 {
+        let mut total = 0;
+        for item in &self.items {
+            if let Stock::Available(n) = item.stock {
+                total += n;
+            }
+        }
+        total
+    }
+
+    fn report(&self) -> String {
+        let mut out = String::new();
+        for item in &self.items {
+            out.push_str(&item.line());
+            out.push('\n');
+        }
+        out
+    }
+}
+```
+
+:::important A rejected event cannot change the item
+
+`apply` assigns to `self.stock` on exactly one path: the `Ok` arm. On `Err` it returns without touching anything. That is not a rule you have to remember while editing — it is the shape of the code. Compare it with a version that mutated first and validated afterwards; that version has to undo work on failure, and every future edit can forget to.
+
+:::
+
+Three more things to read:
+
+- **`find` returns `Option<&mut Item>`.** Absence, not failure — a missing SKU is a normal lookup outcome (04.03.01). Elision ties the returned borrow to the `&mut self` borrow, so the item cannot outlive the store's loan.
+- **`for item in &mut self.items`** iterates by mutable reference, yielding `&mut Item`. Nothing is consumed; the array survives.
+- **`total_available` uses `if let` without `else`.** Only one state contributes, and the other two genuinely need no response — the case where opting out of exhaustiveness is right (04.04.02).
+
+The roster is a fixed array of three items. A growable roster is `Vec` (06.01); this program builds its items once and then only changes their states, which is enough to exercise the machine.
+
+## 6. The shell
+
+`main` builds the store, applies a scripted sequence, and prints. No logic lives here:
+
+```rust
+fn main() {
+    let mut store = Store {
+        items: [
+            Item::new(Sku::new(String::from("A-1")).unwrap(), Stock::Available(3)),
+            Item::new(Sku::new(String::from("B-2")).unwrap(), Stock::Available(2)),
+            Item::new(Sku::new(String::from("C-3")).unwrap(), Stock::Sold(1)),
+        ],
+    };
+
+    print!("{}", store.report());
+    println!("total available: {}", store.total_available());
+
+    let Some(item) = store.find("A-1") else {
+        println!("unknown sku");
+        return;
+    };
+    match item.apply(Event::Reserve) {
+        Ok(()) => println!("A-1 reserved"),
+        Err(reason) => println!("A-1: {reason}"),
+    }
+
+    if let Some(item) = store.find("B-2")
+        && needs_restock(item.stock)
+    {
+        match item.apply(Event::Restock(10)) {
+            Ok(()) => println!("B-2 restocked"),
+            Err(reason) => println!("B-2: {reason}"),
+        }
+    }
+
+    match store.find("C-3") {
+        Some(item) => match item.apply(Event::Reserve) {
+            Ok(()) => println!("C-3 reserved"),
+            Err(reason) => println!("C-3: {reason}"),
+        },
+        None => println!("unknown sku"),
+    }
+
+    print!("{}", store.report());
+    println!("total available: {}", store.total_available());
+}
+```
+
+```text
+A-1: 3 available
+B-2: 2 available
+C-3: 1 sold
+total available: 5
+A-1 reserved
+B-2 restocked
+C-3: sold is final
+A-1: 3 reserved
+B-2: 12 available
+C-3: 1 sold
+total available: 12
+```
+
+Trace it against the model rather than memorising it: A-1 moves three units from available to reserved, so the available total loses 3; B-2 gains 10, so it gains 10; C-3 is final and refuses. `5 - 3 + 10 = 12`.
+
+Three constructs earn their place here:
+
+1. **`let ... else`** for the precondition. The lookup either produces an item or the program stops; the binding then lives for the rest of the block (04.04.02).
+2. **A let chain** for "find it, and only if it is low". Two conditions, one flat block, short-circuiting so the predicate never runs on a missing item.
+3. **A nested `match`** for C-3, where both the lookup and the transition can fail and each needs its own message.
+
+:::note Borrows end at their last use
+
+`store.find(...)` loans the store mutably. Each loan ends when that `item` is last used, so the next `find` and the final `report` are free to borrow again (03.06). Holding an item across a `store.report()` call would be refused — one mutable loan, no shared loan while it is live.
+
+:::
+
+The `unwrap` calls on `Sku::new` are on literals known to be non-blank. Whether that is acceptable in real code is a policy decision, and it is 05.01's subject, not this page's.
+
+## 7. Checking it against the table
+
+The acceptance table becomes runtime assertions. With the types and `transition` from above:
+
+```rust
+fn main() {
+    assert_eq!(
+        transition(Stock::Available(3), Event::Reserve),
+        Ok(Stock::Reserved(3))
+    );
+    assert_eq!(
+        transition(Stock::Available(0), Event::Reserve),
+        Err("nothing to reserve")
+    );
+    assert_eq!(
+        transition(Stock::Reserved(3), Event::Release),
+        Ok(Stock::Available(3))
+    );
+    assert_eq!(
+        transition(Stock::Reserved(3), Event::Sell),
+        Ok(Stock::Sold(3))
+    );
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(10)),
+        Ok(Stock::Available(12))
+    );
+    assert_eq!(
+        transition(Stock::Available(2), Event::Restock(0)),
+        Err("restock must be positive")
+    );
+    assert_eq!(
+        transition(Stock::Available(u32::MAX), Event::Restock(1)),
+        Err("restock overflows the count")
+    );
+    assert_eq!(
+        transition(Stock::Sold(1), Event::Release),
+        Err("sold is final")
+    );
+    assert_eq!(
+        transition(Stock::Available(3), Event::Sell),
+        Err("transition not allowed")
+    );
+    println!("all nine rows pass");
+}
+```
+
+```text
+all nine rows pass
+```
+
+`assert_eq!` compares with `PartialEq` and prints both sides with `Debug` on failure — which is why `Stock` derives both. A failing row panics with the mismatch, so the check is self-reporting.
+
+:::note These are assertions, not tests
+
+They run inside `main` and stop at the first failure. Organising them as `#[test]` functions that all run independently, with `cargo test`, is 05.04. The habit to keep now is the one P1 taught: the table exists before the code, and every row gets a check.
+
+:::
+
+## 8. Engineering notes
+
+**What is deliberately missing.** No `Vec`, so the roster is fixed (06.01). No `?`, so failures are threaded by hand (05.02). No modules, so the newtype's invariant is a convention (05.06). No test harness (05.04). No custom error type — `&'static str` is a placeholder for one (05.03). Each of those is a page, not an oversight, and P3 assembles them.
+
+**Keep the core pure.** `transition` prints nothing and mutates nothing, so it is checkable without a terminal and reusable in any shell. The moment a transition function starts logging, testing it means capturing output.
+
+**One policy per question.** Rejection is uniform: nothing changes, a reason comes back. Whether "unknown sku" and "sold is final" should be distinguishable by the caller is a real design question — with `&'static str` they are only distinguishable by text, which is fragile. A proper error enum is 05.03.
+
+**Counts are `u32` and addition is checked.** The overflow row is in the acceptance table because it is a domain rule, not a paranoia. Any arithmetic on a stored count deserves the same question.
+
+**Adding a state is a compiler-guided edit.** Add `Damaged(u32)` and every exhaustive `match` on `Stock` fails to compile until you decide what it does — the report, the totals, the transitions. That checklist is the payoff for modelling with enums instead of flags, and the exercises use it.
+
+## 9. Common misconceptions
+
+:::warning The state machine is the match statement
+
+The machine is the model: the states, the events, and which pairs are legal. The `match` is one implementation of it. Draw the diagram and write the table first; the arms follow.
+
+:::
+
+:::warning A rejected event might have partly applied
+
+Not here. `apply` writes only on the `Ok` path, so failure leaves the item untouched by construction. Validate-then-mutate is what makes that structural; mutate-then-validate is what loses it.
+
+:::
+
+:::warning The catch-all arm means the model is incomplete
+
+The pair of enums with payloads cannot be proven exhaustive by literals and guards, so `_` is required. It encodes "the specification did not list this pair", which is a decision, not a gap.
+
+:::
+
+:::warning Sold could be reactivated with a restock
+
+`Sold` is final by specification, and the `Sold(_)` arm rejects every event. If your domain allows returns, that is a new event and a new arrow — a model change, not a bug fix.
+
+:::
+
+:::warning The program is finished because it runs
+
+It matches nine rows and leaves five subsystems out on purpose. Naming what is missing, and where it comes from, is part of the deliverable.
+
+:::
+
+## 10. Summary
+
+- The specification becomes a transition table before code; the table becomes assertions after it.
+- States and events are two enums; the count travels inside the state, so it cannot disagree with it.
+- One pure function holds every rule, matching the pair, ordering specific arms before general ones, and checking arithmetic that could overflow.
+- The mutating layer assigns only on success, which makes "a rejected event changes nothing" a property of the code's shape.
+- Lookup returns `Option<&mut Item>`; the shell uses `let ... else` for a precondition, a let chain for a conditional action, and `match` where two failures need separate messages.
+- The roster is fixed, errors are strings, the invariant is a convention, and the checks are assertions — each with a named page that replaces it.
+
+### Self-check
+
+1. Why does `Available(0)` have to appear before the general `Available(n)` arm?
+
+:::details Solution
+
+1. Arms are tried top to bottom and the first match wins.
+2. The general arm matches every available count, including zero.
+3. Placed first it would make the zero case unreachable, and the compiler warns.
+
+:::
+
+2. What guarantees that a rejected event leaves the item unchanged?
+
+:::details Solution
+
+1. `apply` assigns to `self.stock` only inside the `Ok` arm.
+2. The `Err` arm returns without writing.
+3. It is the structure of the code, not a rule the reader must remember.
+
+:::
+
+3. Why does `find` return `Option<&mut Item>` rather than `Result`?
+
+:::details Solution
+
+1. A missing SKU is absence, not a failure needing explanation.
+2. `Option` says "there may be nothing here" (04.03.01).
+3. The caller supplies its own message or policy at the call site.
+
+:::
+
+4. Why is `checked_add` used instead of `n + k`?
+
+:::details Solution
+
+1. `n + k` panics on overflow in a dev build and wraps in release.
+2. Neither is an acceptable policy for a stock count.
+3. `checked_add` returns `Option`, which the nested match turns into a rejection.
+
+:::
+
+5. You add a `Damaged(u32)` variant. What happens, and why is that good?
+
+:::details Solution
+
+1. Every exhaustive `match` on `Stock` fails to compile.
+2. The compiler lists each site that must decide about the new state.
+3. That checklist is the reason to model with enums rather than flags.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference](https://doc.rust-lang.org/reference/) — patterns, match expressions, and the item rules this program is built from (canonical root; not re-browsed this turn).
+- [The Rust Programming Language](https://doc.rust-lang.org/book/) — tutorial framing for enums, `match`, and modelling state (canonical root; not re-browsed this turn).
+- [The standard library API docs](https://doc.rust-lang.org/std/) — `u32::checked_add`, `Option`, `Result`, and the `String` methods used in the report (canonical root; not re-browsed this turn).
