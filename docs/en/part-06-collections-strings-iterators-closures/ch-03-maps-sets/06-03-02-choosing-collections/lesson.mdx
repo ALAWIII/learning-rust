@@ -1,0 +1,541 @@
+---
+title: Choosing Collections
+description: Ordered maps and sets, double-ended queues and priority heaps — what each structure keeps invariant, what it costs, and how to pick by access pattern rather than habit.
+page_id: 06.03.02
+location: Part 6 · Collections, Strings, Iterators, Closures → 3 · Maps/sets
+tier: Core
+Prerequisites: 06.03.01 — HashMap and HashSet
+time: "~45 min lesson + ~50 min exercises"
+format: Code and comparison — you pick a structure, then defend the choice
+---
+
+# Choosing Collections
+
+The hash map gave you fast lookup and took away order. That trade is not always the one you
+want. Sometimes the report must come out alphabetical, sometimes you need every key between
+two bounds, sometimes you are removing from the front a thousand times a second, and
+sometimes the only question is "what is the most urgent thing right now?". This page adds
+the three structures that answer those questions and then does the harder part: choosing
+between all of them on purpose.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Use `BTreeMap` and `BTreeSet` for ordered keys, range queries and deterministic reports.
+2. Use `VecDeque` when both ends are hot, and say why front removal on a `Vec` is expensive.
+3. Use `BinaryHeap` as a priority queue, and reverse it for smallest-first work.
+4. State what each structure keeps invariant and what its operations cost.
+5. Pick a collection from an access pattern, and justify the choice against the alternatives.
+6. Combine structures when one cannot carry both the lookup and the ordering you need.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run`.
+Ordered collections print directly here — their iteration order is part of the contract.
+The heap is the exception: you will see it drained with `pop`, never printed through its
+iterator, because that iterator has no order. Closures are still ahead in this Part, so the
+entry API appears only in its non-closure forms.
+
+:::
+
+## 1. Three questions a hash map cannot answer
+
+The roster store now looks up any sku in constant average time. Three reasonable requests
+still hurt:
+
+1. **"Print the roster in sku order."** The map has no order. You can keep a separate list
+   of keys, but now two structures must agree, and every insert updates both.
+2. **"Give me everything from `B-2` to `D-9`."** A hash scatters neighbours across buckets,
+   so a range query means visiting every entry and testing it.
+3. **"Serve the most urgent job next."** Scanning for the maximum is O(n) each time; doing
+   it for every job is quadratic.
+
+There is a fourth, quieter problem from the sequence side. A queue built on a `Vec` removes
+from the front with `remove(0)`, which shifts every remaining element. A thousand dequeues
+on a thousand-element queue move about half a million elements.
+
+Each of these is a different invariant being maintained for you: keys in sorted order, a
+buffer whose ends both move cheaply, and a collection whose maximum is always reachable.
+Rust ships one structure per invariant, and the names tell you which.
+
+## 2. Mental model: what each structure keeps true
+
+| Structure | Invariant it maintains | What that buys |
+| --- | --- | --- |
+| `BTreeMap` / `BTreeSet` | keys held in sorted order in a balanced tree | ordered iteration, range queries, first/last |
+| `VecDeque` | elements in sequence, in a growable ring buffer | O(1) push and pop at **both** ends |
+| `BinaryHeap` | every parent at least as large as its children | the maximum is always one `peek` away |
+
+Three sketches make the shapes concrete. A B-tree node holds several keys in order and
+points to child nodes covering the gaps between them; searching walks down a short path,
+comparing as it goes. A ring buffer is one allocation whose logical start can sit anywhere
+inside it, wrapping around the end:
+
+```sh
+capacity 8, len 5, logical order: 21.5  -3.0  12.0  0.5  7.0
+
+index:   0     1     2     3     4     5     6     7
+slot:  [ 0.5][ 7.0][  · ][  · ][  · ][21.5][-3.0][12.0]
+                     unused                ^ front
+```
+
+A binary heap is a plain array read as a tree: the element at index `i` has children at
+`2i + 1` and `2i + 2`, and each parent dominates its children. That is enough to find the
+maximum instantly; it is not enough to be sorted.
+
+```sh
+array:  [21, 12, 7, -3, 5]
+
+              21
+            /    \
+          12      7
+         /  \
+       -3    5
+```
+
+Nothing about the heap's array is in sorted order, and the tree's shape depends on
+insertion history. Both facts matter later.
+
+The requirements differ too, and this is the first thing to check when a collection refuses
+to compile:
+
+| Family | Key or element must provide |
+| --- | --- |
+| `HashMap` / `HashSet` | hashing and equality, agreeing with each other |
+| `BTreeMap` / `BTreeSet` | a total order |
+| `BinaryHeap` | a total order |
+| `Vec` / `VecDeque` | nothing beyond what your own operations need |
+
+Floating-point numbers have only a partial order, so they are excluded from the ordered
+families for the same reason they were excluded as hash keys. The examples below use
+integers where ordering is required; ordering floats is handled when we sort.
+
+## 3. Ordered maps and sets
+
+Program A stores the roster out of order and gets it back in order, for free:
+
+```rust
+use std::collections::BTreeMap;
+
+fn main() {
+    let mut stock: BTreeMap<&str, u32> = BTreeMap::new();
+    stock.insert("C-3", 1);
+    stock.insert("A-1", 3);
+    stock.insert("B-2", 2);
+
+    for (sku, count) in &stock {
+        println!("{sku} {count}");
+    }
+    println!("{:?}", stock.first_key_value());
+    println!("{:?}", stock.last_key_value());
+
+    for (sku, count) in stock.range("A-1".."C-3") {
+        println!("range {sku} {count}");
+    }
+    println!("{stock:?}");
+}
+```
+
+Expected output:
+
+```text
+A-1 3
+B-2 2
+C-3 1
+Some(("A-1", 3))
+Some(("C-3", 1))
+range A-1 3
+range B-2 2
+{"A-1": 3, "B-2": 2, "C-3": 1}
+```
+
+Every line is deterministic — on your machine, on a colleague's machine, and on the next
+run. The tree keeps keys sorted, so iteration, `Debug`, `first_key_value` and `last_key_value`
+all agree. `range` takes any range form and is half-open when you write `a..b`, which is why
+`C-3` is excluded. There is no equivalent on a hash map.
+
+The surface is otherwise familiar: `insert`, `get`, `get_mut`, `contains_key`, `remove`,
+`len`, and the same entry API. Counting words alphabetically is the previous tally with a
+different type name:
+
+```rust
+use std::collections::BTreeMap;
+
+fn main() {
+    let line = "the quick brown fox jumps over the lazy dog the end";
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for word in line.split_whitespace() {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    for (word, count) in &counts {
+        println!("{word} {count}");
+    }
+}
+```
+
+Expected output:
+
+```text
+brown 1
+dog 1
+end 1
+fox 1
+jumps 1
+lazy 1
+over 1
+quick 1
+the 3
+```
+
+`BTreeSet` is the key-only half, and it deduplicates *and* sorts in one step:
+
+```rust
+use std::collections::BTreeSet;
+
+fn main() {
+    let words = ["beta", "alpha", "gamma", "alpha", "beta"];
+    let mut unique: BTreeSet<&str> = BTreeSet::new();
+    for word in words {
+        println!("{} {}", word, unique.insert(word));
+    }
+    println!("{unique:?}");
+    println!("first {:?}", unique.first());
+    println!("last {:?}", unique.last());
+
+    let other: BTreeSet<&str> = ["gamma", "delta"].into_iter().collect();
+    for word in unique.intersection(&other) {
+        println!("both {word}");
+    }
+}
+```
+
+That last construction uses `collect`, which is not available yet — replace it with a loop
+so the program stays within what you have:
+
+```rust
+use std::collections::BTreeSet;
+
+fn main() {
+    let words = ["beta", "alpha", "gamma", "alpha", "beta"];
+    let mut unique: BTreeSet<&str> = BTreeSet::new();
+    for word in words {
+        println!("{} {}", word, unique.insert(word));
+    }
+    println!("{unique:?}");
+    println!("first {:?}", unique.first());
+    println!("last {:?}", unique.last());
+
+    let mut other: BTreeSet<&str> = BTreeSet::new();
+    for word in ["gamma", "delta"] {
+        other.insert(word);
+    }
+    for word in unique.intersection(&other) {
+        println!("both {word}");
+    }
+}
+```
+
+Expected output:
+
+```text
+beta true
+alpha true
+gamma true
+alpha false
+beta false
+{"alpha", "beta", "gamma"}
+first Some("alpha")
+last Some("gamma")
+both gamma
+```
+
+`insert` returns whether the value was new, exactly as for a hash set. `intersection`,
+`union`, `difference` and `symmetric_difference` walk two ordered sets together and yield
+their elements in order — set algebra that a hash set can also do, but without a predictable
+order.
+
+## 4. Both ends cheap: VecDeque
+
+A `VecDeque` is a queue you can push and pop at either end. Program C keeps the last three
+readings — the bounded buffer you built by hand earlier — and then exercises both ends:
+
+```rust
+use std::collections::VecDeque;
+
+fn main() {
+    let mut recent: VecDeque<f64> = VecDeque::new();
+    for value in [7.0, 21.5, -3.0] {
+        recent.push_back(value);
+    }
+    println!("{recent:?}");
+
+    recent.push_back(12.0);
+    recent.pop_front();
+    println!("{recent:?}");
+
+    println!("{:?}", recent.front());
+    println!("{:?}", recent.back());
+    println!("{:?}", recent.get(1));
+    println!("len {}", recent.len());
+
+    recent.push_front(0.5);
+    println!("{recent:?}");
+    println!("{:?}", recent.pop_back());
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+[21.5, -3.0, 12.0]
+Some(21.5)
+Some(12.0)
+Some(-3.0)
+len 3
+[0.5, 21.5, -3.0, 12.0]
+Some(12.0)
+```
+
+The eviction that cost a shift on a `Vec` is now `pop_front`, which moves the logical start
+forward instead of moving the elements. Indexing still works and is still constant time —
+the ring arithmetic is hidden inside `get`. Iteration runs front to back in logical order,
+so `Debug` prints a sensible list.
+
+What you give up is contiguity. The logical sequence may wrap around the end of the
+allocation, so a deque cannot hand you one `&[T]`. It offers `as_slices`, which returns the
+two physical pieces, and `make_contiguous`, which rotates the buffer so a single slice
+becomes possible. Reach for those only when an API demands a slice.
+
+## 5. Priority first: BinaryHeap
+
+A `BinaryHeap` keeps the largest element reachable. It is not a sorted collection and does
+not try to be:
+
+```rust
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+fn main() {
+    let mut urgent: BinaryHeap<u32> = BinaryHeap::new();
+    for priority in [3, 9, 5, 9] {
+        urgent.push(priority);
+    }
+    println!("{:?}", urgent.peek());
+    while let Some(priority) = urgent.pop() {
+        println!("serve {priority}");
+    }
+
+    let mut smallest: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+    for value in [7, 21, 3] {
+        smallest.push(Reverse(value));
+    }
+    while let Some(Reverse(value)) = smallest.pop() {
+        println!("min {value}");
+    }
+}
+```
+
+Expected output:
+
+```text
+Some(9)
+serve 9
+serve 9
+serve 5
+serve 3
+min 3
+min 7
+min 21
+```
+
+Four things to notice:
+
+1. `peek` borrows the maximum in constant time; `pop` removes it in logarithmic time.
+2. Draining with `pop` yields descending order — that is a property of repeated extraction,
+   not of the storage.
+3. Duplicates are kept. A heap is a multiset, unlike a set.
+4. `Reverse` is a wrapper that flips the ordering, turning the max-heap into a min-heap
+   without any new machinery. The pattern `Some(Reverse(value))` unwraps it on the way out.
+
+If you want the contents sorted at the end, `into_sorted_vec` consumes the heap and returns
+a `Vec` in ascending order of its elements. Iterating a heap directly, by contrast, visits
+the underlying array in an order that depends on insertion history — never print it and
+call the result a ranking.
+
+## 6. Choosing on purpose
+
+Start from the access pattern, not from the type you used last time.
+
+| # | What the job needs | Choose |
+| --- | --- | --- |
+| 1 | positions, contiguous memory, cheap append | `Vec` |
+| 2 | key to value, fastest average lookup, no order | `HashMap` |
+| 3 | key to value, sorted keys, ranges, stable reports | `BTreeMap` |
+| 4 | membership only, no order | `HashSet` |
+| 5 | membership, sorted, ranges, set algebra in order | `BTreeSet` |
+| 6 | a sequence with both ends hot | `VecDeque` |
+| 7 | always take the largest or smallest next | `BinaryHeap` |
+| 8 | a handful of items, scanned occasionally | `Vec` with a linear scan |
+
+Costs, stated as orders of growth rather than timings:
+
+| Operation | `Vec` | `VecDeque` |
+| --- | --- | --- |
+| index by position | O(1) | O(1) |
+| push / pop at back | amortized O(1) | amortized O(1) |
+| push / pop at front | O(n) | amortized O(1) |
+| search by value | O(n) | O(n) |
+| one contiguous slice | yes | not always |
+
+| Operation | `HashMap` | `BTreeMap` | `BinaryHeap` |
+| --- | --- | --- | --- |
+| lookup by key | O(1) average, O(n) worst | O(log n) | — |
+| insert | O(1) average | O(log n) | O(log n) |
+| remove a named key | O(1) average | O(log n) | — |
+| take the extremes | O(n) scan | O(log n) first/last | O(1) peek, O(log n) pop |
+| ordered iteration | no | yes | no |
+| range query | no | yes | no |
+
+Three habits that turn this table into good decisions:
+
+**Ordering is a requirement, not a nicety.** If output is compared in a test, read by a
+person, or written to a file that goes into version control, an ordered map removes the
+whole class of flaky ordering bugs. Paying log n for that is usually a bargain.
+
+**Combine rather than compromise.** A map for lookup plus a vector for order is a legitimate
+design; so is a map plus a heap of the current top candidates. Two structures that each do
+one job well beat one structure doing both badly. Keep them in sync at a single boundary.
+
+**Measure before optimising a small collection.** For a handful of entries a linear scan on
+contiguous memory can beat both hashing and tree descent. The asymptotic table describes
+large n; your n may be four.
+
+:::tip Say the invariant out loud
+
+When you pick a collection, finish this sentence: "this structure keeps ___ true, and I need
+that because ___." If you cannot fill the first blank, you are choosing by habit. If you
+cannot fill the second, you are paying for an invariant you do not use.
+
+:::
+
+## 7. Common misconceptions
+
+:::warning A BTreeMap is just a slower HashMap
+
+It is a different contract. Sorted keys, range queries, cheap first and last, and a
+logarithmic worst case rather than a hash-dependent one. Where those matter it is the right
+tool; where they do not, the hash map usually wins. Neither is universally faster.
+
+:::
+
+:::warning Iterating a BinaryHeap gives priority order
+
+Only repeated `pop` does. The iterator walks the backing array, whose arrangement depends on
+insertion history. Drain it, or use `into_sorted_vec`, when you need a ranking.
+
+:::
+
+:::warning VecDeque is a Vec with extra methods
+
+It is a ring buffer. Both ends are cheap, but the logical sequence can wrap, so it cannot
+always produce one contiguous slice. `as_slices` and `make_contiguous` exist precisely
+because of that difference.
+
+:::
+
+:::warning A BTreeSet sorts by insertion time
+
+It sorts by the elements' ordering, and deduplicates by equality. Insertion order is
+discarded. If you need first-seen order, keep a sequence alongside it.
+
+:::
+
+:::warning Any comparable value can be a BTree key or heap element
+
+The ordered families need a total order. Floats provide only a partial one, so they are
+rejected — the same restriction that kept them out of hash keys, for a related reason.
+
+:::
+
+:::warning The fastest lookup is always the right choice
+
+Lookup is one operation among many. Iteration order, range access, both-end mutation,
+memory layout and worst-case behaviour are all part of the decision, and often dominate.
+
+:::
+
+## 8. Summary
+
+1. `BTreeMap` and `BTreeSet` keep keys sorted: ordered iteration, `range`, first and last,
+   and deterministic output, at logarithmic cost.
+2. `VecDeque` is a ring buffer with amortized constant-time push and pop at both ends and
+   constant-time indexing, but not always one contiguous slice.
+3. `BinaryHeap` keeps the maximum reachable: `peek` in O(1), `pop` in O(log n), duplicates
+   kept, iteration unordered. `Reverse` turns it into a min-heap.
+4. Ordered families require a total order; hashed families require agreeing hash and
+   equality; sequences require neither.
+5. Choose by access pattern and required invariant; combine structures when one cannot
+   carry both lookup and order; measure before replacing a small linear scan.
+
+### Self-check
+
+1. Your report must be alphabetical and identical on every machine. Which map, and why?
+
+:::details Solution
+
+1. `BTreeMap` — iteration follows key order as part of the contract.
+2. A hash map promises no order, and its seeded hasher can vary between runs.
+3. The alternative is a hash map plus an explicitly ordered key list, which you must keep
+   in sync yourself.
+
+:::
+
+2. Why is `pop_front` on a `VecDeque` cheaper than `remove(0)` on a `Vec`?
+
+:::details Solution
+
+1. `remove(0)` shifts every remaining element left — O(n).
+2. A deque advances its logical start inside the ring buffer — O(1).
+3. The elements never move; only the bookkeeping does.
+
+:::
+
+3. You push 5, 9, 3 into a `BinaryHeap` and iterate it. What order do you get?
+
+:::details Solution
+
+1. Unspecified — the iterator walks the backing array.
+2. `pop` would give 9, 5, 3; `into_sorted_vec` would give 3, 5, 9.
+3. Only extraction is ordered, never iteration.
+
+:::
+
+4. Which collections reject `f64` as a key or element, and why?
+
+:::details Solution
+
+1. `HashMap`/`HashSet` — floats lack the required hashing and equality.
+2. `BTreeMap`/`BTreeSet`/`BinaryHeap` — floats lack a total order.
+3. `Vec` and `VecDeque` accept them, because they impose no ordering or hashing.
+
+:::
+
+5. You need fast lookup by id and a first-seen listing. One collection or two?
+
+:::details Solution
+
+1. Two: a map for lookup, a vector of ids in first-seen order.
+2. No single standard collection provides both hash-speed lookup and insertion order.
+3. Update both at one boundary so they cannot drift apart.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: collections](https://doc.rust-lang.org/std/collections/) — the module overview opens with guidance on choosing between the sequence, map and set families.
+2. [std: BTreeMap](https://doc.rust-lang.org/std/collections/struct.BTreeMap.html) — ordered keys, `range`, `first_key_value`, `pop_first`, and the entry API.
+3. [std: BTreeSet](https://doc.rust-lang.org/std/collections/struct.BTreeSet.html) — ordered membership and the set-algebra iterators.
+4. [std: VecDeque](https://doc.rust-lang.org/std/collections/struct.VecDeque.html) — the ring buffer, both-end operations, `as_slices` and `make_contiguous`.
+5. [std: BinaryHeap](https://doc.rust-lang.org/std/collections/struct.BinaryHeap.html) — max-heap behaviour, `peek`, `pop`, `into_sorted_vec`, and the documented lack of iteration order.

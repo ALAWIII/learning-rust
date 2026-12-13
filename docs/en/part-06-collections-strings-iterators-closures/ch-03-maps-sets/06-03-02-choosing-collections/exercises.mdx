@@ -1,0 +1,450 @@
+---
+title: "Exercises: Choosing Collections"
+description: Six exercises on picking a structure by access pattern, ordered reports, heap extraction order, rejected key types, a deque refactor, and a bounded top-k heap.
+page_id: 06.03.02 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 3 · Maps/sets
+tier: Core
+Prerequisites: 06.03.02 lesson — Choosing Collections
+time: "~50 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Choosing Collections
+
+Six problems, rising difficulty: matching jobs to structures → an ordered report → heap
+extraction order → two rejections → a deque refactor → a bounded top-k heap.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Acceptance output is
+given in `text` blocks. Ordered collections may be printed directly; heaps are drained with
+`pop`, never iterated for a ranking.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Match the job to the structure (comprehension)
+
+For each job, name the collection you would reach for first and give a one-line reason.
+
+| # | Job |
+| --- | --- |
+| 1 | Count words, then print them alphabetically |
+| 2 | Keep the last 100 events, discarding the oldest |
+| 3 | Always process the highest-priority pending job |
+| 4 | Look up a user by id, order irrelevant |
+| 5 | List every sku between two bounds, in order |
+| 6 | Store three configuration entries and scan them occasionally |
+
+:::details Hint
+
+Ask what invariant the job needs maintained: sorted keys, cheap ends, a reachable maximum,
+or nothing at all.
+
+:::
+
+:::details Solution
+
+1. `BTreeMap` — sorted keys give the alphabetical report without a second structure.
+2. `VecDeque` — push at the back and pop at the front are both constant time.
+3. `BinaryHeap` — the maximum is always reachable; extraction is logarithmic.
+4. `HashMap` — constant average lookup, and no ordering cost paid for nothing.
+5. `BTreeMap` (or `BTreeSet` if there are no values) — `range` is exactly this query.
+6. `Vec` with a linear scan — at that size the scan is cheap and the code is simpler.
+
+Why it matters: five of these six are decided by the invariant, not by speed. The sixth is
+decided by size, which is the exception people forget.
+
+:::
+
+## Exercise 2 ★★ — An ordered report (prediction)
+
+Predict the full output before running:
+
+```rust
+use std::collections::BTreeMap;
+
+fn main() {
+    let mut stock: BTreeMap<&str, u32> = BTreeMap::new();
+    stock.insert("C-3", 1);
+    stock.insert("A-1", 3);
+    stock.insert("B-2", 2);
+    for (sku, count) in &stock {
+        println!("{sku} {count}");
+    }
+    println!("{:?}", stock.first_key_value());
+    println!("{:?}", stock.last_key_value());
+    for (sku, count) in stock.range("A-1".."C-3") {
+        println!("range {sku} {count}");
+    }
+    println!("{:?}", stock.remove("B-2"));
+    println!("len {}", stock.len());
+}
+```
+
+Then answer: which lines would become unpredictable if the type were a `HashMap`?
+
+:::details Hint
+
+The tree keeps keys sorted regardless of insertion order. Ranges are half-open when written
+with two dots.
+
+:::
+
+:::details Solution
+
+1. Reasoning: insertion order is discarded; iteration, first/last and `Debug` all follow key
+   order. The range excludes its upper bound.
+2. Expected output:
+
+```text
+A-1 3
+B-2 2
+C-3 1
+Some(("A-1", 3))
+Some(("C-3", 1))
+range A-1 3
+range B-2 2
+Some(2)
+len 2
+```
+
+3. Notes: with a hash map the three iteration lines and both range lines lose their order,
+   and first/last do not exist at all. `remove` and `len` would still be predictable — they
+   do not depend on ordering. This is why an ordered map is the cheap fix for a flaky
+   report test.
+
+:::
+
+## Exercise 3 ★★ — Extraction versus iteration (code reading)
+
+Predict the output, then explain why the last line is sorted even though the heap is not.
+
+```rust
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+fn main() {
+    let mut heap = BinaryHeap::new();
+    for value in [7, 21, -3, 12] {
+        heap.push(value);
+    }
+    println!("{:?}", heap.peek());
+    println!("{:?}", heap.pop());
+    println!("{:?}", heap.pop());
+    println!("len {}", heap.len());
+    println!("{:?}", heap.into_sorted_vec());
+
+    let mut smallest: BinaryHeap<Reverse<i32>> = BinaryHeap::new();
+    for value in [7, 21, -3] {
+        smallest.push(Reverse(value));
+    }
+    println!("{:?}", smallest.pop());
+}
+```
+
+:::details Hint
+
+`peek` borrows the maximum without removing it. `Reverse` flips the ordering, so the
+"largest" wrapped value is the smallest inner one.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the maximum is 21; `peek` leaves it in place, the first `pop` removes it, the
+   second takes 12. Two elements remain, and `into_sorted_vec` sorts them on the way out.
+2. Expected output:
+
+```text
+Some(21)
+Some(21)
+Some(12)
+len 2
+[-3, 7]
+Some(Reverse(-3))
+```
+
+3. Notes: `into_sorted_vec` performs the sort as part of consuming the heap — the ordering
+   comes from that operation, not from the storage. The min-heap's `pop` returns the wrapped
+   value, so the `Debug` output shows `Reverse(-3)`; destructuring with
+   `Some(Reverse(value))` would print the bare number.
+
+:::
+
+## Exercise 4 ★★★ — Two rejections (error diagnosis)
+
+Both fragments below are wrong. For each, say whether the failure is at compile time or in
+the program's logic, state the rule, and give a corrected version.
+
+```rust
+use std::collections::BinaryHeap;
+
+fn main() {
+    let mut readings: BinaryHeap<f64> = BinaryHeap::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    println!("{:?}", readings.pop());
+}
+```
+
+```rust
+use std::collections::BinaryHeap;
+
+fn main() {
+    let mut heap = BinaryHeap::new();
+    for value in [7, 21, -3, 12] {
+        heap.push(value);
+    }
+    for value in &heap {
+        println!("{value}");
+    }
+}
+```
+
+:::details Hint
+
+The first needs an ordering the element type does not have. The second compiles and runs —
+and still does not do what its author intended.
+
+:::
+
+:::details Solution
+
+1. First rule: heap elements need a total order, and floats provide only a partial one, so
+   the program is rejected at compile time. Correction: use an element type that is totally
+   ordered. Ordering floats is a sorting topic later in this Part.
+
+```rust
+use std::collections::BinaryHeap;
+
+fn main() {
+    let mut readings: BinaryHeap<i32> = BinaryHeap::new();
+    readings.push(7);
+    readings.push(21);
+    println!("{:?}", readings.pop());
+}
+```
+
+Expected output:
+
+```text
+Some(21)
+```
+
+2. Second rule: this compiles, but a heap's iterator has no order — the printed sequence
+   depends on insertion history and is not a ranking. It is a logic bug, not a type error,
+   which makes it more dangerous.
+3. Correction — extract, or sort on the way out:
+
+```rust
+use std::collections::BinaryHeap;
+
+fn main() {
+    let mut heap = BinaryHeap::new();
+    for value in [7, 21, -3, 12] {
+        heap.push(value);
+    }
+    while let Some(value) = heap.pop() {
+        println!("{value}");
+    }
+}
+```
+
+Expected output:
+
+```text
+21
+12
+7
+-3
+```
+
+Notes: `into_sorted_vec` would give ascending order instead. Both are honest; iterating and
+hoping is not.
+
+:::
+
+## Exercise 5 ★★★ — Evict without shifting (refactoring)
+
+This bounded buffer works, but every eviction shifts the remaining elements:
+
+```rust
+struct Recent {
+    items: Vec<f64>,
+}
+
+impl Recent {
+    fn new() -> Recent {
+        Recent { items: Vec::with_capacity(3) }
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.items.len() == 3 {
+            self.items.remove(0);
+        }
+        self.items.push(value);
+    }
+}
+```
+
+1. Refactor it to a deque so eviction stops moving elements.
+2. Keep the public behaviour identical: after pushing 7.0, 21.5, -3.0, then 12.0, then 0.5,
+   the contents are `[-3.0, 12.0, 0.5]`.
+3. Say what you gave up, and name the method that recovers it when an API demands a slice.
+
+:::details Hint
+
+`push_back` and `pop_front` replace `push` and `remove(0)`. Printing the deque with `{:?}`
+lists it front to back.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the invariant is "at most three, oldest evicted first". A ring buffer
+   maintains it by advancing the front, so eviction becomes constant time instead of a
+   shift.
+2. Code:
+
+```rust
+use std::collections::VecDeque;
+
+struct Recent {
+    items: VecDeque<f64>,
+}
+
+impl Recent {
+    fn new() -> Recent {
+        Recent { items: VecDeque::with_capacity(3) }
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.items.len() == 3 {
+            self.items.pop_front();
+        }
+        self.items.push_back(value);
+    }
+}
+
+fn main() {
+    let mut recent = Recent::new();
+    for value in [7.0, 21.5, -3.0] {
+        recent.push(value);
+    }
+    println!("{:?}", recent.items);
+    recent.push(12.0);
+    println!("{:?}", recent.items);
+    recent.push(0.5);
+    println!("{:?}", recent.items);
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+[21.5, -3.0, 12.0]
+[-3.0, 12.0, 0.5]
+```
+
+3. Notes: at three elements the shift was trivial — this refactor is about the shape of the
+   cost as the buffer grows, not about a measurable win today. What you gave up is a single
+   contiguous slice: `make_contiguous` rotates the buffer so `as_slices` yields one piece,
+   and `as_slices` alone exposes the two physical parts. A fixed array plus a cursor is also
+   a valid design here, with no allocation at all and more bookkeeping.
+
+:::
+
+## Exercise 6 ★★★★ — Keep the three largest (integrated, open-ended)
+
+Given the readings `[7, 21, -3, 12, 5, 21]`, keep only the three largest seen so far, using
+bounded memory, and print them in ascending order at the end. Requirements: never store more
+than three values, keep duplicates, and produce output a test can compare byte for byte.
+Acceptance — this program:
+
+```rust
+fn main() {
+    let readings = [7, 21, -3, 12, 5, 21];
+    for value in top_three(&readings) {
+        println!("{value}");
+    }
+}
+```
+
+prints exactly:
+
+```text
+12
+21
+21
+```
+
+Explain why a set would be wrong here, and name one alternative design with its trade-off.
+
+:::details Hint
+
+A bounded **min**-heap holds the best candidates so far: push each value, and if the size
+exceeds three, drop the smallest. `Reverse` gives you the min-heap. Draining it yields
+ascending order.
+
+:::
+
+:::details Solution
+
+1. Reasoning: to keep the largest k, evict the smallest — so the heap must surface the
+   smallest, which means a min-heap. Bounding the size at k keeps memory at three regardless
+   of input length. Draining a min-heap produces ascending values, which is exactly the
+   required output order.
+2. Code:
+
+```rust
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+fn top_three(readings: &[i32]) -> Vec<i32> {
+    let mut best: BinaryHeap<Reverse<i32>> = BinaryHeap::new();
+    for value in readings {
+        best.push(Reverse(*value));
+        if best.len() > 3 {
+            best.pop();
+        }
+    }
+    let mut out = Vec::with_capacity(best.len());
+    while let Some(Reverse(value)) = best.pop() {
+        out.push(value);
+    }
+    out
+}
+
+fn main() {
+    let readings = [7, 21, -3, 12, 5, 21];
+    for value in top_three(&readings) {
+        println!("{value}");
+    }
+}
+```
+
+3. Notes: the trace is 7, then 7 and 21, then -3 joins, then 12 evicts -3, then 5 is evicted
+   immediately, then the second 21 evicts 7 — leaving 12, 21, 21. Cost is O(n log k) time
+   and O(k) memory, which is the point: k is three even if the input is a million readings.
+   A `BTreeSet` would be wrong because it deduplicates, and the two 21s are genuinely two
+   readings. Valid alternatives: keep a `Vec` of everything and sort it later, which is
+   simpler but O(n) memory and O(n log n) time; or maintain a sorted three-element array by
+   hand, which is allocation-free and competitive at this k. What is not acceptable is
+   iterating the heap for the output — that order is unspecified and the test would be
+   flaky.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] match a job to a collection by the invariant it needs;
+- [ ] produce an ordered, deterministic report from a tree-backed map;
+- [ ] predict heap extraction order and explain why iteration has none;
+- [ ] diagnose a rejected element type and an unordered-iteration logic bug;
+- [ ] refactor a shifting eviction into a constant-time deque operation; and
+- [ ] build a bounded top-k heap and defend it against the alternatives.
