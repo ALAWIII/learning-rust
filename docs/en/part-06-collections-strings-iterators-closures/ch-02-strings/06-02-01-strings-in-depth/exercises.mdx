@@ -1,0 +1,679 @@
+---
+title: "Exercises: Strings in Depth"
+description: Ten exercises on byte versus character counts, boundary-safe slicing, diagnosing text panics, parameter refactoring, a borrowed word abstraction, and tallying log levels.
+page_id: 06.02.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 2 · Strings
+tier: Core
+Prerequisites: 06.02.01 lesson — Strings in Depth
+time: "~75 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Strings in Depth
+
+Ten problems, rising difficulty: counts vocabulary → building text → deriving boundaries →
+reading `get` → diagnosing a boundary panic → debugging a truncation bug → refactoring
+parameters → a borrowed word abstraction → comparison under case and whitespace → tallying
+log levels the way P4 will need.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; brackets mark spaces so you can compare exactly. No closures and no
+`collect` — build vectors with `for` and `push`, as in the lesson.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which count is it (comprehension)
+
+For each statement, answer true or false and give the one-line reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | `"héllo".len()` returns the number of Unicode scalar values |
+| 2 | `&"héllo"[1..2]` panics |
+| 3 | `"héllo".get(1..2)` returns `None` |
+| 4 | `chars()` yields user-perceived characters |
+| 5 | Every `&str` is valid UTF-8 |
+
+:::details Hint
+
+Two of these are about the byte/character distinction, two about boundaries, one about the
+type's invariant.
+
+:::
+
+:::details Solution
+
+1. False. `len` counts bytes: 6, while there are 5 scalar values.
+2. True. Index 2 is a continuation byte inside `é`, so the range ends off a boundary.
+3. True. `get` performs the same boundary check and reports failure as a value.
+4. False. It yields scalar values; `"e\u{301}"` gives two of them for one perceived
+   character. Graphemes are a crate-level operation.
+5. True. That is the invariant of `str` and `String`; it is why slicing must be checked and
+   why `OsStr` exists separately.
+
+Why it matters: every remaining exercise assumes you can say which of the three counts a
+line of code is using.
+
+:::
+
+## Exercise 2 ★ — Build and measure (syntax)
+
+Write a complete program that creates an empty `String`, appends `'h'` and `'é'` with
+`push`, appends `"llo"` with `push_str`, prints the text and its byte and scalar counts,
+then appends `" world"` and prints all three again. Acceptance — exact output:
+
+```text
+héllo
+bytes 6 chars 5
+héllo world
+bytes 12 chars 11
+```
+
+:::details Hint
+
+`push` takes a `char` (single quotes), `push_str` takes a `&str` (double quotes). The
+counts are `len()` and `chars().count()`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the buffer grows by appends; the byte count includes `é`'s two bytes, the
+   scalar count includes it once.
+2. Code:
+
+```rust
+fn main() {
+    let mut text = String::new();
+    text.push('h');
+    text.push('é');
+    text.push_str("llo");
+    println!("{text}");
+    println!("bytes {} chars {}", text.len(), text.chars().count());
+    text.push_str(" world");
+    println!("{text}");
+    println!("bytes {} chars {}", text.len(), text.chars().count());
+}
+```
+
+3. Notes: `String::new()` does not allocate; the first `push` does, under the same capacity
+   contract as `Vec` (06.01.01). `chars().count()` is O(n) — it walks the text. Calling it
+   twice on a long string in a hot loop is a real cost, not a free accessor.
+
+:::
+
+## Exercise 3 ★★ — Derive the boundaries (prediction)
+
+Predict the full output before running:
+
+```rust
+fn main() {
+    let text = "héllo";
+    let mut i = 0;
+    while i <= text.len() {
+        println!("{i} {}", text.is_char_boundary(i));
+        i += 1;
+    }
+}
+```
+
+Then answer: what does `is_char_boundary(7)` return, and why is the loop condition `<=`
+correct here when it was a bug in 06.01.01 Exercise 6?
+
+:::details Hint
+
+Write out the six bytes first. A boundary is the start of a character or the end of the
+text.
+
+:::
+
+:::details Solution
+
+1. Reasoning: bytes are `68 C3 A9 6C 6C 6F`. Starts are 0, 1, 3, 4, 5; the end is 6. Index 2
+   is a continuation byte.
+2. Expected output:
+
+```text
+0 true
+1 true
+2 false
+3 true
+4 true
+5 true
+6 true
+```
+
+3. Notes: `is_char_boundary(7)` is false — past the end is not a boundary. The `<=` is
+   correct because `len` itself is a valid boundary (the empty range at the end), whereas
+   `len` is never a valid *index*. Boundary positions and element indices are different
+   sets: there are `len + 1` boundary candidates and `len` indices.
+
+:::
+
+## Exercise 4 ★★ — Some or None (code reading)
+
+Predict the output, then say which line would panic if `get(a..b)` were replaced by
+`&text[a..b]`.
+
+```rust
+fn main() {
+    let text = "héllo";
+    println!("{:?}", text.get(0..1));
+    println!("{:?}", text.get(1..3));
+    println!("{:?}", text.get(1..2));
+    println!("{:?}", text.get(3..6));
+    println!("{:?}", text.get(0..7));
+    println!("{:?}", text.get(..));
+}
+```
+
+:::details Hint
+
+Two different failures produce `None`: off a boundary, and out of range. Identify which is
+which.
+
+:::
+
+:::details Solution
+
+1. Reasoning: ranges are byte ranges; both ends must be boundaries and within `0..=len`.
+2. Expected output:
+
+```text
+Some("h")
+Some("é")
+None
+Some("llo")
+None
+Some("héllo")
+```
+
+3. Notes: line 4 (`get(1..2)`) fails on a boundary; line 6 (`get(0..7)`) fails on range.
+   Both would panic if written as slicing — with different messages. `get(..)` is the whole
+   text and always succeeds. When the range comes from user input, `get` plus `match` is the
+   policy choice from 05.01.01.
+
+:::
+
+## Exercise 5 ★★ — Name the boundary panic (error diagnosis)
+
+This program compiles and then panics:
+
+```rust
+fn main() {
+    let text = "héllo";
+    let accent = &text[1..2];
+    println!("{accent}");
+}
+```
+
+1. Explain the failure in terms of the byte table, not the error wording.
+2. Give the corrected slice.
+3. Rewrite the extraction so an off-boundary range produces a message instead of a panic.
+
+:::details Hint
+
+`é` occupies two bytes. What range covers exactly that character?
+
+:::
+
+:::details Solution
+
+1. Reasoning: `é` starts at byte 1 and occupies bytes 1 and 2, so it ends at byte 3. The
+   range `1..2` stops inside the character; slicing requires both ends to be boundaries.
+   The panic message names the offending index and the character it falls inside
+   (wording paraphrased in the lesson, flagged there).
+2. Corrected slice: `&text[1..3]`, which yields `é`.
+3. Non-panicking version:
+
+```rust
+fn main() {
+    let text = "héllo";
+    match text.get(1..2) {
+        Some(piece) => println!("{piece}"),
+        None => println!("range is not on a character boundary"),
+    }
+    match text.get(1..3) {
+        Some(piece) => println!("{piece}"),
+        None => println!("range is not on a character boundary"),
+    }
+}
+```
+
+Expected output:
+
+```text
+range is not on a character boundary
+é
+```
+
+Notes: this is the same two-door policy as `Vec` indexing versus `get` (06.01.01), with an
+extra failure cause. A range can be in bounds and still be invalid for text.
+
+:::
+
+## Exercise 6 ★★★ — The truncation bug (debugging)
+
+A preview helper is supposed to cut text to at most `max_bytes` bytes without splitting a
+character. It panics on the second call:
+
+```rust
+fn preview(text: &str, max_bytes: usize) -> &str {
+    &text[..max_bytes]
+}
+
+fn main() {
+    println!("[{}]", preview("héllo", 3));
+    println!("[{}]", preview("héllo", 2));
+}
+```
+
+1. Explain why the first call succeeds and the second panics.
+2. Fix `preview` so it never panics for any `max_bytes`, walking the cut point back to a
+   boundary.
+3. Give the output for the acceptance rows below.
+
+| # | Call | Required result |
+| --- | --- | --- |
+| 1 | `preview("héllo", 2)` | `h` |
+| 2 | `preview("héllo", 3)` | `hé` |
+| 3 | `preview("héllo", 9)` | `héllo` |
+| 4 | `preview("héllo", 0)` | empty |
+
+:::details Hint
+
+`is_char_boundary` tells you whether a cut point is legal. If it is not, move the cut point
+down by one and ask again. Handle `max_bytes >= len` first.
+
+:::
+
+:::details Solution
+
+1. Reasoning: 3 is a boundary (start of `l`), 2 is not (inside `é`). The bug is treating a
+   byte budget as if every byte position were a legal cut. A second bug hides in row 3:
+   `max_bytes` larger than `len` would panic on range even at a boundary.
+2. Fixed code:
+
+```rust
+fn preview(text: &str, max_bytes: usize) -> &str {
+    if max_bytes >= text.len() {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn main() {
+    println!("[{}]", preview("héllo", 2));
+    println!("[{}]", preview("héllo", 3));
+    println!("[{}]", preview("héllo", 9));
+    println!("[{}]", preview("héllo", 0));
+}
+```
+
+Expected output:
+
+```text
+[h]
+[hé]
+[héllo]
+[]
+```
+
+3. Notes: the walk-back is at most three steps, because a UTF-8 character is at most four
+   bytes — so this is O(1) after the length check, not a scan of the text. The result is
+   still a view: no allocation. A grapheme-aware version would need `unicode-segmentation`;
+   this one guarantees only "never splits a scalar value", which is a weaker and honestly
+   stated contract.
+
+:::
+
+## Exercise 7 ★★★ — Widen the parameters (refactoring)
+
+Two helpers are over-narrow and one allocates needlessly:
+
+```rust
+fn shout(s: &String) -> String {
+    let mut out = s.trim().to_uppercase();
+    out.push('!');
+    out
+}
+
+fn trimmed(s: &String) -> String {
+    s.trim().to_string()
+}
+```
+
+1. Refactor both signatures so they accept literals, `String` borrows and sub-slices.
+2. Remove the unnecessary allocation in `trimmed`.
+3. Show a `main` that calls both with a literal and with a `String`, and give its output.
+
+:::details Hint
+
+`trim` already returns a view. Returning it directly ties the output lifetime to the input
+by elision (03.08.01) — no `to_string` needed.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `&String` accepts only a borrow of an owner; `&str` accepts strictly more at
+   the same cost (03.10.01). `shout` genuinely builds new bytes, so it keeps `String`;
+   `trimmed` only narrows a range, so it should return a view.
+2. Code:
+
+```rust
+fn shout(s: &str) -> String {
+    let mut out = s.trim().to_uppercase();
+    out.push('!');
+    out
+}
+
+fn trimmed(s: &str) -> &str {
+    s.trim()
+}
+
+fn main() {
+    let owned = String::from("  héllo  ");
+    println!("{}", shout(owned.as_str()));
+    println!("{}", shout("  world  "));
+    println!("[{}]", trimmed(owned.as_str()));
+    println!("[{}]", trimmed("  a b  "));
+}
+```
+
+Expected output:
+
+```text
+HÉLLO!
+WORLD!
+[héllo]
+[a b]
+```
+
+3. Notes: `shout(&owned)` would also compile through the coercion named at 06.01.01; the
+   explicit `as_str()` is this book's preference. Removing `to_string` removes one
+   allocation per call — the borrowed-or-owned contract from 03.10.01 paying off. `Cow`
+   (08.06.01) is the type for helpers that sometimes build and sometimes only narrow.
+
+:::
+
+## Exercise 8 ★★★ — A borrowed word list (abstraction)
+
+Build `Words<'a>` holding the whitespace-separated words of one line, without copying any
+text. Requirements: `new(line: &'a str)` builds it; `len()` counts words; `first()` and
+`longest()` return `Option<&'a str>`, with `longest` measured in scalar values and ties
+going to the earliest word. Acceptance for `"  restock  B-2  10 "`: 3 words, first
+`restock`, longest `restock`.
+
+:::details Hint
+
+The vector holds `&'a str`, so the struct needs a lifetime parameter (03.09.01). Inside
+`for word in &self.items`, `word` is a reference to a reference — dereference once to get
+the `&'a str` you want to return.
+
+:::
+
+:::details Solution
+
+1. Reasoning: splitting yields views into the caller's line, so the abstraction borrows
+   rather than owns; the lifetime ties the whole value to that line. Nothing allocates
+   except the vector of pointers.
+2. Code:
+
+```rust
+struct Words<'a> {
+    items: Vec<&'a str>,
+}
+
+impl<'a> Words<'a> {
+    fn new(line: &'a str) -> Words<'a> {
+        let mut items = Vec::new();
+        for word in line.split_whitespace() {
+            items.push(word);
+        }
+        Words { items }
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn first(&self) -> Option<&'a str> {
+        match self.items.first() {
+            Some(word) => Some(*word),
+            None => None,
+        }
+    }
+
+    fn longest(&self) -> Option<&'a str> {
+        let mut best: Option<&'a str> = None;
+        for word in &self.items {
+            let candidate: &'a str = *word;
+            match best {
+                Some(current) => {
+                    if candidate.chars().count() > current.chars().count() {
+                        best = Some(candidate);
+                    }
+                }
+                None => best = Some(candidate),
+            }
+        }
+        best
+    }
+}
+
+fn main() {
+    let line = String::from("  restock  B-2  10 ");
+    let words = Words::new(line.as_str());
+    println!("{}", words.len());
+    println!("{:?}", words.first());
+    println!("{:?}", words.longest());
+    println!("[{line}]");
+}
+```
+
+Expected output:
+
+```text
+3
+Some("restock")
+Some("restock")
+[  restock  B-2  10 ]
+```
+
+3. Notes: `words` holds shared borrows of `line`, so printing `line` afterwards is fine, but
+   `line.push_str(...)` or dropping it while `words` is live would be rejected — 06.01.01's
+   growth rule in string form. Using `>` rather than `>=` gives ties to the earliest word.
+   Measuring "longest" in scalar values is a stated choice; bytes would rank `é`-heavy words
+   differently, and graphemes would need a crate. Valid alternative designs: store
+   `(usize, usize)` byte ranges instead of views, or store owned `String`s and drop the
+   lifetime at the cost of one allocation per word.
+
+:::
+
+## Exercise 9 ★★★★ — Equal ignoring case and padding (algorithmic)
+
+Implement `fn same_text(a: &str, b: &str) -> bool` that ignores surrounding whitespace and
+case. Acceptance rows:
+
+| # | a | b | Result |
+| --- | --- | --- | --- |
+| 1 | `"héllo"` | `"HÉLLO"` | true |
+| 2 | `"  héllo "` | `"héllo"` | true |
+| 3 | `"é"` | `"e\u{301}"` | false |
+| 4 | `""` | `"   "` | true |
+
+Then explain row 3 honestly: what would make it true, and why is that not in `std`?
+
+:::details Hint
+
+`trim` gives a view; `to_lowercase` gives an owned `String`. Compare the owned results.
+
+:::
+
+:::details Solution
+
+1. Reasoning: normalize the two dimensions you can handle with `std` — whitespace and case
+   — and compare the results. Unicode-aware lowercasing is provided; normalization of
+   equivalent spellings is not.
+2. Code:
+
+```rust
+fn same_text(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+fn main() {
+    println!("{}", same_text("héllo", "HÉLLO"));
+    println!("{}", same_text("  héllo ", "héllo"));
+    println!("{}", same_text("é", "e\u{301}"));
+    println!("{}", same_text("", "   "));
+}
+```
+
+Expected output:
+
+```text
+true
+true
+false
+true
+```
+
+3. Notes: row 3 compares `C3 A9` with `65 CC 81` — different bytes for the same appearance.
+   Making it true requires Unicode normalization (NFC or NFD) before comparison, from
+   `unicode-normalization`; `std` does not normalize implicitly, and pretending otherwise
+   would silently change what `==` means. This implementation allocates two `String`s per
+   call; an ASCII-only fast path could avoid that, but it would change the contract for
+   non-ASCII input — a trade-off to state, not to hide. Full case *folding* (which also
+   equates `ß` with `ss`) is a further crate-level step.
+
+:::
+
+## Exercise 10 ★★★★ — Tally log levels (integrated, open-ended)
+
+P4 (06.07.01) will count log lines by level. Build the core of that now, with the tools you
+have: no maps yet (06.03.01), no closures, no `collect`.
+
+Write `fn tally<'a>(lines: &[&'a str]) -> Vec<(&'a str, usize)>` that takes the first
+whitespace-separated word of each line as its level, skips empty lines, and returns
+`(level, count)` pairs **in first-seen order**. Reprint the lesson's `first_word` helper.
+Acceptance — this program:
+
+```rust
+fn main() {
+    let lines = [
+        "INFO auth login ok",
+        "WARN disk almost full",
+        "INFO auth logout ok",
+        "ERROR db timeout",
+    ];
+    for (level, count) in tally(&lines) {
+        println!("{level} {count}");
+    }
+}
+```
+
+prints exactly:
+
+```text
+INFO 2
+WARN 1
+ERROR 1
+```
+
+Explain why the lifetime parameter is required, and name the collection that will remove
+the linear scan.
+
+:::details Hint
+
+Keep a vector of pairs and scan it for the level before pushing a new pair. Update through
+`for entry in &mut counts`. In the outer loop, `line` is a reference to a `&'a str` — pass
+`*line` to `first_word` so the returned view keeps lifetime `'a`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: without a map, membership is a linear scan over the pairs collected so far.
+   First-seen order falls out of push order — a property a hash map would not give you
+   (06.03.01). The views must keep the caller's lifetime, not the slice borrow's.
+2. Code:
+
+```rust
+fn first_word(line: &str) -> &str {
+    for word in line.split_whitespace() {
+        return word;
+    }
+    ""
+}
+
+fn tally<'a>(lines: &[&'a str]) -> Vec<(&'a str, usize)> {
+    let mut counts: Vec<(&'a str, usize)> = Vec::new();
+    for line in lines {
+        let level = first_word(*line);
+        if level.is_empty() {
+            continue;
+        }
+        let mut found = false;
+        for entry in &mut counts {
+            if entry.0 == level {
+                entry.1 += 1;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            counts.push((level, 1));
+        }
+    }
+    counts
+}
+
+fn main() {
+    let lines = [
+        "INFO auth login ok",
+        "WARN disk almost full",
+        "INFO auth logout ok",
+        "ERROR db timeout",
+    ];
+    for (level, count) in tally(&lines) {
+        println!("{level} {count}");
+    }
+}
+```
+
+3. Notes: the explicit `'a` is required because the signature has two input lifetimes — the
+   slice borrow and the element views — so elision cannot decide which one the output
+   belongs to (03.08.01). Passing `line` instead of `*line` would tie the result to the
+   slice borrow and fail to compile. Cost: O(n · k) for n lines and k distinct levels; a
+   `HashMap<&str, usize>` makes the lookup O(1) on average (06.03.01), and `entry` removes
+   the `found` flag entirely. Valid variants: return owned `String` keys and drop the
+   lifetime; sort the pairs afterwards (06.06.01) if alphabetical order is wanted instead
+   of first-seen. What is not valid is comparing levels by scanning the whole line — the
+   level is the first word, and the boundary belongs in one place.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] say which of bytes, scalar values and graphemes a line of code counts;
+- [ ] build text with push and push_str and measure it both ways;
+- [ ] derive character boundaries and predict is_char_boundary for every index;
+- [ ] distinguish get's two failure causes and choose the right door;
+- [ ] diagnose and repair a non-boundary slice panic;
+- [ ] debug a byte-budget truncation into a boundary-safe view;
+- [ ] widen over-narrow text parameters and remove a needless allocation;
+- [ ] build a borrowed abstraction whose lifetime ties it to its source text;
+- [ ] compare text under case and whitespace, and state the normalization limit; and
+- [ ] tally keyed counts with a vector, and say what a map will improve.

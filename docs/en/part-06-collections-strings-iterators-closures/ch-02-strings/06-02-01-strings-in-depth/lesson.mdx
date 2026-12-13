@@ -1,0 +1,684 @@
+---
+title: Strings in Depth
+description: String and str as owner and view, UTF-8 as the reason indexing is refused, bytes versus scalar values versus graphemes, and where OsString and Path fit.
+page_id: 06.02.01
+location: Part 6 · Collections, Strings, Iterators, Closures → 2 · Strings
+tier: Core
+Prerequisites: 06.01.01 — Vec
+time: "~55 min lesson + ~75 min exercises"
+format: Code and byte traces — you predict boundaries before you slice
+---
+
+# Strings in Depth
+
+You have owned text since 03.02.01 and borrowed it since 03.07.01. This page explains why
+Rust splits text into two types, why `text[0]` is refused, and what "length" actually
+counts. The running datum is the one from 02.02.02 and 03.07.01: `"héllo"` — six bytes,
+five scalar values, boundaries at 0, 1, 3, 4, 5, 6. By the end you will be able to derive
+those numbers yourself instead of remembering them.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain the owner/view split between `String`, `&str` and `&String`, and pick parameters by the contracts of 03.10.01.
+2. State what `len` counts and why integer indexing of text is refused.
+3. Derive the character boundaries of a piece of text and slice only on them.
+4. Choose between bytes, scalar values and graphemes for a task, and say what each count misses.
+5. Build and transform text with `push`, `push_str`, `format!`, `trim`, `replace` and `split_whitespace`.
+6. Say where `OsString` and `Path` fit, and why `String` is not enough for paths.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run` — the
+only command reminder on this page. Two standing restrictions from 06.01.01 still apply:
+no closures until 06.04.01, and no `collect` until 06.05.02. Where an iterator would
+normally be collected into a vector, we build it with `for` and `push` instead. That is
+deliberate: 06.05.02 will show you the short form of code you can already write.
+
+:::
+
+## 1. Why text is not a byte array
+
+Every experienced programmer arrives with an assumption from another language: text
+supports `s[0]`. In C that indexes a byte. In Python it indexes a code point. In JavaScript
+it indexes a UTF-16 code unit — which is why some characters need two indices there. All
+three are O(1), and all three mean different things.
+
+Rust refuses the operation rather than picking one of those meanings. Two decisions force
+the refusal:
+
+1. **Storage is UTF-8.** A scalar value occupies one to four bytes, so the *n*th scalar
+   value is not at a fixed offset. Finding it means walking from the start.
+2. **Indexing looks constant-time.** An operation written `s[i]` promises the same cost as
+   `v[i]` on a vector (06.01.01). quietly making it O(n) for text would break that
+   expectation in every loop that uses it.
+
+The traditional alternatives each pay somewhere else. Fixed-width encodings (UTF-16,
+UTF-32) make indexing O(1) but spend more memory per character and *still* do not give
+user-perceived characters. Byte arrays are compact and fast and break on the first
+non-ASCII character. Languages with grapheme-aware indexing give the intuitive answer and
+accept a linear scan for it.
+
+Rust's answer is to make the cost visible: `String` owns UTF-8 bytes, `&str` views them,
+slicing is checked against character boundaries, and walking is done with iterators whose
+names say what they yield. You choose the unit; the type does not choose for you.
+
+## 2. Mental model: owner, view, and bytes
+
+`String` is the owner: a growable heap buffer of bytes with one extra invariant — the bytes
+are always valid UTF-8. It has the same three-word header and the same capacity contract as
+`Vec` (06.01.01); the standard library documents it as a `Vec<u8>` wrapper that upholds the
+encoding invariant. `&str` is the view: a fat pointer carrying an address and a byte length
+(03.07.01). It can point into a `String`'s buffer or into the program's static bytes, which
+is where literals live.
+
+```mermaid
+flowchart TD
+    S["String: owns a growable UTF-8 buffer"] --> V["str view: address plus byte length"]
+    L["String literal: static UTF-8 bytes"] --> V
+    R["reference to String"] --> V
+    V --> F["function parameters take the str view"]
+    O["OsString: owns platform bytes"] --> W["OsStr view"]
+    W --> C["to_str: Some only when valid UTF-8"]
+    C --> V
+    P["PathBuf: owns a path"] --> Q["Path view"]
+    Q --> W
+```
+
+| # | Type | Owns? | Contents |
+| --- | --- | --- | --- |
+| 1 | `String` | yes, heap | valid UTF-8, growable |
+| 2 | `&str` | no, view | valid UTF-8, fixed range |
+| 3 | `&String` | no, borrow of the owner | the whole `String`; coerces to `&str` |
+| 4 | `OsString` / `&OsStr` | yes / no | platform bytes, possibly not UTF-8 |
+| 5 | `PathBuf` / `&Path` | yes / no | a path, built on `OsString` / `OsStr` |
+
+Now the bytes themselves. Here is `"héllo"` laid out one byte per row — the second visual
+this page promised, and the table you should be able to reproduce for any text:
+
+| Byte index | Byte (hex) | Belongs to | Boundary at this index? |
+| --- | --- | --- | --- |
+| 0 | 68 | `h` | yes |
+| 1 | C3 | `é`, lead byte | yes |
+| 2 | A9 | `é`, continuation | no |
+| 3 | 6C | `l` | yes |
+| 4 | 6C | `l` | yes |
+| 5 | 6F | `o` | yes |
+| 6 | — | end of text | yes |
+
+The rule that generates the last column is UTF-8's encoding table:
+
+| Scalar range | Bytes | Lead pattern | Continuation pattern |
+| --- | --- | --- | --- |
+| U+0000 – U+007F | 1 | `0xxxxxxx` | — |
+| U+0080 – U+07FF | 2 | `110xxxxx` | `10xxxxxx` |
+| U+0800 – U+FFFF | 3 | `1110xxxx` | `10xxxxxx` |
+| U+10000 – U+10FFFF | 4 | `11110xxx` | `10xxxxxx` |
+
+`é` is U+00E9, in the two-byte range, so it encodes as `C3 A9`. A continuation byte matches
+`10xxxxxx`, which is why index 2 is not a boundary: it is the middle of a character. This
+self-synchronising property is UTF-8's key design feature — you can find the start of a
+character by looking at one byte.
+
+What is promised, and what is a choice:
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `String` and `&str` always hold valid UTF-8 | Guarantee (the types' invariant) |
+| 2 | `len` returns bytes, not characters | Guarantee (documented) |
+| 3 | Slicing at a non-boundary panics; `get` returns `None` there | Guarantee (documented) |
+| 4 | Capacity, growth and no-spontaneous-shrinking behave as for `Vec` | Guarantee (06.01.01) |
+| 5 | `String` is backed by a `Vec<u8>` | Documented design; header layout is an implementation detail |
+| 6 | How a terminal renders a given byte sequence | Outside Rust's control entirely |
+
+## 3. Mechanics: building, viewing, slicing
+
+Program A builds text and views it:
+
+```rust
+fn main() {
+    let mut owned = String::from("héllo");
+    let view: &str = owned.as_str();
+    println!("{owned} | {view}");
+    println!("bytes {} chars {}", owned.len(), owned.chars().count());
+    owned.push('!');
+    owned.push_str(" world");
+    println!("{owned}");
+    println!("bytes {} chars {}", owned.len(), owned.chars().count());
+}
+```
+
+Expected output:
+
+```text
+héllo | héllo
+bytes 6 chars 5
+héllo! world
+bytes 13 chars 12
+```
+
+`push` takes one `char` (four bytes of scalar value, encoded into one to four UTF-8 bytes);
+`push_str` takes a `&str`. Both need `&mut self`. The earlier `view` borrow ends at its last
+use, so the mutations after it are legal — NLL (03.06.01) doing exactly what it did for
+`Vec` in 06.01.01. Holding `view` across `push` would be rejected for the same reason:
+growth may relocate the buffer.
+
+Program B walks the same text three ways:
+
+```rust
+fn main() {
+    let text = "héllo";
+    for b in text.bytes() {
+        print!("[{b:02X}]");
+    }
+    println!();
+    for (index, c) in text.char_indices() {
+        println!("{index} {c}");
+    }
+    println!("bytes {} chars {}", text.len(), text.chars().count());
+}
+```
+
+Expected output:
+
+```text
+[68][C3][A9][6C][6C][6F]
+0 h
+1 é
+3 l
+4 l
+5 o
+bytes 6 chars 5
+```
+
+`bytes()` yields `u8`, `chars()` yields `char`, `char_indices()` yields `(usize, char)` —
+the byte index of each character's start. That last one is the boundary-aware walk, and the
+reason you rarely need to compute offsets yourself. The indices printed are exactly the
+"yes" rows of the byte table.
+
+Slicing works on byte ranges and checks both ends:
+
+```rust
+fn main() {
+    let text = "héllo";
+    println!("{}", &text[0..1]);
+    println!("{}", &text[1..3]);
+    println!("{}", &text[3..]);
+    println!("{:?}", text.get(1..3));
+    println!("{:?}", text.get(1..2));
+    println!("{}", text.is_char_boundary(2));
+}
+```
+
+Expected output:
+
+```text
+h
+é
+llo
+Some("é")
+None
+false
+```
+
+`is_char_boundary(i)` is true when `i` starts a character or equals `len`; it is false for
+an index inside a character and for an index past the end. `get` uses the same check and
+reports failure as `None` — the non-panicking door from 04.03.01, applied to text.
+
+Here is the panic, so the wording is familiar before it surprises you:
+
+```rust
+fn main() {
+    let text = "héllo";
+    println!("{}", &text[1..2]);
+}
+```
+
+Trimmed transcript — paraphrased and flagged: current library wording, not a stability
+promise, and the location depends on your file.
+
+```sh
+thread 'main' panicked at src/main.rs:3:
+byte index 2 is not a char boundary; it is inside 'é' (bytes 1..3) of `héllo`
+```
+
+Integer indexing is a different failure: it never reaches runtime. `text[0]` is rejected at
+compile time because neither `String` nor `&str` implements integer indexing — there is no
+`char`-at-index operation to expose. The compiler says the type cannot be indexed this way.
+Use `chars()` to walk, `char_indices()` to walk with positions, or a checked byte range to
+slice.
+
+Splitting is the everyday text operation, and it is what P3's command parser uses
+(05.09.01):
+
+```rust
+fn main() {
+    let line = "  reserve   A-1  ";
+    let mut words: Vec<&str> = Vec::new();
+    for word in line.split_whitespace() {
+        words.push(word);
+    }
+    println!("{words:?}");
+    println!("count {}", words.len());
+    println!("{:?}", words.first());
+}
+```
+
+Expected output:
+
+```text
+["reserve", "A-1"]
+count 2
+Some("reserve")
+```
+
+`split_whitespace` yields `&str` views into the original text — no allocation per word, and
+the vector holds borrows, not copies. It also skips runs of whitespace and ignores leading
+and trailing whitespace, which is why the messy input gives two clean words. The vector's
+lifetime is tied to `line`: this is 03.09.01's struct-lifetime rule showing up in a local.
+
+Transformations return new owned text; views stay views:
+
+```rust
+fn main() {
+    let text = "  Héllo  ";
+    println!("[{}]", text.trim());
+    println!("[{}]", text.to_uppercase());
+    println!("[{}]", text.replace("l", "L"));
+    println!("[{text}]");
+}
+```
+
+Expected output:
+
+```text
+[Héllo]
+[  HÉLLO  ]
+[  HéLLo  ]
+[  Héllo  ]
+```
+
+`trim` returns a `&str` into the same buffer — it moves the endpoints, it does not edit
+anything. `to_uppercase` and `replace` return `String`, because the result may not fit the
+original bytes. The brackets make the spaces visible; without them this output is easy to
+misread.
+
+Reference tables. Building and measuring:
+
+| # | Call | Receiver | Result |
+| --- | --- | --- | --- |
+| 1 | `String::new()` | — | empty, no allocation |
+| 2 | `String::from(s)` / `s.to_string()` | — | owned copy of the text |
+| 3 | `String::with_capacity(n)` | — | empty, room for `n` bytes |
+| 4 | `format!(...)` | — | new `String` from the format grammar (02.06.01) |
+| 5 | `push(c)` / `push_str(s)` | `&mut self` | append a `char` / a `&str` |
+| 6 | `len()` / `is_empty()` | `&self` | byte count / emptiness |
+| 7 | `chars().count()` | `&self` | scalar-value count, O(n) |
+| 8 | `as_str()` / `as_bytes()` | `&self` | `&str` / `&[u8]` view |
+
+Viewing and searching:
+
+| # | Call | Receiver | Result |
+| --- | --- | --- | --- |
+| 1 | `get(range)` | `&self` | `Option<&str>`; `None` off a boundary or out of range |
+| 2 | `is_char_boundary(i)` | `&self` | `bool` |
+| 3 | `chars()` / `bytes()` / `char_indices()` | `&self` | iterators over the text |
+| 4 | `split_whitespace()` | `&self` | `&str` views between whitespace |
+| 5 | `lines()` | `&self` | `&str` views per line |
+| 6 | `split(pat)` / `splitn(n, pat)` | `&self` | `&str` views around a literal pattern |
+| 7 | `trim()` / `trim_start()` / `trim_end()` | `&self` | `&str` view with whitespace removed |
+| 8 | `starts_with(p)` / `ends_with(p)` / `contains(p)` | `&self` | `bool` |
+| 9 | `find(p)` | `&self` | `Option<usize>`, a byte index |
+| 10 | `to_uppercase()` / `to_lowercase()` / `replace(a, b)` | `&self` | new `String` |
+| 11 | `parse::<T>()` | `&self` | `Result<T, T::Err>` (05.02.01) |
+
+## 4. Three counts: bytes, scalar values, graphemes
+
+There is no single "number of characters". Rust names two of the three counts precisely and
+leaves the third to the ecosystem.
+
+Program C shows why case mapping must allocate:
+
+```rust
+fn main() {
+    let lower = "ß";
+    let upper = lower.to_uppercase();
+    println!("{lower} {} {}", lower.len(), lower.chars().count());
+    println!("{upper} {} {}", upper.len(), upper.chars().count());
+}
+```
+
+Expected output:
+
+```text
+ß 2 1
+SS 2 2
+```
+
+One scalar value became two. Unicode case mapping is not a per-byte substitution, so
+`to_uppercase` cannot return a view into the original — it must build.
+
+Program D shows why even the scalar-value count is not what a reader sees:
+
+```rust
+fn main() {
+    let precomposed = "é";
+    let decomposed = "e\u{301}";
+    println!("{precomposed} {} {}", precomposed.len(), precomposed.chars().count());
+    println!("{decomposed} {} {}", decomposed.len(), decomposed.chars().count());
+    println!("{}", precomposed == decomposed);
+}
+```
+
+The escape `\u{301}` writes the scalar value U+0301, the combining acute accent. Expected
+output:
+
+```text
+é 2 1
+é 3 2
+false
+```
+
+Both lines render as `é` in most terminals, yet they are different byte sequences, different
+scalar counts, and unequal by `==`. A reader counts one character in both. That reader's
+unit is the **grapheme cluster** (02.02.02).
+
+| # | Text | Bytes | Scalar values | Graphemes |
+| --- | --- | --- | --- | --- |
+| 1 | `"héllo"` | 6 | 5 | 5 |
+| 2 | `"é"` (U+00E9) | 2 | 1 | 1 |
+| 3 | `"e\u{301}"` | 3 | 2 | 1 |
+| 4 | `"ß"` | 2 | 1 | 1 |
+
+Which count to use is a design decision, not a detail:
+
+1. **Bytes** — storage, capacity, network limits, slicing offsets. This is what `len` gives.
+2. **Scalar values** — a stable, cheap approximation of "characters"; fine for many
+   algorithms, wrong for cursor movement and truncation in user-facing text.
+3. **Graphemes** — what a user perceives. Segmentation is defined by Unicode annex rules and
+   is not in `std`; the `unicode-segmentation` crate provides it. Comparing text that may use
+   different encodings of the same appearance additionally needs **normalization**
+   (02.02.02), provided by `unicode-normalization`.
+
+This book adds no dependency for either; they are named so you know the gap exists and
+where it is filled. Truncating user text to a byte budget is the classic place this bites —
+Exercise 6 builds the boundary-safe version.
+
+## 5. OsString and Path: text that is not UTF-8
+
+File names are not guaranteed to be UTF-8. On Unix a path is any byte sequence except NUL
+and the separator; on Windows it is a sequence of UTF-16 code units that may be unpaired.
+A type that promises valid UTF-8 therefore cannot represent every path — which is why
+`std` has a second family.
+
+1. `OsString` (owned) and `OsStr` (view) hold platform text with no UTF-8 promise.
+2. `PathBuf` (owned) and `Path` (view) wrap those and add path semantics: components,
+   file name, extension, joining.
+3. Conversion to `&str` is fallible: `to_str()` returns `Option<&str>` — `Some` only when the
+   bytes happen to be valid UTF-8. `to_string_lossy()` replaces invalid sequences with the
+   replacement character and returns borrowed-or-owned text; that return type is `Cow`,
+   a reading shape until 08.06.01.
+
+```rust
+use std::ffi::OsString;
+use std::path::Path;
+
+fn main() {
+    let mut name = OsString::from("report");
+    name.push("-2026.log");
+    println!("{:?}", name.to_str());
+
+    let path = Path::new("reports/2026-12-13.log");
+    println!("{:?}", path.file_name());
+    println!("{:?}", path.extension());
+    let Some(file_name) = path.file_name() else {
+        println!("no file name");
+        return;
+    };
+    match file_name.to_str() {
+        Some(text) => println!("{text}"),
+        None => println!("name is not valid UTF-8"),
+    }
+}
+```
+
+Expected output:
+
+```text
+Some("report-2026.log")
+Some("2026-12-13.log")
+Some("log")
+2026-12-13.log
+```
+
+Nothing here opens a file: `Path` is pure text manipulation with path semantics. Reading,
+writing and directories are 09.05.01. The `let ... else` form is 04.04.02's; the nested
+fallibility — no file name at all, or a file name that is not UTF-8 — is exactly the kind of
+two-step absence `Option` models well.
+
+## 6. Engineering notes
+
+**Take `&str`, return what you built.** The parameter rule from 03.10.01 applies with full
+force to text: `&String` accepts strictly fewer inputs than `&str` at the same cost. The
+return rule is the borrowed-or-owned contract: return a view when you only narrowed the
+range, return `String` when you produced new bytes.
+
+```rust
+fn first_word(line: &str) -> &str {
+    for word in line.split_whitespace() {
+        return word;
+    }
+    ""
+}
+
+fn label_for(sku: &str) -> String {
+    let mut out = String::from("[");
+    out.push_str(sku);
+    out.push(']');
+    out
+}
+
+fn main() {
+    let line = String::from("  restock B-2 10  ");
+    println!("{}", first_word(line.as_str()));
+    println!("{}", first_word("report"));
+    println!("{}", label_for("A-1"));
+    println!("[{line}]");
+}
+```
+
+Expected output:
+
+```text
+restock
+report
+[A-1]
+[  restock B-2 10  ]
+```
+
+`first_word` allocates nothing: with one input reference, elision ties the output to the
+input (03.08.01), so the returned view points into the caller's text. `label_for` builds, so
+it returns an owner. Both accept a literal and a `String` — the second call passes a
+`&String` where `&str` is expected, the coercion named at 06.01.01 and explained at
+08.02.01. Our own code prefers the explicit `as_str()`.
+
+**Text to numbers is a boundary.** The canonical parser from 04.03.01 is unchanged, and its
+messages are preserved exactly:
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().ok().ok_or("not a number")
+}
+
+fn main() {
+    println!("{:?}", parse_reading(" 21.5 "));
+    println!("{:?}", parse_reading("   "));
+    println!("{:?}", parse_reading("abc"));
+}
+```
+
+Expected output:
+
+```text
+Ok(21.5)
+Err("empty input")
+Err("not a number")
+```
+
+Four habits worth keeping:
+
+1. **Preallocate when the size is known.** `String::with_capacity` takes a byte count, and
+   `push_str` in a loop reuses one buffer. Building with `format!` on every iteration
+   allocates a fresh `String` each time.
+2. **Do not slice by a character count.** `&text[..n]` is a byte range. Either check
+   `is_char_boundary`, or walk with `char_indices` and stop where you mean to.
+3. **`+` moves its left operand.** `a + &b` consumes `a`; the operator's mechanics are
+   07.05.01. `push_str` and `format!` say what they cost more plainly.
+4. **Validate on the count that matters.** A "maximum 20 characters" rule enforced with
+   `len` is a 20-byte rule. Decide which unit the requirement means, and document it
+   (14.05.01).
+
+## 7. Common misconceptions
+
+:::warning len() counts characters
+
+It counts bytes. `"héllo".len()` is 6 while `chars().count()` is 5. Neither number is the
+grapheme count in general — for this text they happen to agree, which is exactly why the
+distinction is easy to miss until the first combining accent appears.
+
+:::
+
+:::warning I can index a String to get a char
+
+Integer indexing is not implemented for `String` or `&str`, and the program is rejected at
+compile time. UTF-8 makes the operation O(n), and `s[i]` looks O(1). Walk with `chars()` or
+`char_indices()`, or slice a checked byte range.
+
+:::
+
+:::warning Slicing text is like slicing a Vec — any range works
+
+Both ends must be character boundaries. `&text[1..2]` on `"héllo"` panics because index 2
+is inside `é`. `text.get(1..2)` returns `None` instead. Same two doors as 06.01.01, with an
+extra condition on the range.
+
+:::
+
+:::warning chars() gives user-perceived characters
+
+It gives Unicode scalar values. `"e\u{301}"` yields two of them, and a reader sees one
+character. Grapheme segmentation is a separate, crate-level operation; `std` deliberately
+does not pretend otherwise.
+
+:::
+
+:::warning &String and &str are the same type
+
+They are different types. A `&String` converts to `&str` automatically at typed positions
+(08.02.01), which makes them feel interchangeable at call sites — but a parameter declared
+`&String` refuses literals and slices. Declare `&str`.
+
+:::
+
+:::warning A path is just a String
+
+Not every path is valid UTF-8, so `String` cannot represent all of them. `OsString`/`OsStr`
+and `PathBuf`/`Path` exist for that reason, and conversion to `&str` is fallible. Treating
+paths as `String` works until it meets a file name that is not UTF-8 — usually someone
+else's file, on someone else's machine.
+
+:::
+
+## 8. Summary
+
+1. `String` owns a growable UTF-8 buffer with `Vec`'s capacity contract; `&str` is a fat
+   pointer viewing UTF-8 bytes; `&String` borrows the owner and coerces to `&str`.
+2. UTF-8 encodes a scalar value in one to four bytes; continuation bytes are never
+   boundaries. `"héllo"` is 6 bytes, 5 scalar values, boundaries 0, 1, 3, 4, 5, 6.
+3. `len` counts bytes. Integer indexing is refused; slicing is boundary-checked and panics
+   off a boundary, while `get` returns `None`. `char_indices` is the boundary-aware walk.
+4. Bytes, scalar values and graphemes are three different counts. Case mapping can change
+   length, and equal-looking text can be unequal bytes; graphemes and normalization are
+   crate-level.
+5. `trim` and splitting return views; `to_uppercase`, `replace` and `format!` return owners.
+   Take `&str` parameters and return whichever of the two you actually produced.
+6. `OsString`/`OsStr` and `PathBuf`/`Path` cover platform text that is not UTF-8;
+   `to_str()` is fallible and lossy conversion is a `Cow` reading shape (08.06.01).
+
+### Self-check
+
+1. How many bytes and how many scalar values does `"héllo"` have, and why do they differ?
+
+:::details Solution
+
+1. Six bytes, five scalar values.
+2. `é` is U+00E9, in the two-byte UTF-8 range, so it occupies `C3 A9`.
+3. The other four characters are ASCII and take one byte each: 4 + 2 = 6.
+
+:::
+
+2. Why does `&text[1..2]` panic on `"héllo"` while `&text[1..3]` succeeds?
+
+:::details Solution
+
+1. Index 1 is a boundary (the start of `é`); index 3 is a boundary (the start of `l`).
+2. Index 2 is a continuation byte inside `é`, so it is not a boundary.
+3. Slicing requires both ends to be boundaries; `get` reports the same failure as `None`.
+
+:::
+
+3. A function receives `&String` and only calls `trim`. What should its signature be?
+
+:::details Solution
+
+1. `fn trimmed(s: &str) -> &str`.
+2. `&str` accepts literals, `String` borrows and sub-slices — strictly more inputs at the
+   same cost (03.10.01).
+3. `trim` returns a view, so no allocation and no `String` return is needed.
+
+:::
+
+4. `"é"` and `"e\u{301}"` print the same. Why does `==` say false?
+
+:::details Solution
+
+1. They are different byte sequences: `C3 A9` versus `65 CC 81`.
+2. `==` on text compares bytes, not appearance.
+3. Comparing across encodings requires normalization first — a crate-level operation
+   (`unicode-normalization`), not something `std` does implicitly.
+
+:::
+
+5. Why does `to_uppercase` return `String` rather than `&str`?
+
+:::details Solution
+
+1. Unicode case mapping can change the number of scalar values — `"ß"` becomes `"SS"`.
+2. The result therefore cannot be a view into the original bytes.
+3. Anything that produces new bytes returns an owner (03.10.01).
+
+:::
+
+6. Why is `Path::new("report.txt").file_name()` an `Option<&OsStr>` rather than `&str`?
+
+:::details Solution
+
+1. `Option` because a path may have no file name at all (for example a root or `..`).
+2. `OsStr` because the name may not be valid UTF-8 on the platform.
+3. `to_str()` converts to `&str` when it can, returning `None` otherwise.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: String](https://doc.rust-lang.org/std/string/struct.String.html) — the owned type: UTF-8 invariant, capacity, `push_str`, `as_str`.
+2. [std: str](https://doc.rust-lang.org/std/primitive.str.html) — the view: `len` in bytes, `get`, `is_char_boundary`, `chars`, `char_indices`, splitting and trimming.
+3. [The Book, ch. 8.2: Strings](https://doc.rust-lang.org/book/ch08-02-strings.html) — tutorial framing of the same material, including why indexing is refused.
+4. [std: OsString](https://doc.rust-lang.org/std/ffi/struct.OsString.html) — platform text and the fallible conversions to `str`.
+5. [std: Path](https://doc.rust-lang.org/std/path/struct.Path.html) — path components, `file_name`, `extension`, `display`.
+6. [unicode-segmentation](https://docs.rs/unicode-segmentation) — grapheme-cluster segmentation; named for orientation, not used by this book's code.
