@@ -1,0 +1,596 @@
+---
+title: "Exercises: HashMap and HashSet"
+description: Eight exercises on keyed lookup, return values, the entry API, unspecified iteration order, borrow errors, ordered deduplication, and a deterministic log-level report.
+page_id: 06.03.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 3 · Maps/sets
+tier: Core
+Prerequisites: 06.03.01 lesson — HashMap and HashSet
+time: "~65 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: HashMap and HashSet
+
+Eight problems, rising difficulty: vocabulary → building a map → predicting return values →
+reading a tally → diagnosing two rejections → refactoring a scan into a lookup → a
+single-lookup insert → a deterministic report built for the log analyzer.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Acceptance output is
+given in `text` blocks. No exercise asks you to predict a map's iteration order — that order
+is not predictable, and any exercise that seemed to would be teaching the wrong thing.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What is promised (comprehension)
+
+Answer true or false with a one-line reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | Iterating a `HashMap` visits keys in insertion order |
+| 2 | `get` returns a borrow of the stored value |
+| 3 | `insert` returns an error when the key already exists |
+| 4 | `HashSet::insert` returns whether the value was newly added |
+| 5 | An `f64` can be used as a `HashMap` key |
+
+:::details Hint
+
+Three of these are about what the API returns; two are about what the type promises.
+
+:::
+
+:::details Solution
+
+1. False. Iteration order is arbitrary and can differ between runs.
+2. True. `Option<&V>`; the map keeps ownership.
+3. False. It overwrites and returns `Some(old_value)`.
+4. True. `bool`: true when the value was not already present.
+5. False. Floats provide neither the equality nor the hashing a key requires.
+
+Why it matters: the return-value questions decide whether you write `match`, `if`, or
+nothing at all at each call site.
+
+:::
+
+## Exercise 2 ★ — Build a stock map (syntax)
+
+Write a complete program that creates an empty `HashMap<String, u32>`, inserts `A-1` with 3
+and `B-2` with 2, prints `get("A-1")`, `get("C-3")`, `contains_key("B-2")` and `len()`.
+Acceptance — exact output:
+
+```text
+Some(3)
+None
+true
+2
+```
+
+:::details Hint
+
+Keys are `String`, so insert with `String::from(...)`; lookups accept `&str` directly.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the map owns its keys; lookups borrow, so no allocation is needed to query.
+2. Code:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut stock: HashMap<String, u32> = HashMap::new();
+    stock.insert(String::from("A-1"), 3);
+    stock.insert(String::from("B-2"), 2);
+    println!("{:?}", stock.get("A-1"));
+    println!("{:?}", stock.get("C-3"));
+    println!("{}", stock.contains_key("B-2"));
+    println!("{}", stock.len());
+}
+```
+
+3. Notes: `mut` is required for insertion. `HashMap::new()` allocates nothing; the first
+   insert allocates. The type annotation is needed here because nothing else fixes both the
+   key and value types before the first insert.
+
+:::
+
+## Exercise 3 ★★ — Predict the return values (prediction)
+
+Predict the full output:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut m: HashMap<&str, u32> = HashMap::new();
+    println!("{:?}", m.insert("a", 1));
+    println!("{:?}", m.insert("a", 2));
+    println!("{:?}", m.get("a"));
+    println!("{:?}", m.remove("a"));
+    println!("{:?}", m.remove("a"));
+    println!("{:?}", m.entry("a").or_insert(9));
+    println!("{:?}", m.get("a"));
+    println!("len {}", m.len());
+}
+```
+
+:::details Hint
+
+`or_insert` returns a mutable reference to the value — present or freshly inserted.
+
+:::
+
+:::details Solution
+
+1. Reasoning: track the single key `a` through overwrite, removal, absence and re-insertion.
+2. Expected output:
+
+```text
+None
+Some(1)
+Some(2)
+Some(2)
+None
+9
+Some(9)
+len 1
+```
+
+3. Notes: line 6 prints `9`, not `Some(9)` — `or_insert` hands back `&mut u32`, and Debug on
+   a reference prints the referent. After the two removals the key is absent, so `or_insert`
+   inserts 9. Every value here is deterministic because no iteration is involved.
+
+:::
+
+## Exercise 4 ★★ — Read the tally (code reading)
+
+Predict the output, then answer: why does this program have a well-defined output at all,
+given that maps have no order?
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let text = "one two two three three three";
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for word in text.split_whitespace() {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    println!("distinct {}", counts.len());
+    println!("{:?}", counts.get("two"));
+    println!("{:?}", counts.get("three"));
+    println!("{:?}", counts.get("four"));
+    let mut total = 0;
+    for count in counts.values() {
+        total += count;
+    }
+    println!("total {total}");
+}
+```
+
+:::details Hint
+
+Count the words first, then the distinct ones. Addition does not care about order.
+
+:::
+
+:::details Solution
+
+1. Reasoning: six words, three distinct; `two` appears twice, `three` three times, `four`
+   never.
+2. Expected output:
+
+```text
+distinct 3
+Some(2)
+Some(3)
+None
+total 6
+```
+
+3. Notes: every printed quantity is either a specific lookup or an order-independent sum.
+   That is the discipline that makes map-using code testable. The keys borrow `text`, so no
+   word is copied; the map is only pointers and counts.
+
+:::
+
+## Exercise 5 ★★ — Two rejections (error diagnosis)
+
+Both fragments below are rejected at compile time. For each, state the rule in prose and
+give a corrected version.
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut readings: HashMap<f64, &str> = HashMap::new();
+    readings.insert(7.0, "ok");
+}
+```
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut m: HashMap<&str, u32> = HashMap::new();
+    m.insert("a", 1);
+    for (key, value) in &m {
+        m.insert(key, value + 1);
+    }
+}
+```
+
+:::details Hint
+
+The first is about what a key must provide. The second is the borrow rule you already met
+when a vector grew during iteration.
+
+:::
+
+:::details Solution
+
+1. First rule: a key must support hashing and equality, and floats do not provide them in
+   the required form — equality on floats is not even reflexive for NaN. Correction: use a
+   key that is hashable, or convert the float to a canonical representation you control.
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut readings: HashMap<&str, f64> = HashMap::new();
+    readings.insert("sensor-1", 7.0);
+    println!("{:?}", readings.get("sensor-1"));
+}
+```
+
+Expected output:
+
+```text
+Some(7.0)
+```
+
+2. Second rule: `for (key, value) in &m` holds a shared borrow of the whole map for the
+   loop; `insert` needs `&mut self`. Shared and mutable borrows may not overlap, and
+   insertion may grow and rehash the table, which would invalidate the iteration. Same
+   family as growing a vector while iterating it.
+3. Correction — collect the changes first, then apply them:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut m: HashMap<&str, u32> = HashMap::new();
+    m.insert("a", 1);
+    m.insert("b", 2);
+
+    let keys: Vec<&str> = ["a", "b"].to_vec();
+    for key in keys {
+        if let Some(value) = m.get_mut(key) {
+            *value += 1;
+        }
+    }
+    println!("{:?}", m.get("a"));
+    println!("{:?}", m.get("b"));
+}
+```
+
+Expected output:
+
+```text
+Some(2)
+Some(3)
+```
+
+Notes: mutating *values* through `values_mut()` is fine — that borrow is already mutable and
+exclusive. It is changing the map's *structure* during a shared iteration that is rejected.
+
+:::
+
+## Exercise 6 ★★★ — From scan to lookup (refactoring)
+
+This tally works but scans the pairs for every word:
+
+```rust
+fn tally(words: &[&str]) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for word in words {
+        let mut found = false;
+        for entry in &mut counts {
+            if entry.0 == *word {
+                entry.1 += 1;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            counts.push((word.to_string(), 1));
+        }
+    }
+    counts
+}
+```
+
+1. Refactor it to use a map, keeping **first-seen order** in the result.
+2. State the complexity before and after.
+3. Give the output for `["b", "a", "b", "c", "a", "b"]`.
+
+:::details Hint
+
+Keep a `Vec` of keys in first-seen order alongside the map, then build the result by walking
+that vector.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the map removes the scan; a separate key vector restores the order the map
+   cannot promise. The result is built from the vector, so it is deterministic.
+2. Code:
+
+```rust
+use std::collections::HashMap;
+
+fn tally(words: &[&str]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    for word in words {
+        if counts.insert(*word, 1).is_none() {
+            order.push(*word);
+        } else {
+            *counts.get_mut(*word).unwrap() += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for word in order {
+        match counts.get(word) {
+            Some(count) => out.push((word.to_string(), *count)),
+            None => {}
+        }
+    }
+    out
+}
+
+fn main() {
+    for (word, count) in tally(&["b", "a", "b", "c", "a", "b"]) {
+        println!("{word} {count}");
+    }
+}
+```
+
+Expected output:
+
+```text
+b 3
+a 2
+c 1
+```
+
+3. Notes: before, O(n · k) for n words and k distinct; after, O(n) average plus O(k) to build
+   the result. A cleaner formulation uses the entry API once per word —
+   `if counts.entry(*word).or_insert(0) == &0 { order.push(*word) }` is tempting but fragile;
+   prefer recording the order when the entry was vacant, which Exercise 7 shows with
+   `Entry`. The `unwrap` above is safe because the key was just present, but the entry API
+   removes even that reasoning burden.
+
+:::
+
+## Exercise 7 ★★★ — One lookup, not two (abstraction)
+
+The store's `add` checks `contains_key` and then inserts — two lookups on the success path.
+Rewrite `add` so it performs a single lookup using the `Entry` enum, keeping the exact error
+message `duplicate sku`. Acceptance — this program:
+
+```rust
+fn main() {
+    let mut store = Store::new();
+    println!("{:?}", store.add("A-1", 3));
+    println!("{:?}", store.add("A-1", 9));
+    println!("{:?}", store.count_of("A-1"));
+    println!("items {}", store.len());
+}
+```
+
+prints exactly:
+
+```text
+Ok(())
+Err("duplicate sku")
+Some(3)
+items 1
+```
+
+:::details Hint
+
+`match map.entry(key) { Entry::Occupied(..) => .., Entry::Vacant(slot) => { slot.insert(v); .. } }`
+— the vacant slot owns the place where the value will go.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `entry` performs the lookup once and hands back either the occupied slot or
+   the vacant one. Rejecting on `Occupied` and inserting on `Vacant` gives exactly the
+   previous semantics with half the hashing.
+2. Code:
+
+```rust
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+struct Store {
+    stock: HashMap<String, u32>,
+}
+
+impl Store {
+    fn new() -> Store {
+        Store { stock: HashMap::new() }
+    }
+
+    fn add(&mut self, sku: &str, count: u32) -> Result<(), &'static str> {
+        match self.stock.entry(sku.to_string()) {
+            Entry::Occupied(_) => Err("duplicate sku"),
+            Entry::Vacant(slot) => {
+                slot.insert(count);
+                Ok(())
+            }
+        }
+    }
+
+    fn count_of(&self, sku: &str) -> Option<u32> {
+        match self.stock.get(sku) {
+            Some(count) => Some(*count),
+            None => None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.stock.len()
+    }
+}
+
+fn main() {
+    let mut store = Store::new();
+    println!("{:?}", store.add("A-1", 3));
+    println!("{:?}", store.add("A-1", 9));
+    println!("{:?}", store.count_of("A-1"));
+    println!("items {}", store.len());
+}
+```
+
+3. Notes: `entry` takes an owned key, so `sku.to_string()` allocates even on the rejection
+   path — a real cost of this shape. Avoiding it means a borrowed-key entry API, which is a
+   different design; state the trade-off rather than pretending it is free. The message is
+   unchanged, and the rejected value never enters the map.
+
+:::
+
+## Exercise 8 ★★★★ — A deterministic level report (integrated, open-ended)
+
+Build the reporting core the log analyzer will need. Given lines whose first word is a
+level, produce `(level, count)` pairs in **first-seen order**, skipping blank lines.
+Requirements: a map for counting, an explicit order, no closures, and output that a test can
+compare byte for byte. Acceptance — this program:
+
+```rust
+fn main() {
+    let lines = [
+        "INFO auth login ok",
+        "WARN disk almost full",
+        "INFO auth logout ok",
+        "ERROR db timeout",
+        "   ",
+        "WARN cache evicted",
+    ];
+    for (level, count) in report(&lines) {
+        println!("{level} {count}");
+    }
+}
+```
+
+prints exactly:
+
+```text
+INFO 2
+WARN 2
+ERROR 1
+```
+
+Explain your ordering choice and name one alternative with its trade-off.
+
+:::details Hint
+
+Use `Entry` to know whether a level is new, and push to an order vector only in the vacant
+case. Split each line with `split_whitespace` and take the first word.
+
+:::
+
+:::details Solution
+
+1. Reasoning: counting belongs in a map; ordering belongs in a vector. The vacant branch is
+   the exact moment a level is first seen, so it is where the order vector grows. Blank
+   lines produce no first word and are skipped.
+2. Code:
+
+```rust
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+fn first_word(line: &str) -> &str {
+    for word in line.split_whitespace() {
+        return word;
+    }
+    ""
+}
+
+fn report<'a>(lines: &[&'a str]) -> Vec<(&'a str, usize)> {
+    let mut counts: HashMap<&'a str, usize> = HashMap::new();
+    let mut order: Vec<&'a str> = Vec::new();
+    for line in lines {
+        let level = first_word(*line);
+        if level.is_empty() {
+            continue;
+        }
+        match counts.entry(level) {
+            Entry::Occupied(mut slot) => {
+                *slot.get_mut() += 1;
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(1);
+                order.push(level);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for level in order {
+        match counts.get(level) {
+            Some(count) => out.push((level, *count)),
+            None => {}
+        }
+    }
+    out
+}
+
+fn main() {
+    let lines = [
+        "INFO auth login ok",
+        "WARN disk almost full",
+        "INFO auth logout ok",
+        "ERROR db timeout",
+        "   ",
+        "WARN cache evicted",
+    ];
+    for (level, count) in report(&lines) {
+        println!("{level} {count}");
+    }
+}
+```
+
+3. Notes: the lifetime is explicit because two input lifetimes exist — the slice borrow and
+   the views inside it — so elision cannot pick; passing `line` rather than `*line` would
+   tie the keys to the slice borrow and fail. Alternatives, all valid: return owned `String`
+   levels and drop the lifetime, at one allocation per distinct level; keep a `Vec` of pairs
+   and scan it, which is simpler but O(n · k); or use an ordered map so the report is
+   alphabetical without a side vector — the next page's subject, and a different contract
+   from first-seen. What is not acceptable is printing `for (k, v) in &counts` and calling
+   the result a report: its order is unspecified and the test would be flaky.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state what a hash map promises and what it deliberately does not;
+- [ ] build a map and query it with borrowed keys;
+- [ ] predict what insert, get, remove and or_insert return;
+- [ ] read a tally and explain why its output is deterministic;
+- [ ] diagnose a bad key type and a mutation-during-iteration borrow error;
+- [ ] refactor a linear scan into a lookup while keeping first-seen order;
+- [ ] collapse check-then-insert into a single entry lookup; and
+- [ ] produce a map-backed report a test can compare byte for byte.

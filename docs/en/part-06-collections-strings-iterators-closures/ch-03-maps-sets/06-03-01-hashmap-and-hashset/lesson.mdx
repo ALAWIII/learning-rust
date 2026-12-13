@@ -1,0 +1,661 @@
+---
+title: HashMap and HashSet
+description: Keyed lookup by hashing — what the hash picks, what equality decides, the entry API, why iteration order is unspecified, and sets as maps without values.
+page_id: 06.03.01
+location: Part 6 · Collections, Strings, Iterators, Closures → 3 · Maps/sets
+tier: Core
+Prerequisites: 06.02.01 — Strings in Depth
+time: "~50 min lesson + ~65 min exercises"
+format: Code and lookups — you predict values, never iteration order
+---
+
+# HashMap and HashSet
+
+A `Vec` answers "what is at position 3?". A map answers "what belongs to `A-1`?" — and it
+answers it without walking the roster. That is the whole point of this page: replacing a
+scan with a lookup, and knowing exactly what you trade away to get it. The roster from the
+mini-project comes back, and so does the word tally you built by hand from text.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain how hashing turns a key into a bucket, and what equality still has to decide.
+2. Use `insert`, `get`, `remove`, `contains_key` and `len` with the right ownership at each call.
+3. Update-or-insert with the entry API instead of a get-then-insert pair.
+4. Predict which outputs are deterministic and which depend on unspecified iteration order.
+5. Use `HashSet` for membership and deduplication, and keep a separate order when you need one.
+6. Say what a key type must provide, and what a map costs compared with a small vector.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run`.
+Programs here print lookups, counts and sums — never a map's iteration order — because that
+order is not something you can rely on. Where a program does print pairs, the page says
+loudly that the order is one possibility among many. Closures are still ahead in this Part,
+so the entry API appears in its non-closure forms only.
+
+:::
+
+## 1. Why a scan is not a lookup
+
+The roster store you have now finds an item by walking every element and comparing skus.
+That is correct, and for three items it is fast. It is also O(n) per lookup, which makes
+bulk loading O(n²): every insert scans everything already stored. The word tally built from
+text has the same shape — a vector of `(word, count)` pairs, scanned once per word.
+
+What the domain wants is a function from keys to values:
+
+1. Given a sku, give me its count — without touching the other items.
+2. Given a word, give me its running total — without re-scanning the words seen so far.
+3. Tell me whether a key is present, cheaply, before I insert it.
+
+An ordered array with binary search gives O(log n) lookup but demands sorted order and
+O(n) insertion. A balanced tree gives O(log n) for both and keeps keys ordered. A hash table
+gives constant time *on average* for lookup, insert and removal, and gives up ordering
+entirely. Rust ships all three; this page is the hash table, and the next page is about
+choosing between them.
+
+## 2. Mental model: a hash picks the bucket
+
+A hash table stores entries in a backing array of buckets. To place a key it computes a
+**hash** — an integer derived from the key's contents — and reduces that integer to a bucket
+index. To look the key up, it repeats the same computation and goes straight to that bucket.
+
+```mermaid
+flowchart TD
+    K["key A-1"] --> H["hash of the key contents"]
+    H --> M["reduce to a bucket index"]
+    M --> B["bucket 3"]
+    B --> E1["entry: A-1 with value 3"]
+    B --> E2["entry: C-3 with value 1, same bucket"]
+    E1 --> C["compare keys by equality to pick the right entry"]
+    E2 --> C
+```
+
+Two consequences fall out of this picture, and both matter in practice:
+
+1. **Collisions are normal.** Two different keys can land in the same bucket. The hash
+   narrows the search; **equality** decides which entry is yours. That is why a key type
+   needs both hashing and equality, and why they must agree: equal keys must hash equally.
+2. **Order is gone.** The bucket a key lands in depends on the hash and the current bucket
+   count, not on when you inserted it. Iteration visits buckets, so it visits keys in an
+   order the type does not promise.
+
+This is a conceptual model. The real implementation groups buckets and scans metadata to
+find candidates quickly, and it grows and rehashes as the table fills — implementation
+details you can read about in the standard library's source, not contracts you should build
+on. What you can build on:
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | Lookup, insert and removal are constant time on average | Expected complexity, documented |
+| 2 | A pathological set of keys can degrade to linear scans | Worst case, inherent to hashing |
+| 3 | Equal keys must produce equal hashes | Contract the key type must satisfy |
+| 4 | Iteration order is arbitrary | Documented: no order is promised |
+| 5 | `HashMap::new()` does not allocate until the first insert | Documented |
+| 6 | The default hasher is randomly seeded per process | Implementation detail with a visible effect: order can differ between runs |
+| 7 | Which hash algorithm is the default, and the load factor at which it grows | Implementation details |
+
+The randomly seeded default hasher is a deliberate defence: an attacker who can predict
+bucket placement can force collisions and turn your server's lookups into linear scans.
+The cost is that you cannot reproduce iteration order across runs — which is a feature, not
+a bug, once you stop relying on it.
+
+## 3. Mechanics: insert, get, entry
+
+Program A covers the core surface. Note what each call returns:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut stock: HashMap<String, u32> = HashMap::new();
+    println!("empty {} capacity-zero {}", stock.is_empty(), stock.capacity() == 0);
+    println!("{:?}", stock.insert(String::from("A-1"), 3));
+    println!("{:?}", stock.insert(String::from("B-2"), 2));
+    println!("{:?}", stock.insert(String::from("A-1"), 5));
+    println!("{:?}", stock.get("A-1"));
+    println!("{:?}", stock.get("C-3"));
+    println!("len {}", stock.len());
+    println!("{:?}", stock.remove("B-2"));
+    println!("{:?}", stock.remove("B-2"));
+    println!("len {}", stock.len());
+}
+```
+
+Expected output:
+
+```text
+empty true capacity-zero true
+None
+None
+Some(3)
+Some(5)
+None
+len 2
+Some(2)
+None
+len 1
+```
+
+Read the return values carefully:
+
+1. `insert` returns the **previous** value for that key: `None` when the key is new,
+   `Some(old)` when it overwrote. It does not return the map, and it does not fail on
+   duplicates — overwriting is the defined behaviour.
+2. `get` returns `Option<&V>` — a borrow, not a copy, and not ownership. The map keeps its
+   contents.
+3. `remove` returns `Option<V>` — the removed value, owned, because it has left the map.
+
+The map owns its keys and values. Here the keys are `String`, yet `get("A-1")` works with a
+string view: the lookup accepts a borrowed form of the key type, so you do not allocate a
+`String` just to ask a question. `contains_key` is the same lookup with a `bool` answer.
+
+Updating a value in place has two shapes. The explicit one:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for word in ["alpha", "beta", "alpha"] {
+        match counts.get_mut(word) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(word, 1);
+            }
+        }
+    }
+    println!("{:?}", counts.get("alpha"));
+    println!("{:?}", counts.get("beta"));
+    println!("distinct {}", counts.len());
+}
+```
+
+Expected output:
+
+```text
+Some(2)
+Some(1)
+distinct 2
+```
+
+That is two lookups on the miss path — one to find nothing, one to insert. The entry API
+does it in one:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for word in ["alpha", "beta", "alpha"] {
+        let slot = counts.entry(word).or_insert(0);
+        *slot += 1;
+    }
+    println!("{:?}", counts.get("alpha"));
+    println!("{:?}", counts.get("beta"));
+    println!("distinct {}", counts.len());
+}
+```
+
+Same output. `entry(key)` takes an **owned** key — it may need to insert it — and returns an
+`Entry`, which is either occupied or vacant. `or_insert(default)` gives you a `&mut V`:
+the existing value if present, or the default just inserted. `or_default()` is the same with
+the type's default value. Both evaluate their argument eagerly; the lazy form takes a
+closure and arrives with the next chapter.
+
+Now the part that surprises everyone once. This program's aggregate is deterministic:
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut stock: HashMap<&str, u32> = HashMap::new();
+    stock.insert("A-1", 3);
+    stock.insert("B-2", 2);
+    stock.insert("C-3", 1);
+
+    let mut total = 0;
+    for count in stock.values() {
+        total += count;
+    }
+    println!("total {total}");
+
+    let order = ["A-1", "B-2", "C-3"];
+    for sku in order {
+        match stock.get(sku) {
+            Some(count) => println!("{sku} {count}"),
+            None => println!("{sku} missing"),
+        }
+    }
+}
+```
+
+Expected output:
+
+```text
+total 6
+A-1 3
+B-2 2
+C-3 1
+```
+
+The sum is order-independent, and the report is ordered by an explicit array of keys you
+control. Replace the second loop with `for (sku, count) in &stock` and the same three lines
+appear **in an arbitrary order** — possibly different on your machine, and possibly different
+between two runs of the same binary. There is no correct output to write down for that
+version, which is exactly why the deterministic pattern above exists.
+
+Keys must be hashable and comparable by equality. Deriving both is the usual route, and it
+works for composite keys:
+
+```rust
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Cell {
+    row: u8,
+    col: u8,
+}
+
+fn main() {
+    let mut grid: HashMap<Cell, &str> = HashMap::new();
+    grid.insert(Cell { row: 0, col: 0 }, "start");
+    grid.insert(Cell { row: 1, col: 2 }, "exit");
+    println!("{:?}", grid.get(&Cell { row: 1, col: 2 }));
+    println!("{:?}", grid.get(&Cell { row: 9, col: 9 }));
+    println!("len {}", grid.len());
+}
+```
+
+Expected output:
+
+```text
+Some("exit")
+None
+len 2
+```
+
+Two `Cell` values with the same fields are the same key — equality is by value, not by
+identity. Floating-point numbers cannot be keys: they provide neither the equality nor the
+hashing the table requires, which is the same reason they resist ordering.
+
+Reference tables. Map surface:
+
+| # | Call | Receiver | Result |
+| --- | --- | --- | --- |
+| 1 | `HashMap::new()` | — | empty, no allocation |
+| 2 | `HashMap::with_capacity(n)` | — | room for at least `n` entries |
+| 3 | `insert(k, v)` | `&mut self` | `Option<V>`, the previous value |
+| 4 | `get(k)` / `get_mut(k)` | `&self` / `&mut self` | `Option<&V>` / `Option<&mut V>` |
+| 5 | `contains_key(k)` | `&self` | `bool` |
+| 6 | `remove(k)` | `&mut self` | `Option<V>`, owned |
+| 7 | `entry(k).or_insert(v)` | `&mut self` | `&mut V`, inserting `v` if vacant |
+| 8 | `entry(k).or_default()` | `&mut self` | `&mut V`, inserting the default if vacant |
+| 9 | `len()` / `is_empty()` / `capacity()` | `&self` | counts |
+| 10 | `keys()` / `values()` / `values_mut()` | `&self` / `&mut self` | iterators, arbitrary order |
+| 11 | `clear()` | `&mut self` | removes all entries |
+
+Set surface:
+
+| # | Call | Receiver | Result |
+| --- | --- | --- | --- |
+| 1 | `HashSet::new()` / `with_capacity(n)` | — | empty set |
+| 2 | `insert(v)` | `&mut self` | `bool`: true if newly added |
+| 3 | `contains(v)` | `&self` | `bool` |
+| 4 | `remove(v)` | `&mut self` | `bool`: true if it was present |
+| 5 | `len()` / `is_empty()` | `&self` | counts |
+| 6 | `iter()` | `&self` | iterator, arbitrary order |
+
+## 4. Sets: membership without values
+
+A `HashSet` is a map whose values are all the same unit value — the standard library
+documents it as exactly that. You keep the key half of the machinery and drop the value
+half, so the API reads in terms of membership rather than lookup.
+
+```rust
+use std::collections::HashSet;
+
+fn main() {
+    let mut seen: HashSet<&str> = HashSet::new();
+    println!("{}", seen.insert("A-1"));
+    println!("{}", seen.insert("B-2"));
+    println!("{}", seen.insert("A-1"));
+    println!("len {}", seen.len());
+    println!("{}", seen.contains("B-2"));
+    println!("{}", seen.remove("C-3"));
+
+    let words = ["alpha", "beta", "alpha", "gamma", "beta"];
+    let mut unique: Vec<&str> = Vec::new();
+    for word in words {
+        if seen.insert(word) {
+            unique.push(word);
+        }
+    }
+    println!("{unique:?}");
+}
+```
+
+Expected output:
+
+```text
+true
+true
+false
+len 2
+true
+false
+["alpha", "beta", "gamma", "A-1", "B-2"]
+```
+
+`insert` answers "was this new?", which makes deduplication a one-liner inside a loop — and
+because the *vector* records first-seen order, the printed order is deterministic even
+though the set's own iteration order is not. That combination is the standard answer to
+"deduplicate but keep the order": a set for membership, a sequence for order.
+
+Note what the output above proves: `seen` already held `A-1` and `B-2` from the first three
+calls, so the loop's `insert` returns false for those and they land at the end of `unique`
+only because they were never re-added — the vector contains the three new words plus the
+two skus that the loop itself inserted. Read it as a trace, not as a dedup of `words` alone.
+A clean dedup starts from an empty set:
+
+```rust
+use std::collections::HashSet;
+
+fn main() {
+    let words = ["alpha", "beta", "alpha", "gamma", "beta"];
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut unique: Vec<&str> = Vec::new();
+    for word in words {
+        if seen.insert(word) {
+            unique.push(word);
+        }
+    }
+    println!("{unique:?}");
+    println!("unique {}", seen.len());
+}
+```
+
+Expected output:
+
+```text
+["alpha", "beta", "gamma"]
+unique 3
+```
+
+## 5. Worked example: the roster and the word tally
+
+The roster store keeps its exact behaviour and messages; only the lookup structure changes:
+
+| # | Before | After | Effect |
+| --- | --- | --- | --- |
+| 1 | vector of items, scanned by sku | map from sku to count | lookup is a hash, not a walk |
+| 2 | duplicate check scans every item | `contains_key` | one lookup instead of n comparisons |
+| 3 | total walks the vector | total walks `values()` | same sum, unspecified order, same result |
+| 4 | insertion order preserved | no order promised | keep a key list if order matters |
+
+```rust
+use std::collections::HashMap;
+
+struct Store {
+    stock: HashMap<String, u32>,
+}
+
+impl Store {
+    fn new() -> Store {
+        Store { stock: HashMap::new() }
+    }
+
+    fn add(&mut self, sku: &str, count: u32) -> Result<(), &'static str> {
+        if self.stock.contains_key(sku) {
+            return Err("duplicate sku");
+        }
+        self.stock.insert(sku.to_string(), count);
+        Ok(())
+    }
+
+    fn count_of(&self, sku: &str) -> Option<u32> {
+        match self.stock.get(sku) {
+            Some(count) => Some(*count),
+            None => None,
+        }
+    }
+
+    fn total(&self) -> u32 {
+        let mut sum = 0;
+        for count in self.stock.values() {
+            sum += *count;
+        }
+        sum
+    }
+}
+
+fn main() {
+    let mut store = Store::new();
+    println!("{:?}", store.add("A-1", 3));
+    println!("{:?}", store.add("B-2", 2));
+    println!("{:?}", store.add("A-1", 9));
+    println!("{:?}", store.count_of("B-2"));
+    println!("{:?}", store.count_of("C-3"));
+    println!("total {}", store.total());
+    println!("items {}", store.stock.len());
+}
+```
+
+Expected output:
+
+```text
+Ok(())
+Ok(())
+Err("duplicate sku")
+Some(2)
+None
+total 5
+items 2
+```
+
+Same totals, same rejection message, same absence for an unknown sku. The `add` above still
+does two lookups on the success path — `contains_key`, then `insert`. The entry API collapses
+that to one, and Exercise 7 asks you to write it.
+
+The word tally is the same upgrade applied to text, and it is the core of the log analyzer
+at the end of this Part:
+
+```rust
+use std::collections::HashMap;
+
+fn tally(line: &str) -> HashMap<&str, usize> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for word in line.split_whitespace() {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn main() {
+    let line = "the quick brown fox jumps over the lazy dog the end";
+    let counts = tally(line);
+    println!("distinct {}", counts.len());
+    println!("{:?}", counts.get("the"));
+    println!("{:?}", counts.get("fox"));
+    println!("{:?}", counts.get("cat"));
+
+    let mut total = 0;
+    for count in counts.values() {
+        total += count;
+    }
+    println!("total {total}");
+}
+```
+
+Expected output:
+
+```text
+distinct 9
+Some(3)
+Some(1)
+None
+total 11
+```
+
+Eleven words, nine distinct, `the` three times. The returned map borrows the line — the keys
+are views into the caller's text, so nothing is copied per word. That is also why the
+signature needs no lifetime annotation: one input reference, one output, elision ties them
+together.
+
+## 6. Engineering notes
+
+**Choose the key type deliberately.** `String` keys own their text and accept `&str`
+lookups. `&str` keys borrow and are ideal when the source text outlives the map — as in the
+tally above. Composite keys work by deriving equality and hashing. A key type that owns
+nothing and borrows nothing is usually the cheapest.
+
+**Preallocate when the count is known.** `with_capacity(n)` avoids the incremental growth
+and rehashing that a bulk load would otherwise trigger. As with the other collections,
+capacity is a promise about room, not a count of contents.
+
+**Prefer entry over get-then-insert.** One lookup instead of two, and no window in which the
+key is absent between the check and the write.
+
+**Keep order outside the map when you need it.** Three patterns, all valid: a vector of keys
+in the order you want; a vector of `(key, value)` pairs alongside the map; or an ordered map
+type, which is the next page's subject. Do not sort a map's iteration output and hope — the
+map itself still has no order.
+
+**Small collections may not need a map at all.** For a handful of entries, a linear scan over
+a vector is often faster: hashing costs something, and the vector's contiguous memory is
+cheap to walk. Measure before replacing a three-element scan; the map wins as n grows, not
+at n = 3.
+
+:::tip Report deterministically
+
+If a program's output is compared in tests or by a reader, never print a map's iteration
+directly. Iterate an explicit key list, or aggregate into an order-independent number. This
+one habit removes an entire class of flaky test.
+
+:::
+
+## 7. Common misconceptions
+
+:::warning Iteration follows insertion order
+
+It does not. Iteration visits buckets, and bucket placement depends on the hash and the
+table's size. With the randomly seeded default hasher the order can even change between runs
+of the same program. If order matters, store it explicitly.
+
+:::
+
+:::warning A hash map is always faster than a vector
+
+Average constant time is not "always faster". Hashing has a fixed cost, lookups chase
+memory, and tiny collections fit in a cache line or two. A three-element scan can beat a map;
+a million-element scan will not.
+
+:::
+
+:::warning get returns the value
+
+`get` returns `Option<&V>` — a borrow. You cannot move a `String` out of a map through it;
+clone if you need an owned copy, or `remove` if the entry should leave. `get_mut` gives
+`Option<&mut V>` for in-place updates.
+
+:::
+
+:::warning Any type can be a key
+
+A key must support hashing and equality, and the two must agree. Floats support neither in
+the required form, so they cannot be keys. Deriving both on your own types is the normal
+route; a hand-written implementation that breaks the agreement produces a map that loses
+entries.
+
+:::
+
+:::warning insert fails when the key already exists
+
+`insert` overwrites and hands you the old value. If duplicates must be rejected, say so
+explicitly — with `contains_key` or the entry API — and return your own error.
+
+:::
+
+:::warning or_insert only builds the default when it is needed
+
+`or_insert(value)` evaluates `value` at the call, every time, even when the key is present.
+For cheap defaults like `0` that is irrelevant. For an expensive construction it is wasted
+work; the lazy variant takes a closure and comes with the next chapter.
+
+:::
+
+## 8. Summary
+
+1. A hash table maps a key's hash to a bucket; equality resolves collisions. Lookups,
+   inserts and removals are constant time on average, linear in the worst case.
+2. `insert` returns the previous value, `get` borrows, `remove` hands back ownership,
+   `contains_key` answers with a bool.
+3. The entry API does update-or-insert in one lookup: `entry(k).or_insert(v)` yields
+   `&mut V`. Its argument is evaluated eagerly.
+4. Iteration order is unspecified and can vary between runs. Print through an explicit key
+   list or aggregate; never compare raw iteration output.
+5. `HashSet` is the key half of a map: `insert` returns whether the value was new, which
+   makes ordered deduplication a set plus a vector.
+6. Keys need agreeing hash and equality; floats have neither. Preallocate for bulk loads,
+   and keep a vector for very small collections.
+
+### Self-check
+
+1. What does `insert` return when the key is already present?
+
+:::details Solution
+
+1. `Some(old_value)` — the value that was replaced.
+2. `None` when the key is new.
+3. It never signals a duplicate as an error; rejecting duplicates is your policy.
+
+:::
+
+2. Why can two different keys end up in the same bucket, and how is the right one found?
+
+:::details Solution
+
+1. The hash is reduced to a bucket index, so different hashes can map to the same index.
+2. The bucket is searched and keys are compared by equality.
+3. Hence the contract: equal keys must hash equally, or lookup can miss an entry that exists.
+
+:::
+
+3. A test prints `for (k, v) in &map` and fails on another machine. What is wrong?
+
+:::details Solution
+
+1. The test asserts an unspecified order.
+2. The default hasher is randomly seeded, so order can differ even between runs.
+3. Fix the test: iterate an explicit key list, or compare an order-independent aggregate.
+
+:::
+
+4. Counting words: why is `*counts.entry(w).or_insert(0) += 1` better than get-then-insert?
+
+:::details Solution
+
+1. One lookup instead of two on the miss path.
+2. No gap between checking absence and inserting.
+3. It returns `&mut usize`, so the increment applies to the stored value directly.
+
+:::
+
+5. How do you deduplicate a list while keeping first-seen order?
+
+:::details Solution
+
+1. Walk the list with a `HashSet` and a `Vec` together.
+2. `if seen.insert(item) { unique.push(item) }` — push only when the set says it was new.
+3. The vector supplies the order; the set supplies cheap membership.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: HashMap](https://doc.rust-lang.org/std/collections/struct.HashMap.html) — the type's contract, capacity behaviour, and the hashing requirements for keys.
+2. [std: HashSet](https://doc.rust-lang.org/std/collections/struct.HashSet.html) — the set surface, documented as a map with unit values.
+3. [std: Entry](https://doc.rust-lang.org/std/collections/hash_map/enum.Entry.html) — occupied and vacant variants, and the update-or-insert methods.
+4. [The Book, ch. 8.3: Hash Maps](https://doc.rust-lang.org/book/ch08-03-hash-maps.html) — tutorial framing of ownership and the entry API.
