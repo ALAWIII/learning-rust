@@ -1,0 +1,669 @@
+---
+title: "Exercises: Vec"
+description: Ten exercises on capacity and growth, indexing versus get, the borrow checker at growth points, cost-aware removal, and upgrading the P3 roster.
+page_id: 06.01.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 1 · Vec
+tier: Core
+Prerequisites: 06.01.01 lesson — Vec
+time: "~75 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Vec
+
+Ten problems, rising difficulty: vocabulary → building → predicting growth → reading
+access code → diagnosing the borrow error → debugging an off-by-one → refactoring a
+removal loop → a bounded-buffer abstraction → an interleaving algorithm → the roster
+upgrade with duplicate rejection.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Where a capacity value is an implementation detail,
+the exercise says so — check the guaranteed parts exactly. No closures anywhere: the
+hand-written loops here are deliberate, and 06.04.01 replaces them.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented
+guarantee, implementation detail, or neither):
+
+| # | Statement |
+| --- | --- |
+| 1 | `Vec::new()` allocates a small buffer immediately |
+| 2 | `capacity()` is the number of elements currently stored |
+| 3 | A push below capacity cannot reallocate |
+| 4 | Growth may move every element to a new address |
+| 5 | The current growth factor is a language guarantee |
+
+:::details Hint
+
+Two of these are about the len/capacity distinction; three are about what the std docs
+promise versus choose. Re-read the guarantees table in §2 of the lesson.
+
+:::
+
+:::details Solution
+
+1. False. `new()` does not allocate until the first push — documented guarantee.
+2. False. That is `len`; capacity is room before reallocation — documented definitions.
+3. True. The reported capacity is "completely accurate, and can be relied on" — documented
+   guarantee.
+4. True. Reallocation allocates a new buffer and moves the elements — documented behavior;
+   this is why stale references are rejected.
+5. False. The docs explicitly decline to guarantee any growth strategy; only amortized
+   O(1) push is promised. The factor is an implementation detail.
+
+Why it matters: every prediction exercise below rests on sorting promises from choices.
+
+:::
+
+## Exercise 2 ★ — Build, shrink, regrow (syntax)
+
+Write a complete program that: creates an empty `Vec<f64>`; pushes `7.0`, `21.5`, `-3.0`;
+prints the vector with `{:?}` and its len; pops once and prints the result with `{:?}`;
+pushes `12.0`; prints the vector again. Acceptance — exact output:
+
+```text
+[7.0, 21.5, -3.0] len 3
+Some(-3.0)
+[7.0, 21.5, 12.0]
+```
+
+:::details Hint
+
+`push` and `pop` need `mut`. `pop` returns an `Option<f64>` — print it directly with
+`{:?}`; do not unwrap it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the vector is built and shrunk through `&mut self` methods; `pop` hands back
+   the removed element as `Some`, or `None` when empty.
+2. Code:
+
+```rust
+fn main() {
+    let mut readings: Vec<f64> = Vec::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    println!("{readings:?} len {}", readings.len());
+    let last = readings.pop();
+    println!("{last:?}");
+    readings.push(12.0);
+    println!("{readings:?}");
+}
+```
+
+3. Notes: the type annotation is optional once `push(7.0)` fixes the element type.
+   `vec![7.0, 21.5, -3.0]` would build the same starting vector in one line; the push
+   version is here to make the mutation visible.
+
+:::
+
+## Exercise 3 ★★ — Predict the reallocation points (prediction)
+
+Assume the allocator hands back exactly the requested capacity, so `with_capacity(4)`
+starts at capacity 4 and growth doubles from there. Predict the full output:
+
+```rust
+fn main() {
+    let mut v = Vec::with_capacity(4);
+    let start = v.capacity();
+    for value in 1..=6 {
+        v.push(value);
+        println!("len {} same-buffer {}", v.len(), v.capacity() == start);
+    }
+}
+```
+
+Then answer: which rows are guaranteed regardless of the assumption, and which depend on
+it?
+
+:::details Hint
+
+A push reallocates exactly when `len == capacity` at the moment of the push. Walk the two
+counts side by side.
+
+:::
+
+:::details Solution
+
+1. Reasoning: capacity starts at 4 (by the stated assumption). Pushes at len 0–3 fit; the
+   push at len 4 must reallocate; capacity becomes 8, so the push at len 5 fits.
+2. Expected output:
+
+```text
+len 1 same-buffer true
+len 2 same-buffer true
+len 3 same-buffer true
+len 4 same-buffer true
+len 5 same-buffer false
+len 6 same-buffer false
+```
+
+3. Notes: rows 1–4 are guaranteed unconditionally — `with_capacity(4)` promises at least
+   4, so the first four pushes cannot reallocate. Rows 5–6 depend on the assumption: if
+   the allocator had returned more than 4, the fifth push might still fit. The lesson's
+   rule holds everywhere: the fact of reallocation at `len == capacity` is a promise; the
+   capacity values are not.
+
+:::
+
+## Exercise 4 ★★ — Two doors, one vector (code reading)
+
+Predict the output, then answer: which line would panic if its index were replaced by
+`readings.len()`, and what do `first()` and `last()` return on an empty vector?
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    println!("{}", readings[0]);
+    println!("{:?}", readings.get(3));
+    println!("{:?}", readings.first());
+    println!("{:?}", readings.last());
+    println!("{:?}", readings.get(readings.len()));
+}
+```
+
+:::details Hint
+
+`{}` is Display, `{:?}` is Debug (02.06.01) — they render `7.0` differently. `len` is
+never a valid index.
+
+:::
+
+:::details Solution
+
+1. Reasoning: index 0 exists; index 3 and index `len` are out of range, but `get` reports
+   that as `None`. `first`/`last` borrow the ends.
+2. Expected output:
+
+```text
+7
+None
+Some(7.0)
+Some(-3.0)
+None
+```
+
+3. Notes: the first line prints `7` because Display omits the trailing `.0`; Debug keeps
+   it. Replacing `readings[0]` with `readings[readings.len()]` panics — that is the only
+   indexing line. On an empty vector `first()` and `last()` return `None`; they never
+   panic. `get(readings.len())` is the idiomatic "one past the end" probe: always `None`.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile:
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let first = &v[0];
+    v.push(4);
+    println!("{first}");
+}
+```
+
+1. State the rule it breaks, in prose, naming the three relevant lines.
+2. Explain why the rejection stands even if this push would not reallocate.
+3. Give two different repairs that compile, and their output.
+
+:::details Hint
+
+Aliasing XOR mutability (03.05.01), plus borrow liveness (03.06.01). One repair removes
+the borrow; the other shortens its life.
+
+:::
+
+:::details Solution
+
+1. Rule: `first` (line 3) is a shared borrow into `v`'s buffer; `push` (line 4) needs an
+   exclusive borrow of `v`; the shared borrow is still live at line 5, where `first` is
+   used. Shared and mutable borrows may not overlap — E0502. Growth may relocate the
+   buffer, which would leave `first` dangling.
+2. The checker reasons from `push`'s contract, which permits reallocation on any push at
+   `len == capacity`. It does not track today's capacity; the analysis is conservative —
+   sound, not complete (03.01.01).
+3. Repairs — copy the value (i32 is Copy), or end the borrow before the push:
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let first = v[0];
+    v.push(4);
+    println!("{first}");
+    println!("{v:?}");
+}
+```
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let first = &v[0];
+    println!("{first}");
+    v.push(4);
+    println!("{v:?}");
+}
+```
+
+Both print:
+
+```text
+1
+[1, 2, 3, 4]
+```
+
+Notes: for a non-Copy element (say `String`), the copy repair becomes `clone()` — a real
+cost (03.04.01) — or restructure so the borrow ends first.
+
+:::
+
+## Exercise 6 ★★★ — The off-by-one that panics (debugging)
+
+This program prints three values and then panics. Find the bug, explain it, and give two
+fixes: one keeping the `while` loop, one replacing it with iteration.
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut i = 0;
+    while i <= readings.len() {
+        println!("{}", readings[i]);
+        i += 1;
+    }
+}
+```
+
+:::details Hint
+
+Valid indices are `0..len` — half-open (02.05.01). What is the last value of `i` the
+condition admits?
+
+:::
+
+:::details Solution
+
+1. Reasoning: `i <= readings.len()` admits `i == 3`, which is not a valid index; the
+   fourth iteration indexes one past the end. Output before the panic:
+
+```text
+7
+21.5
+-3
+```
+
+   then a panic whose message is, in current wording (paraphrased, flagged): index out of
+   bounds, the len is 3 but the index is 3.
+2. Fixes:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut i = 0;
+    while i < readings.len() {
+        println!("{}", readings[i]);
+        i += 1;
+    }
+}
+```
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    for value in &readings {
+        println!("{value}");
+    }
+}
+```
+
+3. Notes: both print exactly the three lines and stop. The `for` version removes the
+   index entirely — the best fix for a full walk. Keep indexed access for cases that
+   genuinely need the position; then `0..len` or `i < len` is the invariant to maintain.
+
+:::
+
+## Exercise 7 ★★★ — Remove in place (refactoring)
+
+Task: delete every negative reading from a `Vec<f64>`, preserving the order of the rest.
+The starting version allocates a second vector:
+
+```rust
+fn keep_non_negative(readings: &mut Vec<f64>) {
+    let mut kept = Vec::new();
+    for value in readings.iter() {
+        if *value >= 0.0 {
+            kept.push(*value);
+        }
+    }
+    *readings = kept;
+}
+```
+
+1. Explain why the "obvious" one-liner — calling `readings.remove(...)` inside
+   `for value in readings.iter()` — is rejected.
+2. Refactor to an in-place version with no second allocation.
+3. State its worst-case cost, and name the O(1)-per-removal alternative and its trade-off.
+
+Acceptance: `vec![7.0, -1.0, 21.5, -3.0]` becomes `[7.0, 21.5]`; order preserved.
+
+:::details Hint
+
+For part 2: walk by index; after a removal the next element slides into the current
+position — do not advance past it.
+
+:::
+
+:::details Solution
+
+1. Reasoning for the rejection: `readings.iter()` holds a shared borrow of the vector for
+   the whole loop; `remove` needs `&mut self`. Same E0502 rule as Exercise 5 — mutation
+   during iteration is iterator invalidation's compile-time face.
+2. In-place refactor:
+
+```rust
+fn keep_non_negative(readings: &mut Vec<f64>) {
+    let mut i = 0;
+    while i < readings.len() {
+        if readings[i] < 0.0 {
+            readings.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn main() {
+    let mut readings = vec![7.0, -1.0, 21.5, -3.0];
+    keep_non_negative(&mut readings);
+    println!("{readings:?}");
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5]
+```
+
+3. Notes: each `remove` shifts the tail left — O(n) per removal, O(n²) worst case when
+   most elements are removed. If order does not matter, `swap_remove(i)` is O(1) per
+   removal (and still do not advance `i` after a swap — the swapped-in element is
+   unexamined). The parameter is `&mut Vec<f64>`, not `&mut [f64]`: changing length needs
+   the vector (03.10.01). The idiomatic one-liner `retain` takes a closure and arrives at
+   06.04.01 — this loop is what it replaces.
+
+:::
+
+## Exercise 8 ★★★ — A bounded recent-readings buffer (abstraction)
+
+Design `RecentReadings`, which keeps only the last three values pushed. Requirements:
+`new()` starts empty; `push(value)` appends and evicts the oldest when full;
+`as_slice()` exposes the contents as `&[f64]`. Acceptance table:
+
+| # | Action | Contents after |
+| --- | --- | --- |
+| 1 | push 7.0, 21.5, -3.0 | `[7.0, 21.5, -3.0]` |
+| 2 | push 12.0 | `[21.5, -3.0, 12.0]` |
+| 3 | push 0.5 | `[-3.0, 12.0, 0.5]` |
+
+Implement it with a `Vec`, print the contents after each stage, and name one alternative
+design with its trade-off. Several designs are valid.
+
+:::details Hint
+
+Evict with `remove(0)` when `len == 3`, then push. Preallocate so growth never happens
+after construction.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the invariant is `len <= 3`. Evicting before pushing maintains it, and with
+   capacity 3 the buffer never reallocates after the first pushes — the capacity contract
+   makes that predictable.
+2. Code:
+
+```rust
+struct RecentReadings {
+    items: Vec<f64>,
+}
+
+impl RecentReadings {
+    fn new() -> RecentReadings {
+        RecentReadings { items: Vec::with_capacity(3) }
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.items.len() == 3 {
+            self.items.remove(0);
+        }
+        self.items.push(value);
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        self.items.as_slice()
+    }
+}
+
+fn main() {
+    let mut recent = RecentReadings::new();
+    recent.push(7.0);
+    recent.push(21.5);
+    recent.push(-3.0);
+    println!("{:?}", recent.as_slice());
+    recent.push(12.0);
+    println!("{:?}", recent.as_slice());
+    recent.push(0.5);
+    println!("{:?}", recent.as_slice());
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+[21.5, -3.0, 12.0]
+[-3.0, 12.0, 0.5]
+```
+
+3. Notes: `remove(0)` shifts two elements — trivial at this size, O(n) in general.
+   Alternatives: `insert(0, value)` plus `truncate(3)` (same shifting, different order of
+   operations); a fixed `[f64; 3]` plus a cursor (02.03.01 — no allocation at all, more
+   bookkeeping); `VecDeque`, the ring-buffer collection built for eviction at both ends,
+   at 06.03.02. Exposing `&[f64]` keeps callers borrow-based, so the storage could change
+   again without touching them — the §5 lesson in miniature.
+
+:::
+
+## Exercise 9 ★★★★ — Interleave two sequences (algorithmic)
+
+Implement `fn interleave(a: &[i32], b: &[i32]) -> Vec<i32>`: take one element from `a`,
+then one from `b`, alternating; when one side runs out, append the rest of the other.
+Use a single allocation. Acceptance rows:
+
+| # | a | b | Result |
+| --- | --- | --- | --- |
+| 1 | `[1, 2, 3]` | `[10, 20, 30]` | `[1, 10, 2, 20, 3, 30]` |
+| 2 | `[1]` | `[10, 20, 30]` | `[1, 10, 20, 30]` |
+| 3 | `[]` | `[]` | `[]` |
+| 4 | `[1, 2]` | `[]` | `[1, 2]` |
+
+:::details Hint
+
+Two cursors, one `while` with an OR condition, and an `if` per side. The final length is
+`a.len() + b.len()` — preallocate it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: advance each cursor independently; a side contributes only while its cursor
+   is in range. The result length is known up front, so `with_capacity` eliminates growth
+   entirely.
+2. Code:
+
+```rust
+fn interleave(a: &[i32], b: &[i32]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() || j < b.len() {
+        if i < a.len() {
+            out.push(a[i]);
+            i += 1;
+        }
+        if j < b.len() {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out
+}
+
+fn main() {
+    println!("{:?}", interleave(&[1, 2, 3], &[10, 20, 30]));
+    println!("{:?}", interleave(&[1], &[10, 20, 30]));
+    println!("{:?}", interleave(&[], &[]));
+    println!("{:?}", interleave(&[1, 2], &[]));
+}
+```
+
+Expected output:
+
+```text
+[1, 10, 2, 20, 3, 30]
+[1, 10, 20, 30]
+[]
+[1, 2]
+```
+
+3. Notes: O(a + b) time, one allocation, indexing provably in range on both sides. The
+   parameters are `&[i32]`, so arrays and vectors both work (03.10.01). An iterator
+   version — `zip` plus a tail — arrives at 06.05.02; it expresses the same algorithm
+   without cursors. Both are valid; the indexed form is the one you can write today.
+
+:::
+
+## Exercise 10 ★★★★ — The roster rejects duplicates (integrated, open-ended)
+
+Extend the §5 store idea: `add` must reject a sku that is already present, returning
+`Result<(), &'static str>` with exactly P3's message `duplicate sku` (05.09.01). Counts
+stand in for P3's `Stock` to keep the program standalone. Acceptance — this program:
+
+```rust
+fn main() {
+    let mut store = Store::new();
+    println!("{:?}", store.add("A-1", 3));
+    println!("{:?}", store.add("B-2", 2));
+    println!("{:?}", store.add("A-1", 9));
+    println!("{}", store.total());
+    println!("{}", store.items.len());
+}
+```
+
+prints exactly:
+
+```text
+Ok(())
+Ok(())
+Err("duplicate sku")
+5
+2
+```
+
+Decide where the check lives, justify it, and name the cost of your design and the
+collection that would remove it.
+
+:::details Hint
+
+Scan before you push — the same `for item in &self.items` shape as `find`. The scan is a
+borrow that ends before the mutation, so §4 is satisfied.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the invariant "no duplicate skus" belongs at the boundary that admits
+   items — inside `add`, before the push — so no caller can forget it (boundary
+   validation, 04.05.01). The scan borrows `self.items` shared; the borrow ends when the
+   loop ends; the push then takes `&mut self` legally.
+2. Code:
+
+```rust
+#[derive(Debug)]
+struct Item {
+    sku: String,
+    stock: u32,
+}
+
+struct Store {
+    items: Vec<Item>,
+}
+
+impl Store {
+    fn new() -> Store {
+        Store { items: Vec::new() }
+    }
+
+    fn add(&mut self, sku: &str, stock: u32) -> Result<(), &'static str> {
+        for item in &self.items {
+            if item.sku == sku {
+                return Err("duplicate sku");
+            }
+        }
+        self.items.push(Item { sku: sku.to_string(), stock });
+        Ok(())
+    }
+
+    fn total(&self) -> u32 {
+        let mut sum = 0;
+        for item in &self.items {
+            sum += item.stock;
+        }
+        sum
+    }
+}
+
+fn main() {
+    let mut store = Store::new();
+    println!("{:?}", store.add("A-1", 3));
+    println!("{:?}", store.add("B-2", 2));
+    println!("{:?}", store.add("A-1", 9));
+    println!("{}", store.total());
+    println!("{}", store.items.len());
+}
+```
+
+3. Notes: the rejected `A-1` never enters the vector — total stays 5, len stays 2, and
+   the message is byte-for-byte P3's. The scan is O(n) per add, so bulk loading is O(n²);
+   a `HashSet` of skus makes the membership test O(1) on average — 06.03.01. Valid
+   variants: a separate `try_add` keeping an infallible `add` for trusted paths; returning
+   P3's typed `InventoryError` instead of `&'static str` (05.03.01 — the right move inside
+   P3 itself); checking with a `find`-style helper to share the scan. What is not valid:
+   pushing first and checking later — the invariant would be broken between the two
+   steps, and §4's borrow rule would reject the naive version anyway.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate Vec's documented guarantees from its implementation choices;
+- [ ] predict len and reallocation points across push, pop and with_capacity;
+- [ ] choose indexing or get by policy and defend the choice;
+- [ ] name the E0502 rule and repair a borrow-across-growth program two ways;
+- [ ] debug an off-by-one index panic and remove the index entirely;
+- [ ] refactor a copy-based filter into an in-place loop and state its cost;
+- [ ] build a small borrow-based abstraction over a Vec;
+- [ ] implement an indexed two-cursor algorithm with one allocation; and
+- [ ] enforce a roster invariant at the boundary with the exact preserved message.
