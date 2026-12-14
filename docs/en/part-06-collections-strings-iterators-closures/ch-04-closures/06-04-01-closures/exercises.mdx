@@ -1,0 +1,807 @@
+---
+title: "Exercises: Closures"
+description: Ten exercises on capture modes, the Fn family, move semantics, Option and Result combinators, lazy versus eager construction, and the collection retrofits.
+page_id: 06.04.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 4 · Closures
+tier: Core
+Prerequisites: 06.04.01 lesson — Closures
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Closures
+
+Ten problems, rising difficulty: capture vocabulary → writing the three families →
+predicting `move` → reading a combinator chain → two rejections → proving laziness →
+refactoring error `match`es → the collection retrofits → a fallible pipeline → lazy context
+with a counted build.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Acceptance output is
+given in `text` blocks. The last exercise uses `anyhow`; its manifest line is printed there.
+Iterator adaptors are still ahead — every closure here goes to a method on `Option`,
+`Result`, a collection, or to your own function.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which capture, which family (comprehension)
+
+For each closure body, say how the mentioned variable is captured and which family the
+closure belongs to. Assume no `move` keyword.
+
+| # | Body | Variable |
+| --- | --- | --- |
+| 1 | `\|\| println!("{name}")` | `name: String` |
+| 2 | `\|\| { total += 1; total }` | `total: i32` |
+| 3 | `move \|\| name` | `name: String` |
+| 4 | `\|\| readings.len()` | `readings: Vec<f64>` |
+| 5 | `\|\| items.push(1)` | `items: Vec<i32>` |
+
+:::details Hint
+
+Capture follows the use; the family follows what the body does with the capture. Row 3 adds
+`move`, which changes one of those two answers only.
+
+:::
+
+:::details Solution
+
+1. Shared borrow; `Fn`. Reading only.
+2. Mutable borrow; `FnMut`. The binding needs `mut` to be called.
+3. By value (moved); `FnOnce`, because the body hands the `String` out and consumes it.
+4. Shared borrow; `Fn`. `len` takes `&self`.
+5. Mutable borrow; `FnMut`. `push` takes `&mut self`.
+
+Why it matters: rows 3 and 1 use the same variable and differ only in `move` and in what
+the body does — the two axes are independent, and conflating them is the most common
+closure mistake.
+
+:::
+
+## Exercise 2 ★ — Write all three families (syntax)
+
+Write a complete program with three closures: one that reads a captured `i32` and adds it
+to its argument; one that mutates a captured counter and returns the new count; one `move`
+closure that consumes a captured `String` and returns it. Call the first once, the second
+twice, the third once. Acceptance — exact output:
+
+```text
+15
+1
+2
+A-1
+```
+
+:::details Hint
+
+The mutating closure's binding needs `mut`, and so does the counter. The consuming closure
+takes `move` and returns the captured value directly.
+
+:::
+
+:::details Solution
+
+1. Reasoning: three receivers, three call patterns — `&self`, `&mut self`, `self`.
+2. Code:
+
+```rust
+fn main() {
+    let base = 10;
+    let add = |x: i32| x + base;
+    println!("{}", add(5));
+
+    let mut count = 0;
+    let mut tick = || {
+        count += 1;
+        count
+    };
+    println!("{}", tick());
+    println!("{}", tick());
+
+    let tag = String::from("A-1");
+    let consume = move || tag;
+    println!("{}", consume());
+}
+```
+
+3. Notes: `add` is `Fn` and could be called any number of times. `tick` is `FnMut`; removing
+   either `mut` is a compile error, for two different reasons. `consume` is `FnOnce`; a
+   second call would use a moved value. Nothing here needs a type annotation because the
+   first call fixes each signature.
+
+:::
+
+## Exercise 3 ★★ — Predict move and Copy (prediction)
+
+Predict the full output, then say which extra line would fail to compile if uncommented at
+the end.
+
+```rust
+fn main() {
+    let factor = 2;
+    let scale = |x: i32| x * factor;
+    println!("{}", scale(5));
+    println!("{factor}");
+
+    let mut total = 0;
+    let mut add = |x: i32| total += x;
+    add(3);
+    add(4);
+    println!("{total}");
+
+    let name = String::from("A-1");
+    let own = move || name.len();
+    println!("{}", own());
+    // println!("{name}");
+}
+```
+
+:::details Hint
+
+`factor` is borrowed, not moved — there is no `move` on `scale`. The last closure has
+`move`, and `String` is not `Copy`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `scale` captures `factor` by shared borrow, so the original stays usable.
+   `add` captures `total` mutably; after its last call the borrow is dead, so printing
+   `total` is legal. `own` takes ownership of `name`.
+2. Expected output:
+
+```text
+10
+2
+7
+3
+```
+
+3. Notes: the commented line fails — `name` was moved into `own`. Note that `own` is still
+   `Fn`, not `FnOnce`: it owns the string but only reads it, so it can be called repeatedly.
+   Ownership and callability are separate axes.
+
+:::
+
+## Exercise 4 ★★ — Read the chain (code reading)
+
+Predict the output, and explain why one closure needs `*v` and another does not.
+
+```rust
+fn main() {
+    let values = [4.0, 9.0, 16.0];
+    let first = values.first().copied();
+    println!("{:?}", first.map(|v| v.sqrt()));
+    println!("{:?}", first.filter(|v| *v > 5.0));
+    println!("{}", first.is_some_and(|v| v > 5.0));
+    println!("{:?}", first.inspect(|v| println!("saw {v}")));
+    println!("{}", first.unwrap_or_else(|| 0.0));
+}
+```
+
+:::details Hint
+
+`first` is `Option<f64>` and `f64` is `Copy`, so every method can consume it. Check which
+methods hand the closure a value and which hand it a reference.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the first element is 4.0; its square root is exactly 2.0. `filter` and
+   `is_some_and` test against 5.0 and both fail. `inspect` prints and passes the value on.
+2. Expected output:
+
+```text
+Some(2.0)
+None
+false
+saw 4.0
+Some(4.0)
+4
+```
+
+3. Notes: `filter` and `inspect` pass `&f64`, hence `*v`; `map` and `is_some_and` pass `f64`
+   by value. The last line prints `4` rather than `4.0` because it uses Display, not Debug.
+   `first` survives all five calls only because `f64` is `Copy` — with a `String` payload
+   the first consuming call would end it.
+
+:::
+
+## Exercise 5 ★★ — Two rejections (error diagnosis)
+
+Both programs are rejected. State the rule for each and give a corrected version.
+
+```rust
+fn main() {
+    let mut count = 0;
+    let bump = || count += 1;
+    bump();
+    println!("{count}");
+}
+```
+
+```rust
+fn main() {
+    let label = String::from("A-1");
+    let take = move || label;
+    let first = take();
+    let second = take();
+    println!("{first} {second}");
+}
+```
+
+:::details Hint
+
+The first is about the closure binding's mutability, not the counter's. The second is about
+how many times a consuming closure can be called.
+
+:::
+
+:::details Solution
+
+1. First rule: the closure mutates a capture, so calling it needs `&mut self` on the
+   closure. The binding must be declared `mut`. Correction:
+
+```rust
+fn main() {
+    let mut count = 0;
+    let mut bump = || count += 1;
+    bump();
+    println!("{count}");
+}
+```
+
+Expected output:
+
+```text
+1
+```
+
+2. Second rule: the body moves the captured `String` out, making the closure `FnOnce`. The
+   first call consumes it; the second is a use of a moved value. Correction — call once, or
+   borrow instead of consuming:
+
+```rust
+fn main() {
+    let label = String::from("A-1");
+    let take = move || label;
+    let first = take();
+    println!("{first}");
+
+    let other = String::from("B-2");
+    let peek = move || other.len();
+    println!("{}", peek());
+    println!("{}", peek());
+}
+```
+
+Expected output:
+
+```text
+A-1
+3
+3
+```
+
+3. Notes: `peek` owns its string but only reads it, so it is `Fn` and callable twice — the
+   same distinction as Exercise 3. If you genuinely need the value twice, clone it out or
+   restructure so the closure returns a borrow of something it still owns.
+
+:::
+
+## Exercise 6 ★★★ — Prove the laziness (debugging)
+
+This counting loop builds a fresh vector on every iteration, even when the key is present:
+
+```rust
+use std::collections::HashMap;
+
+fn build(builds: &mut usize) -> Vec<u32> {
+    *builds += 1;
+    Vec::new()
+}
+
+fn main() {
+    let mut counts: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut eager = 0;
+    for word in ["a", "b", "a"] {
+        let value = build(&mut eager);
+        counts.entry(word).or_insert(value);
+    }
+    println!("eager {eager}");
+}
+```
+
+1. Explain why three vectors are built for two distinct keys.
+2. Rewrite the loop so the constructor runs only for vacant keys, and prove it with the
+   same counter.
+3. Give the output of a program that runs both versions.
+
+:::details Hint
+
+`or_insert` takes a value; `or_insert_with` takes something callable. A closure capturing
+the counter mutably can call `build` for you.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `or_insert(value)` evaluates its argument before the call, so `build` runs
+   once per iteration regardless of whether the entry is occupied. Two of the three vectors
+   are dropped unused.
+2. Code with both versions:
+
+```rust
+use std::collections::HashMap;
+
+fn build(builds: &mut usize) -> Vec<u32> {
+    *builds += 1;
+    Vec::new()
+}
+
+fn main() {
+    let mut counts: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut eager = 0;
+    for word in ["a", "b", "a"] {
+        let value = build(&mut eager);
+        counts.entry(word).or_insert(value);
+    }
+    println!("eager {eager}");
+
+    let mut lazy_counts: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut lazy = 0;
+    for word in ["a", "b", "a"] {
+        lazy_counts.entry(word).or_insert_with(|| build(&mut lazy));
+    }
+    println!("lazy {lazy}");
+}
+```
+
+Expected output:
+
+```text
+eager 3
+lazy 2
+```
+
+3. Notes: the two mutable borrows in the lazy loop are of different variables — the map by
+   `entry`, the counter by the closure — so they do not conflict. The same eager/lazy pairing
+   appears in `unwrap_or` versus `unwrap_or_else` and `ok_or` versus `ok_or_else`; the fix is
+   always "pass something callable instead of a finished value".
+
+:::
+
+## Exercise 7 ★★★ — Retire the error matches (refactoring)
+
+Refactor both functions to combinator form, preserving every message byte for byte.
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    match trimmed.parse::<f64>() {
+        Ok(value) => Ok(value),
+        Err(_) => Err("not a number"),
+    }
+}
+
+fn run(text: &str) -> Result<f64, &'static str> {
+    match parse_reading(text) {
+        Ok(value) => {
+            if value >= 0.0 {
+                Ok(value)
+            } else {
+                Err("negative reading")
+            }
+        }
+        Err(reason) => Err(reason),
+    }
+}
+```
+
+Acceptance: for `["7", "-1", "x"]` the results are `Ok(7.0)`, `Err("negative reading")`,
+`Err("not a number")`.
+
+:::details Hint
+
+The first is `map_err`. The second is a fallible step chained onto a `Result` — extract the
+validation into its own function and chain it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `run` does two things — propagate the parse failure unchanged, and validate
+   the success value. The propagation arm is exactly what `and_then` does for free.
+2. Code:
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+fn non_negative(value: f64) -> Result<f64, &'static str> {
+    if value >= 0.0 {
+        Ok(value)
+    } else {
+        Err("negative reading")
+    }
+}
+
+fn run(text: &str) -> Result<f64, &'static str> {
+    parse_reading(text).and_then(non_negative)
+}
+
+fn main() {
+    for text in ["7", "-1", "x"] {
+        println!("{:?}", run(text));
+    }
+}
+```
+
+Expected output:
+
+```text
+Ok(7.0)
+Err("negative reading")
+Err("not a number")
+```
+
+3. Notes: the `Err(reason) => Err(reason)` arm was pure plumbing; `and_then` removes it and
+   with it the chance of accidentally rewriting the message. All three strings are
+   unchanged, so no migration table is needed. Extracting `non_negative` also makes the
+   validation reusable and independently testable — a benefit beyond brevity.
+
+:::
+
+## Exercise 8 ★★★ — The collection retrofits (refactoring)
+
+Rewrite both of these using the closure-taking helpers, keeping the outputs identical.
+
+```rust
+fn keep_non_negative(readings: &mut Vec<f64>) {
+    let mut i = 0;
+    while i < readings.len() {
+        if readings[i] < 0.0 {
+            readings.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+```
+
+```rust
+fn positions(words: &[&str]) -> Vec<(String, Vec<usize>)> {
+    let mut out: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut index = 0;
+    for word in words {
+        let mut found = false;
+        for entry in &mut out {
+            if entry.0 == *word {
+                entry.1.push(index);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            out.push((word.to_string(), vec![index]));
+        }
+        index += 1;
+    }
+    out
+}
+```
+
+Acceptance: `keep_non_negative` turns `[7.0, -1.0, 21.5, -3.0]` into `[7.0, 21.5]`;
+`positions(&["beta", "alpha", "beta"])` yields `beta` with `[0, 2]` and `alpha` with `[1]`,
+in first-seen order.
+
+:::details Hint
+
+`retain` for the first. For the second, a map with `or_insert_with` does the grouping; a
+separate vector of keys preserves first-seen order.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `retain` is the in-place filter with the index arithmetic handled for you.
+   For grouping, the map removes the linear scan; because a map has no order, a key vector
+   records first-seen order explicitly.
+2. Code:
+
+```rust
+use std::collections::HashMap;
+
+fn keep_non_negative(readings: &mut Vec<f64>) {
+    readings.retain(|value| *value >= 0.0);
+}
+
+fn positions(words: &[&str]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    let mut index = 0;
+    for word in words {
+        if groups.entry(*word).or_insert_with(Vec::new).is_empty() {
+            order.push(*word);
+        }
+        groups.entry(*word).or_insert_with(Vec::new).push(index);
+        index += 1;
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for word in order {
+        match groups.get(word) {
+            Some(list) => out.push((word.to_string(), list.clone())),
+            None => {}
+        }
+    }
+    out
+}
+
+fn main() {
+    let mut readings = vec![7.0, -1.0, 21.5, -3.0];
+    keep_non_negative(&mut readings);
+    println!("{readings:?}");
+    for (word, list) in positions(&["beta", "alpha", "beta"]) {
+        println!("{word} {list:?}");
+    }
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5]
+beta [0, 2]
+alpha [1]
+```
+
+3. Notes: the `is_empty` test is a legitimate way to detect "just created", but it does two
+   lookups per word and reads awkwardly. A cleaner design records the order in the same
+   branch that inserts, using the `Entry` enum's vacant case — worth rewriting that way as
+   an extension. `retain` is one pass and O(n); the original index loop was O(n²) in the
+   worst case because each removal shifts the tail. The clone in the output builder is the
+   price of returning owned lists; returning borrows would avoid it and tie the result's
+   lifetime to the map.
+
+:::
+
+## Exercise 9 ★★★★ — A fallible pipeline (algorithmic)
+
+Build `pipeline(text: &str) -> Result<f64, &'static str>` that parses, rejects non-finite
+values, rejects negatives, then doubles the value. Use combinators for the chaining, and
+reuse these exact messages: `empty input`, `not a number`, `not finite`, `negative reading`.
+Acceptance — this program:
+
+```rust
+fn main() {
+    for text in ["21.5", "-3", "abc", "   ", "inf"] {
+        println!("{:?}", pipeline(text));
+    }
+}
+```
+
+prints exactly:
+
+```text
+Ok(43.0)
+Err("negative reading")
+Err("not a number")
+Err("empty input")
+Err("not finite")
+```
+
+Then show how a table of non-capturing transforms could be applied with function pointers.
+
+:::details Hint
+
+Three fallible steps chain with `and_then`; the final doubling cannot fail, so it is `map`.
+`"inf".parse::<f64>()` succeeds — the finite check is what catches it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: each step either yields a value or short-circuits with its own message.
+   `and_then` propagates the first failure untouched, which is exactly the required
+   ordering: parse before finite before sign.
+2. Code:
+
+```rust
+fn parse(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+fn finite(value: f64) -> Result<f64, &'static str> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("not finite")
+    }
+}
+
+fn non_negative(value: f64) -> Result<f64, &'static str> {
+    if value >= 0.0 {
+        Ok(value)
+    } else {
+        Err("negative reading")
+    }
+}
+
+fn pipeline(text: &str) -> Result<f64, &'static str> {
+    parse(text)
+        .and_then(finite)
+        .and_then(non_negative)
+        .map(|value| value * 2.0)
+}
+
+fn scale(value: f64) -> f64 {
+    value * 2.0
+}
+
+fn offset(value: f64) -> f64 {
+    value + 1.0
+}
+
+fn main() {
+    for text in ["21.5", "-3", "abc", "   ", "inf"] {
+        println!("{:?}", pipeline(text));
+    }
+
+    let transforms: [fn(f64) -> f64; 2] = [scale, offset];
+    for transform in transforms {
+        println!("{}", transform(10.0));
+    }
+}
+```
+
+Expected output:
+
+```text
+Ok(43.0)
+Err("negative reading")
+Err("not a number")
+Err("empty input")
+Err("not finite")
+20
+11
+```
+
+3. Notes: the last stage is `map`, not `and_then`, because doubling cannot fail — using
+   `and_then` there would force you to wrap in `Ok` for no reason. Non-capturing closures
+   would work in the array too, coerced to `fn(f64) -> f64`; capturing ones would not, and
+   storing those needs indirection from a later chapter. Ordering matters: putting the sign
+   check before the finite check would report `negative reading` for `-inf`, a different
+   contract from the one specified.
+
+:::
+
+## Exercise 10 ★★★★ — Context that builds only on failure (integrated, open-ended)
+
+Write `read_size(text: &str, builds: &mut usize) -> anyhow::Result<usize>` that parses a
+`usize` and attaches the context `reading the batch size from "…"` **only when parsing
+fails**, incrementing `builds` each time the message is actually constructed. Then report
+the chain for a failure.
+
+The manifest line:
+
+```toml
+[dependencies]
+anyhow = "1"
+```
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let mut builds = 0;
+    println!("{}", read_size("3", &mut builds).is_ok());
+    println!("{}", read_size("abc", &mut builds).is_ok());
+    println!("builds {builds}");
+    match read_size("abc", &mut builds) {
+        Ok(size) => println!("{size}"),
+        Err(error) => {
+            for cause in error.chain() {
+                println!("{cause}");
+            }
+        }
+    }
+}
+```
+
+prints:
+
+```text
+true
+false
+builds 1
+reading the batch size from "abc"
+invalid digit found in string
+```
+
+Decide where the context belongs and justify it; name one place it would be wrong.
+
+:::details Hint
+
+`with_context` takes a closure; the closure can capture the counter mutably. Attach the
+context at the layer that knows the intent, not at the layer that knows the parser.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the parse layer knows only "this is not an integer"; the caller knows it was
+   reading a batch size. Context belongs at the caller's boundary, and it must be lazy so a
+   successful parse costs nothing. The counter makes the laziness observable rather than
+   asserted.
+2. Code:
+
+```rust
+use anyhow::{Context, Result};
+
+fn read_size(text: &str, builds: &mut usize) -> Result<usize> {
+    let trimmed = text.trim();
+    trimmed.parse::<usize>().with_context(|| {
+        *builds += 1;
+        format!("reading the batch size from {trimmed:?}")
+    })
+}
+
+fn main() {
+    let mut builds = 0;
+    println!("{}", read_size("3", &mut builds).is_ok());
+    println!("{}", read_size("abc", &mut builds).is_ok());
+    println!("builds {builds}");
+    match read_size("abc", &mut builds) {
+        Ok(size) => println!("{size}"),
+        Err(error) => {
+            for cause in error.chain() {
+                println!("{cause}");
+            }
+        }
+    }
+}
+```
+
+3. Notes: the first call succeeds and never runs the closure, so `builds` is 1 after two
+   calls — one failure, one message. The chain prints outward-in: your intent first, the
+   parser's reason second. Wrong placements: attaching context inside a generic parse
+   helper that cannot know the intent (every caller then gets the same useless message), or
+   attaching it at every layer so the chain repeats the same phrase three times. Valid
+   variants: a constant `.context("reading the batch size")` if the offending text is not
+   needed — cheaper and still lazy-free; or a typed error enum with a variant carrying the
+   input, if callers must match on the failure rather than read it. The counter is a test
+   device; in production code the same guarantee comes from choosing `with_context` by
+   habit.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] predict a closure's capture mode and `Fn` family from its body;
+- [ ] write and call `Fn`, `FnMut` and `FnOnce` closures, with the right `mut`s;
+- [ ] explain what `move` changes for `Copy` and non-`Copy` captures;
+- [ ] read an `Option` chain and say which closures receive a reference;
+- [ ] diagnose a non-`mut` closure binding and a twice-called `FnOnce`;
+- [ ] prove eager versus lazy construction with a counter;
+- [ ] replace hand-written error `match`es with `map_err` and `and_then`, messages intact;
+- [ ] retrofit `retain` and `or_insert_with` into earlier hand-written loops;
+- [ ] chain a fallible pipeline and apply non-capturing transforms as function pointers; and
+- [ ] attach lazy context at the right layer and report its chain.

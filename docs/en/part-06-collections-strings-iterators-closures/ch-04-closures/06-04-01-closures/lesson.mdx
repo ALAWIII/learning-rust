@@ -1,0 +1,793 @@
+---
+title: Closures
+description: Anonymous functions that capture their environment — capture modes, the Fn family, move, and the Option and Result combinators the earlier chapters were writing by hand.
+page_id: 06.04.01
+location: Part 6 · Collections, Strings, Iterators, Closures → 4 · Closures
+tier: Core
+Prerequisites: 06.03.02 — Choosing Collections
+time: "~60 min lesson + ~80 min exercises"
+format: Code and retrofits — you replace hand-written loops and matches with the idiomatic forms
+---
+
+# Closures
+
+For three chapters you have been writing loops and `match`es on purpose. Removing negatives
+from a vector was a `while` loop with an index. Turning a parse failure into your own error
+was a four-arm `match`. Attaching context to an error built its message even when nothing
+failed. Every one of those had a shorter form that was deliberately withheld, because the
+short form takes a closure. This is the page that pays that debt.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Write closures with and without parameters, type annotations and block bodies.
+2. Predict how a closure captures each variable it uses, and when `move` changes that.
+3. Explain the `Fn`, `FnMut` and `FnOnce` contracts through their receivers, and say why a closure binding sometimes needs `mut`.
+4. Use the `Option` and `Result` combinators: `map`, `and_then`, `or_else`, `unwrap_or_else`, `is_some_and`, `filter`, `inspect`, `map_err`, `ok_or_else`.
+5. Replace hand-written error `match`es with `map_err`, and eager context with lazy `with_context`.
+6. Use the closure-taking collection helpers you were promised: `retain`, `or_insert_with`, `sort_by_key`.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run` — the
+only command reminder on this page. One section uses `anyhow`, the error crate from the
+errors chapter; its manifest line is printed there. Iterator adaptors such as `map` and
+`filter` **on iterators** are a different family and belong to the next chapter; the
+combinators here are the ones on `Option` and `Result`.
+
+:::
+
+## 1. Why the loops were by hand
+
+Here are three things you have written, and what they become today:
+
+| # | Hand-written form | Idiomatic form |
+| --- | --- | --- |
+| 1 | index loop removing unwanted elements from a vector | `retain` with a predicate |
+| 2 | `match` on a parse result to swap the error type | `map_err` with a transformation |
+| 3 | `match` on a map lookup, then insert a freshly built value | `or_insert_with` with a constructor |
+
+All three take a closure: a function value handed to a method, to be called by that method
+on your behalf. That is the whole idea — you supply the *what*, the library keeps the
+*how*. The loop, the branch and the lookup stay inside the library, where they are written
+once and tested once.
+
+A plain function cannot do this job. A function item cannot see your local variables; it
+would need every input passed as a parameter. A closure can, because it carries the parts
+of its environment it uses along with itself. That carrying is called **capture**, and it
+is where all the interesting rules live.
+
+## 2. Mental model: a function plus the state it carries
+
+Think of a closure as a small anonymous struct holding its captured variables, with a call
+method attached. You never write that struct; the compiler builds it from what the body
+mentions. Two decisions follow from that picture, and they are independent:
+
+1. **How each variable is captured** — by shared borrow, by mutable borrow, or by value.
+   The body's use decides, and `move` overrides it to ownership.
+2. **How often the closure can be called** — the `Fn` family, decided by what the body
+   *does* with those captures.
+
+```mermaid
+flowchart TD
+    B["body only reads the capture"] --> F["Fn: callable many times"]
+    B2["body mutates the capture"] --> G["FnMut: callable many times, binding must be mut"]
+    B3["body consumes the capture"] --> H["FnOnce: callable once"]
+    M["move keyword"] --> O["captures become owned: moved, or copied for Copy types"]
+    O --> N["family unchanged: still decided by what the body does"]
+```
+
+That last node is the subtlety worth memorising: `move` changes *ownership*, not
+*callability*. A `move` closure that only reads its captured `String` is still `Fn` and can
+be called a thousand times.
+
+The three families are traits in the standard library, and their contract is exactly the
+receiver story you already know from methods:
+
+| Family | Call receiver | Meaning | Callable |
+| --- | --- | --- | --- |
+| `Fn` | `&self` | reads its captures | many times |
+| `FnMut` | `&mut self` | changes its captures | many times, binding must be `mut` |
+| `FnOnce` | `self` | consumes a capture | once |
+
+They nest: anything callable once-and-only-once is the weakest promise, and every `Fn`
+closure also satisfies `FnMut` and `FnOnce`. You are reading these shapes, not writing
+them — declaring traits and writing bounds is the generics-and-traits material later in
+the book.
+
+## 3. Mechanics: capture, call, move
+
+Program A shows all three capture modes in one scope:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+
+    let total = || {
+        let mut sum = 0.0;
+        for value in &readings {
+            sum += *value;
+        }
+        sum
+    };
+    println!("{}", total());
+    println!("{readings:?}");
+
+    let mut count = 0;
+    let mut record = || {
+        count += 1;
+    };
+    record();
+    record();
+    println!("{count}");
+
+    let label = String::from("sensor-1");
+    let describe = move || println!("{label}");
+    describe();
+}
+```
+
+Expected output:
+
+```text
+25.5
+[7.0, 21.5, -3.0]
+2
+sensor-1
+```
+
+Four things to read out of this:
+
+1. `total` only reads `readings`, so it captures a shared borrow. The vector is still yours
+   afterwards, and printing it is fine.
+2. `record` changes `count`, so it captures a mutable borrow — and the *binding* `record`
+   must be `mut`, because calling it mutates the closure itself. That is the `&mut self`
+   receiver showing through.
+3. After the last call, the closure's borrow of `count` is dead, so `println!("{count}")`
+   is legal. Borrow liveness works exactly as it does everywhere else.
+4. `describe` takes ownership of `label`. Using `label` afterwards would be rejected.
+
+Syntax has a few forms, all the same construct:
+
+```rust
+fn main() {
+    let add = |a: i32, b: i32| a + b;
+    let square = |x: i32| x * x;
+    let noisy = |x: i32| {
+        let doubled = x * 2;
+        doubled + 1
+    };
+    let nothing = || 7;
+
+    println!("{}", add(2, 3));
+    println!("{}", square(4));
+    println!("{}", noisy(4));
+    println!("{}", nothing());
+}
+```
+
+Expected output:
+
+```text
+5
+16
+9
+7
+```
+
+Parameter types are usually inferred from the first call and then fixed — a closure is not
+generic over its arguments. Annotate them when inference has nothing to work with, or when
+a reader would have to guess. A block body's last expression is its value, exactly as in a
+function.
+
+`move` matters most when the closure must be self-contained:
+
+```rust
+fn main() {
+    let offset = 10;
+    let add_offset = move |x: i32| x + offset;
+    println!("{}", add_offset(5));
+    println!("{offset}");
+
+    let unit = String::from("mV");
+    let render = move |value: i32| format!("{value} {unit}");
+    println!("{}", render(21));
+}
+```
+
+Expected output:
+
+```text
+15
+10
+21 mV
+```
+
+`offset` is `Copy`, so the `move` closure copied it and the original is still usable.
+`unit` is a `String`, so it was moved into the closure and the original is gone. Same
+keyword, different outcome — because `move` means "capture by value", and what by-value
+means depends on the type. A closure that owns everything it uses can outlive the frame
+that created it; that is what makes it usable across a thread boundary, which is a later
+chapter's subject.
+
+Program C separates the three families by call count:
+
+```rust
+fn main() {
+    let name = String::from("A-1");
+    let greet = || println!("sku {name}");
+    greet();
+    greet();
+
+    let mut calls = 0;
+    let mut tick = || {
+        calls += 1;
+        calls
+    };
+    println!("{}", tick());
+    println!("{}", tick());
+
+    let owned = String::from("B-2");
+    let consume = move || owned;
+    let taken = consume();
+    println!("{taken}");
+}
+```
+
+Expected output:
+
+```text
+sku A-1
+sku A-1
+1
+2
+B-2
+```
+
+`greet` reads, so it is `Fn`. `tick` mutates, so it is `FnMut` and needs `mut tick`.
+`consume` hands its captured `String` out, so it is `FnOnce` — a second `consume()` call
+would be rejected as a use of a moved value, because the first call consumed the closure.
+
+One limit worth knowing now: each closure has its own anonymous type, so you cannot put
+two different closures in one `Vec` without indirection. Non-capturing closures are the
+exception — they coerce to the function-pointer type you already met:
+
+```rust
+fn apply_twice(f: fn(i32) -> i32, value: i32) -> i32 {
+    f(f(value))
+}
+
+fn main() {
+    let triple = |x: i32| x * 3;
+    println!("{}", apply_twice(triple, 2));
+    println!("{}", apply_twice(|x: i32| x + 5, 2));
+}
+```
+
+Expected output:
+
+```text
+18
+12
+```
+
+This is also how you write your own closure-accepting function today. A function that
+accepts *any* closure, capturing or not, needs a generic parameter or an `impl Fn`
+parameter type; both arrive with the generics chapter. Until then, `fn(...)` covers the
+non-capturing case, and library methods cover everything else.
+
+## 4. The combinators you were promised
+
+`Option` and `Result` have had a `match`-free surface since the errors chapter, but the
+half that transforms values takes closures. Here it is.
+
+Program D covers the single-value forms:
+
+```rust
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    Some(sum / readings.len() as f64)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+
+    println!("{:?}", mean(&readings).map(|value| value * 2.0));
+    println!("{:?}", mean(&empty).map(|value| value * 2.0));
+    println!("{:?}", mean(&readings).filter(|value| *value > 0.0));
+    println!("{}", mean(&readings).is_some_and(|value| value > 8.0));
+    println!("{}", mean(&empty).unwrap_or_else(|| 0.0));
+    println!("{:?}", mean(&readings).inspect(|value| println!("computed {value}")));
+}
+```
+
+Expected output:
+
+```text
+Some(17.0)
+None
+Some(8.5)
+true
+0
+computed 8.5
+Some(8.5)
+```
+
+The closure's parameter type differs per method, and that is the single most common
+stumbling block:
+
+| Method | Closure receives | Closure returns | Method returns |
+| --- | --- | --- | --- |
+| `map` | `T` by value | `U` | `Option<U>` |
+| `and_then` | `T` by value | `Option<U>` | `Option<U>` |
+| `filter` | `&T` | `bool` | `Option<T>` |
+| `is_some_and` | `T` by value | `bool` | `bool` |
+| `inspect` | `&T` | anything, ignored | `Option<T>` |
+| `or_else` | nothing | `Option<T>` | `Option<T>` |
+| `unwrap_or_else` | nothing | `T` | `T` |
+
+That is why `filter` needs `*value` and `map` does not. `inspect` cannot change anything —
+it sees a shared reference, which is what makes it safe for logging a value mid-chain.
+
+Chaining fallible steps is `and_then`; supplying a fallback is `or_else`; converting
+absence into failure is `ok_or_else`:
+
+```rust
+fn first_reading(readings: &[f64]) -> Option<f64> {
+    readings.first().copied()
+}
+
+fn checked(value: f64) -> Option<f64> {
+    if value.is_finite() && value >= 0.0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+
+    println!("{:?}", first_reading(&readings).and_then(checked));
+    println!("{:?}", first_reading(&empty).and_then(checked));
+    println!("{:?}", first_reading(&empty).or_else(|| Some(0.0)));
+    println!("{:?}", first_reading(&empty).ok_or_else(|| "no readings"));
+}
+```
+
+Expected output:
+
+```text
+Some(7.0)
+None
+Some(0.0)
+Err("no readings")
+```
+
+`and_then` is "flat map": the closure already returns an `Option`, so the result is not
+wrapped twice. Notice that `checked` is a plain function passed where a closure is
+expected — function items satisfy the `Fn` families, so any suitable function works.
+
+On `Result`, the star of the retrofit is `map_err`:
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+fn positive(value: f64) -> Result<f64, &'static str> {
+    if value >= 0.0 {
+        Ok(value)
+    } else {
+        Err("negative reading")
+    }
+}
+
+fn main() {
+    println!("{:?}", parse_reading("21.5").and_then(positive));
+    println!("{:?}", parse_reading("-3").and_then(positive));
+    println!("{:?}", parse_reading("abc").and_then(positive));
+    println!("{:?}", parse_reading("abc").or_else(|_| parse_reading("0")));
+    println!("{}", parse_reading("abc").unwrap_or_else(|_| -999.0));
+}
+```
+
+Expected output:
+
+```text
+Ok(21.5)
+Err("negative reading")
+Err("not a number")
+Ok(0.0)
+-999
+```
+
+The retrofit, side by side. The old form was correct and deliberately taught first:
+
+```rust
+match trimmed.parse::<f64>() {
+    Ok(value) => Ok(value),
+    Err(_) => Err("not a number"),
+}
+```
+
+The new form says the same thing in one line: `trimmed.parse::<f64>().map_err(|_| "not a
+number")`. Both messages are byte-identical to the ones the errors chapter printed, so no
+message-migration table is needed here — representation changed, wording did not.
+
+`Result`'s own family mirrors `Option`'s: `map` transforms the success value, `map_err`
+transforms the error, `and_then` chains a fallible step, `or_else` handles the failure,
+`unwrap_or_else` extracts with a fallback computed from the error, and `inspect` /
+`inspect_err` let you look at either side without changing it.
+
+When the error type is your own enum, a tuple variant's constructor *is* a function, so
+you can pass it directly:
+
+```rust
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber(std::num::ParseFloatError),
+}
+
+fn read_value(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    trimmed.parse::<f64>().map_err(ReadingError::NotANumber)
+}
+
+fn render(result: Result<f64, ReadingError>) -> String {
+    match result {
+        Ok(value) => format!("{value}"),
+        Err(ReadingError::Empty) => String::from("empty input"),
+        Err(ReadingError::NotANumber(_)) => String::from("not a number"),
+    }
+}
+
+fn main() {
+    println!("{}", render(read_value(" 21.5 ")));
+    println!("{}", render(read_value("   ")));
+    println!("{}", render(read_value("abc")));
+}
+```
+
+Expected output:
+
+```text
+21.5
+empty input
+not a number
+```
+
+`map_err(ReadingError::NotANumber)` keeps the cause as data — the whole point of the typed
+error enum — without a closure at all. Reach for the constructor form whenever the
+transformation is exactly "wrap this".
+
+## 5. Lazy context: with_context
+
+The errors chapter attached intent to an error with `.context(...)`. That argument is
+evaluated eagerly, whether or not there is an error. `with_context` takes a closure and
+builds the message only on the failure path.
+
+The manifest line, as in the errors chapter, in `Cargo.toml` add:
+
+```toml
+[dependencies]
+anyhow = "1"
+```
+
+Here is the difference, measured rather than asserted:
+
+```rust
+use anyhow::{Context, Result};
+
+fn main() {
+    let mut eager_builds = 0;
+    let good: Result<i32> = Ok(7);
+    let _ = good.context({
+        eager_builds += 1;
+        String::from("reading the config")
+    });
+    println!("eager builds {eager_builds}");
+
+    let mut lazy_builds = 0;
+    let good: Result<i32> = Ok(7);
+    let _ = good.with_context(|| {
+        lazy_builds += 1;
+        String::from("reading the config")
+    });
+    println!("lazy builds {lazy_builds}");
+}
+```
+
+Expected output:
+
+```text
+eager builds 1
+lazy builds 0
+```
+
+One message built for a call that could not fail, versus none. With a `format!` that
+renders a path, a sku or a whole configuration record, on a hot path, that is real waste.
+
+On the failure path the two behave identically, and the chain still reads outward-in:
+
+```rust
+use anyhow::{Context, Result};
+
+fn read_size(text: &str) -> Result<usize> {
+    let trimmed = text.trim();
+    trimmed
+        .parse::<usize>()
+        .with_context(|| format!("reading the batch size from {trimmed:?}"))
+}
+
+fn main() {
+    println!("{}", read_size("3").is_ok());
+    match read_size("abc") {
+        Ok(size) => println!("{size}"),
+        Err(error) => {
+            for cause in error.chain() {
+                println!("{cause}");
+            }
+        }
+    }
+}
+```
+
+Expected output:
+
+```text
+true
+reading the batch size from "abc"
+invalid digit found in string
+```
+
+The rule of thumb: a constant context string may use `.context()`; anything built with
+`format!`, anything that allocates, anything that reads more state, uses `with_context`.
+
+## 6. The collections payoff
+
+Three helpers you were told to wait for. `retain` keeps the elements a predicate accepts;
+`or_insert_with` builds a default only when the key is absent; `sort_by_key` orders by a
+key extracted from each element.
+
+```rust
+use std::collections::HashMap;
+
+fn main() {
+    let mut readings = vec![7.0, -1.0, 21.5, -3.0];
+    readings.retain(|value| *value >= 0.0);
+    println!("{readings:?}");
+
+    let words = ["alpha", "beta", "alpha"];
+    let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut index = 0;
+    for word in words {
+        positions.entry(word).or_insert_with(Vec::new).push(index);
+        index += 1;
+    }
+    println!("{:?}", positions.get("alpha"));
+    println!("{:?}", positions.get("beta"));
+    println!("{:?}", positions.get("gamma"));
+
+    let mut items = vec![("C-3", 1), ("A-1", 3), ("B-2", 2)];
+    items.sort_by_key(|item| item.0);
+    println!("{items:?}");
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5]
+Some([0, 2])
+Some([1])
+None
+[("A-1", 3), ("B-2", 2), ("C-3", 1)]
+```
+
+Compare each with what you wrote before:
+
+1. `retain` replaces the index loop that removed elements one at a time and re-checked the
+   length. It is one pass, in place, and it cannot go wrong on the index arithmetic.
+2. `or_insert_with(Vec::new)` replaces "look it up, and if absent build a vector and insert
+   it". The constructor is passed as a function and called only on the vacant branch —
+   `or_insert(Vec::new())` would build a fresh vector on *every* iteration and throw most
+   of them away.
+3. `sort_by_key` replaces building a decorated list, sorting it, and undecorating. The full
+   sort family and its ordering rules come later in this Part; the closure shape is what
+   matters today.
+
+`or_insert_with` also captures state, which is how you count constructions in a test —
+Exercise 6 does exactly that.
+
+## 7. Engineering notes
+
+**Combinators for transformation, `match` for branching.** One transformation reads better
+as `map`; a decision over three error variants reads better as `match`. A chain of five
+combinators with nested closures is usually worse than the loop it replaced. The idiomatic
+form is the one a reader can follow, not the shortest one.
+
+**Prefer the lazy variant when the fallback costs anything.** `unwrap_or(0)` is free;
+`unwrap_or(Vec::new())` allocates every call. Same for `or_insert` versus `or_insert_with`,
+`ok_or` versus `ok_or_else`, `context` versus `with_context`.
+
+**Capture is minimal.** A closure captures the places it uses, not whole scopes — using
+one field of a struct captures that field, leaving the rest of the struct usable. This is
+why a closure can borrow one field mutably while you read another.
+
+**`move` is about ownership, not about calling.** Use it when the closure must own its
+data: because it will outlive the frame, or because a borrow would conflict with something
+else you need to do. For `Copy` data it changes nothing observable.
+
+**Our own higher-order functions wait one chapter.** Today: pass closures to library
+methods, store non-capturing ones as `fn(...)` pointers. Accepting arbitrary closures in
+your own signatures needs generics or `impl Fn`, and storing heterogeneous closures needs
+indirection — both are later material, not obstacles to work around.
+
+:::tip Read the closure's parameter type from the method
+
+When a combinator call fails to type-check, check the table in §4 first: does this method
+hand your closure a `T` or a `&T`? Most `expected f64, found &f64` errors on this page's
+material are that one question.
+
+:::
+
+## 8. Common misconceptions
+
+:::warning A closure is just a function pointer
+
+A closure is a value that carries captured state; a function pointer is an address of code
+with no state. Only non-capturing closures coerce to `fn(...)`. Once a closure captures
+anything, it has its own anonymous type and no longer fits that pointer.
+
+:::
+
+:::warning move copies everything into the closure
+
+`move` captures by value. For `Copy` types that is a copy and the original stays usable;
+for everything else it is a move and the original is gone. It also captures only what the
+body actually uses, not the whole enclosing scope.
+
+:::
+
+:::warning Option::filter and Iterator::filter are the same method
+
+They are different methods on different types. `Option::filter` keeps or discards the one
+contained value based on a predicate, returning `Option<T>`. The iterator adaptor of the
+same name selects elements from a sequence and yields a lazy iterator. The next chapter
+owns the iterator family; when you read `filter`, check the receiver first. The same
+caution applies to `map`.
+
+:::
+
+:::warning or_insert builds its default only when needed
+
+`or_insert(value)` evaluates `value` at the call, every time. For `0` that is nothing; for
+`Vec::new()` or a `format!` it is work thrown away on every occupied key. The lazy form is
+`or_insert_with`, and the same pairing exists across the whole API.
+
+:::
+
+:::warning A combinator chain is always more idiomatic than a match
+
+Chains win for straight-line transformation. They lose when you need to branch on variants,
+return early with `?`, or name intermediate results for a reader. Replacing a clear `match`
+with a five-stage chain is a regression, not an upgrade.
+
+:::
+
+:::warning map changes the value inside the Option
+
+`map` consumes the `Option` and returns a new one holding the transformed value. The
+original binding is moved unless the payload is `Copy`. If you want to look without
+changing, that is `inspect`; if you want to look and keep ownership, borrow first.
+
+:::
+
+## 9. Summary
+
+1. A closure is a function value plus the environment it captured. Capture mode follows
+   the body's use: shared borrow, mutable borrow, or by value; `move` forces ownership.
+2. The `Fn` family is a receiver contract: `Fn` reads (`&self`), `FnMut` mutates
+   (`&mut self`, so the binding needs `mut`), `FnOnce` consumes (`self`, callable once).
+   `move` changes ownership, not the family.
+3. `Option` and `Result` combinators take closures: `map`, `and_then`, `or_else`,
+   `unwrap_or_else`, `is_some_and`, `filter`, `inspect`, plus `map_err` and `ok_or_else`.
+   Check whether the closure receives `T` or `&T`.
+4. `map_err` replaces the hand-written error `match`; a tuple variant's constructor can be
+   passed directly. Messages stay identical when only the representation changes.
+5. Lazy variants — `unwrap_or_else`, `or_insert_with`, `ok_or_else`, `with_context` — do the
+   work only on the path that needs it.
+6. `retain`, `or_insert_with` and `sort_by_key` are the collection helpers the earlier
+   chapters were writing by hand. Iterator adaptors are the next chapter's family.
+
+### Self-check
+
+1. A closure only reads a captured `String` and is declared `move`. Which family is it, and
+   can you call it twice?
+
+:::details Solution
+
+1. `Fn` — the family follows what the body does, and reading is `Fn`.
+2. Yes, as many times as you like; `move` only made the capture owned.
+3. The original `String` binding is no longer usable, because it was moved in.
+
+:::
+
+2. Why does `let mut tick = || { calls += 1; calls };` need `mut` on the binding?
+
+:::details Solution
+
+1. The closure mutates a capture, so calling it takes `&mut self`.
+2. Calling through `&mut self` requires the closure binding itself to be mutable.
+3. The captured variable must also be mutable — two separate `mut`s for two reasons.
+
+:::
+
+3. `mean(&readings).filter(|v| v > 0.0)` fails to compile. Why, and what is the fix?
+
+:::details Solution
+
+1. `filter` hands the closure a `&f64`, not an `f64`.
+2. Comparing `&f64` with a float literal does not type-check as written.
+3. Write `|v| *v > 0.0`, or use `is_some_and`, which passes the value by value.
+
+:::
+
+4. Replace `match r { Ok(v) => Ok(v), Err(_) => Err("not a number") }` with one call.
+
+:::details Solution
+
+1. `r.map_err(|_| "not a number")`.
+2. The success value passes through untouched; only the error is transformed.
+3. If the error type is a tuple variant wrapping the cause, pass the constructor instead:
+   `map_err(ReadingError::NotANumber)`.
+
+:::
+
+5. When is `.context("reading config")` acceptable, and when must it be `with_context`?
+
+:::details Solution
+
+1. A constant string is already built; `.context()` costs nothing extra on success.
+2. Anything computed — `format!`, allocation, reading more state — should be inside
+   `with_context` so it runs only on the failure path.
+3. The failure-path behaviour and the resulting chain are identical either way.
+
+:::
+
+6. Why is `or_insert(Vec::new())` wasteful in a counting loop?
+
+:::details Solution
+
+1. The argument is evaluated on every iteration, including occupied keys.
+2. Each of those fresh vectors is dropped unused.
+3. `or_insert_with(Vec::new)` calls the constructor only on the vacant branch.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [The Reference: expressions](https://doc.rust-lang.org/reference/expressions.html) — closure expressions and capture semantics as language rules.
+2. [std: FnMut](https://doc.rust-lang.org/std/ops/trait.FnMut.html) — the call traits and their receiver contracts, with the nesting between them.
+3. [std: Option](https://doc.rust-lang.org/std/option/enum.Option.html) — every combinator used here, with the closure parameter types spelled out.
+4. [std: Result](https://doc.rust-lang.org/std/result/enum.Result.html) — `map_err`, `and_then`, `or_else`, `inspect_err`.
+5. [The Book, ch. 13.1: Closures](https://doc.rust-lang.org/book/ch13-01-closures.html) — tutorial framing of capture and the `Fn` family.
+6. [anyhow](https://docs.rs/anyhow) — `Context`, `with_context` and chain reporting.
