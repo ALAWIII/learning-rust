@@ -1,0 +1,447 @@
+---
+title: "Exercises: The Iterator Trait and Laziness"
+description: Seven exercises on driving next by hand, the three for-loop forms, proving laziness, diagnosing cursor errors, fixing a double-advance bug, and stopping early over a log fixture.
+page_id: 06.05.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 5 · Iterators
+tier: Core
+Prerequisites: 06.05.01 lesson — The Iterator Trait and Laziness
+time: "~55 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: The Iterator Trait and Laziness
+
+Seven problems, rising difficulty: the contract → driving the cursor → the three loop forms
+→ watching laziness → two rejections → a double-advance bug → early stopping over a log
+fixture with a measured cost.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Acceptance output is
+given in `text` blocks. `map` and `take` appear as instruments for observing laziness; the
+adaptor catalogue and `collect` are the next page's material, so build results with
+`while let` and `push`.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The contract (comprehension)
+
+Answer true or false with a one-line reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | `Iterator` requires exactly one method to be implemented |
+| 2 | `next` returns `Option<Self::Item>` |
+| 3 | An iterator binding must be `mut` to be advanced |
+| 4 | Building `v.iter().map(f)` runs `f` on every element immediately |
+| 5 | `for x in &v` yields `&T` and leaves `v` usable |
+
+:::details Hint
+
+Two of these are about the trait's shape, two about ownership, one about when work happens.
+
+:::
+
+:::details Solution
+
+1. True. `next` is the only required method; everything else is provided on top of it.
+2. True. `Some(item)` for one more, `None` for finished — absence, not failure.
+3. True. `next` takes `&mut self`, so advancing mutates the cursor.
+4. False. Adaptors are lazy; `f` runs once per item pulled, and not at all if nothing pulls.
+5. True. The shared borrow is converted, so the loop yields references and the vector stays
+   yours.
+
+Why it matters: rows 3 and 4 are the two facts that explain almost every "why is my
+iterator not doing anything" question.
+
+:::
+
+## Exercise 2 ★ — Drive it by hand (syntax)
+
+Write a complete program that creates `vec![7.0, 21.5, -3.0]`, obtains an iterator with
+`iter()`, and calls `next` four times, printing each result with `{:?}`. Then print the
+vector itself. Acceptance — exact output:
+
+```text
+Some(7.0)
+Some(21.5)
+Some(-3.0)
+None
+[7.0, 21.5, -3.0]
+```
+
+:::details Hint
+
+The cursor needs `mut`; the vector does not. The fourth call is the interesting one.
+
+:::
+
+:::details Solution
+
+1. Reasoning: each call advances the cursor one position; after three items the cursor is
+   exhausted and reports `None`. Borrowing leaves the vector intact.
+2. Code:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut cursor = readings.iter();
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+    println!("{readings:?}");
+}
+```
+
+3. Notes: removing `mut` from `cursor` is a compile error, while removing it from
+   `readings` changes nothing — the vector is never mutated. Two iterators created from the
+   same vector would advance independently; the position lives in the cursor, not the
+   collection.
+
+:::
+
+## Exercise 3 ★★ — Three forms, three types (prediction)
+
+Predict the full output, then say which extra line would fail to compile if uncommented at
+the end.
+
+```rust
+fn main() {
+    let mut words = vec![String::from("alpha"), String::from("beta")];
+
+    for word in &words {
+        println!("shared {word}");
+    }
+    for word in &mut words {
+        word.push('!');
+        println!("mutable {word}");
+    }
+    for word in words {
+        println!("owned {word}");
+    }
+    // println!("{words:?}");
+}
+```
+
+:::details Hint
+
+Ask what `into_iter` receives in each loop: the vector, a shared borrow, or a mutable
+borrow. The yielded type follows from that.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the first loop yields `&String`, the second `&mut String` (so `push` is
+   allowed), the third `String` by value. Only the third consumes the vector.
+2. Expected output:
+
+```text
+shared alpha
+shared beta
+mutable alpha!
+mutable beta!
+owned alpha!
+owned beta!
+```
+
+3. Notes: the commented line fails — `words` was moved into the third loop's iterator. With
+   `Vec<i32>` the same code would still move the vector; `Copy` elements make the *items*
+   cheap to copy, not the collection. The explicit spellings are `iter()`, `iter_mut()` and
+   `into_iter()`.
+
+:::
+
+## Exercise 4 ★★ — Watch the work happen (code reading)
+
+Predict the output exactly, including the interleaving. Then answer: how many times does
+the closure run, and what would change if the two `next` calls were replaced by a `for`
+loop over `doubled`?
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut doubled = readings.iter().map(|value| {
+        println!("doubling {value}");
+        value * 2.0
+    });
+
+    println!("pipeline built");
+    println!("{:?}", doubled.next());
+    println!("{:?}", doubled.next());
+    println!("stopping early");
+}
+```
+
+:::details Hint
+
+Nothing runs at construction. Each pull runs the closure once, for the item that pull
+returns.
+
+:::
+
+:::details Solution
+
+1. Reasoning: constructing the pipeline performs no work. The first `next` pulls one item
+   through `map`, printing before returning; the second does the same. The third element is
+   never requested.
+2. Expected output:
+
+```text
+pipeline built
+doubling 7
+Some(14.0)
+doubling 21.5
+Some(43.0)
+stopping early
+```
+
+3. Notes: the closure runs twice. Replacing the two calls with `for value in doubled` would
+   drain the remaining items — the closure would run for `-3.0` as well, printing
+   `doubling -3` and yielding `-6.0`. Note that a `for` over `doubled` starts where the
+   cursor is, not at the beginning: the first two items are already consumed.
+
+:::
+
+## Exercise 5 ★★★ — Two rejections (error diagnosis)
+
+Both programs are rejected. State the rule for each and give a corrected version.
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let cursor = readings.iter();
+    println!("{:?}", cursor.next());
+}
+```
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let mut cursor = v.iter();
+    v.push(4);
+    println!("{:?}", cursor.next());
+}
+```
+
+:::details Hint
+
+The first is about the cursor's own mutability. The second is about the borrow the cursor
+holds on the collection.
+
+:::
+
+:::details Solution
+
+1. First rule: `next` takes `&mut self`, so calling it requires a mutable binding. The
+   vector itself need not be mutable. Correction:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut cursor = readings.iter();
+    println!("{:?}", cursor.next());
+}
+```
+
+Expected output:
+
+```text
+Some(7.0)
+```
+
+2. Second rule: the cursor is a live shared borrow of the whole vector, and it is used
+   after the push. `push` needs exclusive access and may relocate the buffer, which would
+   leave the cursor dangling. Shared and mutable borrows may not overlap.
+3. Correction — finish with the cursor before mutating, or mutate first:
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    v.push(4);
+    let mut cursor = v.iter();
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+}
+```
+
+Expected output:
+
+```text
+Some(1)
+Some(2)
+```
+
+Notes: moving the push before the cursor is created removes the overlap entirely. Ending
+the cursor's last use before the push also works, because borrow liveness ends at the last
+use rather than at the scope end.
+
+:::
+
+## Exercise 6 ★★★ — The double advance (debugging)
+
+This program is meant to sum the readings. It prints `21.5` instead of `25.5`.
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut cursor = readings.iter();
+    let mut sum = 0.0;
+    while cursor.next().is_some() {
+        sum += *cursor.next().unwrap_or(&0.0);
+    }
+    println!("{sum}");
+}
+```
+
+1. Explain exactly which values are consumed and which are discarded.
+2. Fix it with `while let`, keeping the cursor.
+3. Give the version that removes the cursor entirely.
+
+:::details Hint
+
+Count the `next` calls per iteration. The condition advances the cursor too, and its value
+is thrown away.
+
+:::
+
+:::details Solution
+
+1. Reasoning: iteration one — the condition consumes `7.0` and discards it, the body
+   consumes `21.5` and adds it. Iteration two — the condition consumes `-3.0` and discards
+   it, the body gets `None`, and `unwrap_or(&0.0)` contributes zero. The loop then ends.
+   Total: 21.5, with two of three readings silently lost.
+2. Fixed with `while let`, which binds and advances in one step:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut cursor = readings.iter();
+    let mut sum = 0.0;
+    while let Some(value) = cursor.next() {
+        sum += *value;
+    }
+    println!("{sum}");
+}
+```
+
+Expected output:
+
+```text
+25.5
+```
+
+3. Without the cursor:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut sum = 0.0;
+    for value in &readings {
+        sum += *value;
+    }
+    println!("{sum}");
+}
+```
+
+Notes: same output. The `for` version cannot express this bug, because it never lets you
+call `next` twice for one item. That is the practical argument for preferring `for` unless
+you need the cursor. The `unwrap_or` here was masking the defect rather than causing it —
+without it the program would have panicked, which is a louder but not a better outcome.
+
+:::
+
+## Exercise 7 ★★★★ — Stop early, and measure it (integrated, open-ended)
+
+Given log lines whose first word is a level, produce the levels of the **first two lines
+only**, and report how many lines were actually examined. Requirements: a lazy pipeline, no
+collection built from the whole input, and a counter proving the early stop. Acceptance —
+this program:
+
+```rust
+fn main() {
+    let lines = ["INFO auth ok", "WARN disk full", "ERROR db down", "INFO cache warm"];
+    let mut examined = 0;
+    // build the pipeline here, take two levels, print them and the counter
+}
+```
+
+prints exactly:
+
+```text
+["INFO", "WARN"]
+examined 2
+```
+
+Explain why the counter is readable after the loop, and name one alternative design with
+its trade-off.
+
+:::details Hint
+
+`map` can capture the counter mutably and increment it per item; `take(2)` bounds the
+pipeline. The closure runs only for items pulled. Print the counter after the pipeline's
+last use.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the transformation both counts and extracts, so the count measures exactly
+   the work performed. `take(2)` stops the pull after two items, so the remaining lines are
+   never touched. The closure's mutable borrow of the counter ends when the pipeline is
+   last used, which is before the final print.
+2. Code:
+
+```rust
+fn main() {
+    let lines = ["INFO auth ok", "WARN disk full", "ERROR db down", "INFO cache warm"];
+    let mut examined = 0;
+    let mut levels = lines
+        .iter()
+        .map(|line| {
+            examined += 1;
+            let mut words = line.split_whitespace();
+            match words.next() {
+                Some(word) => word,
+                None => "",
+            }
+        })
+        .take(2);
+
+    let mut picked: Vec<&str> = Vec::new();
+    while let Some(level) = levels.next() {
+        picked.push(level);
+    }
+    println!("{picked:?}");
+    println!("examined {examined}");
+}
+```
+
+3. Notes: `examined` is 2, not 4 — the pipeline never pulled the third or fourth line, so
+   the closure never ran for them. The counter is printable because the closure's mutable
+   borrow ends at the pipeline's last use; moving the `println!("examined …")` before the
+   `while let` would be rejected, since the borrow is still live there. The result is a
+   `Vec` built by hand because `collect` is next page's material; with it, the whole loop
+   collapses to one call. Valid alternatives: `lines.iter().take(2)` before the `map`,
+   which counts the same two lines and reads more clearly; or an indexed `while` loop over
+   `lines[..2]`, which is simpler still but only works because the input is a slice with a
+   known length — it cannot generalise to a source whose length is unknown, such as lines
+   arriving from input. What is not acceptable is building a vector of all four levels and
+   then truncating: that does the work you were asked to avoid.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the `Iterator` contract and explain each part of `next`'s signature;
+- [ ] drive a cursor by hand and explain the `mut` requirement;
+- [ ] predict what each of the three `for` forms yields and what survives it;
+- [ ] demonstrate laziness by interleaving prints with pulls;
+- [ ] diagnose a non-`mut` cursor and a mutation-during-iteration borrow error;
+- [ ] find and fix a double-advance bug, and remove the cursor when it is not needed; and
+- [ ] build a bounded lazy pipeline and measure how much of the input it touched.

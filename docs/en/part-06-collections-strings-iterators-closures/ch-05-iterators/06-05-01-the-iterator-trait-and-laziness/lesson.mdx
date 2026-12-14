@@ -1,0 +1,530 @@
+---
+title: The Iterator Trait and Laziness
+description: The protocol behind every for loop — next, Option, IntoIterator, and why an iterator pipeline does nothing until something pulls from it.
+page_id: 06.05.01
+location: Part 6 · Collections, Strings, Iterators, Closures → 5 · Iterators
+tier: Core
+Prerequisites: 06.04.01 — Closures
+time: "~45 min lesson + ~55 min exercises"
+format: Code and traces — you drive the cursor by hand and watch when work happens
+---
+
+# The Iterator Trait and Laziness
+
+You have written `for` over a vector, an array, a range, a map and a string's words. Five
+different containers, one syntax. This page opens the box: there is a single protocol
+underneath, it has exactly one required method, and once you can call that method yourself
+you can hold a cursor, stop early, and see precisely when work happens.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State the `Iterator` contract: `next(&mut self) -> Option<Self::Item>`, and what each part means.
+2. Drive an iterator by hand and explain why its binding must be `mut`.
+3. Explain what `for` desugars to, and why `for x in v`, `&v` and `&mut v` yield different types.
+4. Demonstrate that adaptor pipelines are lazy — nothing runs until a consumer pulls.
+5. Pass an iterator as a value and say what borrows it holds.
+6. Say what is guaranteed about exhaustion and what is not.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run`. Two
+adaptors appear here — `map` and `take` — purely as instruments to make laziness visible.
+The adaptor and consumer catalogue, `collect`, and the performance model belong to the next
+page. Nothing here implements `Iterator` for a type of your own; that needs trait
+definitions, which come later in the book.
+
+:::
+
+## 1. One protocol, many containers
+
+Consider what you have already written:
+
+```rust
+fn main() {
+    for value in [7.0, 21.5, -3.0] {
+        println!("{value}");
+    }
+    for index in 0..3 {
+        println!("{index}");
+    }
+    for word in "alpha beta".split_whitespace() {
+        println!("{word}");
+    }
+}
+```
+
+Expected output:
+
+```text
+7
+21.5
+-3
+0
+1
+2
+alpha
+beta
+```
+
+An array, a range and a string-splitter have nothing in common structurally. One owns
+fixed storage, one is a pair of bounds, one is a cursor over text. Yet the same loop drives
+all three, and the same `mut` binding, the same `break`, the same `continue` work in each.
+
+That uniformity is not syntax sugar for three special cases. It is one interface: *give me
+the next item, or tell me there are no more*. Anything that can answer that question can be
+looped over — including things you will write yourself once traits are yours to define.
+
+The second payoff is control. A `for` loop hands the cursor to the language. Holding the
+cursor yourself lets you take two items, pause, interleave two sources, or stop the moment
+a condition holds — without building an intermediate collection.
+
+## 2. Mental model: a cursor with one required method
+
+Here is the standard library's declaration, trimmed to its essentials. You are reading it,
+not writing one:
+
+```rust
+trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+    // dozens of provided methods, all built on next
+}
+```
+
+Three parts, each carrying weight:
+
+1. **`type Item`** — the type this iterator yields. It is an associated type: a type chosen
+   by the implementation, not by the caller. The full mechanism arrives with the traits
+   material; today, read `Self::Item` as "whatever this iterator produces".
+2. **`&mut self`** — advancing the cursor changes it. This is why an iterator binding must
+   be `mut`, exactly as a closure that mutates its captures must be.
+3. **`Option<Self::Item>`** — `Some(item)` means "here is one", `None` means "finished".
+   Absence, not failure: no reason is needed, so `Option` is the right type.
+
+Every other method on `Iterator` — the adaptors and consumers you will meet next — is a
+provided method built on `next`. One required method, a large derived surface. That is the
+design: implement one thing correctly, inherit the rest.
+
+An iterator is a **state machine**. It remembers where it is. Calling `next` advances that
+state and hands back one item; nothing else moves it. And the traffic is **pull-based**: the
+consumer asks, the source answers. Nothing pushes items at you.
+
+```mermaid
+flowchart TD
+    C["consumer asks for the next item"] --> T["take: forwards the request, counts what passes"]
+    T --> M["map: forwards the request, will transform one item"]
+    M --> S["source: yields one element from the buffer"]
+    S --> M2["map transforms that one item"]
+    M2 --> T2["take counts it and passes it on"]
+    T2 --> C2["consumer receives Some(value)"]
+```
+
+Read the diagram as one round trip. A pipeline is not a conveyor belt with items already on
+it; it is a chain of requests travelling inward and one value travelling back out.
+
+:::note Reading a trait declaration
+
+The block above is a shape to read, not a template to copy. Defining traits, implementing
+them for your own types, and associated types are later material. Writing
+`impl Iterator for MyType` before then would put the cart before the horse — the protocol is
+worth understanding first, because it explains every loop you have already written.
+
+:::
+
+## 3. Mechanics: driving the cursor
+
+Program A calls `next` directly, four times on three elements:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut cursor = readings.iter();
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+    println!("{:?}", cursor.next());
+    println!("{readings:?}");
+}
+```
+
+Expected output:
+
+```text
+Some(7.0)
+Some(21.5)
+Some(-3.0)
+None
+[7.0, 21.5, -3.0]
+```
+
+Four observations:
+
+1. The binding is `mut cursor`. Without it the program is rejected: `next` needs `&mut self`.
+2. Items arrive one at a time, in order, wrapped in `Some`.
+3. The fourth call reports `None`. The cursor is exhausted.
+4. The vector is untouched and still yours — `iter()` borrows it, it does not consume it.
+
+`while let` is the natural way to drain a cursor by hand, and it is the same shape the
+language uses internally:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    for value in &readings {
+        println!("{value}");
+    }
+
+    let mut cursor = readings.iter();
+    loop {
+        match cursor.next() {
+            Some(value) => println!("{value}"),
+            None => break,
+        }
+    }
+}
+```
+
+Expected output:
+
+```text
+7
+21.5
+-3
+7
+21.5
+-3
+```
+
+The second block is the `for` loop's meaning, written out. The real desugaring goes through
+one more step: `for` first calls `IntoIterator::into_iter` on the expression you gave it,
+then loops on `next`. That conversion is the whole reason three forms of the same loop
+exist:
+
+| Loop form | What `into_iter` receives | What it yields | Collection afterwards |
+| --- | --- | --- | --- |
+| `for x in v` | the vector itself | `T` | moved, unusable |
+| `for x in &v` | a shared borrow | `&T` | yours, unchanged |
+| `for x in &mut v` | a mutable borrow | `&mut T` | yours, possibly changed |
+
+Program B makes the difference visible with a non-`Copy` element:
+
+```rust
+fn main() {
+    let mut words = vec![String::from("alpha"), String::from("beta")];
+
+    for word in &words {
+        println!("shared {word}");
+    }
+    for word in &mut words {
+        word.push('!');
+        println!("mutable {word}");
+    }
+    for word in words {
+        println!("owned {word}");
+    }
+}
+```
+
+Expected output:
+
+```text
+shared alpha
+shared beta
+mutable alpha!
+mutable beta!
+owned alpha!
+owned beta!
+```
+
+The first two loops borrow; the third consumes. After it, `words` is gone — uncomment a
+`println!("{words:?}")` at the end and the compiler says the value was moved. `iter()`,
+`iter_mut()` and `into_iter()` are the explicit spellings of these three conversions.
+
+The same protocol covers everything else you have looped over: slices and arrays yield
+references, ranges yield numbers, `split_whitespace` yields string views, a map yields
+key-value pairs, `chars()` yields `char`. Different `Item` types, one contract.
+
+## 4. Laziness: nothing runs until something pulls
+
+An adaptor does not process a collection. It builds a new iterator that *will* process
+items when asked. Program C proves it by putting a print inside the transformation:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut doubled = readings.iter().map(|value| {
+        println!("doubling {value}");
+        value * 2.0
+    });
+
+    println!("pipeline built");
+    println!("{:?}", doubled.next());
+    println!("{:?}", doubled.next());
+    println!("stopping early");
+}
+```
+
+Expected output:
+
+```text
+pipeline built
+doubling 7
+Some(14.0)
+doubling 21.5
+Some(43.0)
+stopping early
+```
+
+Read the interleaving carefully. Building the pipeline printed nothing — the closure had
+not run even once. Each `next` triggered exactly one call. The third element was never
+doubled, because nobody asked for it.
+
+This is the property that makes iterator chains cheap: you describe a computation, and only
+the part you consume executes. It also explains a warning you may already have seen —
+building a pipeline and discarding it does nothing at all, so the compiler tells you the
+unused value is `#[must_use]`.
+
+Laziness is also what makes unbounded sources safe:
+
+```rust
+fn main() {
+    let mut counting = (0..).take(3);
+    println!("{:?}", counting.next());
+    println!("{:?}", counting.next());
+    println!("{:?}", counting.next());
+    println!("{:?}", counting.next());
+}
+```
+
+Expected output:
+
+```text
+Some(0)
+Some(1)
+Some(2)
+None
+```
+
+`0..` has no upper bound. An eager design would try to materialise every integer before
+handing you anything; a lazy one produces three and stops. `take` is the adaptor that says
+"at most this many" — it is here only to make the point, and gets its full treatment next.
+
+## 5. Iterators are values
+
+Because an iterator is an ordinary value with a type, you can bind it, store it, and pass
+it to a function. Here is a function that accepts one — with a concrete iterator type,
+since generic parameters are still ahead:
+
+```rust
+fn total(mut readings: std::slice::Iter<'_, f64>) -> f64 {
+    let mut sum = 0.0;
+    while let Some(value) = readings.next() {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    println!("{}", total(readings.iter()));
+    println!("{readings:?}");
+}
+```
+
+Expected output:
+
+```text
+25.5
+[7.0, 21.5, -3.0]
+```
+
+The parameter is `mut` because the function advances the cursor. The vector survives,
+because the iterator only borrowed it. This signature is deliberately narrow — it accepts
+one specific iterator type and nothing else. A signature that accepts *any* iterator over
+`f64` needs a generic parameter or an `impl Iterator` parameter type, both of which arrive
+with the generics material.
+
+The borrow an iterator holds is the ordinary borrowing rule, and it has teeth. This is
+rejected:
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let mut cursor = v.iter();
+    v.push(4);
+    println!("{:?}", cursor.next());
+}
+```
+
+Trimmed diagnostic — the code is stable, the wording paraphrased and flagged:
+
+```text
+error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable
+```
+
+The cursor is a live shared borrow of the whole vector, and it is used after the push.
+Growth may relocate the buffer, which would leave the cursor pointing into freed memory.
+This is the iterator-invalidation hazard from the vector page, now with its mechanism
+exposed: the iterator *is* the borrow.
+
+## 6. Engineering notes
+
+**Reach for `for` first.** It is shorter, it cannot forget to advance, and it cannot
+mis-handle exhaustion. Hold the cursor when you genuinely need to: taking a fixed number
+of items, interleaving two sources, or stopping on a condition the loop body discovers.
+
+**One `next` per item.** The classic cursor bug is calling `next` in a condition and again
+in the body, silently skipping half the elements. `while let Some(x) = it.next()` binds and
+advances in one step; that is why it is the idiom.
+
+**Exhaustion is a contract with a footnote.** `None` means finished. The trait does not
+promise that an exhausted iterator keeps returning `None` forever — some iterators may
+produce more items later. Most standard-library iterators do stay exhausted, and there is
+a marker trait and a wrapper for the guarantee. Do not build logic that depends on
+resurrection unless you have checked the specific type.
+
+**Laziness means side effects are deferred.** A closure inside an adaptor runs when the
+item is pulled, not when the pipeline is built. If you are counting, logging or timing,
+that distinction is the whole experiment — Exercise 7 makes it measurable.
+
+**Do not build a collection just to loop again.** Chaining adaptors avoids intermediate
+vectors entirely. The consumer that turns a pipeline into a collection is `collect`, and
+it is the next page's subject; until then, a `while let` with `push` says the same thing
+explicitly.
+
+:::tip Name the consumer
+
+When you read a pipeline, find the consumer first — the `for`, the `next`, or whatever
+finally pulls. Everything before it is a description of work, not work. If a chain has no
+consumer, it does nothing, and that is a bug rather than a style question.
+
+:::
+
+## 7. Common misconceptions
+
+:::warning An iterator is the collection
+
+An iterator is a cursor over a collection, or over a computation. It holds position state,
+not the elements. Two iterators over the same vector advance independently, and dropping
+one does not affect the other or the vector.
+
+:::
+
+:::warning Building a map pipeline processes the elements
+
+It does not. Adaptors are lazy: they wrap the source and wait. Nothing runs until a
+consumer pulls, and only as many items as it pulls. A pipeline with no consumer performs no
+work at all.
+
+:::
+
+:::warning for x in v and for x in &v are interchangeable
+
+They call `into_iter` on different things and yield different types: `T` versus `&T`. The
+consuming form moves the collection; the borrowing form leaves it yours. With `Copy`
+elements the difference is easy to miss, and with `String` elements it is a compile error
+on the next line.
+
+:::
+
+:::warning An iterator binding does not need mut
+
+`next` takes `&mut self`, so advancing requires a mutable binding. The collection itself
+need not be mutable — `let mut cursor = v.iter()` over an immutable `v` is correct, because
+the cursor changes, not the vector.
+
+:::
+
+:::warning Once None, always None — guaranteed
+
+The trait does not promise it. Most standard iterators behave that way and there is a
+marker for it, but relying on it for an arbitrary iterator is relying on something the
+contract does not say.
+
+:::
+
+:::warning Iterators are a runtime abstraction with overhead
+
+The protocol is a compile-time interface. Pipelines are ordinary structs with ordinary
+methods, and the compiler inlines and specialises them. The measured performance model is
+the next page's subject; the honest summary now is that laziness usually removes work
+rather than adding a layer.
+
+:::
+
+## 8. Summary
+
+1. `Iterator` has one required method, `next(&mut self) -> Option<Self::Item>`; everything
+   else in its large surface is provided on top of it.
+2. An iterator is a stateful cursor, and iteration is pull-based: the consumer asks, the
+   source yields one item or `None`.
+3. `for` desugars to `IntoIterator::into_iter` plus a loop on `next`. The three forms —
+   `v`, `&v`, `&mut v` — differ in what they convert and therefore in what they yield.
+4. Adaptors are lazy. Building a pipeline does no work; each pull does exactly one item's
+   worth. Unbounded sources are safe for the same reason.
+5. Iterators are values you can bind and pass. The borrow they hold is an ordinary borrow,
+   which is why growing a collection while a cursor is live is rejected.
+6. Exhaustion means `None`; permanent exhaustion is a property of specific iterators, not
+   a promise of the trait.
+
+### Self-check
+
+1. Why must an iterator binding be `mut` even when the collection is not?
+
+:::details Solution
+
+1. `next` takes `&mut self`: advancing changes the cursor's position state.
+2. The collection is only borrowed; it does not change.
+3. So `let mut cursor = v.iter()` over an immutable `v` is correct and common.
+
+:::
+
+2. What does `for x in &v` desugar to, in outline?
+
+:::details Solution
+
+1. `IntoIterator::into_iter(&v)` produces an iterator yielding `&T`.
+2. A loop calls `next` repeatedly, binding `Some(x)` for the body and breaking on `None`.
+3. `while let Some(x) = cursor.next()` is the same shape written by hand.
+
+:::
+
+3. A pipeline `v.iter().map(f)` is built and never consumed. How many times does `f` run?
+
+:::details Solution
+
+1. Zero. Adaptors are lazy descriptions, not executed work.
+2. Each pull would run `f` exactly once, for the item pulled.
+3. The unused pipeline is `#[must_use]`, so the compiler warns about it.
+
+:::
+
+4. Why does `for x in v` make `v` unusable afterwards, while `for x in &v` does not?
+
+:::details Solution
+
+1. The first converts the vector itself, moving it into the iterator.
+2. The second converts a shared borrow, leaving ownership with you.
+3. The yielded types follow: `T` versus `&T`.
+
+:::
+
+5. Why is `v.push(4)` rejected while `let mut cursor = v.iter()` is still in use?
+
+:::details Solution
+
+1. The cursor holds a shared borrow of the whole vector for as long as it is used.
+2. `push` needs exclusive access and may relocate the buffer.
+3. Overlapping shared and mutable borrows are forbidden — the same rule that protects
+   element references.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: Iterator](https://doc.rust-lang.org/std/iter/trait.Iterator.html) — the required method, the associated `Item` type, and the provided surface built on `next`.
+2. [std: IntoIterator](https://doc.rust-lang.org/std/iter/trait.IntoIterator.html) — the conversion `for` performs, and the three forms for collections.
+3. [The Reference: expressions](https://doc.rust-lang.org/reference/expressions.html) — loop expressions and the `for` desugaring as a language rule.
+4. [The Book, ch. 13.2: Iterators](https://doc.rust-lang.org/book/ch13-02-iterators.html) — tutorial framing of the protocol and laziness.
