@@ -1,0 +1,673 @@
+---
+title: Operators and Conversions
+description: Operator traits and their receivers, From and Into as an infallible pair, TryFrom and TryInto for fallible conversion, and AsRef and Borrow as two different borrowing contracts.
+page_id: 07.05.01
+location: Part 7 · Generics and Traits → 5 · Operators/conversions
+tier: Core
+Prerequisites: 07.04.01 — Standard Traits
+time: "~65 min lesson + ~80 min exercises"
+format: Code and contracts — you write operator impls, predict which conversions exist, and choose a borrowing trait
+---
+
+# Operators and Conversions
+
+Two things you have been writing by hand come due on this page. Since Part 04 you have written `Celsius` and `Fahrenheit` as separate types and converted between them with a named function. Since Part 05 you have written `impl From<ParseFloatError> for ReadingError` as a fixed shape, with a note promising the mechanism later, because `?` needed it. And since Part 03 every accessor has been spelled `as_str()` or `as_slice()`, because the automatic version was deliberately deferred.
+
+This page gives you the operator traits and the four conversion traits. It does not give you automatic coercion — that is a different mechanism, and it stays deferred.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Name the trait behind an operator and say what receiver its method takes.
+2. Implement an arithmetic operator for your own type, and choose between the by-value and by-reference forms.
+3. Implement `From` and explain what `Into` you get for free, and why you never write `Into` yourself.
+4. Explain exactly what `?` calls on the error path, and why same-type `?` needs no impl.
+5. Implement `TryFrom` for a validating conversion, and know which pairs already have one.
+6. Choose between `AsRef` and `Borrow`, and state the extra promise `Borrow` makes.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–H. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose.
+
+:::
+
+## 1. Why these traits exist
+
+Consider what `a + b` means. For `f64` it is a machine instruction. For `String` it appends. For your own `Point` it means nothing at all until you say what it means — and the language has no special syntax for "let this type use `+`". What it has instead is a trait named `Add`, and a rule that `a + b` calls it.
+
+That is the whole design. Operators are not a separate language feature you configure; they are ordinary trait methods with a spelling shortcut. Everything you learned about traits, bounds and monomorphization applies unchanged.
+
+Conversions have the same shape. You have been writing them as named functions — `to_fahrenheit`, `Sku::new`, `Port::new` — and each one is fine on its own. The trouble is that generic code cannot call a name you invented. `?` cannot call `ReadingError::from_parse_error`. `HashMap::get` cannot call `sku.as_str()`. The standard library therefore names the conversion shapes, and once your type implements one, the library's machinery works with it.
+
+Four shapes, four different questions:
+
+| # | Trait | Question it answers |
+| --- | --- | --- |
+| 1 | `From` / `Into` | can this value become that type, always, consuming it? |
+| 2 | `TryFrom` / `TryInto` | can it become that type, sometimes, with a reason when not? |
+| 3 | `AsRef` | can I cheaply view this value as that type, without consuming it? |
+| 4 | `Borrow` | is that type the borrowed form of this one, usable as an equivalent key? |
+
+The last two look similar and are not. That distinction is the second half of the page.
+
+## 2. Mental model: syntax that calls a trait
+
+An operator expression is rewritten into a trait method call. The rewrite is fixed by the language; only the implementation is yours.
+
+| # | Syntax | Trait | Method | Receiver |
+| --- | --- | --- | --- | --- |
+| 1 | `a + b` | `Add` | `add` | `self`, `rhs` by value |
+| 2 | `a - b` | `Sub` | `sub` | `self`, `rhs` by value |
+| 3 | `a * b` | `Mul` | `mul` | `self`, `rhs` by value |
+| 4 | `a / b` | `Div` | `div` | `self`, `rhs` by value |
+| 5 | `a % b` | `Rem` | `rem` | `self`, `rhs` by value |
+| 6 | `-a` | `Neg` | `neg` | `self` |
+| 7 | `!a` | `Not` | `not` | `self` |
+| 8 | `a += b` | `AddAssign` | `add_assign` | `&mut self`, `rhs` |
+| 9 | `a[i]` | `Index` | `index` | `&self`, returns a reference |
+| 10 | `a[i] = v` | `IndexMut` | `index_mut` | `&mut self` |
+| 11 | `a == b` | `PartialEq` | `eq` | `&self`, `&rhs` |
+| 12 | `a < b` | `PartialOrd` | via `partial_cmp` | `&self`, `&rhs` |
+
+The arithmetic traits live in `std::ops`; the comparison ones are the traits from the last page. `Sub`, `Mul`, `Div` and `Rem` have `SubAssign`, `MulAssign`, `DivAssign` and `RemAssign` beside them, all with the same `&mut self` shape.
+
+Three consequences fall straight out of the table.
+
+**Arithmetic operators take their operands by value.** `a + b` moves both, unless the type is `Copy`. This surprises people who expect operators to borrow. For a type that owns a buffer, `a + b` consumes `a` — which is exactly how `String + &str` behaves in the standard library.
+
+**Precedence and associativity do not change.** The parser fixes `a + b * c` before it knows anything about your types. Overloading changes what an operator computes, never how an expression groups.
+
+**Some operators are not overloadable at all.** `&&` and `||` short-circuit, so they cannot be method calls; `=` is assignment, not an operation on values; `?`, `.`, `::` and `as` are language machinery. There is no trait to implement for any of them.
+
+Two shapes in the table are fixed for now, with their full treatment on the next page. `Add` declares `type Output`, the type the operation produces; `Index` declares `type Output` too, and its method returns a reference to it. These are associated types — an implementation chooses them, and you have been reading the same shape in `Iterator::Item` since the iterator pages.
+
+## 3. Arithmetic operators on your own type
+
+Program A gives `Point` addition, negation and compound assignment.
+
+Program A — three operator traits on a `Copy` type:
+
+```rust
+use std::ops::{Add, AddAssign, Neg};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+impl Add for Point {
+    type Output = Point;
+    fn add(self, other: Point) -> Point {
+        Point { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Neg for Point {
+    type Output = Point;
+    fn neg(self) -> Point {
+        Point { x: -self.x, y: -self.y }
+    }
+}
+
+impl AddAssign for Point {
+    fn add_assign(&mut self, other: Point) {
+        self.x += other.x;
+        self.y += other.y;
+    }
+}
+
+fn main() {
+    let a = Point { x: 7.0, y: 21.5 };
+    let b = Point { x: -3.0, y: 0.5 };
+
+    let sum = a + b;
+    println!("{sum:?}");
+    println!("{a:?}");
+    println!("{:?}", -a);
+
+    let mut total = Point { x: 0.0, y: 0.0 };
+    total += a;
+    total += b;
+    println!("{total:?}");
+}
+```
+
+```text
+Point { x: 4.0, y: 22.0 }
+Point { x: 7.0, y: 21.5 }
+Point { x: -7.0, y: -21.5 }
+Point { x: 4.0, y: 22.0 }
+```
+
+`a` is still usable on the third line because `Point` is `Copy`. Remove `Copy` from the derive list and that line becomes a use-after-move: `a + b` took both operands by value. The operator did not change; the type's move semantics did.
+
+`AddAssign` is a separate trait, not something you get from `Add`. Its receiver is `&mut self`, so it mutates in place and allocates nothing — which is why `total += a` in a loop is cheaper than `total = total + a` for a type that owns memory.
+
+### The by-reference form
+
+For a type that is not `Copy`, consuming both operands on every `+` is usually wrong. The idiom is to implement the operator for references as well.
+
+Program B — addition that borrows:
+
+```rust
+use std::ops::Add;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+impl Add for &Point {
+    type Output = Point;
+    fn add(self, other: &Point) -> Point {
+        Point { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+fn main() {
+    let a = Point { x: 7.0, y: 21.5 };
+    let b = Point { x: -3.0, y: 0.5 };
+    let sum = &a + &b;
+    println!("{sum:?}");
+    println!("{a:?} {b:?}");
+}
+```
+
+```text
+Point { x: 4.0, y: 22.0 }
+Point { x: 7.0, y: 21.5 } Point { x: -3.0, y: 0.5 }
+```
+
+`impl Add for &Point` is a different implementation for a different `Self` type, so it coexists with `impl Add for Point`. The output is a fresh owned `Point`; the inputs are borrowed and survive. Libraries that offer arithmetic on owned types typically provide four impls — value plus value, value plus reference, reference plus value, reference plus reference — so every spelling works. That is mechanical boilerplate, and it is why you should add the reference forms only when callers need them.
+
+:::tip Operators are ordinary methods, with ordinary costs
+
+`a + b` monomorphizes to your `add` body, exactly like a named function call. There is no runtime lookup and no operator table. If your `add` allocates, the `+` allocates; if it copies a thousand bytes, the `+` copies a thousand bytes. The syntax hides the call, not the cost.
+
+:::
+
+## 4. From and Into: the infallible pair
+
+`From<T> for U` declares that a `T` can always become a `U`, consuming the `T`. One method: `fn from(value: T) -> U`.
+
+Program C converts between the two temperature newtypes.
+
+Program C — one impl, two spellings:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Fahrenheit(f64);
+
+impl From<Celsius> for Fahrenheit {
+    fn from(value: Celsius) -> Fahrenheit {
+        Fahrenheit(value.0 * 9.0 / 5.0 + 32.0)
+    }
+}
+
+fn main() {
+    let reading = Celsius(21.5);
+
+    let f = Fahrenheit::from(reading);
+    println!("{f:?}");
+
+    let g: Fahrenheit = reading.into();
+    println!("{g:?}");
+
+    println!("{:?}", Fahrenheit::from(Celsius(7.0)));
+    println!("{:?}", Fahrenheit::from(Celsius(-3.0)));
+}
+```
+
+```text
+Fahrenheit(70.7)
+Fahrenheit(70.7)
+Fahrenheit(44.6)
+Fahrenheit(26.6)
+```
+
+You wrote one impl and got two call styles. The library supplies `Into<U> for T` for every pair where `U: From<T>` — a blanket coverage of exactly the kind you saw with `Display` and `to_string`. The direction matters: **implement `From`, receive `Into`.** Never implement `Into` yourself; it would duplicate the library's impl and conflict with it.
+
+`from` takes its argument by value. `reading` survives here only because `Celsius` is `Copy`; for a type owning a `String`, `Fahrenheit::from(value)` would consume it.
+
+The reverse conversion is a separate impl — `From<Fahrenheit> for Celsius` — and there is no automatic symmetry. Writing one direction does not give you the other.
+
+### Accepting anything convertible
+
+The `Into` side is most useful as a bound. Program D is the constructor idiom you will see throughout the ecosystem.
+
+Program D — a constructor that takes text or an owned string:
+
+```rust
+#[derive(Debug)]
+struct Label(String);
+
+impl Label {
+    fn new(text: impl Into<String>) -> Label {
+        Label(text.into())
+    }
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn main() {
+    let a = Label::new("A-1");
+    let b = Label::new(String::from("B-2"));
+    println!("{} {}", a.as_str(), b.as_str());
+}
+```
+
+```text
+A-1 B-2
+```
+
+`&str: Into<String>` and `String: Into<String>` both hold, so both call sites work with no ceremony. The cost is honest and worth stating: passing `&str` allocates one `String`, and passing an owned `String` moves it in without allocating. The parameter is by value, so a caller passing an owned string gives it up.
+
+### The reflexive impl
+
+The library also provides `From<T> for T` — every type converts to itself, unchanged. That looks pointless until you meet `?`, which is the next section.
+
+## 5. The ? path, discharged
+
+Since Part 05 the `?` operator has been converting error types for you, and the note said the mechanism comes later. Here it is: on the error path, `?` calls `From::from` to turn the operand's error type into the function's error type.
+
+Program E is the reading pipeline, with the impl written out.
+
+Program E — the conversion `?` performs:
+
+```rust
+use std::fmt;
+
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber(std::num::ParseFloatError),
+}
+
+impl fmt::Display for ReadingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadingError::Empty => write!(f, "empty input"),
+            ReadingError::NotANumber(_) => write!(f, "not a number"),
+        }
+    }
+}
+
+impl From<std::num::ParseFloatError> for ReadingError {
+    fn from(err: std::num::ParseFloatError) -> ReadingError {
+        ReadingError::NotANumber(err)
+    }
+}
+
+fn parse_reading(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    let value = trimmed.parse::<f64>()?;
+    Ok(value)
+}
+
+fn main() {
+    for text in ["21.5", "  ", "abc"] {
+        match parse_reading(text) {
+            Ok(value) => println!("{value}"),
+            Err(err) => println!("{err}"),
+        }
+    }
+}
+```
+
+```text
+21.5
+empty input
+not a number
+```
+
+Every message is the one Part 05 printed. What is new is knowing why the `?` compiles. The line
+
+```rust
+let value = trimmed.parse::<f64>()?;
+```
+
+behaves as this expansion:
+
+```rust
+let value = match trimmed.parse::<f64>() {
+    Ok(v) => v,
+    Err(e) => return Err(From::from(e)),
+};
+```
+
+`parse` fails with `ParseFloatError`; the function returns `ReadingError`; `From::from` bridges them because you wrote that impl. Delete the impl and the `?` is rejected — the rule is that the function's error type must be reachable from the operand's error type by `From`.
+
+And the reflexive impl explains the case that needs no work: when both error types are the same, `From<T> for T` applies and the conversion is a no-op. That is why `?` between two functions with identical error types compiles with nothing written.
+
+Two limits stay as they were. `?` on `Option` has nothing to convert — there is no error payload — so it only works in a function returning `Option`. And the conversion is `From`, not `TryFrom`: it cannot fail, which is why an error conversion that could fail must be modelled differently.
+
+## 6. TryFrom and TryInto: the fallible pair
+
+`TryFrom<T> for U` is the fallible sibling: `fn try_from(value: T) -> Result<U, Self::Error>`, with an associated `Error` type you choose. `TryInto` arrives free by the same blanket arrangement.
+
+This is the natural home for a smart constructor. Program F upgrades `Port`, whose invariant is that every value is at least 1024.
+
+Program F — a validating conversion:
+
+```rust
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Port(u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortError {
+    PrivilegedPort,
+    OutOfRange,
+}
+
+impl fmt::Display for PortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PortError::PrivilegedPort => write!(f, "privileged port"),
+            PortError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+
+impl TryFrom<u32> for Port {
+    type Error = PortError;
+    fn try_from(value: u32) -> Result<Port, PortError> {
+        if value > u16::MAX as u32 {
+            return Err(PortError::OutOfRange);
+        }
+        if value < 1024 {
+            return Err(PortError::PrivilegedPort);
+        }
+        Ok(Port(value as u16))
+    }
+}
+
+fn main() {
+    for value in [80u32, 1023, 1024, 8080, 65535, 70000] {
+        match Port::try_from(value) {
+            Ok(port) => println!("{value} -> {port:?}"),
+            Err(err) => println!("{value} -> {err}"),
+        }
+    }
+    let converted: Result<Port, PortError> = 8080u32.try_into();
+    println!("{converted:?}");
+}
+```
+
+```text
+80 -> privileged port
+1023 -> privileged port
+1024 -> Port(1024)
+8080 -> Port(8080)
+65535 -> Port(65535)
+70000 -> out of range
+Ok(Port(8080))
+```
+
+Both messages are the ones the earlier pages printed. The conversion is now a named library shape rather than an invented associated function, which means generic code bounded by `TryFrom` can use it, and `try_into()` works at any call site with a suitable annotation.
+
+The source type is `u32` rather than `u16` deliberately: widening the input is what makes the range check meaningful. A `u16` input could never be out of range, so the two failure kinds would collapse to one.
+
+:::warning Some pairs already have a TryFrom
+
+The library supplies `TryFrom<U> for T` for every pair where `U: Into<T>`, with an error type that names an impossible failure. So if `From<A> for B` exists — including the reflexive case — `TryFrom<A> for B` already exists too, and writing your own is a conflicting implementation. Choose one per pair: `From` when the conversion always succeeds, `TryFrom` when it can fail. You cannot have both for the same source and target.
+
+:::
+
+That impossible-failure error type is `Infallible`, a type with no values. It appears in signatures as the error of a conversion that cannot fail; the type itself, and its relationship to the never type, is later in this Part.
+
+## 7. AsRef: accepting a view
+
+`AsRef<T>` is a cheap borrowed-to-borrowed conversion: `fn as_ref(&self) -> &T`. It consumes nothing, allocates nothing, and is called explicitly. A type may implement several `AsRef` variants — `String` implements `AsRef<str>`, `AsRef<[u8]>` and more — which is why the target type is a parameter.
+
+Program G gives the roster's sku a view of its text and uses it as a bound.
+
+Program G — a view impl and a function that accepts one:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Sku(String);
+
+impl Sku {
+    fn new(text: &str) -> Option<Sku> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Sku(trimmed.to_string()))
+        }
+    }
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for Sku {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+fn shout(text: impl AsRef<str>) -> String {
+    text.as_ref().to_uppercase()
+}
+
+fn main() {
+    let Some(sku) = Sku::new("A-1") else {
+        return;
+    };
+    println!("{}", shout(&sku));
+    println!("{}", shout("b-2"));
+    println!("{}", shout(String::from("c-3")));
+    println!("{}", sku.as_ref());
+}
+```
+
+```text
+A-1
+B-2
+C-3
+A-1
+```
+
+One function now accepts the newtype, a string literal and an owned `String`. Inside, `text.as_ref()` is the single explicit step that produces the `&str` the body needs. The impl is trivial — it delegates to the accessor you already had — and that is typical: `AsRef` is almost always a one-line forward to an existing view method.
+
+When a type implements several `AsRef` variants and inference cannot pick one, name it: `AsRef::<str>::as_ref(&value)`.
+
+:::warning AsRef is not the automatic coercion
+
+`AsRef` never fires on its own. You write `.as_ref()`, or a bound calls it for you. The automatic conversion of `&String` to `&str` at a typed position is a different mechanism with a different trait, and it is still ahead of us. Until then our code keeps the explicit spellings — `as_str()`, `as_slice()`, `as_ref()` — exactly as it has since Part 03. Implementing `AsRef` does not make your type coerce, and it does not replace the accessor.
+
+:::
+
+There is a cost to the generic form worth naming. `impl AsRef<str>` is a bound like any other, so each concrete argument type monomorphizes its own copy. For a function that only reads text, `&str` remains the simpler and cheaper default — the ownership-contract reasoning from Part 03 has not been overturned. Reach for `AsRef` when accepting several owned and borrowed forms genuinely removes friction at call sites.
+
+## 8. Borrow: the map-key contract
+
+`Borrow<T>` has the same method shape as `AsRef<T>` — `fn borrow(&self) -> &T` — and one extra promise, stated in its documentation: the borrowed form must hash, compare and order **identically** to the owner. `BorrowMut` is the mutable counterpart with the same promise.
+
+That promise is what makes the map lookup you have been writing since Part 06 work.
+
+Program H — a wrapper key looked up by its borrowed form:
+
+```rust
+use std::borrow::Borrow;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Sku(String);
+
+impl Sku {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Sku {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+fn main() {
+    let mut counts: HashMap<Sku, u32> = HashMap::new();
+    counts.insert(Sku("A-1".to_string()), 3);
+    counts.insert(Sku("B-2".to_string()), 2);
+
+    println!("{:?}", counts.get("A-1"));
+    println!("{:?}", counts.get("C-3"));
+    println!("{}", counts.len());
+}
+```
+
+```text
+Some(3)
+None
+2
+```
+
+`counts` is keyed by `Sku`, yet `get` accepts a `&str`. The lookup signature asks for a `Q` where the key type borrows as `Q` and `Q` is hashable and comparable. `Sku: Borrow<str>` supplies the first half; `str` supplies the second.
+
+It works only because the hashes agree. The derived `Hash` for `Sku` forwards to `String`'s, which forwards to `str`'s — so `Sku("A-1")` and `"A-1"` produce the same hash, and their equality agrees too. Add anything to `Sku`'s hash that `str` does not also do, and the lookup silently starts returning `None`. That is the same equal-values-hash-equally rule from the last page, now applied across two types instead of within one.
+
+The library also supplies `Borrow<T> for T`, so a plain `String`-keyed map accepts `&str` for the same reason: `String: Borrow<str>` plus the reflexive case.
+
+### Choosing between them
+
+| # | Question | `AsRef` | `Borrow` |
+| --- | --- | --- | --- |
+| 1 | Method shape | `as_ref(&self) -> &T` | `borrow(&self) -> &T` |
+| 2 | Extra contract | none | `Hash`, `Eq`, `Ord` must agree with the owner |
+| 3 | Typical use | a function accepting several viewable types | a wrapper used as a map or set key |
+| 4 | Reflexive library impl | no | yes |
+| 5 | Several targets per type | common | usually one borrowed form |
+
+The rule of thumb: implement `AsRef` to let callers hand your type to view-accepting functions; implement `Borrow` when your type *is* a wrapper around a borrowed form and should be interchangeable with it as a key. Implementing both is normal and cheap, since both delegate to the same accessor. Implementing `Borrow` when you cannot honour the agreement is a bug that no compiler will catch.
+
+## 9. Engineering notes
+
+**Pick the conversion trait by its question, not by its name.** Always succeeds and consumes: `From`. Can fail: `TryFrom`. Cheap view, no contract: `AsRef`. Interchangeable borrowed key: `Borrow`. A validating constructor is a `TryFrom`; a wrapper accessor is an `AsRef`; a newtype over a key is both `AsRef` and `Borrow`.
+
+**Keep the smart constructor as well.** Implementing `TryFrom` does not mean deleting `Port::new`. Named constructors read better at call sites and can be more specific; the trait impl is what lets generic code and `?`-style pipelines use the same logic. Have one call the other so the validation lives in exactly one place.
+
+**Do not implement `Into` or `TryInto`.** The library covers them from your `From` and `TryFrom`. Writing them yourself conflicts.
+
+**Add reference operators only when callers need them.** Four impls per binary operator is real boilerplate. Start with the by-value form for `Copy` types and the by-reference form for owning types; add the mixed forms when a call site actually asks.
+
+**Operators should mean what the symbol suggests.** Addition that logs, subtraction that allocates a network connection, or `+` used for concatenation on a non-text type all compile and all confuse readers. The trait system permits any meaning; the ecosystem's expectations do not. Where the operation is not obviously the symbol's meaning, a named method is the better API.
+
+**`Index` follows the collection convention.** Its method returns a reference, and the ecosystem expects out-of-range indexing to panic — the same two-door policy as slices and vectors. If you want failure as a value, provide a `get`-style method beside it rather than making `[]` return an `Option`.
+
+**Conversion impls are coherence-checked like any other impl.** `From<Foreign> for Local` is permitted because the target is local — that is exactly the shape Part 05's error impls used. `From<Foreign> for Foreign` is not.
+
+## 10. Common misconceptions
+
+:::warning Overloading an operator changes its precedence
+
+Precedence and associativity are fixed by the parser before your types are known. Implementing `Mul` does not make `*` bind differently. Only the computed result changes.
+
+:::
+
+:::warning a + b borrows its operands
+
+The arithmetic traits take `self` and the right-hand side by value. For a non-`Copy` type, `a + b` moves both. Implement the operator for references when you want the operands to survive.
+
+:::
+
+:::warning I should implement Into so callers can use into()
+
+Implement `From` instead. The library provides `Into` for every pair with a `From`, so `into()` arrives free. Writing `Into` yourself conflicts with that impl.
+
+:::
+
+:::warning I can implement both From and TryFrom for the same pair
+
+No. A `From` impl gives the pair a library `TryFrom` automatically, so your own `TryFrom` for that same pair is a conflicting implementation. Choose the fallible or the infallible shape, not both.
+
+:::
+
+:::warning Implementing AsRef makes my type coerce automatically
+
+It does not. `AsRef` is an explicit call or a bound; nothing fires at a typed position. The automatic reference conversion is a separate mechanism, still ahead of us, and our code keeps its explicit accessors until then.
+
+:::
+
+:::warning Borrow is AsRef with a different name
+
+`Borrow` adds a contract: the borrowed form must hash, compare and order exactly like the owner. That promise is what makes a wrapper usable as a map key. Break it and lookups fail silently — no compile error, no warning.
+
+:::
+
+## 11. Summary
+
+Operators are trait methods with a spelling shortcut. The arithmetic traits take their operands by value and declare an `Output` type; the compound-assignment traits take `&mut self`; `Index` returns a reference and follows the panic convention. Precedence never changes, short-circuit operators cannot be overloaded, and the call monomorphizes like any other generic code. `From` is the infallible consuming conversion and brings `Into` with it — implement `From`, never `Into`. `?` calls `From::from` on the error path, and the reflexive `From<T> for T` is why same-type `?` needs no impl. `TryFrom` is the fallible shape, natural for a validating constructor, and pairs that already have a `From` already have a `TryFrom` too. `AsRef` is a cheap explicit view with no extra contract; `Borrow` has the same shape plus the promise that the borrowed form hashes, compares and orders identically, which is what lets a wrapper be looked up by its borrowed form. Neither one is the automatic coercion; that remains a separate mechanism.
+
+### Self-check
+
+1. What receiver does `Add::add` take, and what does that mean for a non-`Copy` type?
+
+:::details Solution
+
+`self` and the right-hand operand, both by value. For a non-`Copy` type, `a + b` moves both operands, so they are unusable afterwards. Implementing `Add` for references avoids the move.
+
+:::
+
+2. You implement `From<Celsius> for Fahrenheit`. What else becomes available, and what does not?
+
+:::details Solution
+
+`Into<Fahrenheit> for Celsius` becomes available through the library's blanket impl, so `.into()` works. The reverse conversion does not — `From<Fahrenheit> for Celsius` is a separate impl you must write.
+
+:::
+
+3. What exactly does `?` call on the error path, and why does same-type `?` need no impl?
+
+:::details Solution
+
+`From::from`, converting the operand's error type into the function's. When both are the same type, the library's reflexive `From<T> for T` applies and the conversion is a no-op.
+
+:::
+
+4. Why is writing both `From<A> for B` and `TryFrom<A> for B` rejected?
+
+:::details Solution
+
+The library already supplies `TryFrom<U> for T` wherever `U: Into<T>`. The `From` impl creates that `TryFrom`, so your own is a conflicting implementation.
+
+:::
+
+5. What extra promise does `Borrow` make that `AsRef` does not?
+
+:::details Solution
+
+The borrowed form must hash, compare and order identically to the owning value. That agreement is what lets a map keyed by the wrapper be looked up with the borrowed form.
+
+:::
+
+6. Does implementing `AsRef<str>` make `&MyType` convert to `&str` automatically at a call site?
+
+:::details Solution
+
+No. `AsRef` is an explicit `.as_ref()` call or a bound that calls it. Automatic reference conversion is a different mechanism, covered later; until then use the explicit accessor.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std::ops](https://doc.rust-lang.org/std/ops/index.html) — the operator traits, their receivers and their associated `Output` types.
+- [std::convert::From](https://doc.rust-lang.org/std/convert/trait.From.html) — the infallible conversion, the reflexive impl, and the relationship to `Into`.
+- [std::convert::TryFrom](https://doc.rust-lang.org/std/convert/trait.TryFrom.html) — the fallible conversion and the blanket impl over `Into`.
+- [std::convert::AsRef](https://doc.rust-lang.org/std/convert/trait.AsRef.html) — the cheap view conversion and its multiple-target impls.
+- [std::borrow::Borrow](https://doc.rust-lang.org/std/borrow/trait.Borrow.html) — the hashing, equality and ordering agreement, stated directly.
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — the language rules behind implementations and coherence.

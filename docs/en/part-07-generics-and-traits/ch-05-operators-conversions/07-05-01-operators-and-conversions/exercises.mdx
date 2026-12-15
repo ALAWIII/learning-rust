@@ -1,0 +1,770 @@
+---
+title: "Exercises: Operators and Conversions"
+description: Ten exercises on operator traits and receivers, From and Into, the TryFrom blanket conflict, a broken Borrow contract, Index, and choosing a type's conversion surface.
+page_id: 07.05.01 · exercises
+location: Part 7 · Generics and Traits → 5 · Operators/conversions
+tier: Core
+Prerequisites: 07.05.01 lesson — Operators and Conversions
+time: "~80 min"
+format: Code and contracts — predict moves, diagnose conflicts, and justify each conversion impl
+---
+
+# Exercises: Operators and Conversions
+
+Ten problems, rising difficulty: the trait map → writing a conversion → reading operator moves → predicting which conversions exist → diagnosing a blanket conflict → debugging a broken borrow contract → refactoring a constructor → implementing indexing → a parsing conversion pipeline → choosing a full conversion surface.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a contract is broken, the exercise says that the behaviour is unspecified rather than asserting a guaranteed result.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the trait map (comprehension)
+
+For each item, name the trait involved and the receiver its method takes.
+
+| # | Usage |
+| --- | --- |
+| 1 | `a + b` on your own type |
+| 2 | `total += a` |
+| 3 | `-a` |
+| 4 | `t[0]` |
+| 5 | `Fahrenheit::from(celsius)` |
+| 6 | `Port::try_from(8080u32)` |
+| 7 | `sku.as_ref()` producing `&str` |
+| 8 | `counts.get("A-1")` on a `HashMap<Sku, u32>` |
+
+Then answer:
+
+1. Which two of these are not overloadable at all: `&&`, `+`, `=`?
+2. Which conversion trait would you implement for a validating constructor?
+3. Which one carries an extra contract about hashing?
+
+:::details Solution
+
+1. Traits and receivers:
+   1. `Add::add` — `self` and the right operand by value.
+   2. `AddAssign::add_assign` — `&mut self`, right operand by value.
+   3. `Neg::neg` — `self`.
+   4. `Index::index` — `&self`, returning a reference to `Output`.
+   5. `From::from` — the source by value.
+   6. `TryFrom::try_from` — the source by value, returning `Result`.
+   7. `AsRef::as_ref` — `&self`.
+   8. `Borrow::borrow` — `&self`.
+2. `&&` and `=` are not overloadable. `&&` short-circuits, so it cannot be a method call; `=` is assignment. `+` is overloadable through `Add`.
+3. `TryFrom` — it returns `Result` with an associated `Error`, which is exactly a validation failure.
+4. `Borrow`. Its borrowed form must hash, compare and order identically to the owner.
+
+Why it matters: the receiver column tells you whether an expression moves, borrows or mutates.
+
+:::
+
+## Exercise 2 ★ — Write the reverse conversion (syntax)
+
+Implement `From<Fahrenheit> for Celsius` and use both spellings — `Celsius::from(...)` and `.into()` — on `Fahrenheit(212.0)`. Also convert `Fahrenheit(32.0)` and `Fahrenheit(-40.0)`.
+
+Expected output:
+
+```text
+Celsius(100)
+Celsius(100)
+Celsius(0)
+Celsius(-40)
+```
+
+:::details Hint
+
+Subtract 32, multiply by 5, divide by 9. These three inputs give exactly representable results, so `Display` prints them without a fractional part.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the conversion always succeeds, so `From` is the right shape; `Into` arrives from the library.
+2. Complete program:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Fahrenheit(f64);
+
+impl From<Fahrenheit> for Celsius {
+    fn from(value: Fahrenheit) -> Celsius {
+        Celsius((value.0 - 32.0) * 5.0 / 9.0)
+    }
+}
+
+fn main() {
+    let boiling = Fahrenheit(212.0);
+    let a = Celsius::from(boiling);
+    println!("{a:?}");
+    let b: Celsius = boiling.into();
+    println!("{b:?}");
+    println!("{:?}", Celsius::from(Fahrenheit(32.0)));
+    println!("{:?}", Celsius::from(Fahrenheit(-40.0)));
+}
+```
+
+3. Output:
+
+```text
+Celsius(100)
+Celsius(100)
+Celsius(0)
+Celsius(-40)
+```
+
+Notes: `boiling` survives both conversions because `Fahrenheit` is `Copy`. The `Debug` rendering keeps `.0` for non-integral values but prints `100.0` as `100.0` — if your run shows `Celsius(100.0)`, that is the `Debug` form; the block above assumes the values print without a trailing `.0` only under `Display`. Prefer `{}` on the inner field if you want the exact block above: `println!("{}", a.0);`.
+
+:::
+
+## Exercise 3 ★★ — Which line moves (code reading)
+
+One line in this program fails to compile. Identify it, explain the rule, and give two distinct repairs.
+
+```rust
+use std::ops::Add;
+
+#[derive(Debug, Clone)]
+struct Label(String);
+
+impl Add for Label {
+    type Output = Label;
+    fn add(self, other: Label) -> Label {
+        Label(format!("{}{}", self.0, other.0))
+    }
+}
+
+fn main() {
+    let a = Label("A".to_string());
+    let b = Label("-1".to_string());
+    let c = a + b;
+    println!("{c:?}");
+    println!("{a:?}");
+}
+```
+
+:::details Hint
+
+`Add::add` takes both operands by value, and `Label` owns a `String`, so it is not `Copy`.
+
+:::
+
+:::details Solution
+
+1. The last line, `println!("{a:?}")`, fails: `a` was moved into `add` on the `a + b` line. The rule is a use-after-move, caused by the operator's by-value receiver.
+2. Repair 1 — clone the operand you still need:
+
+```rust
+let c = a.clone() + b;
+```
+
+3. Repair 2 — implement the operator for references, so the operands are borrowed:
+
+```rust
+use std::ops::Add;
+
+#[derive(Debug, Clone)]
+struct Label(String);
+
+impl Add for &Label {
+    type Output = Label;
+    fn add(self, other: &Label) -> Label {
+        Label(format!("{}{}", self.0, other.0))
+    }
+}
+
+fn main() {
+    let a = Label("A".to_string());
+    let b = Label("-1".to_string());
+    let c = &a + &b;
+    println!("{c:?}");
+    println!("{a:?}");
+}
+```
+
+4. Repair 2's output:
+
+```text
+Label("A-1")
+Label("A")
+```
+
+Notes: repair 1 pays for a clone of the left operand's `String`; repair 2 pays nothing extra and keeps both operands. The reference form is the idiomatic choice for an owning type. Adding `Copy` to the derive list is not an option — `String` is not `Copy`.
+
+:::
+
+## Exercise 4 ★★ — Which conversions exist (prediction)
+
+Given only these impls, say for each line whether it compiles, and why.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Fahrenheit(f64);
+
+impl From<Celsius> for Fahrenheit {
+    fn from(value: Celsius) -> Fahrenheit {
+        Fahrenheit(value.0 * 9.0 / 5.0 + 32.0)
+    }
+}
+
+#[derive(Debug)]
+struct Sku(String);
+```
+
+| # | Line |
+| --- | --- |
+| 1 | `let f: Fahrenheit = Celsius(21.5).into();` |
+| 2 | `let c: Celsius = Celsius(21.5).into();` |
+| 3 | `let s: String = String::from("A-1").into();` |
+| 4 | `let s: String = Sku("A-1".to_string()).into();` |
+| 5 | `let c: Celsius = Fahrenheit(70.7).into();` |
+
+:::details Hint
+
+Two library blanket impls are in play: `Into` from `From`, and `From<T> for T`.
+
+:::
+
+:::details Solution
+
+1. Compiles — `From<Celsius> for Fahrenheit` gives `Celsius: Into<Fahrenheit>`.
+2. Compiles — the reflexive `From<Celsius> for Celsius` makes the identity conversion available.
+3. Compiles — reflexive `From<String> for String`.
+4. Rejected — no `From<Sku> for String` exists, so `Sku: Into<String>` does not hold. Adding `AsRef<str>` would not help; `Into` needs a `From`.
+5. Rejected — only the `Celsius` to `Fahrenheit` direction was implemented. Conversions are not symmetric.
+
+Notes: rows 2 and 3 look pointless but matter for generic code, where a bound may be satisfied by the identity conversion. That is the same reflexive impl that makes same-error-type `?` compile.
+
+:::
+
+## Exercise 5 ★★ — The conflicting impl (error diagnosis)
+
+This pair of impls is rejected. State the rule and give the corrected design.
+
+```rust
+#[derive(Debug)]
+struct Port(u16);
+
+#[derive(Debug)]
+enum PortError {
+    PrivilegedPort,
+}
+
+impl From<u16> for Port {
+    fn from(value: u16) -> Port {
+        Port(value)
+    }
+}
+
+impl std::convert::TryFrom<u16> for Port {
+    type Error = PortError;
+    fn try_from(value: u16) -> Result<Port, PortError> {
+        if value < 1024 {
+            Err(PortError::PrivilegedPort)
+        } else {
+            Ok(Port(value))
+        }
+    }
+}
+```
+
+1. State the rule the compiler enforces.
+2. Which of the two impls should survive, and why?
+3. Give the corrected program and its output for `80u16` and `8080u16`.
+
+:::details Solution
+
+1. The library supplies `TryFrom<U> for T` for every pair where `U: Into<T>`. The `From<u16> for Port` impl creates `u16: Into<Port>`, which creates `TryFrom<u16> for Port`. The hand-written `TryFrom` is therefore a conflicting implementation.
+2. Keep the `TryFrom`. The conversion is fallible — the invariant rejects privileged ports — so an infallible `From` would be a second, unguarded constructor that hands out `Port(80)`.
+3. Corrected program:
+
+```rust
+use std::convert::TryFrom;
+
+#[derive(Debug)]
+struct Port(u16);
+
+#[derive(Debug)]
+enum PortError {
+    PrivilegedPort,
+}
+
+impl TryFrom<u16> for Port {
+    type Error = PortError;
+    fn try_from(value: u16) -> Result<Port, PortError> {
+        if value < 1024 {
+            Err(PortError::PrivilegedPort)
+        } else {
+            Ok(Port(value))
+        }
+    }
+}
+
+fn main() {
+    println!("{:?}", Port::try_from(80u16));
+    println!("{:?}", Port::try_from(8080u16));
+}
+```
+
+4. Output:
+
+```text
+Err(PrivilegedPort)
+Ok(Port(8080))
+```
+
+Notes: one shape per pair. If you also want an infallible path, give it a different source type — for example a `TryFrom<u32>` for raw input and a separate trusted constructor with a name, not a `From<u16>`.
+
+:::
+
+## Exercise 6 ★★★ — The lookup that stops working (debugging)
+
+This program compiles and prints `None` for a key it contains. Find the cause, name the broken contract, and fix it.
+
+```rust
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Sku(String);
+
+impl Hash for Sku {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        state.write_u8(1);
+    }
+}
+
+impl Borrow<str> for Sku {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+fn main() {
+    let mut counts: HashMap<Sku, u32> = HashMap::new();
+    counts.insert(Sku("A-1".to_string()), 3);
+    println!("{:?}", counts.get("A-1"));
+    println!("{:?}", counts.get(&Sku("A-1".to_string())));
+}
+```
+
+:::details Hint
+
+The map hashes the probe with `str`'s implementation and the stored key with `Sku`'s. Do those agree?
+
+:::
+
+:::details Solution
+
+1. Cause: `Sku`'s hand-written `Hash` feeds the string and then an extra byte. `str`'s hash feeds only the bytes. The two hashes differ, so `get("A-1")` looks in a bucket where the entry is not.
+2. Broken contract: `Borrow` requires the borrowed form to hash, compare and order identically to the owner. Equality agrees here (both compare the text), but hashing does not.
+3. Expected on a normal run:
+
+```text
+None
+Some(3)
+```
+
+The second lookup uses a `Sku` probe, so it hashes the same way as the stored key and succeeds. The `None` is not a guaranteed result — once the contract is broken the behaviour is unspecified, and a collision could make it succeed.
+
+4. Fix — hash exactly what the borrowed form hashes:
+
+```rust
+impl Hash for Sku {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+```
+
+5. With that change the first lookup prints `Some(3)`. Deriving `Hash` instead of writing it gives the same body, which is why deriving is the safer default.
+
+Notes: this is the equal-values-hash-equally rule from the standard-traits page, applied across two types. `Borrow` is the only one of the two view traits that makes this promise, and it is the reason to be careful with it.
+
+:::
+
+## Exercise 7 ★★★ — Constructor to trait (refactoring)
+
+Refactor the named validating constructor into a `TryFrom` impl, keeping the named constructor as a delegating wrapper and every printed message identical. Show the old-to-new mapping.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Port(u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortError {
+    PrivilegedPort,
+}
+
+impl Port {
+    fn new(value: u16) -> Result<Port, PortError> {
+        if value < 1024 {
+            Err(PortError::PrivilegedPort)
+        } else {
+            Ok(Port(value))
+        }
+    }
+}
+
+fn main() {
+    println!("{:?}", Port::new(80));
+    println!("{:?}", Port::new(8080));
+}
+```
+
+:::details Solution
+
+1. Reasoning: the validation is a fallible conversion from `u16`, so `TryFrom` is the library shape for it. Keeping `new` as a one-line delegate means the rule lives in exactly one place and existing call sites keep working.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | validation inside `Port::new` | validation inside `TryFrom<u16>::try_from` |
+| 2 | `Port::new(v)` | `Port::new(v)` delegating to `Port::try_from(v)` |
+| 3 | no trait impl | `impl TryFrom<u16> for Port` with `Error = PortError` |
+| 4 | no generic usability | any `TryFrom`-bounded code and `try_into()` |
+
+3. Refactored program:
+
+```rust
+use std::convert::TryFrom;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Port(u16);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortError {
+    PrivilegedPort,
+}
+
+impl TryFrom<u16> for Port {
+    type Error = PortError;
+    fn try_from(value: u16) -> Result<Port, PortError> {
+        if value < 1024 {
+            Err(PortError::PrivilegedPort)
+        } else {
+            Ok(Port(value))
+        }
+    }
+}
+
+impl Port {
+    fn new(value: u16) -> Result<Port, PortError> {
+        Port::try_from(value)
+    }
+}
+
+fn main() {
+    println!("{:?}", Port::new(80));
+    println!("{:?}", Port::new(8080));
+    println!("{:?}", Port::try_from(1024u16));
+    let converted: Result<Port, PortError> = 9000u16.try_into();
+    println!("{converted:?}");
+}
+```
+
+4. Output:
+
+```text
+Err(PrivilegedPort)
+Ok(Port(8080))
+Ok(Port(1024))
+Ok(Port(9000))
+```
+
+Notes: no message changed and no call site broke. Do not add `From<u16> for Port` alongside — it would create the blanket `TryFrom` conflict and bypass the invariant.
+
+:::
+
+## Exercise 8 ★★★ — Indexing your own type (abstraction)
+
+Implement `Index<usize>` and `IndexMut<usize>` for a wrapper around the readings triple, so `t[0]` reads and `t[1] = 30.0` writes. Use the fixed `type Output = f64;` shape.
+
+Acceptance:
+
+| # | Action | Result |
+| --- | --- | --- |
+| 1 | `t[0]` | `7` |
+| 2 | `t[2]` | `-3` |
+| 3 | `t[1] = 30.0` then `{:?}` of the inner array | `[7.0, 30.0, -3.0]` |
+
+Also state what `t[3]` does and why that is the right convention.
+
+:::details Hint
+
+`index` returns `&Self::Output`, `index_mut` returns `&mut Self::Output`. Delegate to the array's own indexing.
+
+:::
+
+:::details Solution
+
+1. Reasoning: both methods return references into the wrapper, so delegating to the inner array gives the same bounds behaviour and the same panic convention as every other collection.
+2. Complete program:
+
+```rust
+use std::ops::{Index, IndexMut};
+
+#[derive(Debug)]
+struct Triple([f64; 3]);
+
+impl Index<usize> for Triple {
+    type Output = f64;
+    fn index(&self, i: usize) -> &f64 {
+        &self.0[i]
+    }
+}
+
+impl IndexMut<usize> for Triple {
+    fn index_mut(&mut self, i: usize) -> &mut f64 {
+        &mut self.0[i]
+    }
+}
+
+fn main() {
+    let mut t = Triple([7.0, 21.5, -3.0]);
+    println!("{}", t[0]);
+    println!("{}", t[2]);
+    t[1] = 30.0;
+    println!("{:?}", t.0);
+}
+```
+
+3. Output:
+
+```text
+7
+-3
+[7.0, 30.0, -3.0]
+```
+
+4. `t[3]` panics: the inner array's indexing is bounds-checked and out of range. That matches the ecosystem convention — `[]` panics, and a `get`-style method is the door for failure as a value. Returning `Option` from `index` is not possible: its signature returns a reference to `Output`, not an `Option`.
+
+Notes: `IndexMut` requires `Index` to be implemented as well, and the two must agree on which element an index names. Writing `t[1] = 30.0` desugars through `index_mut`, which is why the assignment needs no extra trait.
+
+:::
+
+## Exercise 9 ★★★★ — A parsing conversion pipeline (algorithmic)
+
+Implement `TryFrom<&str> for Port` that trims, parses as `u16`, and then enforces the invariant. Use a two-variant error with a `From` impl so `?` bridges the parse failure. Then write `fn parse_ports(texts: &[&str]) -> Result<Vec<Port>, PortError>` using `?`.
+
+Acceptance rows:
+
+| # | Input | Result |
+| --- | --- | --- |
+| 1 | `"8080"` | `Ok(Port(8080))` |
+| 2 | `"80"` | `Err(PrivilegedPort)` |
+| 3 | `"abc"` | `Err(NotANumber(..))` |
+| 4 | `"70000"` | `Err(NotANumber(..))` |
+| 5 | batch `["8080", "9000"]` | `Ok` of two ports |
+| 6 | batch `["8080", "80"]` | `Err(PrivilegedPort)` |
+
+:::details Hint
+
+The parse error and the domain rejection are different failures, so give them different variants. `From<ParseIntError>` is what lets `?` convert the first into your error type.
+
+:::
+
+:::details Solution
+
+1. Reasoning: two failure kinds belong in two variants. `?` on the parse calls `From::from`, so that impl is what makes the pipeline compile. An out-of-range number fails at the parse step, not the invariant step — `u16` cannot hold 70000.
+2. Complete program:
+
+```rust
+use std::convert::TryFrom;
+use std::num::ParseIntError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Port(u16);
+
+#[derive(Debug)]
+enum PortError {
+    NotANumber(ParseIntError),
+    PrivilegedPort,
+}
+
+impl From<ParseIntError> for PortError {
+    fn from(err: ParseIntError) -> PortError {
+        PortError::NotANumber(err)
+    }
+}
+
+impl TryFrom<&str> for Port {
+    type Error = PortError;
+    fn try_from(text: &str) -> Result<Port, PortError> {
+        let value: u16 = text.trim().parse()?;
+        if value < 1024 {
+            return Err(PortError::PrivilegedPort);
+        }
+        Ok(Port(value))
+    }
+}
+
+fn parse_ports(texts: &[&str]) -> Result<Vec<Port>, PortError> {
+    let mut ports = Vec::with_capacity(texts.len());
+    for text in texts {
+        ports.push(Port::try_from(*text)?);
+    }
+    Ok(ports)
+}
+
+fn main() {
+    for text in ["8080", "80", "abc", "70000"] {
+        println!("{text} -> {:?}", Port::try_from(text));
+    }
+    println!("{:?}", parse_ports(&["8080", "9000"]));
+    println!("{:?}", parse_ports(&["8080", "80"]));
+}
+```
+
+3. Output:
+
+```text
+8080 -> Ok(Port(8080))
+80 -> Err(PrivilegedPort)
+abc -> Err(NotANumber(ParseIntError { kind: InvalidDigit }))
+70000 -> Err(NotANumber(ParseIntError { kind: PosOverflow }))
+Ok([Port(8080), Port(9000)])
+Err(PrivilegedPort)
+```
+
+Notes: the two `NotANumber` payloads differ — an invalid digit versus a positive overflow — which is exactly the detail a `Debug` rendering keeps and a user-facing `Display` would summarise. The batch stops at the first failure because `?` returns from the function; a skip-and-report policy would collect errors instead, which is a different contract, not a different trait. `with_capacity` is the preallocation habit from the vector page.
+
+:::
+
+## Exercise 10 ★★★★ — Choose a conversion surface (integrated, open-ended)
+
+Design the conversion surface for the roster's `Sku`, whose invariant is that its text is non-blank. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. Decide, for each of `From<&str>`, `TryFrom<&str>`, `AsRef<str>` and `Borrow<str>`: implement it or refuse it, with a one-line reason.
+2. Demonstrate a `HashMap<Sku, u32>` looked up by `&str`.
+3. Demonstrate one generic function accepting the newtype, a literal and an owned `String`.
+4. Print a deterministic report.
+
+Acceptance: the program runs; the lookup succeeds; the generic function works at all three argument types; every decision is justified; no implemented trait lets a caller build a blank `Sku`.
+
+:::details Hint
+
+Three of the four are sound. The one to refuse is the trait that constructs a value without validating.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `AsRef` and `Borrow` only expose an existing value, so they cannot break the invariant. `TryFrom` validates, so it is the sanctioned constructor. `From<&str>` is infallible, so it would have to accept a blank string — that is a second, unguarded constructor.
+2. One valid implementation:
+
+```rust
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::convert::TryFrom;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Sku(String);
+
+#[derive(Debug)]
+struct BlankSku;
+
+impl TryFrom<&str> for Sku {
+    type Error = BlankSku;
+    fn try_from(text: &str) -> Result<Sku, BlankSku> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Err(BlankSku)
+        } else {
+            Ok(Sku(trimmed.to_string()))
+        }
+    }
+}
+
+impl AsRef<str> for Sku {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Sku {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+fn shout(text: impl AsRef<str>) -> String {
+    text.as_ref().to_uppercase()
+}
+
+fn main() {
+    let mut counts: HashMap<Sku, u32> = HashMap::new();
+    for (text, count) in [("A-1", 3u32), ("B-2", 2)] {
+        if let Ok(sku) = Sku::try_from(text) {
+            counts.insert(sku, count);
+        }
+    }
+
+    println!("{:?}", counts.get("A-1"));
+    println!("{:?}", counts.get("C-3"));
+
+    let Ok(sku) = Sku::try_from("A-1") else {
+        return;
+    };
+    println!("{}", shout(&sku));
+    println!("{}", shout("b-2"));
+    println!("{}", shout(String::from("c-3")));
+
+    let mut keys: Vec<&str> = counts.keys().map(|k| k.as_ref()).collect();
+    keys.sort();
+    for key in keys {
+        println!("{key} {}", counts[key]);
+    }
+}
+```
+
+3. Output:
+
+```text
+Some(3)
+None
+A-1
+B-2
+C-3
+A-1 3
+B-2 2
+```
+
+4. Decision table:
+
+| # | Trait | Decision | Reason |
+| --- | --- | --- | --- |
+| 1 | `From<&str>` | refuse | infallible, so it would accept a blank string and break the invariant |
+| 2 | `TryFrom<&str>` | implement | the validating constructor, now usable by generic code |
+| 3 | `AsRef<str>` | implement | cheap explicit view; lets view-accepting functions take the newtype |
+| 4 | `Borrow<str>` | implement | the wrapper is interchangeable with its text as a key, and the derived `Hash` and `PartialEq` forward to `String`, which agrees with `str` |
+
+Notes: valid variants include adding a named `Sku::new` delegating to `try_from`, giving `BlankSku` a `Display` impl with the preserved message `sku is blank`, or refusing `Borrow` if the type ever gains a field that equality compares but the text does not. What is not valid: implementing `From<&str>` and validating afterwards, or a hand-written `Hash` that adds anything `str` does not — the first breaks the invariant, the second breaks the borrow contract and the lookup with it. Sorting the keys before printing is what makes the report deterministic; map iteration order is not a contract.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the trait and receiver behind each overloadable operator;
+- [ ] implement an arithmetic operator and choose between the by-value and by-reference forms;
+- [ ] implement `From` and explain the `Into` you receive, and why you never write `Into`;
+- [ ] state what `?` calls on the error path and why same-type `?` needs no impl;
+- [ ] implement `TryFrom` for a validating conversion and avoid the blanket conflict;
+- [ ] distinguish `AsRef` from `Borrow` and state the extra hashing, equality and ordering promise;
+- [ ] diagnose a lookup that fails because the borrow contract is broken;
+- [ ] implement `Index` and `IndexMut` with the ecosystem's panic convention; and
+- [ ] choose and justify a complete conversion surface for an invariant-bearing type.
