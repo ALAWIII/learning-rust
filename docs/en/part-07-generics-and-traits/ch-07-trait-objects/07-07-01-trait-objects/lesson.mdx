@@ -1,0 +1,564 @@
+---
+title: Trait Objects
+description: Type erasure behind a pointer, the fat pointer and its vtable, dyn compatibility and the where Self Sized escape, and the honest trade-off between static and dynamic dispatch.
+page_id: 07.07.01
+location: Part 7 · Generics and Traits → 7 · Trait objects
+tier: Core
+Prerequisites: 07.06.01 — Associated Items
+time: "~65 min lesson + ~80 min exercises"
+format: Code and layout — you erase types, predict which traits qualify, and weigh dispatch costs
+---
+
+# Trait Objects
+
+Everything you have written in this Part resolves at compile time. A generic function is monomorphized into one copy per concrete type; a bound is proved at each call site; an opaque return type hides one fixed type. That is static dispatch, and it is the right default.
+
+This page is the other half. Sometimes the set of types is not known when you compile, or you need one collection holding several of them, or you want one copy of the calling code instead of twelve. Rust's answer is a **trait object**: a value whose concrete type has been erased, reachable only through the trait's interface, always behind a pointer.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a trait object erases and why it must live behind a pointer.
+2. Describe the two words of a `&dyn Trait` and what the vtable holds.
+3. Build a heterogeneous collection and a function that accepts one erased value.
+4. State the dyn-compatibility rules and predict whether a trait qualifies.
+5. Use `where Self: Sized` to keep a trait object-safe while offering a concrete-only method.
+6. Weigh static against dynamic dispatch honestly, including what each costs.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–F. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose.
+
+:::
+
+## 1. Why one type is not enough
+
+A `Vec<T>` holds one element type. That is not a limitation of `Vec`; it is what a type parameter means. So this is rejected:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let label = "A-1";
+    let mixed = vec![&readings, &label];
+}
+```
+
+The rule in prose: the first element fixes the vector's element type to a reference to a three-element float array, and the second element is a string slice — a different type. Inference has nothing to unify them into.
+
+Generics do not help here. A generic function accepts many types, but *one per call*. A generic container accepts many types, but *one per container*. What you cannot express with a parameter is "a list of things that all know how to summarize themselves, and I do not care what they are."
+
+That is a real requirement, not a hypothetical. A report renders readings and labels and timestamps. A plugin host loads handlers whose types the host crate has never seen. A UI walks a tree of widgets. In each case the caller wants to invoke a shared interface on values of differing concrete types, decided at runtime.
+
+Rust's answer is to stop naming the concrete type at all. Write `dyn Summarize` — "some type implementing `Summarize`, identity erased" — and put it behind a reference. The compiler keeps one thing it needs: a way to find the right method for whatever value is actually there.
+
+## 2. Mental model: erasure behind a pointer
+
+`dyn Summarize` is a **dynamically sized type**. You met the first one with slices: `[T]` has no compile-time size, so you use `&[T]`. `dyn Summarize` is the same situation taken further — not only is the size unknown, the *identity* of the type is unknown. A `Stock` and a `Sku` may have different sizes, so no single stack slot could hold "whichever one arrives".
+
+The consequence is a hard rule: **a trait object is always used behind a pointer.** `&dyn Summarize`, `&mut dyn Summarize`, and the owning pointer forms you will meet later. You cannot write `let x: dyn Summarize = ...;`.
+
+The pointer itself is sized, and it is two words wide. The Reference documents what those words carry:
+
+```mermaid
+flowchart TD
+    R["item: reference to dyn Summarize, two words"] --> D["word 1: data pointer"]
+    R --> V["word 2: vtable pointer"]
+    D --> O["the concrete value, still owned by the caller"]
+    V --> T["vtable for that concrete type"]
+    T --> S0["drop-in-place slot"]
+    T --> S1["size slot"]
+    T --> S2["alignment slot"]
+    T --> S3["method slot: summary"]
+    S3 --> M["the concrete implementation of summary"]
+```
+
+A pointer carrying an address plus extra metadata is a **fat pointer** — the same shape a slice reference has, where the metadata is a length. Here the metadata is a pointer to a **vtable**: a per-type table of function pointers. Calling `item.summary()` loads the method slot from the vtable and calls through it. The concrete function that runs depends on which value the data pointer addresses.
+
+Two things are worth separating carefully.
+
+The vtable is per *type*, not per value. Every `Stock` shares one vtable; every `Sku` shares another. The compiler emits them; you never build one.
+
+And the erasure is only in the *type system*. The value is untouched — same bytes, same owner, same drop behaviour. Nothing is boxed, copied or moved by writing `&dyn`.
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | A trait object is unsized and must be used behind a pointer | Language rule |
+| 2 | A pointer to a trait object carries a data pointer and a vtable pointer | Documented in the Reference |
+| 3 | The vtable holds a function pointer per dispatchable method, including supertrait methods | Documented in the Reference |
+| 4 | Vtable slot order, and the drop, size and alignment slots | Implementation detail |
+| 5 | A reference to a trait object being two words wide | Implementation detail |
+| 6 | Calls through a trait object being indirect and not inlined across the boundary | Implementation behaviour |
+| 7 | `&dyn Trait` implying no heap allocation | Language rule — a reference borrows |
+
+The drop slot is the compiler's own machinery, not something you write here; implementing cleanup yourself is a later topic.
+
+:::important Erasure is not indirection you pay for twice
+
+Writing `&dyn Trait` adds one word to the pointer and one indirect load to the call. It does not allocate, does not copy the value, and does not add a runtime type tag to the value itself. The value stays exactly where its owner put it. The owning pointer forms that do allocate are a later topic, and their allocation comes from the pointer, not from `dyn`.
+
+:::
+
+## 3. Mechanics: making and using trait objects
+
+You create a trait object by pointing at a concrete value where a `dyn` type is expected. The conversion is a coercion the compiler performs at a typed position — an annotation, an argument, a return.
+
+Program A — one array, two concrete types:
+
+```rust
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+struct Sku(String);
+
+trait Summarize {
+    fn summary(&self) -> String;
+}
+
+impl Summarize for Stock {
+    fn summary(&self) -> String {
+        match self {
+            Stock::Available(n) => format!("available: {n}"),
+            Stock::Reserved(n) => format!("reserved: {n}"),
+            Stock::Sold(n) => format!("sold: {n}"),
+        }
+    }
+}
+
+impl Summarize for Sku {
+    fn summary(&self) -> String {
+        self.0.clone()
+    }
+}
+
+fn main() {
+    let stock = Stock::Available(3);
+    let sku = Sku("A-1".to_string());
+
+    let items: [&dyn Summarize; 2] = [&stock, &sku];
+    for item in items {
+        println!("{}", item.summary());
+    }
+}
+```
+
+```text
+available: 3
+A-1
+```
+
+The annotation on `items` is what triggers the coercion: each `&Stock` and `&Sku` becomes a `&dyn Summarize` at that position. Without it, inference would try to unify the two concrete types and reject the array, exactly as in §1.
+
+Note what the array holds. Its element type is `&dyn Summarize`, which *is* sized — two words. The unsized thing is the referent, not the reference. That is why an array or a `Vec` of trait-object references works at all: every element is the same width regardless of what it points at.
+
+Program B — a function taking an erased value, including a mutable one:
+
+```rust
+trait Counter {
+    fn bump(&mut self);
+    fn value(&self) -> u32;
+}
+
+struct Tally(u32);
+
+impl Counter for Tally {
+    fn bump(&mut self) {
+        self.0 += 1;
+    }
+    fn value(&self) -> u32 {
+        self.0
+    }
+}
+
+fn run(counter: &mut dyn Counter, times: u32) {
+    for _ in 0..times {
+        counter.bump();
+    }
+}
+
+fn main() {
+    let mut tally = Tally(0);
+    run(&mut tally, 3);
+    println!("{}", tally.value());
+}
+```
+
+```text
+3
+```
+
+`run` is compiled once. Any type implementing `Counter` can be passed, including types written after `run` was compiled into a library. The `&mut self` receiver works through the vtable exactly as `&self` does; exclusivity is still enforced by the borrow checker at the call site, before erasure.
+
+Program C — a borrowed registry, the shape the plugin engine will use:
+
+```rust
+trait Plugin {
+    fn name(&self) -> &str;
+    fn run(&self, input: &str) -> String;
+}
+
+struct Upper;
+struct Lower;
+
+impl Plugin for Upper {
+    fn name(&self) -> &str {
+        "upper"
+    }
+    fn run(&self, input: &str) -> String {
+        input.to_uppercase()
+    }
+}
+
+impl Plugin for Lower {
+    fn name(&self) -> &str {
+        "lower"
+    }
+    fn run(&self, input: &str) -> String {
+        input.to_lowercase()
+    }
+}
+
+fn run_all(plugins: &[&dyn Plugin], input: &str) {
+    for plugin in plugins {
+        println!("{}: {}", plugin.name(), plugin.run(input));
+    }
+}
+
+fn main() {
+    let upper = Upper;
+    let lower = Lower;
+    let registry: [&dyn Plugin; 2] = [&upper, &lower];
+    run_all(&registry, "Hello");
+}
+```
+
+```text
+upper: HELLO
+lower: hello
+```
+
+The plugins are owned by `main`. The registry borrows them, and `run_all` borrows the registry. Nothing allocates for the erasure, and no ownership changes hands. This is the whole heterogeneous-collection pattern in eleven lines of `main`.
+
+An *owning* registry — one that holds the plugins rather than borrowing them — needs an owning pointer to an unsized value. That is the natural next step and it is a later topic; the borrowed form here is complete and useful on its own.
+
+## 4. Dyn compatibility: which traits qualify
+
+Not every trait can be erased. The rules are called **dyn compatibility**, and they exist because a vtable is a fixed table of function pointers: anything that would need an unbounded number of entries, or a type the caller cannot know, cannot go in one.
+
+:::note The older name for these rules
+
+Documentation and older material call this "object safety". It is the same rule set under its current name; the Reference notes the rename. Search for either.
+
+:::
+
+Here is the rule set, condensed from the Reference:
+
+| # | Rule | What it excludes |
+| --- | --- | --- |
+| 1 | All supertraits must be dyn compatible | inheriting a disqualified trait |
+| 2 | The trait must not require `Self: Sized` | `trait T where Self: Sized` |
+| 3 | No associated constants | a trait carrying a `const` |
+| 4 | No generic associated types | a trait carrying a GAT |
+| 5 | Methods have no type parameters; lifetime parameters are fine | `fn f<T>(&self, x: T)` |
+| 6 | `Self` appears only as the receiver type | `fn dup(&self) -> Self` |
+| 7 | The receiver is a supported pointer form | an unsupported `self:` type |
+| 8 | No opaque return type | `async fn`, or `-> impl Trait` |
+| 9 | A method with `where Self: Sized` is excluded from dispatch | nothing — this is the escape hatch |
+
+Rules 3 and 4 discharge two notes from the previous page. A trait with an associated constant is not dyn compatible, and neither is one with a generic associated type. Both were flagged there as limits; here is the rule behind them.
+
+Rule 7's supported receivers include the shared and mutable references you use here, plus owning pointer forms covered in later Parts. You do not need those forms to use trait objects.
+
+Rule 5 is the one that surprises people, because it disqualifies the **whole trait**, not just the method. This trait cannot be erased at all:
+
+```rust
+trait Describe {
+    fn summary(&self) -> String;
+    fn combine<T: Describe>(&self, other: &T) -> String;
+}
+```
+
+The rule in prose: `combine` has a type parameter, so a vtable would need one entry per possible `T` — an unbounded table. The compiler therefore refuses `dyn Describe` anywhere, even if you only intended to call `summary`.
+
+Rule 9 is the repair. Marking the method `where Self: Sized` says "this method is only for concrete receivers", which removes it from the vtable and leaves the rest of the trait erasable.
+
+Program D — one trait, both worlds:
+
+```rust
+trait Describe {
+    fn summary(&self) -> String;
+    fn combine<T: Describe>(&self, other: &T) -> String
+    where
+        Self: Sized,
+    {
+        format!("{} + {}", self.summary(), other.summary())
+    }
+}
+
+struct Celsius(f64);
+
+impl Describe for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+fn main() {
+    let a = Celsius(21.5);
+    let b = Celsius(7.0);
+    println!("{}", a.combine(&b));
+
+    let erased: &dyn Describe = &a;
+    println!("{}", erased.summary());
+}
+```
+
+```text
+21.5 C + 7 C
+21.5 C
+```
+
+On the concrete value, `combine` works: `Self` is `Celsius`, which is sized. On the erased value, only `summary` is available — `combine` is not in the vtable, and calling it there is rejected. The trait serves both styles without splitting into two traits.
+
+This is not a trick invented for this page; it is how the standard library keeps `Iterator` erasable. Many of its adaptors carry `where Self: Sized`, which is why `dyn Iterator<Item = f64>` exists at all while those adaptors remain concrete-only.
+
+## 5. Associated types must be pinned
+
+A trait object erases the implementing type. It cannot erase the associated types, because callers need them to know what methods return. So every associated type must be named at the use site.
+
+`dyn Iterator` alone is incomplete — the compiler asks which `Item`. `dyn Iterator<Item = f64>` is a complete type. That equality constraint is the same one you wrote on the bounds page, now doing a second job: pinning what an erased iterator yields.
+
+Program E — two different iterator types through one erased parameter:
+
+```rust
+fn drain(source: &mut dyn Iterator<Item = f64>) -> f64 {
+    let mut total = 0.0;
+    while let Some(value) = source.next() {
+        total += value;
+    }
+    total
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut from_array = readings.into_iter();
+    println!("{}", drain(&mut from_array));
+
+    let mut from_vec = vec![14.0, 43.0, -6.0].into_iter();
+    println!("{}", drain(&mut from_vec));
+}
+```
+
+```text
+25.5
+51
+```
+
+An array's owning iterator and a vector's owning iterator are different concrete types with different sizes. Both coerce to `&mut dyn Iterator<Item = f64>`, and `drain` is compiled once for both. The `while let` drives `next` through the vtable; the item type is known statically because you pinned it, so `total += value` is ordinary `f64` arithmetic with no erasure involved.
+
+Compare this with the generic spelling, `fn drain<I: Iterator<Item = f64>>(source: I) -> f64`. That version monomorphizes one copy per iterator type and can inline `next`. Both are correct; §6 is about choosing.
+
+## 6. Static and dynamic, side by side
+
+Program F runs the same two calls through both mechanisms and measures the pointer.
+
+Program F — one interface, two dispatch styles:
+
+```rust
+use std::mem::size_of;
+
+trait Summarize {
+    fn summary(&self) -> String;
+}
+
+struct Celsius(f64);
+struct Sku(String);
+
+impl Summarize for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+impl Summarize for Sku {
+    fn summary(&self) -> String {
+        self.0.clone()
+    }
+}
+
+fn static_show<T: Summarize>(item: &T) {
+    println!("{}", item.summary());
+}
+
+fn dynamic_show(item: &dyn Summarize) {
+    println!("{}", item.summary());
+}
+
+fn main() {
+    let t = Celsius(21.5);
+    let s = Sku("A-1".to_string());
+
+    static_show(&t);
+    static_show(&s);
+    dynamic_show(&t);
+    dynamic_show(&s);
+
+    println!("thin {}", size_of::<&Celsius>());
+    println!("fat {}", size_of::<&dyn Summarize>());
+    println!("words {}", size_of::<&dyn Summarize>() / size_of::<usize>());
+}
+```
+
+```text
+21.5 C
+A-1
+21.5 C
+A-1
+thin 8
+fat 16
+words 2
+```
+
+The first four lines are identical, and that is the point: dispatch style is not a semantic difference. The last three are pointer widths on a 64-bit target — implementation details. The portable claim is the ratio: a trait-object reference is two words where a concrete reference is one.
+
+`static_show` is instantiated twice, once per concrete type, and each copy can inline its `summary`. `dynamic_show` is compiled once and calls through a vtable, which the optimizer generally cannot inline across.
+
+| # | Aspect | Static, through a generic | Dynamic, through `dyn` |
+| --- | --- | --- | --- |
+| 1 | Call target | fixed at compile time | chosen at runtime |
+| 2 | Code copies | one per concrete type | one for the caller |
+| 3 | Call cost | direct, inlinable | indirect through the vtable |
+| 4 | Reference width | one word | two words |
+| 5 | Heterogeneous collection | not expressible | yes |
+| 6 | Set of types | closed at compile time | open at runtime |
+| 7 | Trait restrictions | none | must be dyn compatible |
+| 8 | Compile time and code size | grow with instantiations | flat in the number of types |
+
+Read the table as a trade, not a ranking. Dynamic dispatch costs an indirect call and lost inlining; it buys one copy of the caller, an open type set, and heterogeneous collections. Static dispatch costs code size and compile time; it buys direct, inlinable calls.
+
+:::tip Choose by what the caller needs, not by a speed rule
+
+Reach for a generic when the concrete type is known at the call site and the body is small enough to benefit from inlining. Reach for `dyn` when you need a mixed collection, when the type set is open, or when a large function would otherwise be duplicated across many types. The indirect-call difference is often lost in the surrounding work — a `String` allocation inside `summary` dwarfs it. Measure before treating dispatch style as a performance decision.
+
+:::
+
+The two compose. A generic function can take `&dyn Trait` as its argument; a trait object's method can itself be generic over a `where Self: Sized` parameter. Neither mechanism excludes the other.
+
+## 7. Engineering notes
+
+**Design the trait for erasure if erasure is a goal.** If callers will ever need `dyn YourTrait`, the rules in §4 constrain the trait from the start. Adding an associated constant or a generic method later is a breaking change for every erased use. Decide early, and use `where Self: Sized` for the concrete-only conveniences.
+
+**Keep the dispatchable surface small.** One or two required methods, with concrete-only helpers excluded by `where Self: Sized`, gives you a trait that erases cleanly and is still pleasant to use directly. That is the standard library's own pattern.
+
+**Pin associated types at the boundary.** A function taking `&mut dyn Iterator<Item = f64>` says exactly what it consumes. Leaving the item type generic instead is a different API with different costs; both are legitimate, but pick deliberately.
+
+**Trait objects carry a lifetime bound.** `&'a dyn Trait` is shorthand for `&'a dyn Trait + 'a`: the erased value must live at least as long as the borrow. The explicit `+ 'a` form exists when you need to state something else. The deeper interaction between erased types and lifetime parameters is a later topic in this Part.
+
+**Erasure does not weaken borrowing.** A `&mut dyn Trait` is still an exclusive loan, checked at the call site. Aliasing XOR mutability applies before the type is erased, not after.
+
+**Do not erase to avoid a bound you have not written yet.** If a function needs one concrete type, take it concretely. If it needs any type with a capability, a bound is clearer and faster. Erasure is for genuine runtime openness, not for skipping a signature decision.
+
+**The owning forms are next.** Holding erased values rather than borrowing them needs an owning pointer, which is the following Part. The borrowed forms on this page are complete: a registry borrowed from its owner is a real, useful design, and it is what the plugin engine will use.
+
+## 8. Common misconceptions
+
+:::warning dyn Trait is a type I can put in a variable
+
+`dyn Trait` is unsized. A binding needs a known size, so you bind a pointer to it — `&dyn Trait` or `&mut dyn Trait`. The pointer is sized; the referent is not.
+
+:::
+
+:::warning Writing &dyn Trait allocates or copies the value
+
+It does neither. The reference borrows the value where its owner already put it. The cost is one extra pointer word and an indirect call. Allocation comes from owning pointer forms, which are a later topic.
+
+:::
+
+:::warning Any trait can be turned into a trait object
+
+Only dyn-compatible traits. Associated constants, generic associated types, generic methods, `Self` in non-receiver positions and opaque returns all disqualify a trait — and a generic method disqualifies the whole trait, not just that method.
+
+:::
+
+:::warning A generic method only fails when I call it on a trait object
+
+It fails at the trait object *type*. `dyn Trait` is rejected wherever it appears if any dispatchable method has a type parameter. The repair is `where Self: Sized` on that method, which removes it from the vtable.
+
+:::
+
+:::warning Dynamic dispatch is slow, so generics are always better
+
+An indirect call and lost inlining are real costs, not free — but so are twelve monomorphized copies of a large function. Dynamic dispatch also buys capabilities generics cannot express at all. Measure the surrounding work before deciding.
+
+:::
+
+:::warning A trait object is like an interface variable in a managed language
+
+The erasure idea is similar, and the comparison is fair as far as it goes. The differences matter: there is no garbage collector, the value is not moved or boxed by the conversion, references are never null, and the compatibility rules are checked when the trait is defined rather than failing at runtime.
+
+:::
+
+## 9. Summary
+
+A trait object erases a value's concrete type behind a trait's interface. It is a dynamically sized type, so it always lives behind a pointer; the pointer is fat, carrying a data address and a vtable address, and the vtable holds one function pointer per dispatchable method for that concrete type. The two-word pointer and the vtable's existence are documented; its slot order is an implementation detail. Erasure allocates nothing and copies nothing — the value stays with its owner. A trait qualifies only if it is dyn compatible: no associated constants, no GATs, no generic methods, no `Self` outside the receiver, no opaque returns, and dyn-compatible supertraits. A method marked `where Self: Sized` is excluded from dispatch, which keeps the trait erasable while offering concrete-only conveniences. Associated types must be pinned at the use site, as in `dyn Iterator<Item = f64>`. Static dispatch monomorphizes and inlines; dynamic dispatch compiles the caller once, calls indirectly, and permits heterogeneous collections and an open type set. Neither is universally better, and they compose.
+
+### Self-check
+
+1. Why can a `Vec` hold `&dyn Trait` values but not `dyn Trait` values?
+
+:::details Solution
+
+`dyn Trait` is unsized, so it cannot be an element type — elements need a known, uniform size. `&dyn Trait` is a sized fat pointer, two words wide regardless of the referent, so it works as an element type.
+
+:::
+
+2. What are the two words of a `&dyn Trait`, and what does each point at?
+
+:::details Solution
+
+A data pointer to the concrete value, and a vtable pointer to the per-type table of function pointers for that concrete type's implementation of the trait.
+
+:::
+
+3. A trait has a method `fn pair<T>(&self, other: &T)`. Can you write `dyn Trait`?
+
+:::details Solution
+
+No. A generic method would need an unbounded vtable, so the whole trait is not dyn compatible. Add `where Self: Sized` to that method to exclude it from dispatch; the trait then erases, and the method remains callable on concrete types.
+
+:::
+
+4. Why is `dyn Iterator` incomplete but `dyn Iterator<Item = f64>` valid?
+
+:::details Solution
+
+Erasure hides the implementing type, not the associated types — callers need to know what the methods yield. Every associated type must be pinned at the use site, which the equality constraint does.
+
+:::
+
+5. Does converting `&Celsius` to `&dyn Summarize` move or allocate anything?
+
+:::details Solution
+
+No. The value stays where its owner put it. The conversion produces a fat pointer to it, adding one word of metadata. Allocation is a property of owning pointer forms, not of `dyn`.
+
+:::
+
+6. Name one thing dynamic dispatch buys that generics cannot express at all.
+
+:::details Solution
+
+A heterogeneous collection — one `Vec` or slice holding values of several concrete types behind a shared interface. A generic container has one element type per container.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Trait objects](https://doc.rust-lang.org/reference/types/trait-object.html) — the unsized rule, the two-pointer structure and the vtable's contents.
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — the full dyn-compatibility rule set this page condenses.
+- [std: the dyn keyword](https://doc.rust-lang.org/std/keyword.dyn.html) — the library's own summary of trait objects and their trade-offs.
+- [The Rust Programming Language — Trait Objects](https://doc.rust-lang.org/book/ch18-02-trait-objects.html) — tutorial framing for the same mechanism.

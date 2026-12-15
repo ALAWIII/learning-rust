@@ -1,0 +1,813 @@
+---
+title: "Exercises: Trait Objects"
+description: Ten exercises on type erasure, fat pointers, dyn compatibility, the where Self Sized escape, pinned associated types, and choosing between static and dynamic dispatch.
+page_id: 07.07.01 · exercises
+location: Part 7 · Generics and Traits → 7 · Trait objects
+tier: Core
+Prerequisites: 07.07.01 lesson — Trait Objects
+time: "~80 min"
+format: Code and prediction — erase types, diagnose compatibility, and justify a dispatch choice
+---
+
+# Exercises: Trait Objects
+
+Ten problems, rising difficulty: the vocabulary → building an erased slice → reading heterogeneous code → predicting sizes and calls → diagnosing a disqualified trait → debugging an unpinned associated type → refactoring a generic to `dyn` → a dual-mode trait → a heterogeneous pipeline → designing a registry surface.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an implementation detail, the exercise says so instead of asserting it.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the vocabulary (comprehension)
+
+Answer for each row, then answer the three questions.
+
+| # | Item |
+| --- | --- |
+| 1 | `dyn Summarize` |
+| 2 | `&dyn Summarize` |
+| 3 | the vtable |
+| 4 | `where Self: Sized` on a method |
+| 5 | `dyn Iterator<Item = f64>` |
+
+Questions:
+
+1. Which row is unsized, and what follows from that?
+2. Is the vtable per value or per type?
+3. Which two words does row 2 carry?
+
+:::details Solution
+
+1. Rows:
+   1. An unsized trait object type — some type implementing `Summarize`, identity erased.
+   2. A sized fat pointer to such a value.
+   3. The per-type table of function pointers a trait object's pointer carries.
+   4. A marker excluding the method from dispatch, keeping the trait dyn compatible.
+   5. A trait object with its associated type pinned to `f64`.
+2. Row 1 is unsized. It must always be used behind a pointer; you cannot bind it directly or use it as a collection element.
+3. Per type. Every value of one concrete type shares a single vtable.
+4. A data pointer to the value, and a vtable pointer.
+
+Why it matters: every rejection on this page comes back to the sized/unsized split or to the vtable's fixed shape.
+
+:::
+
+## Exercise 2 ★ — Build an erased slice (syntax)
+
+Define `trait Named { fn name(&self) -> String; }`, implement it for `Celsius(f64)` rendering `"celsius"` and for `Sku(String)` rendering its text. Put both behind one slice and print each name.
+
+Expected output:
+
+```text
+celsius
+A-1
+```
+
+:::details Hint
+
+The annotation on the collection is what triggers the coercion. Without it, inference tries to unify the two concrete reference types.
+
+:::
+
+:::details Solution
+
+1. Reasoning: each concrete reference coerces to `&dyn Named` at the annotated position; the elements are then uniformly two words wide.
+2. Complete program:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug)]
+struct Sku(String);
+
+trait Named {
+    fn name(&self) -> String;
+}
+
+impl Named for Celsius {
+    fn name(&self) -> String {
+        "celsius".to_string()
+    }
+}
+
+impl Named for Sku {
+    fn name(&self) -> String {
+        self.0.clone()
+    }
+}
+
+fn main() {
+    let t = Celsius(21.5);
+    let s = Sku("A-1".to_string());
+    let items: [&dyn Named; 2] = [&t, &s];
+    for item in items {
+        println!("{}", item.name());
+    }
+}
+```
+
+3. Output:
+
+```text
+celsius
+A-1
+```
+
+Notes: both values remain owned by `main`; the slice only borrows. A `Vec<&dyn Named>` built with an explicit annotation works identically — the element type is the sized reference, not the unsized object.
+
+:::
+
+## Exercise 3 ★★ — Read the heterogeneous call (code reading)
+
+Predict the output, then answer the two questions.
+
+```rust
+trait Render {
+    fn render(&self) -> String;
+}
+
+struct Reading(f64);
+struct Label(String);
+
+impl Render for Reading {
+    fn render(&self) -> String {
+        format!("{}", self.0)
+    }
+}
+
+impl Render for Label {
+    fn render(&self) -> String {
+        self.0.clone()
+    }
+}
+
+fn show_all(items: &[&dyn Render]) {
+    for item in items {
+        println!("[{}]", item.render());
+    }
+}
+
+fn main() {
+    let a = Reading(21.5);
+    let b = Label("A-1".to_string());
+    let c = Reading(-3.0);
+    let items: [&dyn Render; 3] = [&a, &b, &c];
+    show_all(&items);
+}
+```
+
+1. How many copies of `show_all` are compiled?
+2. How many vtables does this program need, and for which types?
+
+:::details Solution
+
+1. Output:
+
+```text
+[21.5]
+[A-1]
+[-3]
+```
+
+2. One. `show_all` takes `&[&dyn Render]`, a single concrete parameter type, so there is nothing to monomorphize over.
+3. Two vtables: one for `Reading`, one for `Label`. The two `Reading` values share a vtable.
+
+Why it matters: the caller's code size is flat in the number of implementing types; only the vtables grow.
+
+:::
+
+## Exercise 4 ★★ — Predict widths and calls (prediction)
+
+Given this setup:
+
+```rust
+use std::mem::size_of;
+
+trait Tag {
+    fn tag(&self) -> String;
+    fn same(&self, other: &Self) -> bool;
+}
+
+struct Unit;
+```
+
+Answer:
+
+1. Is `dyn Tag` a valid type? Why?
+2. What is `size_of::<&Unit>()` versus `size_of::<&dyn Tag>()`, if `Tag` were made compatible?
+3. Which of `let a: &dyn Tag = &Unit;` and `let b: dyn Tag = Unit;` is rejected?
+4. Does the conversion in the valid line allocate?
+
+:::details Hint
+
+One method uses `Self` outside the receiver position. And a binding needs a known size.
+
+:::
+
+:::details Solution
+
+1. No. `fn same(&self, other: &Self)` uses `Self` in a non-receiver position; the concrete type is unknown at the call, so it cannot be a vtable entry. The trait is not dyn compatible. Adding `where Self: Sized` to `same` repairs it.
+2. On a 64-bit target, one word versus two — typically 8 and 16 bytes. The widths are an implementation detail; the portable claim is the ratio of two.
+3. `let b: dyn Tag = Unit;` is rejected: an unsized type cannot be bound directly. The reference form is the valid shape, once the trait is compatible.
+4. No. The value stays where its owner put it; only the pointer is widened.
+
+Notes: rows 1 and 3 are two different rules — compatibility and sizedness. A trait can be compatible and still not bindable by value.
+
+:::
+
+## Exercise 5 ★★ — The disqualified trait (error diagnosis)
+
+This program is rejected. State the rule and give two distinct repairs with different consequences.
+
+```rust
+trait Label {
+    fn text(&self) -> String;
+    fn pair<T: Label>(&self, other: &T) -> String;
+}
+
+struct Sku(String);
+
+impl Label for Sku {
+    fn text(&self) -> String {
+        self.0.clone()
+    }
+    fn pair<T: Label>(&self, other: &T) -> String {
+        format!("{} + {}", self.text(), other.text())
+    }
+}
+
+fn main() {
+    let a = Sku("A-1".to_string());
+    let erased: &dyn Label = &a;
+    println!("{}", erased.text());
+}
+```
+
+:::details Hint
+
+The generic method would need one vtable entry per possible `T`. There are two ways out: exclude the method, or remove the parameter.
+
+:::
+
+:::details Solution
+
+1. Rule: a dispatchable method may not have type parameters, because the vtable would be unbounded. This disqualifies the whole trait, so `dyn Label` is rejected at the annotation — not at a call to `pair`.
+2. Repair 1 — exclude the method from dispatch:
+
+```rust
+trait Label {
+    fn text(&self) -> String;
+    fn pair<T: Label>(&self, other: &T) -> String
+    where
+        Self: Sized;
+}
+
+struct Sku(String);
+
+impl Label for Sku {
+    fn text(&self) -> String {
+        self.0.clone()
+    }
+    fn pair<T: Label>(&self, other: &T) -> String
+    where
+        Self: Sized,
+    {
+        format!("{} + {}", self.text(), other.text())
+    }
+}
+
+fn main() {
+    let a = Sku("A-1".to_string());
+    let b = Sku("B-2".to_string());
+    println!("{}", a.pair(&b));
+    let erased: &dyn Label = &a;
+    println!("{}", erased.text());
+}
+```
+
+3. Repair 2 — drop the type parameter and take an erased argument instead:
+
+```rust
+trait Label {
+    fn text(&self) -> String;
+    fn pair(&self, other: &dyn Label) -> String;
+}
+
+struct Sku(String);
+
+impl Label for Sku {
+    fn text(&self) -> String {
+        self.0.clone()
+    }
+    fn pair(&self, other: &dyn Label) -> String {
+        format!("{} + {}", self.text(), other.text())
+    }
+}
+
+fn main() {
+    let a = Sku("A-1".to_string());
+    let b = Sku("B-2".to_string());
+    let erased: &dyn Label = &a;
+    println!("{}", erased.pair(&b));
+}
+```
+
+4. Outputs — repair 1:
+
+```text
+A-1 + B-2
+A-1
+```
+
+Repair 2:
+
+```text
+A-1 + B-2
+```
+
+Notes: repair 1 keeps `pair` generic and concrete-only; callers holding a `dyn Label` cannot call it. Repair 2 makes `pair` dispatchable, so it works on erased values, but it now accepts any `Label` implementor rather than one matching type. Choose by whether erased callers need the method.
+
+:::
+
+## Exercise 6 ★★★ — The unpinned associated type (debugging)
+
+This function is rejected. Find the cause, fix it, and demonstrate it on two different concrete iterator types.
+
+```rust
+fn drain(source: &mut dyn Iterator) -> f64 {
+    let mut total = 0.0;
+    while let Some(value) = source.next() {
+        total += value;
+    }
+    total
+}
+```
+
+:::details Hint
+
+Erasure hides the implementing type. It does not hide what the iterator yields.
+
+:::
+
+:::details Solution
+
+1. Cause: `Iterator` declares an associated type `Item`, and a trait object must pin every associated type at the use site. `dyn Iterator` alone is incomplete.
+2. Fix and demonstration:
+
+```rust
+fn drain(source: &mut dyn Iterator<Item = f64>) -> f64 {
+    let mut total = 0.0;
+    while let Some(value) = source.next() {
+        total += value;
+    }
+    total
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut from_array = readings.into_iter();
+    println!("{}", drain(&mut from_array));
+
+    let mut from_vec = vec![14.0, 43.0, -6.0].into_iter();
+    println!("{}", drain(&mut from_vec));
+}
+```
+
+3. Output:
+
+```text
+25.5
+51
+```
+
+Notes: the two concrete iterator types differ in size and identity; both coerce to the same erased parameter, and `drain` compiles once. The item type is known statically because it is pinned, so the addition is ordinary float arithmetic. A generic `fn drain<I: Iterator<Item = f64>>(source: I)` would also compile, with one copy per iterator type.
+
+:::
+
+## Exercise 7 ★★★ — Generic to erased (refactoring)
+
+Refactor the generic function into an erased one, keeping every printed value identical. Show the mapping and state what changes in cost.
+
+```rust
+trait Summarize {
+    fn summary(&self) -> String;
+}
+
+struct Celsius(f64);
+struct Sku(String);
+struct Port(u16);
+
+impl Summarize for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+impl Summarize for Sku {
+    fn summary(&self) -> String {
+        self.0.clone()
+    }
+}
+impl Summarize for Port {
+    fn summary(&self) -> String {
+        format!("port {}", self.0)
+    }
+}
+
+fn show<T: Summarize>(item: &T) {
+    println!("- {}", item.summary());
+}
+
+fn main() {
+    show(&Celsius(21.5));
+    show(&Sku("A-1".to_string()));
+    show(&Port(8080));
+}
+```
+
+:::details Solution
+
+1. Reasoning: the body only calls a dispatchable trait method, so it needs no knowledge of the concrete type. Erasure is a straight substitution here.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `fn show<T: Summarize>(item: &T)` | `fn show(item: &dyn Summarize)` |
+| 2 | three monomorphized copies | one compiled body |
+| 3 | direct, inlinable call | indirect call through the vtable |
+| 4 | one-word reference | two-word reference |
+| 5 | call sites unchanged | call sites unchanged |
+
+3. Refactored program — the trait and impls are unchanged; only `show` differs:
+
+```rust
+trait Summarize {
+    fn summary(&self) -> String;
+}
+
+struct Celsius(f64);
+struct Sku(String);
+struct Port(u16);
+
+impl Summarize for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+impl Summarize for Sku {
+    fn summary(&self) -> String {
+        self.0.clone()
+    }
+}
+impl Summarize for Port {
+    fn summary(&self) -> String {
+        format!("port {}", self.0)
+    }
+}
+
+fn show(item: &dyn Summarize) {
+    println!("- {}", item.summary());
+}
+
+fn main() {
+    show(&Celsius(21.5));
+    show(&Sku("A-1".to_string()));
+    show(&Port(8080));
+
+    let items: [&dyn Summarize; 3] = [
+        &Celsius(21.5),
+        &Sku("A-1".to_string()),
+        &Port(8080),
+    ];
+    for item in items {
+        show(item);
+    }
+}
+```
+
+4. Output:
+
+```text
+- 21.5 C
+- A-1
+- port 8080
+- 21.5 C
+- A-1
+- port 8080
+```
+
+Notes: the erased version gains something the generic one could not do — the heterogeneous array in the second half of `main`. The cost is one indirect call per item, against a `String` allocation inside every `summary`, which dominates it. This refactor is a reasonable default for a printing helper; it would be a poorer default for a tiny numeric operation in a hot loop.
+
+:::
+
+## Exercise 8 ★★★ — A dual-mode trait (abstraction)
+
+Design a trait `Measure` that is dyn compatible while offering a concrete-only convenience.
+
+Requirements:
+
+1. One dispatchable method `fn value(&self) -> f64`.
+2. One generic convenience method `fn ratio<T: Measure>(&self, other: &T) -> f64`, excluded from dispatch.
+3. Implement both for `Celsius(f64)` and `Fahrenheit(f64)`.
+4. Demonstrate the convenience on concrete values and the dispatchable method through an erased slice.
+
+Acceptance:
+
+```text
+0.5
+21.5
+70.7
+```
+
+:::details Hint
+
+The exclusion marker goes on the method in both the trait and the impl. The convenience divides one value by the other.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the generic method cannot live in a vtable, so `where Self: Sized` removes it from dispatch. The remaining single-method surface erases cleanly.
+2. Complete program:
+
+```rust
+trait Measure {
+    fn value(&self) -> f64;
+    fn ratio<T: Measure>(&self, other: &T) -> f64
+    where
+        Self: Sized,
+    {
+        self.value() / other.value()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Fahrenheit(f64);
+
+impl Measure for Celsius {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+impl Measure for Fahrenheit {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+fn main() {
+    let a = Celsius(7.0);
+    let b = Celsius(14.0);
+    println!("{}", a.ratio(&b));
+
+    let f = Fahrenheit(70.7);
+    let items: [&dyn Measure; 2] = [&a, &f];
+    for item in items {
+        println!("{}", item.value());
+    }
+}
+```
+
+3. Output:
+
+```text
+0.5
+21.5
+70.7
+```
+
+Notes: `ratio` is available on `Celsius` because `Self` is sized there; it is not available on `&dyn Measure`. A valid variant supplies `ratio` as a default method, as here, so every impl inherits it; another makes it required, which forces each impl to restate the exclusion. The default form is the better API — the exclusion is then written once. Division by a zero value yields `inf`, which is the float contract rather than a dispatch concern.
+
+:::
+
+## Exercise 9 ★★★★ — A heterogeneous pipeline (algorithmic)
+
+Build a pipeline of differing stage types applied in order.
+
+Requirements:
+
+1. `trait Stage { fn name(&self) -> &str; fn apply(&self, value: f64) -> f64; }`.
+2. Three implementors: `Double`, `Offset(f64)`, and `Clamp { lo: f64, hi: f64 }`.
+3. `fn pipeline(stages: &[&dyn Stage], start: f64) -> f64` folds the value through the stages in order.
+4. Print each stage's name and the running value, then the final result.
+
+Acceptance rows:
+
+| # | Stages | Start | Result |
+| --- | --- | --- | --- |
+| 1 | Double, Offset(1.5), Clamp 0 to 10 | 7.0 | 10 |
+| 2 | Offset(1.5), Double | 7.0 | 17 |
+| 3 | none | 7.0 | 7 |
+
+:::details Hint
+
+The stages have different sizes and fields, so the collection must hold erased references. Fold with a mutable accumulator.
+
+:::
+
+:::details Solution
+
+1. Reasoning: a generic `Vec<T>` cannot hold three different stage types. A slice of `&dyn Stage` can, and the fold body needs only the dispatchable surface.
+2. Complete program:
+
+```rust
+trait Stage {
+    fn name(&self) -> &str;
+    fn apply(&self, value: f64) -> f64;
+}
+
+struct Double;
+struct Offset(f64);
+struct Clamp {
+    lo: f64,
+    hi: f64,
+}
+
+impl Stage for Double {
+    fn name(&self) -> &str {
+        "double"
+    }
+    fn apply(&self, value: f64) -> f64 {
+        value * 2.0
+    }
+}
+
+impl Stage for Offset {
+    fn name(&self) -> &str {
+        "offset"
+    }
+    fn apply(&self, value: f64) -> f64 {
+        value + self.0
+    }
+}
+
+impl Stage for Clamp {
+    fn name(&self) -> &str {
+        "clamp"
+    }
+    fn apply(&self, value: f64) -> f64 {
+        if value < self.lo {
+            self.lo
+        } else if value > self.hi {
+            self.hi
+        } else {
+            value
+        }
+    }
+}
+
+fn pipeline(stages: &[&dyn Stage], start: f64) -> f64 {
+    let mut current = start;
+    for stage in stages {
+        current = stage.apply(current);
+        println!("{} -> {}", stage.name(), current);
+    }
+    current
+}
+
+fn main() {
+    let double = Double;
+    let offset = Offset(1.5);
+    let clamp = Clamp { lo: 0.0, hi: 10.0 };
+
+    let first: [&dyn Stage; 3] = [&double, &offset, &clamp];
+    println!("result {}", pipeline(&first, 7.0));
+
+    let second: [&dyn Stage; 2] = [&offset, &double];
+    println!("result {}", pipeline(&second, 7.0));
+
+    let none: [&dyn Stage; 0] = [];
+    println!("result {}", pipeline(&none, 7.0));
+}
+```
+
+3. Output:
+
+```text
+double -> 14
+offset -> 15.5
+clamp -> 10
+result 10
+offset -> 8.5
+double -> 17
+result 17
+result 7
+```
+
+Notes: order matters — the second row applies the same two stages in the opposite order and gets a different answer, which is why the registry is a sequence and not a set. Every value here is exactly representable, so the printed results are exact. The empty pipeline returns the start unchanged; no special case is needed because the loop simply does not run. `Clamp` carries two fields while `Double` carries none, and the erased slice holds both because each element is a two-word reference.
+
+:::
+
+## Exercise 10 ★★★★ — Design a registry surface (integrated, open-ended)
+
+Design the trait and the registry API for a plugin host. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. A `Plugin` trait with at least two dispatchable methods and one concrete-only convenience excluded from dispatch.
+2. A registry function taking a borrowed collection of erased plugins.
+3. At least two implementors with different data layouts.
+4. A written decision for each of: why the registry is erased rather than generic; why the convenience is excluded; and what an *owning* registry would require that this page has not covered.
+
+Acceptance: the program runs; the output is deterministic; every decision is justified; no plugin is copied or allocated by the erasure.
+
+:::details Hint
+
+The host owns nothing; the caller owns the plugins. The convenience can be generic over another plugin, which is exactly what forces the exclusion.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the host must accept plugin types it has never seen, so the registry cannot be generic over one element type. The convenience compares two plugins generically, which cannot be a vtable entry, so it is excluded. Ownership stays with the caller, so no allocation is implied.
+2. One valid implementation:
+
+```rust
+trait Plugin {
+    fn name(&self) -> &str;
+    fn run(&self, input: &str) -> String;
+    fn louder_than<T: Plugin>(&self, other: &T, input: &str) -> bool
+    where
+        Self: Sized,
+    {
+        self.run(input).len() > other.run(input).len()
+    }
+}
+
+struct Upper;
+struct Repeat {
+    times: usize,
+}
+
+impl Plugin for Upper {
+    fn name(&self) -> &str {
+        "upper"
+    }
+    fn run(&self, input: &str) -> String {
+        input.to_uppercase()
+    }
+}
+
+impl Plugin for Repeat {
+    fn name(&self) -> &str {
+        "repeat"
+    }
+    fn run(&self, input: &str) -> String {
+        input.repeat(self.times)
+    }
+}
+
+fn run_all(plugins: &[&dyn Plugin], input: &str) {
+    for plugin in plugins {
+        println!("{}: {}", plugin.name(), plugin.run(input));
+    }
+}
+
+fn main() {
+    let upper = Upper;
+    let repeat = Repeat { times: 3 };
+
+    println!("{}", upper.louder_than(&repeat, "ab"));
+
+    let registry: [&dyn Plugin; 2] = [&upper, &repeat];
+    run_all(&registry, "Hello");
+}
+```
+
+3. Output:
+
+```text
+false
+upper: HELLO
+repeat: HelloHelloHello
+```
+
+4. The three decisions:
+   1. **Erased registry.** A generic `&[T]` would fix one plugin type per call. The host needs a mixed sequence, and the set of plugins is open, so `&[&dyn Plugin]` is the only shape that expresses it.
+   2. **Excluded convenience.** `louder_than` has a type parameter, which would make the whole trait non-compatible. `where Self: Sized` keeps it available on concrete plugins while leaving the two required methods dispatchable.
+   3. **Owning registry.** Holding the plugins rather than borrowing them needs an owning pointer to an unsized value — the natural upgrade is a vector of such pointers, covered in the following Part. This page's borrowed form requires the caller to keep the plugins alive, which is exactly the constraint an owning registry would lift.
+
+Notes: valid variants include a `fn describe(&self) -> String` default method built on `name`, a registry returning a `Vec<String>` of results instead of printing, or a `&mut dyn Plugin` surface if plugins carry state. What is not valid: leaving `louder_than` dispatchable, which disqualifies the trait; or a generic registry, which cannot hold two implementors at once. `Repeat` carries a field and `Upper` carries none, and both fit the same slice because the elements are references. The `false` on the first line is a length comparison, not a quality judgement — `"AB"` is shorter than `"ababab"`.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain what a trait object erases and why it must sit behind a pointer;
+- [ ] name the two words of a trait-object reference and what the vtable holds;
+- [ ] build a heterogeneous collection and a function accepting erased values;
+- [ ] state the dyn-compatibility rules and predict whether a trait qualifies;
+- [ ] repair a disqualified trait with `where Self: Sized` and say what is lost;
+- [ ] pin associated types at a trait-object use site;
+- [ ] refactor a generic function to an erased one and state the cost change;
+- [ ] fold a value through a heterogeneous pipeline; and
+- [ ] design a registry surface and justify each dispatch decision.
