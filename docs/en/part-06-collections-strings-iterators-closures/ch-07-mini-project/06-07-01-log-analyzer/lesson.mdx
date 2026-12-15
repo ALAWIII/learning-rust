@@ -1,0 +1,724 @@
+---
+title: "Mini-project P4: Log Analyzer"
+description: A text-processing CLI built from Part 06's collections and iterators — zero-copy parsing, ordered aggregation, deterministic reports, and a pure core with a thin shell.
+page_id: 06.07.01
+location: Part 6 · Collections, Strings, Iterators, Closures → 7 · Mini-project
+tier: Core
+Prerequisites: 06.06.01 — Sorting and Searching
+time: "~60 min lesson + ~70 min exercises"
+format: Project — every file printed inline, with an acceptance table executed as tests
+---
+
+# Mini-project P4: Log Analyzer
+
+P1 computed numbers, P2 modelled a state machine, P3 assembled errors, modules and tests
+into a workspace. P4 is the first project whose *work* is text: read lines, parse them into
+borrowed fields, count them into ordered maps, and print a report that is byte-identical on
+every machine. Everything Part 06 taught is load-bearing here — `Vec`, `&str`, `BTreeMap`,
+closures, iterators and the sort family all appear in a program small enough to read in one
+sitting.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Turn a written specification into an acceptance table, then into tests at three layers.
+2. Parse text into borrowed fields and explain why the parse allocates nothing.
+3. Aggregate with the entry API and ordered maps, and say where the ordering comes from.
+4. Choose a skip-and-report error policy over all-or-nothing, and implement it.
+5. Separate a pure core from a thin shell, and keep the shell too small to need testing.
+6. Explain the ownership trade-off between a borrowed-key report and a streaming analyzer.
+
+:::note What you will run
+
+This page's single command reminder is `cargo test`: it builds the library, the binary, the
+integration tests and the doc examples, and runs all of them. The binary itself runs as
+usual. Every file of the project is printed below — type them into a fresh package. Nothing
+here was compiled in the authoring environment; the expected outputs are derived by hand and
+flagged for verification.
+
+:::
+
+## 1. What this project proves
+
+The earlier projects each closed one hole. P4 closes the collections hole, and it does so
+under a constraint that makes the design interesting: **the report must be deterministic**.
+
+That single requirement decides most of the program:
+
+1. Counts live in `BTreeMap`, not `HashMap`, because iteration order must be a contract.
+2. Severity order comes from a derived ordering on an enum, which is declaration order —
+   so the declaration is part of the specification.
+3. Failures are collected in a `Vec` in input order, with 1-based line numbers.
+4. Nothing prints a hash map's iteration, and nothing depends on a random seed.
+
+The second constraint is architectural, and it is inherited unchanged: a **pure core** that
+computes values, and a **thin shell** that reads input and prints output. The core has no
+I/O, so every acceptance row is a test that needs no terminal, no file and no fixture on
+disk.
+
+## 2. The specification
+
+**Line format.** Four fields separated by single spaces:
+
+```text
+TIMESTAMP LEVEL SERVICE MESSAGE
+```
+
+1. `TIMESTAMP` — one non-empty token. Its internal shape is *not* validated here; parsing
+   instants is a later concern, and pretending otherwise would invent a calendar.
+2. `LEVEL` — exactly one of `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`.
+3. `SERVICE` — one non-empty token.
+4. `MESSAGE` — the rest of the line, non-empty, and allowed to contain spaces.
+
+The line is trimmed at both ends before splitting. Because the separator is exactly one
+space, a double space produces an empty field and the line is rejected. That is a deliberate
+strictness: a fixed format is easier to validate than a tolerant one, and Exercise 2 makes
+you feel the difference.
+
+**Policies.**
+
+| # | Situation | Policy |
+| --- | --- | --- |
+| 1 | blank or whitespace-only line | skipped silently, not a failure |
+| 2 | malformed line | recorded with its 1-based line number; analysis continues |
+| 3 | unknown level | recorded as a failure, distinct from malformed |
+| 4 | no input at all | the bundled sample is analyzed, so the tool demonstrates itself |
+
+Policy 2 is the **skip-and-report** choice. The alternative — fail the whole run on the
+first bad line — is one `collect` into a `Result` away, and §7 shows when to prefer it.
+
+**Error strings.** These are new in P4, not migrations of earlier ones:
+
+| Variant | Message |
+| --- | --- |
+| `Empty` | `empty line` |
+| `Malformed` | `expected: TIMESTAMP LEVEL SERVICE MESSAGE` |
+| `UnknownLevel` | `unknown level` |
+
+**Boundaries.** No file I/O, no argument parsing, no logging framework, no time parsing.
+Input arrives on standard input or from the bundled constant. Those omissions are the
+project's scope, not oversights.
+
+**Acceptance table.** Written before the code, executed afterwards:
+
+| # | Input | Required outcome |
+| --- | --- | --- |
+| 1 | a complete line | `Ok` with all four fields borrowed from the line |
+| 2 | a line missing `MESSAGE` | `Err(Malformed)` |
+| 3 | a line with level `BOGUS` | `Err(UnknownLevel)` |
+| 4 | a whitespace-only line | `Err(Empty)` from the parser, skipped by the analyzer |
+| 5 | the bundled fixture | 7 entries, 5 levels, 4 services, 1 failure at line 8 |
+| 6 | two blank lines | 0 entries, no failures |
+| 7 | one good line then one bad | 1 entry, 1 failure at line 2 |
+| 8 | the fixture rendered | the exact text in §5 |
+
+## 3. The project layout and the parsing module
+
+```text
+p4-log-analyzer/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs
+│   ├── parse.rs
+│   ├── report.rs
+│   └── main.rs
+└── tests/
+    └── analyze.rs
+```
+
+One package, one library, one binary. The library holds the core; the binary is the shell.
+Integration tests link the library, which is why the core must live there.
+
+src/../Cargo.toml
+```toml
+[package]
+name = "p4-log-analyzer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+thiserror = "2"
+```
+
+The package name has hyphens; the crate identifier used in `use` statements has underscores.
+That normalization is Cargo's, not a choice you make.
+
+The parsing module owns three types and one function. Note what `Entry` does **not** contain:
+a single `String`. Every field is a borrowed view into the caller's line, so parsing a
+million lines allocates nothing.
+
+`src/parse.rs`
+```rust
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn parse(token: &str) -> Option<Level> {
+        match token {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Trace => "TRACE",
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Error)]
+pub enum ParseError {
+    #[error("empty line")]
+    Empty,
+    #[error("expected: TIMESTAMP LEVEL SERVICE MESSAGE")]
+    Malformed,
+    #[error("unknown level")]
+    UnknownLevel,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Entry<'a> {
+    pub timestamp: &'a str,
+    pub level: Level,
+    pub service: &'a str,
+    pub message: &'a str,
+}
+
+/// Parses one log line into fields borrowed from that line.
+///
+/// # Examples
+///
+/// ```
+/// use p4_log_analyzer::{parse_entry, Level};
+///
+/// let entry = parse_entry("2026-12-13T10:15:02Z INFO auth login ok")?;
+/// assert_eq!(entry.level, Level::Info);
+/// assert_eq!(entry.service, "auth");
+/// assert_eq!(entry.message, "login ok");
+/// # Ok::<(), p4_log_analyzer::ParseError>(())
+/// ```
+pub fn parse_entry(line: &str) -> Result<Entry<'_>, ParseError> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Err(ParseError::Empty);
+    }
+
+    let mut parts = line.splitn(4, ' ');
+    let timestamp = parts.next().unwrap_or_default();
+    let level_token = parts.next().unwrap_or_default();
+    let service = parts.next().unwrap_or_default();
+    let message = parts.next().unwrap_or_default();
+
+    if timestamp.is_empty() || level_token.is_empty() || service.is_empty() || message.is_empty() {
+        return Err(ParseError::Malformed);
+    }
+
+    let level = Level::parse(level_token).ok_or(ParseError::UnknownLevel)?;
+    Ok(Entry { timestamp, level, service, message })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_full_entry() {
+        let entry = parse_entry("2026-12-13T10:15:02Z INFO auth login ok")
+            .expect("the fixture line is valid");
+        assert_eq!(entry.timestamp, "2026-12-13T10:15:02Z");
+        assert_eq!(entry.level, Level::Info);
+        assert_eq!(entry.service, "auth");
+        assert_eq!(entry.message, "login ok");
+    }
+
+    #[test]
+    fn rejects_an_empty_line() {
+        assert_eq!(parse_entry("   "), Err(ParseError::Empty));
+    }
+
+    #[test]
+    fn rejects_a_missing_field() {
+        assert_eq!(
+            parse_entry("2026-12-13T10:15:02Z INFO auth"),
+            Err(ParseError::Malformed)
+        );
+    }
+
+    #[test]
+    fn rejects_an_unknown_level() {
+        assert_eq!(
+            parse_entry("2026-12-13T10:16:07Z BOGUS cache tick"),
+            Err(ParseError::UnknownLevel)
+        );
+    }
+}
+```
+
+Four details worth pausing on:
+
+1. `splitn(4, ' ')` stops after three splits, so the fourth field keeps every remaining
+   space. `split_whitespace` would have thrown that information away.
+2. `unwrap_or_default()` on `Option<&str>` yields `""` — no panic, and the emptiness check
+   below turns a short line into a typed error rather than a crash.
+3. `ok_or` converts the level's `Option` into the function's `Result`, and `?` propagates it.
+   The error type is already the function's, so no conversion is needed.
+4. The derived `Ord` on `Level` compares by **declaration order**. `Trace < Debug < Info <
+   Warn < Error` is not alphabetical; it is severity, and it is only true because the
+   variants are declared that way. Reordering them silently reorders every report.
+
+## 4. The report module
+
+Aggregation is where Part 06's collections earn their place. Two ordered maps and a vector,
+updated through the entry API in one lookup per field.
+
+`src/report.rs`
+```rust
+use std::collections::BTreeMap;
+
+use crate::{parse_entry, Level, ParseError};
+
+#[derive(Debug, Default)]
+pub struct Report<'a> {
+    pub total: usize,
+    pub by_level: BTreeMap<Level, usize>,
+    pub by_service: BTreeMap<&'a str, usize>,
+    pub failures: Vec<(usize, ParseError)>,
+}
+
+/// Analyzes every line, skipping blank lines and recording failures with line numbers.
+///
+/// # Examples
+///
+/// ```
+/// use p4_log_analyzer::analyze;
+///
+/// let text = "2026-12-13T10:15:02Z INFO auth login ok\n";
+/// let report = analyze(text);
+/// assert_eq!(report.total, 1);
+/// assert_eq!(report.by_service["auth"], 1);
+/// ```
+pub fn analyze(text: &str) -> Report<'_> {
+    let mut report = Report::default();
+
+    for (index, line) in text.lines().enumerate() {
+        match parse_entry(line) {
+            Ok(entry) => {
+                report.total += 1;
+                *report.by_level.entry(entry.level).or_insert(0) += 1;
+                *report.by_service.entry(entry.service).or_insert(0) += 1;
+            }
+            Err(ParseError::Empty) => {}
+            Err(error) => report.failures.push((index + 1, error)),
+        }
+    }
+
+    report
+}
+
+impl<'a> Report<'a> {
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("entries: {}\n", self.total));
+
+        out.push_str("levels:\n");
+        for (level, count) in &self.by_level {
+            out.push_str(&format!("  {} {}\n", level.as_str(), count));
+        }
+
+        out.push_str("services:\n");
+        for (service, count) in &self.by_service {
+            out.push_str(&format!("  {service} {count}\n"));
+        }
+
+        if self.failures.is_empty() {
+            out.push_str("failures: none\n");
+        } else {
+            out.push_str("failures:\n");
+            for (number, error) in &self.failures {
+                out.push_str(&format!("  line {number}: {error}\n"));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FIXTURE;
+
+    #[test]
+    fn counts_the_fixture() {
+        let report = analyze(FIXTURE);
+        assert_eq!(report.total, 7);
+        assert_eq!(report.by_level[&Level::Warn], 2);
+        assert_eq!(report.by_service["auth"], 2);
+    }
+
+    #[test]
+    fn skips_blank_lines() {
+        let report = analyze("\n\n");
+        assert_eq!(report.total, 0);
+        assert!(report.failures.is_empty());
+    }
+
+    #[test]
+    fn records_failure_line_numbers() {
+        let text = "2026-12-13T10:15:02Z INFO auth ok\nBOGUS\n";
+        let report = analyze(text);
+        assert_eq!(report.total, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].0, 2);
+    }
+}
+```
+
+Three choices carry the design:
+
+1. **`BTreeMap`, not `HashMap`.** Iteration order is the report's contract. A hash map would
+   make the output vary between runs, and every test comparing rendered text would be flaky.
+2. **`&'a str` service keys.** The map borrows the analyzed text, so counting a million
+   lines copies no service names. The cost is a lifetime on `Report`, which ties the report
+   to its input — a real constraint, explored in §7.
+3. **`enumerate` plus one.** Line numbers are for humans, and humans count from one. The
+   `+ 1` is a specification detail, and Exercise 5 shows what happens when it is missing.
+
+The empty arm `Err(ParseError::Empty) => {}` is the skip policy written as code. It is
+deliberately explicit: a wildcard arm would also swallow future variants silently.
+
+## 5. The facade, the shell, and the output
+
+The library root declares the modules and republishes a small surface. The constant lives
+here so both the tests and the binary can reach it.
+
+`src/lib.rs`
+```rust
+//! P4: a log analyzer with a pure core and a thin shell.
+
+mod parse;
+mod report;
+
+pub use parse::{parse_entry, Entry, Level, ParseError};
+pub use report::{analyze, Report};
+
+/// The bundled sample used by the tests and by the no-input demo.
+pub const FIXTURE: &str = "\
+2026-12-13T10:15:02Z INFO auth login ok
+2026-12-13T10:15:07Z WARN disk almost full
+2026-12-13T10:15:09Z INFO auth logout ok
+2026-12-13T10:16:01Z ERROR db connection timeout
+2026-12-13T10:16:03Z DEBUG cache warm
+2026-12-13T10:16:05Z WARN disk almost full
+
+2026-12-13T10:16:07Z BOGUS cache tick
+2026-12-13T10:16:09Z TRACE cache tick
+";
+```
+
+The modules are private; the re-exports are the public API. Callers write
+`p4_log_analyzer::parse_entry` and never learn that a `parse` module exists, so the internal
+tree can change without breaking them.
+
+The shell does three things: read, choose the input, print. It contains no logic worth
+testing, which is the point of the split.
+
+`src/main.rs`
+```rust
+use std::io::Read;
+
+use p4_log_analyzer::{analyze, FIXTURE};
+
+fn main() -> Result<(), std::io::Error> {
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+
+    let text = if input.trim().is_empty() {
+        FIXTURE
+    } else {
+        input.as_str()
+    };
+
+    print!("{}", analyze(text).render());
+    Ok(())
+}
+```
+
+`read_to_string` reads standard input to end of file. `main` returns `Result` with a concrete
+error type, so a read failure exits non-zero with a diagnostic instead of a panic. With no
+input, the bundled sample is analyzed — the documented policy that lets the tool demonstrate
+itself.
+
+Running the binary with no input prints exactly this:
+
+```text
+entries: 7
+levels:
+  TRACE 1
+  DEBUG 1
+  INFO 2
+  WARN 2
+  ERROR 1
+services:
+  auth 2
+  cache 2
+  db 1
+  disk 2
+failures:
+  line 8: unknown level
+```
+
+Read the ordering carefully. Levels appear in severity order because of the enum's
+declaration; services appear alphabetically because `BTreeMap` sorts its keys; the failure
+names line 8 because the blank line is line 7 and is skipped, not counted. None of that is
+accidental, and all of it is asserted by a test.
+
+## 6. The tests
+
+Unit tests live inside the modules they test and reach private items. Integration tests link
+the library and see only the public surface. Doc examples are compiled as external crates,
+so they prove the public API is usable from outside.
+
+`tests/analyze.rs`
+```rust
+use p4_log_analyzer::{analyze, parse_entry, Level, ParseError, FIXTURE};
+
+#[test]
+fn fixture_report_renders_exactly() {
+    let expected = "\
+entries: 7
+levels:
+  TRACE 1
+  DEBUG 1
+  INFO 2
+  WARN 2
+  ERROR 1
+services:
+  auth 2
+  cache 2
+  db 1
+  disk 2
+failures:
+  line 8: unknown level
+";
+    assert_eq!(analyze(FIXTURE).render(), expected);
+}
+
+#[test]
+fn severity_order_follows_declaration_order() {
+    assert!(Level::Trace < Level::Error);
+    let report = analyze(FIXTURE);
+    let levels: Vec<Level> = report.by_level.keys().copied().collect();
+    assert_eq!(
+        levels,
+        vec![Level::Trace, Level::Debug, Level::Info, Level::Warn, Level::Error]
+    );
+}
+
+#[test]
+fn malformed_lines_are_reported_not_fatal() {
+    let text = "2026-12-13T10:15:02Z INFO auth ok\nnot a log line at all\n";
+    let report = analyze(text);
+    assert_eq!(report.total, 1);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(parse_entry("nope"), Err(ParseError::Malformed));
+}
+```
+
+The suite, by target:
+
+| # | Target | Tests |
+| --- | --- | --- |
+| 1 | library unit tests | 7 |
+| 2 | binary unit tests | 0 |
+| 3 | integration tests | 3 |
+| 4 | doc tests | 2 |
+| 5 | total | 12 |
+
+The runner's summary wording is not reproduced here — it is toolchain output, and this page
+shows only counts derived by hand. What matters is the shape: unit tests inside modules,
+integration tests outside, doc examples on the public functions, one command running all of
+them.
+
+The first integration test is the acceptance table's last row turned into an assertion. If
+someone reorders the `Level` variants, swaps a map type, or drops the `+ 1`, that test fails
+with a diff showing exactly which line of the report changed. That is the whole reason for
+rendering deterministically.
+
+## 7. Engineering notes
+
+**Borrowed keys versus streaming.** `Report<'a>` borrows the analyzed text, which is why
+`analyze` takes a whole `&str`. A streaming analyzer that reads line by line cannot keep
+those borrows: each line's buffer dies before the report does. Streaming therefore requires
+owned keys — `BTreeMap<String, usize>` — and one allocation per distinct service. That is
+the trade: whole input in memory with zero-copy keys, or bounded memory with owned keys.
+Exercise 8 builds the second version.
+
+**Skip-and-report versus all-or-nothing.** This tool continues past bad lines because a log
+file with one corrupt line is still worth analyzing. A configuration loader wants the
+opposite: fail on the first problem. That version is a `collect` into
+`Result<Vec<Entry>, ParseError>`, and it short-circuits. Choose by what the caller should do
+with a partial result.
+
+**Determinism is a feature you test.** Ordered maps make the output stable; only an
+assertion on the rendered text keeps it stable. Compare the whole string, not a few fields.
+
+**The shell stays thin.** Everything testable is in the library. If the shell grows an `if`
+that decides something, that decision belongs in the core.
+
+**Rendering allocates per line.** `push_str(&format!(...))` builds a temporary `String` for
+every row. Writing directly into the buffer with the formatting machinery avoids that; it
+is a real cost on large reports and a reasonable next optimization, not a correctness issue.
+
+**What is deliberately absent.** Timestamp validation, file paths, argument parsing,
+structured output and logging. Each is a later topic, and adding them here would obscure
+the collections work this project exists to demonstrate.
+
+:::tip Write the acceptance table first
+
+Eight rows, written before any code, became seven unit tests, three integration tests and
+two doc examples. The table is the design; the tests are its executable form. When a row is
+hard to write, the specification is unclear — fix that before writing the function.
+
+:::
+
+## 8. Common misconceptions
+
+:::warning A hash map would be faster and just as good
+
+Faster on lookup, yes. But its iteration order is unspecified and can differ between runs,
+so the rendered report would change without any code change. The ordered map is not a
+performance choice here; it is a correctness choice.
+
+:::
+
+:::warning Derived Ord on an enum is alphabetical
+
+It follows declaration order. `Trace < Debug < Info < Warn < Error` holds because the
+variants are written in severity order. Reordering the declaration silently reorders every
+report, which is exactly why a test asserts the rendered output.
+
+:::
+
+:::warning Parsing must allocate because it produces strings
+
+It produces `&str` views into the caller's line. No allocation happens in `parse_entry`.
+Allocation appears only where ownership is genuinely needed: the service keys if the report
+must outlive the text, and the rendered output.
+
+:::
+
+:::warning Blank lines are errors
+
+The parser reports `Empty` because it cannot invent fields; the analyzer skips it because a
+blank line in a log is not a defect. Two layers, two policies, and the difference is visible
+in the code rather than hidden in a wildcard arm.
+
+:::
+
+:::warning Line numbers come straight from enumerate
+
+`enumerate` starts at zero; humans start at one. The `+ 1` is part of the specification, and
+without it every failure message points at the wrong line — a bug that no type error will
+catch.
+
+:::
+
+:::warning The binary needs tests too
+
+The binary reads input, picks a source and prints. Every decision worth testing lives in the
+library, which is testable without a terminal. A shell that needs tests has grown logic that
+should move into the core.
+
+:::
+
+## 9. Summary
+
+1. P4 reuses the pure-core-plus-shell architecture and makes determinism a hard requirement,
+   which decides the collection types and the enum's declaration order.
+2. Parsing is zero-copy: `splitn` keeps the message intact, and every `Entry` field borrows
+   the caller's line.
+3. Aggregation uses two `BTreeMap`s and the entry API, one lookup per field; failures go into
+   a `Vec` with 1-based line numbers.
+4. The error policy is skip-and-report, written as an explicit match arm; the all-or-nothing
+   alternative is a `collect` into `Result`.
+5. Borrowed service keys tie the report to its input; streaming would require owned keys.
+   That ownership trade-off is the project's central design decision.
+6. The acceptance table became twelve tests across three layers, and the rendered-report
+   assertion is what keeps the design honest.
+
+### Self-check
+
+1. Why does `parse_entry` use `splitn(4, ' ')` rather than `split_whitespace`?
+
+:::details Solution
+
+1. The message is the rest of the line and may contain spaces.
+2. `splitn` stops after three splits, leaving the remainder intact.
+3. `split_whitespace` would discard the original spacing and collapse the message.
+
+:::
+
+2. Where does the report's level ordering come from, and what would break it?
+
+:::details Solution
+
+1. The derived `Ord` on `Level`, which compares by declaration order.
+2. `BTreeMap` iterates in that order.
+3. Reordering the enum variants changes every report silently; the rendered-text test catches it.
+
+:::
+
+3. Why can't a streaming analyzer keep `BTreeMap<&str, usize>` keys?
+
+:::details Solution
+
+1. Each line's buffer is dropped before the report is finished.
+2. The keys would borrow data that no longer exists.
+3. Streaming needs owned keys, at one allocation per distinct service.
+
+:::
+
+4. A blank line reaches `analyze`. What happens, and where is that decided?
+
+:::details Solution
+
+1. `parse_entry` returns `Err(ParseError::Empty)`.
+2. `analyze` matches that variant with an empty arm and continues.
+3. The parser reports; the analyzer decides policy. Two layers, two responsibilities.
+
+:::
+
+5. Which test would fail if the `+ 1` on line numbers were removed?
+
+:::details Solution
+
+1. The unit test asserting `failures[0].0 == 2`.
+2. The integration test comparing the whole rendered report, which names line 8.
+3. No type error would catch it — this is a specification bug, not a type bug.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: str](https://doc.rust-lang.org/std/primitive.str.html) — `splitn`, `trim`, `lines` and the borrowing rules the parser relies on.
+2. [std: BTreeMap](https://doc.rust-lang.org/std/collections/struct.BTreeMap.html) — ordered keys, the entry API and iteration guarantees.
+3. [std: Iterator](https://doc.rust-lang.org/std/iter/trait.Iterator.html) — `enumerate`, `copied`, `collect` and the consumers used in the tests.
+4. [thiserror](https://docs.rs/thiserror) — the derive that generates the error implementations.

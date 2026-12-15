@@ -1,0 +1,564 @@
+---
+title: "Exercises: Mini-project P4: Log Analyzer"
+description: Eight exercises on the log analyzer's specification, parsing results, aggregation, lifetime errors, line-number bugs, refactoring to the entry API, ranked reports, and a streaming redesign.
+page_id: 06.07.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 7 · Mini-project
+tier: Core
+Prerequisites: 06.07.01 lesson — Mini-project P4 :Log Analyzer
+time: "~70 min"
+format: Project exercises — every file you need is printed in this page's lesson
+---
+
+# Exercises: Mini-project P4: Log Analyzer
+
+Eight problems, rising difficulty: the specification → parsing results → reading a report →
+two lifetime rejections → a line-number bug → refactoring a scan into a map → a ranked
+report → a streaming redesign.
+
+:::note How to work
+
+These exercises extend the project printed in this page's lesson; every file you need is
+there. Type your changes into that project. The suite is verified with `cargo test`; where
+an exercise shows a program fragment, its expected output is given in a `text` block so you
+can also check it by eye.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the specification (comprehension)
+
+Answer each in one sentence.
+
+| # | Question |
+| --- | --- |
+| 1 | Why does the report use `BTreeMap` rather than `HashMap`? |
+| 2 | What does a double space between two fields produce, and why? |
+| 3 | Where does severity ordering come from? |
+| 4 | What happens to a blank line, and which layer decides? |
+| 5 | Why does `Entry` hold `&str` rather than `String`? |
+
+:::details Hint
+
+Four of the five answers are design decisions stated in the specification, not accidents of
+the implementation.
+
+:::
+
+:::details Solution
+
+1. Iteration order must be a contract so the rendered report is identical on every run; a
+   hash map promises no order.
+2. `Err(Malformed)` — the separator is exactly one space, so a double space yields an empty
+   field, and the emptiness check rejects it.
+3. The derived `Ord` on `Level`, which compares variants in declaration order.
+4. The parser returns `Err(Empty)`; the analyzer skips it. Reporting is the parser's job,
+   policy is the analyzer's.
+5. So parsing allocates nothing: every field is a view into the caller's line.
+
+Why it matters: each answer is a decision you would otherwise re-litigate while reading the
+code. A specification that answers them is a specification you can test.
+
+:::
+
+## Exercise 2 ★★ — Predict the parse results (prediction)
+
+Predict the output of this program, run inside the project with the core in scope:
+
+```rust
+use p4_log_analyzer::{parse_entry, Level};
+
+fn main() {
+    for line in [
+        "2026-12-13T10:15:02Z INFO auth login ok",
+        "2026-12-13T10:15:02Z INFO auth",
+        "2026-12-13T10:15:02Z NOPE auth login",
+        "   ",
+        "2026-12-13T10:15:02Z  INFO auth login",
+    ] {
+        println!("{:?}", parse_entry(line).map(|entry| (entry.level, entry.service)));
+    }
+}
+```
+
+Then say which line's result would change if the parser used `split_whitespace` instead of
+`splitn(4, ' ')`.
+
+:::details Hint
+
+Work through the four fields for each line. An empty field is a rejection, and the level
+token is checked last.
+
+:::
+
+:::details Solution
+
+1. Reasoning: line 1 is complete; line 2 has no message; line 3 has an unrecognized level;
+   line 4 trims to empty; line 5 has a double space, so the level token is empty.
+2. Expected output:
+
+```text
+Ok((Info, "auth"))
+Err(Malformed)
+Err(UnknownLevel)
+Err(Empty)
+Err(Malformed)
+```
+
+3. Notes: line 5 is the interesting one. With `split_whitespace` the double space would be
+   absorbed and the line would parse successfully — a different format contract, not a
+   bug fix. Line 2 would still fail, because `split_whitespace` also yields only three
+   tokens. Choosing a splitter is choosing a format.
+
+:::
+
+## Exercise 3 ★★ — Read the report (code reading)
+
+Predict the rendered report for this input:
+
+```rust
+use p4_log_analyzer::analyze;
+
+fn main() {
+    let text = "\
+2026-12-13T10:00:00Z INFO api start
+2026-12-13T10:00:01Z ERROR db down
+
+2026-12-13T10:00:02Z INFO api stop
+bad line here now
+";
+    print!("{}", analyze(text).render());
+}
+```
+
+:::details Hint
+
+Number the lines from one, including the blank one. Levels print in severity order, services
+alphabetically, and only levels that actually occurred appear.
+
+:::
+
+:::details Solution
+
+1. Reasoning: lines 1, 2 and 4 parse; line 3 is blank and skipped; line 5 splits into
+   `bad`, `line`, `here`, `now`, and `line` is not a level. Three entries: two `INFO`, one
+   `ERROR`; services `api` twice and `db` once.
+2. Expected output:
+
+```text
+entries: 3
+levels:
+  INFO 2
+  ERROR 1
+services:
+  api 2
+  db 1
+failures:
+  line 5: unknown level
+```
+
+3. Notes: `TRACE`, `DEBUG` and `WARN` are absent because their counts were never inserted —
+   the entry API creates keys on demand, so the map holds only observed levels. The blank
+   line still consumes a line number, which is why the failure is at 5 and not 4.
+
+:::
+
+## Exercise 4 ★★★ — Two lifetime rejections (error diagnosis)
+
+Both functions are rejected. State the rule for each and give a corrected version.
+
+```rust
+use p4_log_analyzer::{parse_entry, Entry};
+
+fn make_entry() -> Entry<'static> {
+    let line = String::from("2026-12-13T10:15:02Z INFO auth ok");
+    parse_entry(&line).expect("the line is valid")
+}
+```
+
+```rust
+use std::collections::BTreeMap;
+use p4_log_analyzer::parse_entry;
+
+fn count_services(lines: Vec<String>) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for line in &lines {
+        if let Ok(entry) = parse_entry(line) {
+            *counts.entry(entry.service).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+```
+
+:::details Hint
+
+Both return something that borrows a value the function owns. Ask who owns the text after
+the function returns.
+
+:::
+
+:::details Solution
+
+1. Rule: a returned reference must borrow something that outlives the call. Both functions
+   return data borrowed from a local that is dropped at the end of the body.
+2. First correction — take the text from the caller and let elision tie the output to it:
+
+```rust
+use p4_log_analyzer::{parse_entry, Entry};
+
+fn make_entry(line: &str) -> Result<Entry<'_>, p4_log_analyzer::ParseError> {
+    parse_entry(line)
+}
+
+fn main() {
+    let line = String::from("2026-12-13T10:15:02Z INFO auth ok");
+    let entry = make_entry(&line).expect("the line is valid");
+    println!("{} {}", entry.service, entry.message);
+}
+```
+
+Expected output:
+
+```text
+auth ok
+```
+
+3. Second correction — either own the keys, or borrow from the caller instead of a local:
+
+```rust
+use std::collections::BTreeMap;
+use p4_log_analyzer::parse_entry;
+
+fn count_services(lines: &[String]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for line in lines {
+        if let Ok(entry) = parse_entry(line) {
+            *counts.entry(entry.service).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn main() {
+    let lines = vec![
+        String::from("2026-12-13T10:15:02Z INFO auth ok"),
+        String::from("2026-12-13T10:15:03Z WARN auth slow"),
+    ];
+    let counts = count_services(&lines);
+    println!("{counts:?}");
+}
+```
+
+Expected output:
+
+```text
+{"auth": 2}
+```
+
+Notes: taking `&[String]` moves ownership of the text to the caller, so the borrows are
+valid. The other valid fix is `BTreeMap<String, usize>` with `entry.service.to_string()`,
+which costs one allocation per insertion but frees the result from any lifetime. That is
+the same trade the streaming redesign makes in Exercise 8.
+
+:::
+
+## Exercise 5 ★★★ — Wrong line numbers (debugging)
+
+A modified analyzer produces this for the bundled fixture:
+
+```text
+entries: 7
+failures:
+  line 6: empty line
+  line 7: unknown level
+```
+
+The required output is one failure at line 8. Here is the modified loop:
+
+```rust
+for (index, line) in text.lines().enumerate() {
+    match parse_entry(line) {
+        Ok(entry) => {
+            report.total += 1;
+            *report.by_level.entry(entry.level).or_insert(0) += 1;
+            *report.by_service.entry(entry.service).or_insert(0) += 1;
+        }
+        Err(error) => report.failures.push((index, error)),
+    }
+}
+```
+
+1. Identify both defects.
+2. Give the corrected loop.
+3. Name the test that catches each defect.
+
+:::details Hint
+
+One defect is arithmetic; the other is a missing policy arm. Compare the failure list's
+length as well as its numbers.
+
+:::
+
+:::details Solution
+
+1. Defects: `index` is zero-based, so every number is one too small; and the wildcard `Err`
+   arm records `Empty` as a failure, so the blank line appears in the list at all.
+2. Corrected loop:
+
+```rust
+for (index, line) in text.lines().enumerate() {
+    match parse_entry(line) {
+        Ok(entry) => {
+            report.total += 1;
+            *report.by_level.entry(entry.level).or_insert(0) += 1;
+            *report.by_service.entry(entry.service).or_insert(0) += 1;
+        }
+        Err(ParseError::Empty) => {}
+        Err(error) => report.failures.push((index + 1, error)),
+    }
+}
+```
+
+3. Tests: `skips_blank_lines` catches the missing policy arm; `records_failure_line_numbers`
+   and `fixture_report_renders_exactly` catch the arithmetic. The rendered-report test
+   catches both at once, which is why comparing whole output is worth the effort.
+
+Notes: the explicit `Empty` arm is also future-proof. A wildcard would silently absorb any
+new error variant, turning a design decision into an accident.
+
+:::
+
+## Exercise 6 ★★★ — Replace the scan (refactoring)
+
+Before maps were available, service counts were accumulated like this:
+
+```rust
+fn count_services_slow<'a>(lines: &[&'a str]) -> Vec<(&'a str, usize)> {
+    let mut counts: Vec<(&'a str, usize)> = Vec::new();
+    for line in lines {
+        if let Ok(entry) = p4_log_analyzer::parse_entry(line) {
+            let mut found = false;
+            for slot in &mut counts {
+                if slot.0 == entry.service {
+                    slot.1 += 1;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                counts.push((entry.service, 1));
+            }
+        }
+    }
+    counts
+}
+```
+
+1. Refactor it to a `BTreeMap` with the entry API, returning `Vec<(&str, usize)>` in
+   alphabetical order.
+2. State the complexity before and after.
+3. Give the output for the fixture's service lines.
+
+:::details Hint
+
+The map removes the inner scan and supplies the ordering; collecting it into a vector gives
+the same return type as before.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the scan is O(k) per line for k distinct services; a map lookup is O(log k).
+   The vector's first-seen order becomes alphabetical because the tree sorts its keys — a
+   behaviour change worth stating, not hiding.
+2. Code:
+
+```rust
+use std::collections::BTreeMap;
+use p4_log_analyzer::{parse_entry, FIXTURE};
+
+fn count_services(lines: &[&str]) -> Vec<(&str, usize)> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in lines {
+        if let Ok(entry) = parse_entry(line) {
+            *counts.entry(entry.service).or_insert(0) += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+fn main() {
+    let lines: Vec<&str> = FIXTURE.lines().collect();
+    for (service, count) in count_services(&lines) {
+        println!("{service} {count}");
+    }
+}
+```
+
+Expected output:
+
+```text
+auth 2
+cache 2
+db 1
+disk 2
+```
+
+3. Notes: before, O(n · k); after, O(n log k) plus O(k) to build the result. The lifetime on
+   the input slice is what lets the output borrow the same text. If you needed first-seen
+   order instead, keep a vector of keys alongside the map — the same combination the
+   earlier collections material used.
+
+:::
+
+## Exercise 7 ★★★★ — Rank the busiest services (algorithmic)
+
+Produce the top two services by count, breaking ties alphabetically. Use the report, not a
+second pass over the input. Acceptance — for the bundled fixture the output is:
+
+```text
+auth 2
+cache 2
+```
+
+Write `fn top_services(report: &Report<'_>, n: usize) -> Vec<(&str, usize)>` and a `main`
+that prints the rows. Then say why `disk` is excluded even though it also has count 2.
+
+:::details Hint
+
+Collect the map into a vector, sort by count descending then name ascending, and take `n`.
+The tie-break is what makes the answer deterministic.
+
+:::
+
+:::details Solution
+
+1. Reasoning: three services tie at count 2. Without a tie-break the selection would depend
+   on iteration order; with an alphabetical tie-break the first two are `auth` and `cache`.
+2. Code:
+
+```rust
+use p4_log_analyzer::{analyze, Report, FIXTURE};
+
+fn top_services<'a>(report: &Report<'a>, n: usize) -> Vec<(&'a str, usize)> {
+    let mut rows: Vec<(&'a str, usize)> =
+        report.by_service.iter().map(|(service, count)| (*service, *count)).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    rows.into_iter().take(n).collect()
+}
+
+fn main() {
+    let report = analyze(FIXTURE);
+    for (service, count) in top_services(&report, 2) {
+        println!("{service} {count}");
+    }
+}
+```
+
+3. Notes: `disk` loses the alphabetical tie-break, not the count — that is the whole point
+   of specifying it. The explicit lifetime is needed because the output borrows the map's
+   keys, not the `Report` reference itself; tying it to `'a` lets the result outlive the
+   borrow of the report. `take(n)` handles `n` larger than the row count without panicking.
+   An alternative is a bounded min-heap of size `n`, which is O(k log n) instead of
+   O(k log k) — worth it when k is large and n is small.
+
+:::
+
+## Exercise 8 ★★★★ — Make it stream (integrated, open-ended)
+
+The current analyzer needs the whole input in memory because its service keys borrow it.
+Redesign the core so lines can be fed one at a time, with bounded memory, while producing
+the **same** report for the fixture.
+
+Requirements:
+
+1. `Report` owns its service keys.
+2. A method `push_line(&mut self, line: &str)` updates the report from one line, applying the
+   same blank-line and failure policies with correct 1-based numbering.
+3. `analyze(text: &str)` still exists and produces an identical report.
+4. The rendered fixture output is unchanged.
+
+Then state what you paid for streaming, and name one design that avoids part of that cost.
+
+:::details Hint
+
+Own the keys with `String`. Keep a line counter in the report so `push_line` can number
+failures without an index from the caller.
+
+:::
+
+:::details Solution
+
+1. Reasoning: streaming means each line's buffer dies before the report does, so borrowed
+   keys are impossible. Owning the keys costs one allocation per insertion of a new
+   service; after that, lookups reuse the existing key. The line counter moves into the
+   report because the caller no longer supplies an index.
+2. Code — the changed parts of `src/report.rs`:
+
+```rust
+use std::collections::BTreeMap;
+
+use crate::{parse_entry, Level, ParseError};
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub total: usize,
+    pub by_level: BTreeMap<Level, usize>,
+    pub by_service: BTreeMap<String, usize>,
+    pub failures: Vec<(usize, ParseError)>,
+    lines_seen: usize,
+}
+
+impl Report {
+    pub fn push_line(&mut self, line: &str) {
+        self.lines_seen += 1;
+        match parse_entry(line) {
+            Ok(entry) => {
+                self.total += 1;
+                *self.by_level.entry(entry.level).or_insert(0) += 1;
+                *self.by_service.entry(entry.service.to_string()).or_insert(0) += 1;
+            }
+            Err(ParseError::Empty) => {}
+            Err(error) => self.failures.push((self.lines_seen, error)),
+        }
+    }
+}
+
+pub fn analyze(text: &str) -> Report {
+    let mut report = Report::default();
+    for line in text.lines() {
+        report.push_line(line);
+    }
+    report
+}
+```
+
+The `render` method is unchanged apart from the struct no longer carrying a lifetime; the
+service keys are `String`, which formats identically.
+
+3. Notes: the fixture report is byte-identical, and `fixture_report_renders_exactly` still
+   passes — the redesign changed ownership, not behaviour. What you paid: one `String`
+   allocation per entry that names a service not yet seen, plus the loss of the zero-copy
+   property. `entry(entry.service.to_string())` allocates on *every* line, even for known
+   services; avoiding that needs a borrowed-key entry API or a two-step lookup, which is a
+   real optimization worth measuring before adopting. Valid alternatives: keep the
+   whole-input design and memory-map the file later; intern service names once into a
+   `Vec<String>` and key the map by index, which allocates once per distinct service and
+   keeps keys small. What is not acceptable is keeping `BTreeMap<&str, usize>` and feeding
+   lines from a loop — the borrows would not outlive the buffer, and the compiler will say so.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain each specification decision and point at the code that implements it;
+- [ ] predict parse results, including the effect of the splitter choice;
+- [ ] read a rendered report and account for every number and ordering;
+- [ ] diagnose returns that borrow a local, and fix them two ways;
+- [ ] find a line-number defect and a missing policy arm from the output alone;
+- [ ] refactor a linear scan into an ordered map and state the cost change;
+- [ ] rank aggregated data with a deterministic tie-break; and
+- [ ] redesign a borrowed-key core into a streaming one and name its price.
