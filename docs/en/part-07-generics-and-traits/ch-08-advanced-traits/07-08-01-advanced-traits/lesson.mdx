@@ -1,0 +1,528 @@
+---
+title: Advanced Traits
+description: Supertraits as requirements, blanket impls that cover a whole family of types, marker and auto traits, and the implicit Sized bound with its ?Sized opt-out.
+page_id: 07.08.01
+location: Part 7 · Generics and Traits → 8 · Advanced traits
+tier: Core
+Prerequisites: 07.07.01 — Trait Objects
+time: "~60 min lesson + ~70 min exercises"
+format: Code and contracts — you build trait hierarchies, predict blanket coverage, and widen a signature to accept unsized types
+---
+
+# Advanced Traits
+
+Four things you have already used without naming come due here. `Copy` requires `Clone`, and `Ord` requires `Eq` — that requirement has a name. Implementing `Display` gave you `to_string()` and implementing `From` gave you `Into` — that coverage has a name. `Send` and `Sync` appear in every std docs page under a heading you have skipped. And every generic parameter you have written carried a bound you never typed, which is why `fn show<T>(value: &T)` refuses a `&str` in a way that surprises people the first time.
+
+This page names all four and makes them tools.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Declare a supertrait and explain what it requires of implementors and guarantees to callers.
+2. Write a blanket impl and predict which types it covers and which impls it therefore forbids.
+3. Distinguish a marker trait from a method-carrying one, and say which markers the compiler verifies.
+4. Name the auto traits and explain structural derivation, without implementing any of them.
+5. Explain the implicit `Sized` bound and relax it with `?Sized` when a signature should accept unsized types.
+6. Choose between `size_of` and `size_of_val` based on whether the type is known.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–F. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose.
+
+:::
+
+## 1. Why one trait is not enough
+
+A trait declares a surface. Sometimes that surface is not self-contained: a `summary` method that wants to prefix the value's name needs a `name` method to exist, and it needs a guarantee that every implementor supplies one.
+
+You could put both methods in one trait. That works until a second trait also needs names, and a third. Then every trait re-declares `name`, every impl re-implements it, and callers bounded by one trait cannot reach the methods of another.
+
+The alternative is to let a trait *require* another. `trait Summarize: Named` says: to implement `Summarize`, a type must also implement `Named`, and inside `Summarize`'s default methods, `self.name()` is available. That is a **supertrait**, and it is the first of the four ideas here.
+
+The second idea is coverage in the other direction. Instead of asking each type to implement your trait, you can implement it once for every type satisfying a bound. That is how `to_string()` arrived when you wrote `Display`, and why writing `ToString` yourself is rejected.
+
+The third and fourth are about traits with no methods at all, and about a bound the compiler adds for you. Both change what your signatures accept, and neither is visible until you know to look.
+
+## 2. Mental model: traits about traits
+
+| # | Idea | What it expresses | You have already seen |
+| --- | --- | --- | --- |
+| 1 | Supertrait | this trait requires another | `Copy: Clone`, `Ord: Eq` |
+| 2 | Blanket impl | one impl covers every type meeting a bound | `Into` from `From`, `ToString` from `Display` |
+| 3 | Marker trait | a property, with no methods | `Copy`, `Eq`, `Sized` |
+| 4 | Auto trait | the compiler derives it from a type's fields | `Send`, `Sync`, `Unpin` |
+| 5 | Implicit `Sized` | every generic parameter is sized unless you opt out | every `<T>` you have written |
+
+Two of these add requirements, two remove work, and one silently restricts. Keeping that split straight is most of the page.
+
+A supertrait is a requirement on implementors and a guarantee to callers. A blanket impl is a promise from the library or from you, and it consumes impl space that nobody else can use. A marker is a claim; whether the compiler checks the claim depends on which marker. An auto trait is computed, not claimed. And `Sized` is assumed until you say otherwise.
+
+## 3. Supertraits: requirements and inherited surface
+
+The syntax is a bound on the trait's own `Self`. `trait Summarize: Named` reads "every `Summarize` type is also a `Named` type".
+
+Program A — a two-level hierarchy with a default method using the supertrait:
+
+```rust
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Summarize: Named {
+    fn summary(&self) -> String;
+    fn headline(&self) -> String {
+        format!("{}: {}", self.name(), self.summary())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Port(u16);
+
+impl Named for Celsius {
+    fn name(&self) -> String {
+        "celsius".to_string()
+    }
+}
+
+impl Summarize for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+impl Named for Port {
+    fn name(&self) -> String {
+        "port".to_string()
+    }
+}
+
+impl Summarize for Port {
+    fn summary(&self) -> String {
+        format!("{}", self.0)
+    }
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    let p = Port(8080);
+
+    println!("{}", c.headline());
+    println!("{}", p.headline());
+
+    let items: [&dyn Summarize; 2] = [&c, &p];
+    for item in items {
+        println!("{}", item.name());
+    }
+}
+```
+
+```text
+celsius: 21.5 C
+port: 8080
+celsius
+port
+```
+
+Three consequences, all load-bearing.
+
+**Implementors must supply both.** Writing `impl Summarize for Celsius` without `impl Named for Celsius` is rejected: the supertrait bound is unsatisfied. The compiler enforces this, so `headline` can call `self.name()` without a fallback.
+
+**Callers get the whole chain.** A generic `fn f<T: Summarize>(v: &T)` may call `name`, `summary` and `headline`. The bound carries every supertrait transitively.
+
+**Trait objects carry the supertrait surface too.** The loop calls `name()` on a `&dyn Summarize`. That works because the vtable holds the supertrait's methods as well — the Reference states this explicitly. Erasure hides the concrete type, not the required interfaces.
+
+This also explains a rule from the previous page: a trait is dyn compatible only if all its supertraits are. If `Named` had an associated constant, `Summarize` would inherit the disqualification.
+
+The reverse direction has its own name: `Summarize` is a **subtrait** of `Named`. Subtrait is a relationship, not a declaration keyword — you declare the supertrait bound and the subtrait relation follows.
+
+:::important A supertrait is not inheritance
+
+There are no fields, no base implementation to override, and no subtyping. `Celsius` is not "a kind of" `Named`. The bound says only that a second impl must exist, and that its methods are reachable. Composition of interfaces, not a class hierarchy.
+
+:::
+
+## 4. Blanket impls: covering a family at once
+
+A **blanket impl** implements a trait for every type satisfying a bound, in one item. The head is a generic parameter rather than a concrete type.
+
+Program B — your own blanket impl, over `Display`:
+
+```rust
+use std::fmt::Display;
+
+trait Describe {
+    fn describe(&self) -> String;
+}
+
+impl<T: Display> Describe for T {
+    fn describe(&self) -> String {
+        format!("value = {self}")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+impl Display for Celsius {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.1} C", self.0)
+    }
+}
+
+fn main() {
+    println!("{}", 7.0.describe());
+    println!("{}", "A-1".describe());
+    println!("{}", Celsius(21.5).describe());
+}
+```
+
+```text
+value = 7
+value = A-1
+value = 21.5 C
+```
+
+No type implemented `Describe`. One impl covered every `Display` type — including `Celsius`, which only implemented `Display`, and including types written later by other crates. That is exactly the mechanism behind the library pairs you already rely on:
+
+| # | You implement | The library provides | Blanket condition |
+| --- | --- | --- | --- |
+| 1 | `From<A> for B` | `A: Into<B>` | wherever `B: From<A>` |
+| 2 | `Display` | `ToString` | wherever `T: Display` |
+| 3 | `TryFrom<A> for B` | `A: TryInto<B>` | wherever `B: TryFrom<A>` |
+| 4 | `From<A> for B` | `TryFrom<A> for B` | wherever `A: Into<B>` |
+
+Row 4 is the one that produced the conflicting-impl rejection on the conversions page. Now the reason is visible: the library already wrote that impl, for every such pair, so your own is a duplicate.
+
+Blanket impls are permitted by the orphan rule when the *trait* is local. `impl<T: Display> Describe for T` is fine because `Describe` is yours. `impl<T: Display> Display for T` would not be — `Display` is foreign, and a blanket over a foreign trait for foreign types is exactly what coherence forbids.
+
+The cost is exclusivity. Once a blanket covers a family, no other impl can overlap it. Program B's blanket covers `Celsius` because `Celsius: Display`, so this addition is rejected:
+
+```rust
+impl Describe for Celsius {
+    fn describe(&self) -> String {
+        "a temperature".to_string()
+    }
+}
+```
+
+The rule in prose: two impls of the same trait apply to the same type, and coherence permits only one. The compiler does not prefer the more specific one — there is no specialization on stable Rust. If a type might need its own version, do not blanket over a bound it satisfies; use a narrower bound, a separate trait, or a supertrait default method instead.
+
+## 5. Marker and auto traits
+
+A **marker trait** declares no methods. It asserts a property, and its only content is what the ecosystem agrees the property means. `Copy`, `Eq` and `Sized` are markers you have used.
+
+Whether the compiler verifies the assertion depends on the marker:
+
+| # | Marker | Verified by the compiler? | What it asserts |
+| --- | --- | --- | --- |
+| 1 | `Copy` | yes — eligibility is checked | byte duplication is valid |
+| 2 | `Sized` | yes — computed from the type | the size is known at compile time |
+| 3 | `Eq` | no — only that `PartialEq` exists | equality is reflexive |
+| 4 | your own marker | no | whatever you document |
+
+Rows 3 and 4 are the important ones. `Eq` is a promise you make; the compiler checks the supertrait, not the reflexivity. A custom marker is the same: it is a compile-time label, useful for gating an API, but it proves nothing about the value.
+
+Program C — a marker gating a constructor-free API:
+
+```rust
+trait Audited {}
+
+#[derive(Debug, Clone, Copy)]
+struct Port(u16);
+
+#[derive(Debug, Clone, Copy)]
+struct RawPort(u16);
+
+impl Audited for Port {}
+
+fn publish<T: Audited + std::fmt::Debug>(value: &T) {
+    println!("published {value:?}");
+}
+
+fn main() {
+    publish(&Port(8080));
+}
+```
+
+```text
+published Port(8080)
+```
+
+`publish(&RawPort(80))` would be rejected: `RawPort` does not implement `Audited`. That is the whole mechanism — a bound with no methods, used to restrict which types reach a function.
+
+:::warning A custom marker is a label, not a proof
+
+Nothing stops anyone writing `impl Audited for RawPort {}`. The compiler accepts it because a marker has no obligations to check. If a value must satisfy a real invariant, enforce it with a private field and a validating constructor, as the newtype pattern does. Use markers to document and gate, not to guarantee.
+
+:::
+
+An **auto trait** is a marker the compiler implements for you, structurally: a type gets it when every part of it has it. A struct of `Send` fields is `Send`; add one non-`Send` field and the whole struct loses it. You never write these impls in ordinary code.
+
+| # | Auto trait | What it asserts | Full treatment |
+| --- | --- | --- | --- |
+| 1 | `Send` | a value may be moved to another thread | the concurrency Part |
+| 2 | `Sync` | a shared reference may be used from another thread | the concurrency Part |
+| 3 | `Unpin` | a value may be moved after being pinned | the async Part |
+| 4 | `UnwindSafe`, `RefUnwindSafe` | a value is safe to observe after an unwind | later, with panic handling |
+
+These are named here so the auto-trait heading in std docs stops being opaque. No thread is spawned in this Part, and the meaning of `Send` and `Sync` — including why they are declared as traits whose manual implementation is `unsafe` — belongs to the concurrency Part. Manual implementation is also outside this book until `unsafe` is covered.
+
+One forward connection worth noting: because auto traits are computed from fields, a type carrying only a marker for an unused parameter can change its auto traits. That is one of the jobs of `PhantomData`, on the next page.
+
+## 6. Sized and ?Sized
+
+Every generic type parameter carries an implicit `Sized` bound. Writing `fn f<T>(value: T)` really means `fn f<T: Sized>(value: T)`. That is sensible by default — a by-value parameter needs a known size — but it also applies when the parameter only appears behind a reference, and there it is stricter than necessary.
+
+This is rejected:
+
+```rust
+fn show<T: std::fmt::Debug>(value: &T) {
+    println!("{value:?}");
+}
+
+fn main() {
+    show("A-1");
+}
+```
+
+The rule in prose: the argument has type `&str`, so `T` would be `str`, which is a dynamically sized type. The implicit `Sized` bound on `T` is unsatisfied — even though the function only ever holds a reference and never needs the size.
+
+The opt-out is `?Sized`, read "maybe sized". It removes the implicit bound and lets the parameter be a DST.
+
+Program D — one function accepting sized and unsized types alike:
+
+```rust
+use std::fmt::Debug;
+
+fn show<T: Debug + ?Sized>(value: &T) {
+    println!("{value:?}");
+}
+
+fn main() {
+    let owned = String::from("A-1");
+    show(&owned);
+    show("A-1");
+
+    let readings = vec![7.0, 21.5, -3.0];
+    show(&readings);
+    show(readings.as_slice());
+}
+```
+
+```text
+"A-1"
+"A-1"
+[7.0, 21.5, -3.0]
+[7.0, 21.5, -3.0]
+```
+
+Four instantiations: `String`, `str`, `Vec<f64>` and `[f64]`. Two are sized, two are not, and the body is identical for all four because it only formats through a reference. Note the explicit `as_slice()` — the widened signature does not add any automatic conversion; it accepts more types, and you still hand it the view you mean.
+
+| # | Form | Accepts | Restriction |
+| --- | --- | --- | --- |
+| 1 | `fn f<T>(v: T)` | sized types only | by value needs a known size |
+| 2 | `fn f<T>(v: &T)` | sized types only | implicit bound still applies |
+| 3 | `fn f<T: ?Sized>(v: &T)` | sized and unsized | `T` usable only behind a pointer |
+| 4 | `fn f<T: Debug + ?Sized>(v: &T)` | both, if debuggable | bounds combine normally |
+
+Inside a `?Sized` function you cannot move a `T`, store one by value, or ask for its compile-time size. You can hold `&T`, pass it on, and call methods of the bounds you declared.
+
+The three DSTs you have met all become usable this way: `str`, `[T]`, and `dyn Trait`. That last one matters for API design. A generic taking `&T` with the implicit bound cannot accept a `&dyn Trait`; adding `?Sized` lets one function serve concrete and erased callers.
+
+Program E — one generic serving both dispatch styles:
+
+```rust
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Summarize: Named {
+    fn summary(&self) -> String;
+    fn headline(&self) -> String {
+        format!("{}: {}", self.name(), self.summary())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+impl Named for Celsius {
+    fn name(&self) -> String {
+        "celsius".to_string()
+    }
+}
+
+impl Summarize for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+fn render<T: Summarize + ?Sized>(value: &T) -> String {
+    value.headline()
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    println!("{}", render(&c));
+
+    let erased: &dyn Summarize = &c;
+    println!("{}", render(erased));
+}
+```
+
+```text
+celsius: 21.5 C
+celsius: 21.5 C
+```
+
+Without `?Sized`, the second call is rejected: `T` would be `dyn Summarize`. With it, the same body serves a monomorphized concrete call and an erased one. This is the composition the previous page promised.
+
+Sizedness also decides which measurement function you can call.
+
+Program F — compile-time size versus runtime size:
+
+```rust
+use std::mem::{size_of, size_of_val};
+
+fn width<T: ?Sized>(value: &T) -> usize {
+    size_of_val(value)
+}
+
+fn main() {
+    println!("{}", size_of::<u64>());
+    println!("{}", width(&7u64));
+    println!("{}", width("hello"));
+    println!("{}", width([7.0, 21.5, -3.0].as_slice()));
+}
+```
+
+```text
+8
+8
+5
+24
+```
+
+`size_of::<T>()` takes no argument and needs `T: Sized` — it is answered by the compiler. `size_of_val(&T)` accepts `T: ?Sized` and reads the metadata at runtime: five bytes for that text, three eight-byte floats for that slice. The first two lines are pointer-width and layout facts on this target; the last two follow from the element counts and are the portable part.
+
+One structural fact completes the picture: a struct's last field may be unsized, which makes the struct itself unsized. That is how a wrapper around `str` or `[T]` is built. You will not need to declare one in this Part, but it explains why some library types are DSTs rather than merely containing them.
+
+## 7. Engineering notes
+
+**Use supertraits to factor a shared surface.** If two traits both need names, put `name` in one and make it a supertrait of both. Implementors write it once; callers of either reach it.
+
+**Keep the required chain shallow.** Every supertrait is another impl an implementor must write, and another disqualification path for dyn compatibility. One or two levels is usually enough; deep hierarchies make the implementor's job worse without buying callers much.
+
+**Blanket deliberately.** A blanket impl is a permanent claim on impl space for every type meeting the bound, including types you have never seen. Ask what a future implementor might want to override, and prefer a supertrait default method when individual customization is plausible.
+
+**Widen with `?Sized` when the body only borrows.** It costs nothing at runtime and strictly increases the callers you accept — including erased ones. It is the standard shape for functions that format, compare or forward a reference.
+
+**Do not widen a by-value parameter.** `fn f<T: ?Sized>(v: T)` is rejected: a by-value parameter must be sized. The opt-out belongs on reference-shaped signatures.
+
+**Markers document; constructors enforce.** A marker trait is a good way to label a family and gate an API. It is not a way to guarantee an invariant, because anyone can implement it.
+
+**Read the auto-trait list as a diagnostic.** When a type unexpectedly fails a `Send` bound later in the book, the cause is almost always one field. Structural derivation is what makes that debuggable: walk the fields, not the whole type.
+
+## 8. Common misconceptions
+
+:::warning A supertrait is a base class
+
+There is no inheritance. A supertrait bound requires a second impl to exist and makes its methods reachable. No fields, no overridden base implementation, no subtyping.
+
+:::
+
+:::warning A blanket impl lets me specialize for one type
+
+It does the opposite. Once a blanket covers a family, any overlapping concrete impl is a coherence conflict. Stable Rust has no specialization; the more specific impl does not win.
+
+:::
+
+:::warning Implementing a marker trait proves the property
+
+Only for markers the compiler computes, such as `Copy` eligibility and `Sized`. `Eq` and custom markers are unchecked claims. Enforce real invariants with private fields and validating constructors.
+
+:::
+
+:::warning I should implement Send or Sync when the compiler does not
+
+Auto traits are derived structurally from a type's fields. Manual implementation is an `unsafe` claim outside this book's scope until much later, and getting it wrong breaks the guarantees the concurrency Part relies on.
+
+:::
+
+:::warning A generic taking &T already accepts &str and slices
+
+It does not. The implicit `Sized` bound applies even when the parameter only appears behind a reference. Add `?Sized` to accept `str`, `[T]` and `dyn Trait`.
+
+:::
+
+:::warning ?Sized lets me pass unsized values by value
+
+The opt-out only relaxes the bound; it does not make an unsized value movable or storable. Inside such a function, `T` is usable only behind a pointer, and `size_of::<T>()` is unavailable.
+
+:::
+
+## 9. Summary
+
+A supertrait is a requirement on implementors and a guarantee to callers: `trait Sub: Super` forces both impls, gives the subtrait's default methods access to the supertrait's surface, and extends that surface to generic callers and to trait objects, whose vtables include supertrait methods. A blanket impl implements a trait for every type meeting a bound — the mechanism behind `Into` from `From` and `ToString` from `Display` — and it is permitted when the trait is local, but it permanently excludes overlapping concrete impls. Marker traits carry no methods; the compiler verifies `Copy` eligibility and `Sized`, but not `Eq` or your own markers, so markers gate APIs rather than prove invariants. Auto traits are markers the compiler derives structurally from a type's fields; `Send`, `Sync` and `Unpin` are named here and owned by later Parts. Every generic parameter carries an implicit `Sized` bound, which is why a `&T` signature rejects `&str`; `?Sized` opts out, letting one function accept `String` and `str`, `Vec<T>` and `[T]`, concrete types and trait objects, at the cost of using `T` only behind a pointer. `size_of` needs a sized type; `size_of_val` reads the metadata of an unsized one.
+
+### Self-check
+
+1. What two things does `trait Summarize: Named` guarantee?
+
+:::details Solution
+
+That every `Summarize` type also implements `Named`, so `Summarize`'s default methods may call `name`; and that any caller bounded by `Summarize`, including one holding `dyn Summarize`, can call the `Named` methods too.
+
+:::
+
+2. Why is writing `impl ToString for MyType` rejected?
+
+:::details Solution
+
+The library has a blanket impl of `ToString` for every `Display` type. If your type implements `Display`, that impl already covers it, so your own is a conflicting implementation.
+
+:::
+
+3. Does implementing a custom marker trait prove anything about the value?
+
+:::details Solution
+
+No. A marker has no methods and no obligations the compiler can check, so anyone may implement it for any type. It labels and gates; a validating constructor enforces.
+
+:::
+
+4. How does a struct become `Send`, and how does it lose that?
+
+:::details Solution
+
+Structurally: the compiler derives it when every field is `Send`. Adding one non-`Send` field removes it from the whole struct. You do not write the impl.
+
+:::
+
+5. Why does `fn show<T: Debug>(v: &T)` reject `show("A-1")`, and what fixes it?
+
+:::details Solution
+
+The argument is `&str`, so `T` would be `str`, which is unsized and fails the implicit `Sized` bound. Adding `?Sized` to the parameter relaxes that bound and accepts it.
+
+:::
+
+6. When must you use `size_of_val` instead of `size_of`?
+
+:::details Solution
+
+When the type may be unsized — inside a `?Sized` function, or for `str`, `[T]` and `dyn Trait`. `size_of::<T>()` requires `T: Sized`; `size_of_val` takes a reference and reads the runtime metadata.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — supertrait declarations, the subtrait relation, and the dyn-compatibility rules that depend on them.
+- [The Rust Reference — Generic parameters](https://doc.rust-lang.org/reference/items/generics.html) — parameter bounds, including the opt-out form.
+- [std::marker](https://doc.rust-lang.org/std/marker/index.html) — `Sized`, `Copy`, `Send`, `Sync`, `Unpin` and the marker/auto distinction.
+- [std::mem::size_of_val](https://doc.rust-lang.org/std/mem/fn.size_of_val.html) — the runtime-sized measurement, and its `?Sized` parameter.

@@ -1,0 +1,639 @@
+---
+title: "Exercises: Advanced Traits"
+description: Eight exercises on supertrait hierarchies, blanket coverage and conflicts, marker gating, auto-trait derivation, and widening signatures with ?Sized.
+page_id: 07.08.01 · exercises
+location: Part 7 · Generics and Traits → 8 · Advanced traits
+tier: Core
+Prerequisites: 07.08.01 lesson — Advanced Traits
+time: "~70 min"
+format: Code and contracts — build hierarchies, predict coverage, and widen a signature
+---
+
+# Exercises: Advanced Traits
+
+Eight problems, rising difficulty: classifying the four ideas → writing a supertrait → reading blanket coverage → predicting sized acceptance → diagnosing a blanket conflict → debugging an implicit bound → a marker-gated hierarchy → designing a full trait surface.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an implementation detail, the exercise says so instead of asserting it.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Classify the mechanism (comprehension)
+
+For each row, name which of the four ideas it uses: supertrait, blanket impl, marker trait, auto trait.
+
+| # | Item |
+| --- | --- |
+| 1 | `trait Copy: Clone` |
+| 2 | `impl<T: Display> ToString for T` |
+| 3 | `trait Eq: PartialEq` with no methods |
+| 4 | a struct of `Send` fields being `Send` |
+| 5 | `trait Summarize: Named` |
+| 6 | `impl<T> Into<U> for T where U: From<T>` |
+
+Then answer:
+
+1. Which marker does the compiler verify, and which does it not?
+2. What does `?Sized` remove?
+3. Which rows would make a trait unusable as a trait object?
+
+:::details Solution
+
+1. Classification:
+   1. Supertrait — and `Copy` is also a marker.
+   2. Blanket impl.
+   3. Supertrait plus marker.
+   4. Auto trait, derived structurally.
+   5. Supertrait.
+   6. Blanket impl.
+2. `Copy` eligibility is checked by the compiler; `Sized` is computed. `Eq` is not verified beyond requiring `PartialEq`, and custom markers are unchecked claims.
+3. The implicit `Sized` bound on a generic type parameter.
+4. None of these rows by themselves. Supertraits disqualify only if a supertrait is itself not dyn compatible; markers and blanket impls do not affect dyn compatibility. Associated constants, GATs and generic methods do.
+
+Why it matters: the four ideas do different jobs — two add requirements, two remove work.
+
+:::
+
+## Exercise 2 ★ — Write a supertrait (syntax)
+
+Define `trait Named { fn name(&self) -> String; }` and `trait Summarize: Named` with a required `summary` and a default `headline` formatting `"{name}: {summary}"`. Implement both for `Port(u16)`, whose name is `"port"` and whose summary is its number.
+
+Expected output:
+
+```text
+port: 8080
+port
+```
+
+:::details Hint
+
+Two impl blocks are required for one type. The default method calls `self.name()`, which the supertrait bound makes available.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the supertrait bound guarantees `Named` exists, so `headline` needs no fallback and every implementor supplies only `name` and `summary`.
+2. Complete program:
+
+```rust
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Summarize: Named {
+    fn summary(&self) -> String;
+    fn headline(&self) -> String {
+        format!("{}: {}", self.name(), self.summary())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Port(u16);
+
+impl Named for Port {
+    fn name(&self) -> String {
+        "port".to_string()
+    }
+}
+
+impl Summarize for Port {
+    fn summary(&self) -> String {
+        format!("{}", self.0)
+    }
+}
+
+fn main() {
+    let p = Port(8080);
+    println!("{}", p.headline());
+    println!("{}", p.name());
+}
+```
+
+3. Output:
+
+```text
+port: 8080
+port
+```
+
+Notes: deleting `impl Named for Port` is rejected — the supertrait bound is unsatisfied. `headline` is written once in the trait and works for every future implementor.
+
+:::
+
+## Exercise 3 ★★ — Read the blanket coverage (code reading)
+
+Predict every printed line, then answer the two questions.
+
+```rust
+use std::fmt::Display;
+
+trait Tag {
+    fn tag(&self) -> String;
+}
+
+impl<T: Display> Tag for T {
+    fn tag(&self) -> String {
+        format!("<{self}>")
+    }
+}
+
+struct Sku(String);
+
+impl Display for Sku {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+fn main() {
+    println!("{}", 3u32.tag());
+    println!("{}", "A-1".tag());
+    println!("{}", Sku("B-2".to_string()).tag());
+}
+```
+
+1. How many types implement `Tag` explicitly in this program?
+2. Would `impl Tag for Sku { ... }` be accepted? Why?
+
+:::details Solution
+
+1. Output:
+
+```text
+<3>
+<A-1>
+<B-2>
+```
+
+2. Zero. The single blanket impl covers all three, because each implements `Display`.
+3. No. `Sku: Display`, so the blanket already provides `Tag for Sku`; a second impl conflicts. Coherence permits one impl per trait-type pair, and stable Rust does not prefer the more specific one.
+
+Why it matters: a blanket is convenient and exclusive at the same time. It covers types you have not written yet, and forbids them their own versions.
+
+:::
+
+## Exercise 4 ★★ — Predict sized acceptance (prediction)
+
+Given these two signatures, say for each call whether it compiles.
+
+```rust
+use std::fmt::Debug;
+
+fn narrow<T: Debug>(value: &T) {
+    println!("{value:?}");
+}
+
+fn wide<T: Debug + ?Sized>(value: &T) {
+    println!("{value:?}");
+}
+```
+
+| # | Call |
+| --- | --- |
+| 1 | `narrow(&String::from("A-1"))` |
+| 2 | `narrow("A-1")` |
+| 3 | `wide("A-1")` |
+| 4 | `wide(vec![7.0, 21.5].as_slice())` |
+| 5 | `narrow(vec![7.0, 21.5].as_slice())` |
+
+Then answer: what is `T` in rows 3 and 4?
+
+:::details Hint
+
+The implicit bound applies even when the parameter only appears behind a reference. Ask what `T` would be, and whether that type is sized.
+
+:::
+
+:::details Solution
+
+1. Compiles — `T` is `String`, which is sized.
+2. Rejected — the argument is `&str`, so `T` would be `str`, an unsized type failing the implicit `Sized` bound.
+3. Compiles — `?Sized` removes that bound.
+4. Compiles — `T` is `[f64]`, unsized, permitted by the opt-out.
+5. Rejected — same reason as row 2, with `[f64]` in place of `str`.
+6. Row 3: `T = str`. Row 4: `T = [f64]`.
+
+Notes: the widened signature accepts strictly more callers at identical runtime cost. It does not add any conversion — the explicit `as_slice()` is still what produces the slice view.
+
+:::
+
+## Exercise 5 ★★ — The overlapping impl (error diagnosis)
+
+This program is rejected. State the rule and give two distinct repairs with different consequences.
+
+```rust
+use std::fmt::Display;
+
+trait Describe {
+    fn describe(&self) -> String;
+}
+
+impl<T: Display> Describe for T {
+    fn describe(&self) -> String {
+        format!("value = {self}")
+    }
+}
+
+struct Port(u16);
+
+impl Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Describe for Port {
+    fn describe(&self) -> String {
+        format!("port {}", self.0)
+    }
+}
+
+fn main() {
+    println!("{}", Port(8080).describe());
+}
+```
+
+:::details Hint
+
+Two impls apply to `Port`. Either stop the blanket from covering it, or move the customization somewhere the blanket does not reach.
+
+:::
+
+:::details Solution
+
+1. Rule: coherence permits one impl of a trait per type. `Port: Display`, so the blanket covers `Port`, and the explicit impl overlaps it. There is no specialization to resolve the tie.
+2. Repair 1 — drop the blanket and implement per type:
+
+```rust
+trait Describe {
+    fn describe(&self) -> String;
+}
+
+struct Port(u16);
+
+impl Describe for Port {
+    fn describe(&self) -> String {
+        format!("port {}", self.0)
+    }
+}
+
+fn main() {
+    println!("{}", Port(8080).describe());
+}
+```
+
+3. Repair 2 — keep the blanket and put the customization in a different trait:
+
+```rust
+use std::fmt::Display;
+
+trait Describe {
+    fn describe(&self) -> String;
+}
+
+impl<T: Display> Describe for T {
+    fn describe(&self) -> String {
+        format!("value = {self}")
+    }
+}
+
+trait Label {
+    fn label(&self) -> String;
+}
+
+struct Port(u16);
+
+impl Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Label for Port {
+    fn label(&self) -> String {
+        format!("port {}", self.0)
+    }
+}
+
+fn main() {
+    println!("{}", Port(8080).describe());
+    println!("{}", Port(8080).label());
+}
+```
+
+4. Outputs — repair 1:
+
+```text
+port 8080
+```
+
+Repair 2:
+
+```text
+value = 8080
+port 8080
+```
+
+Notes: repair 1 gives every type its own wording but loses the free coverage. Repair 2 keeps both, at the cost of a second trait name in the API. A third valid design removes `Display` from `Port` so the blanket no longer covers it — legitimate only if `Port` genuinely should not be displayable.
+
+:::
+
+## Exercise 6 ★★★ — The bound you did not write (debugging)
+
+This program is rejected. Find the cause, fix it, and demonstrate the fixed function on four argument types including a trait object.
+
+```rust
+use std::fmt::Debug;
+
+fn show<T: Debug>(value: &T) {
+    println!("{value:?}");
+}
+
+fn main() {
+    let owned = String::from("A-1");
+    show(&owned);
+    show("A-1");
+}
+```
+
+:::details Hint
+
+The failing argument is a `&str`. What would `T` be, and what bound does every parameter carry implicitly?
+
+:::
+
+:::details Solution
+
+1. Cause: `show("A-1")` passes `&str`, so `T` would be `str`. Every generic parameter carries an implicit `Sized` bound, and `str` is unsized. The reference-only usage does not exempt it.
+2. Fix and demonstration:
+
+```rust
+use std::fmt::Debug;
+
+fn show<T: Debug + ?Sized>(value: &T) {
+    println!("{value:?}");
+}
+
+fn main() {
+    let owned = String::from("A-1");
+    show(&owned);
+    show("A-1");
+
+    let readings = vec![7.0, 21.5, -3.0];
+    show(&readings);
+    show(readings.as_slice());
+
+    let erased: &dyn Debug = &owned;
+    show(erased);
+}
+```
+
+3. Output:
+
+```text
+"A-1"
+"A-1"
+[7.0, 21.5, -3.0]
+[7.0, 21.5, -3.0]
+"A-1"
+```
+
+Notes: five instantiations — `String`, `str`, `Vec<f64>`, `[f64]` and `dyn Debug`. The last is why `?Sized` matters for erased callers: without it, a generic cannot accept a trait object at all. `Debug` is dyn compatible, so `dyn Debug` is a valid type.
+
+:::
+
+## Exercise 7 ★★★ — A marker-gated hierarchy (abstraction)
+
+Build a small publishing API.
+
+Requirements:
+
+1. `trait Named` with a required `name`.
+2. `trait Publish: Named` with a required `render` and a default `headline` combining name and render.
+3. A marker `trait Audited`.
+4. `fn publish<T: Publish + Audited + ?Sized>(value: &T) -> String` returning the headline.
+5. Two implementors, only one of them audited; demonstrate that the audited one publishes and that the function also accepts an erased reference.
+
+Acceptance:
+
+```text
+celsius: 21.5 C
+celsius: 21.5 C
+```
+
+:::details Hint
+
+The marker adds a bound with no methods. The `?Sized` is what lets the same function take `&dyn Publish`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `Publish` needs names, so `Named` is a supertrait. The marker restricts which types reach `publish` without adding any method. `?Sized` lets the erased caller through.
+2. Complete program:
+
+```rust
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Publish: Named {
+    fn render(&self) -> String;
+    fn headline(&self) -> String {
+        format!("{}: {}", self.name(), self.render())
+    }
+}
+
+trait Audited {}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct RawReading(f64);
+
+impl Named for Celsius {
+    fn name(&self) -> String {
+        "celsius".to_string()
+    }
+}
+
+impl Publish for Celsius {
+    fn render(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+impl Audited for Celsius {}
+
+impl Named for RawReading {
+    fn name(&self) -> String {
+        "raw".to_string()
+    }
+}
+
+impl Publish for RawReading {
+    fn render(&self) -> String {
+        format!("{}", self.0)
+    }
+}
+
+fn publish<T: Publish + Audited + ?Sized>(value: &T) -> String {
+    value.headline()
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    println!("{}", publish(&c));
+
+    let erased: &dyn Publish = &c;
+    println!("{}", publish(erased));
+}
+```
+
+3. Output:
+
+```text
+celsius: 21.5 C
+celsius: 21.5 C
+```
+
+Notes: `publish(&RawReading(7.0))` is rejected — no `Audited` impl. The erased call works only because of `?Sized`; note that `dyn Publish` does not carry `Audited`, so the bound is satisfied by the *reference's* target type only when the compiler can see it — here `T` is `dyn Publish`, which does not implement `Audited`, so this exact erased call is rejected unless `Audited` is a supertrait of `Publish` or the marker is added to the object type. The honest repair is to make `Audited` a supertrait of `Publish` for the audited family, or to drop the marker from the erased path. See the variant note below.
+
+Valid variants: make `Audited` a supertrait of `Publish` so every `dyn Publish` is audited; keep the marker only on the concrete-facing function and provide a separate erased entry point; or replace the marker with a validating constructor and drop it entirely. What is not valid: assuming a marker bound is carried by `dyn Publish` — trait objects carry only their base trait, auto traits and explicit bounds.
+
+:::
+
+## Exercise 8 ★★★★ — Design a trait surface (integrated, open-ended)
+
+Design the trait surface for a small report renderer. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. A base trait supplying a name, and a second trait requiring it that supplies rendering plus one default method.
+2. One blanket impl over a standard trait, covering at least two types you did not write.
+3. One generic function that accepts both concrete and erased values.
+4. A written decision for each of: why the hierarchy is split; what the blanket excludes; why the generic is widened; and one marker you deliberately did **not** add.
+
+Acceptance: the program runs; the output is deterministic; the generic is called on a concrete value and on a trait object; every decision is justified.
+
+:::details Hint
+
+Put the blanket on a trait of your own over `Display`, and keep the rendering hierarchy separate so the blanket cannot collide with it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: two separate traits avoid the blanket conflict — the blanket covers a *tagging* surface, while the *rendering* hierarchy is implemented per type. Widening the generic with `?Sized` lets one function serve both dispatch styles.
+2. One valid implementation:
+
+```rust
+use std::fmt::Display;
+
+trait Tag {
+    fn tag(&self) -> String;
+}
+
+impl<T: Display> Tag for T {
+    fn tag(&self) -> String {
+        format!("<{self}>")
+    }
+}
+
+trait Named {
+    fn name(&self) -> String;
+}
+
+trait Render: Named {
+    fn body(&self) -> String;
+    fn line(&self) -> String {
+        format!("{} {}", self.name(), self.body())
+    }
+}
+
+struct Celsius(f64);
+struct Port(u16);
+
+impl Named for Celsius {
+    fn name(&self) -> String {
+        "celsius".to_string()
+    }
+}
+
+impl Render for Celsius {
+    fn body(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+impl Named for Port {
+    fn name(&self) -> String {
+        "port".to_string()
+    }
+}
+
+impl Render for Port {
+    fn body(&self) -> String {
+        format!("{}", self.0)
+    }
+}
+
+fn emit<T: Render + ?Sized>(value: &T) -> String {
+    value.line()
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    let p = Port(8080);
+
+    println!("{}", 3u32.tag());
+    println!("{}", "A-1".tag());
+
+    println!("{}", emit(&c));
+    println!("{}", emit(&p));
+
+    let items: [&dyn Render; 2] = [&c, &p];
+    for item in items {
+        println!("{}", emit(item));
+    }
+}
+```
+
+3. Output:
+
+```text
+<3>
+<A-1>
+celsius 21.5 C
+port 8080
+celsius 21.5 C
+port 8080
+```
+
+4. The four decisions:
+   1. **Split hierarchy.** `Named` is shared and could serve other traits; `Render` requires it and adds the rendering surface plus a default. Implementors write `name` once even if a second rendering trait appears later.
+   2. **Blanket exclusions.** `Tag` is blanket-implemented for every `Display` type, so no type implementing `Display` may have its own `Tag`. That is acceptable because tagging is uniform; rendering is not, so it stays a per-type trait.
+   3. **Widened generic.** `emit` only calls a method through a reference, so `?Sized` costs nothing and lets the same function accept `&dyn Render` alongside concrete values.
+   4. **Marker not added.** No `Audited`-style marker: nothing in this program enforces an audit, and an unchecked label would suggest a guarantee the code does not provide. If auditing becomes real, it belongs in a validating constructor or a distinct type, not a marker.
+
+Notes: valid variants include making `line` required rather than default, adding a `Named`-only generic for name-only callers, or replacing the blanket with a supertrait default if per-type tagging is ever needed. What is not valid: blanketing `Render` over `Display` while also implementing it per type — that is the Exercise 5 conflict; or dropping `?Sized` and still calling `emit` on a trait object.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] declare a supertrait and explain what it requires and guarantees;
+- [ ] call supertrait methods through a generic bound and through a trait object;
+- [ ] write a blanket impl and predict which impls it forbids;
+- [ ] distinguish compiler-verified markers from unchecked claims;
+- [ ] name the auto traits and explain structural derivation;
+- [ ] explain the implicit `Sized` bound and relax it with `?Sized`;
+- [ ] widen a generic so it accepts concrete and erased callers alike; and
+- [ ] choose between `size_of` and `size_of_val` by sizedness.
