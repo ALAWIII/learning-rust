@@ -1,0 +1,597 @@
+---
+title: Sorting and Searching
+description: The sort family and its stability contract, total ordering for floats, binary search and insertion points, and the slice API that surrounds them.
+page_id: 06.06.01
+location: Part 6 · Collections, Strings, Iterators, Closures → 6 · Sorting
+tier: Core
+Prerequisites: 06.05.02 — Adaptors and Consumers
+time: "~55 min lesson + ~75 min exercises"
+format: Code and traces — you sort, search, and check the preconditions each method assumes
+---
+
+# Sorting and Searching
+
+Every collection so far kept its elements in the order you put them in, or in an order the
+structure chose for you. This page puts you in charge of that order — and then shows what
+ordering buys: a search that does not scan, a deduplication that works, and reports that
+read the same way every time. It also settles a question left open since the vector page:
+how to sort floating-point numbers, which refuse the ordinary sort.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between `sort`, `sort_by`, `sort_by_key` and their unstable counterparts, and say what stability guarantees.
+2. Order floats with `total_cmp`, and explain why `sort` rejects them.
+3. Write a comparator, break ties with `then_with`, and predict what a derived ordering compares.
+4. Use `binary_search` and read its `Ok` and `Err` indices correctly.
+5. Use `partition_point` to count and locate ranges, including runs of duplicates.
+6. Use the slice API around sorting: `windows`, `chunks`, `split_at`, `reverse`, `swap`, `fill`, `dedup`.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run` — the
+only command reminder on this page. Sorting output is deterministic where the contract
+makes it deterministic; where an algorithm is free to differ, the page says so instead of
+printing an output you cannot rely on.
+
+:::
+
+## 1. Why sorted data is a different tool
+
+An unsorted sequence answers one question well: "what is at position *i*?". Everything else
+costs a scan. Finding a value is O(n). Removing duplicates means comparing every pair, or
+remembering what you have seen. Producing a report in a stable order means sorting somewhere
+anyway.
+
+Sorting once changes the cost of everything afterwards:
+
+| Task | Unsorted | Sorted |
+| --- | --- | --- |
+| membership test | O(n) scan | O(log n) binary search |
+| find insertion position | O(n) | O(log n) |
+| remove duplicates | O(n²) pairwise, or a set | O(n) after the sort |
+| count a run of equal values | O(n) | O(log n) with two partition points |
+| smallest / largest | O(n) | O(1) at the ends |
+
+The trade is that order must be *maintained*. Inserting into a sorted vector is O(n) because
+elements shift. That is why a sorted vector is a good read-mostly index and a poor write-heavy
+one — and why the map and tree collections exist.
+
+There is a second, quieter benefit: determinism. A report sorted by a documented key reads
+identically on every machine, which is exactly what a test needs.
+
+## 2. Mental model: order is a contract
+
+Sorting needs a **total order**: for any two elements, exactly one of less, equal, greater
+holds, and the relation is transitive. The standard library expresses the answer with
+`std::cmp::Ordering`, an enum with three variants: `Less`, `Equal`, `Greater`.
+
+Integers, `char`, `String` and `&str` have a total order. Tuples and arrays compare
+lexicographically. Floats do **not** have a total order, because NaN is unordered with
+everything including itself — which is why `sort` rejects them and why `total_cmp` exists.
+
+Two independent choices define the sort family:
+
+1. **Where the ordering comes from.** The elements themselves (`sort`), a comparator you
+   supply (`sort_by`), or a key you extract (`sort_by_key`).
+2. **Whether equal elements keep their relative order.** Stable sorts promise it; unstable
+   sorts do not.
+
+**Stability** is about equal elements only. If two rows tie on the sort key, a stable sort
+leaves them in the order they had before sorting. That is what lets you sort by one key,
+then by another, and get a two-level ordering — or sort by a secondary key first and then
+by the primary one.
+
+| # | Method | Stable | Ordering comes from |
+| --- | --- | --- | --- |
+| 1 | `sort` | yes | the elements' own ordering |
+| 2 | `sort_by` | yes | a comparator closure |
+| 3 | `sort_by_key` | yes | a key-extraction closure |
+| 4 | `sort_by_cached_key` | yes | a key closure, computed once per element |
+| 5 | `sort_unstable` | no | the elements' own ordering |
+| 6 | `sort_unstable_by` | no | a comparator closure |
+| 7 | `sort_unstable_by_key` | no | a key closure |
+
+The unstable variants sort in place without allocating scratch space and are typically
+faster. The stable variants may allocate. Which algorithm runs underneath is an
+implementation detail and has changed over time; the complexity and stability contracts are
+what you may rely on.
+
+:::important A comparator must be a total order
+
+A comparator that lies — inconsistent, non-transitive, or returning `Less` for equal
+values — is not a stylistic problem. The sort may panic, or finish with the elements in an
+unspecified order. Comparisons built from `cmp`, `total_cmp` and `then_with` are safe;
+hand-rolled arithmetic like subtracting floats and casting is not.
+
+:::
+
+## 3. Mechanics: the sort family
+
+Program A sorts the readings datum at last, then integers, then reverses the order:
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort_by(|a, b| a.total_cmp(b));
+    println!("{readings:?}");
+
+    let mut counts = vec![21, 7, -3, 12];
+    counts.sort();
+    println!("{counts:?}");
+
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    println!("{counts:?}");
+}
+```
+
+Expected output:
+
+```text
+[-3.0, 7.0, 21.5]
+[-3, 7, 12, 21]
+[21, 12, 7, -3]
+```
+
+Three shapes to remember:
+
+1. `total_cmp` gives floats a total order, placing NaNs at the ends rather than refusing to
+   compare. It is the right tool for sorting measured data.
+2. `sort()` on integers uses the elements' own ordering — no closure needed.
+3. Swapping the comparator's arguments, `b.cmp(a)`, reverses the order. `Reverse` from the
+   collections material does the same thing by wrapping the key.
+
+Program B shows what stability actually promises:
+
+```rust
+fn main() {
+    let mut rows = vec![("C-3", 2), ("A-1", 1), ("B-2", 2), ("D-4", 1)];
+    rows.sort_by_key(|row| row.1);
+    for (sku, count) in &rows {
+        println!("{sku} {count}");
+    }
+}
+```
+
+Expected output:
+
+```text
+A-1 1
+D-4 1
+C-3 2
+B-2 2
+```
+
+The two rows with count 1 kept their original relative order (`A-1` before `D-4`), and so
+did the two with count 2 (`C-3` before `B-2`). That is the guarantee. Run the unstable
+variant on the same four rows and you may see the same output — small inputs often come out
+identical. That is an accident of the algorithm, not a promise, and it will not survive a
+larger input or a different toolchain.
+
+Program C compares a derived ordering with a custom one on the same data:
+
+```rust
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Item {
+    count: u32,
+    sku: String,
+}
+
+fn main() {
+    let mut items = vec![
+        Item { count: 2, sku: String::from("B-2") },
+        Item { count: 3, sku: String::from("A-1") },
+        Item { count: 2, sku: String::from("C-3") },
+    ];
+
+    items.sort();
+    for item in &items {
+        println!("{} {}", item.count, item.sku);
+    }
+
+    items.sort_by(|a, b| a.sku.cmp(&b.sku));
+    for item in &items {
+        println!("{} {}", item.count, item.sku);
+    }
+}
+```
+
+Expected output:
+
+```text
+2 B-2
+2 C-3
+3 A-1
+3 A-1
+2 B-2
+2 C-3
+```
+
+A derived ordering compares fields **in declaration order**: `count` first, then `sku`. That
+is convenient and dangerous in equal measure — reordering the fields silently changes the
+ordering of every sorted collection in your program. When the ordering is part of your
+public behaviour, write it explicitly with `sort_by`.
+
+To order by several keys deliberately, chain the comparisons:
+
+```rust
+fn main() {
+    let mut rows = vec![("B-2", 2), ("A-1", 3), ("C-3", 2), ("D-4", 3)];
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    for (sku, count) in &rows {
+        println!("{sku} {count}");
+    }
+}
+```
+
+Expected output:
+
+```text
+A-1 3
+D-4 3
+B-2 2
+C-3 2
+```
+
+Count descending, then sku ascending. `then_with` only runs its closure when the first
+comparison returned `Equal`, so the tie-breaker costs nothing on the common path.
+
+## 4. Searching: linear and binary
+
+Linear search needs nothing of the data. Binary search needs it sorted, and returns more
+than a yes/no answer:
+
+```rust
+fn main() {
+    let mut values = vec![21, 7, -3, 12];
+    values.sort();
+    println!("{values:?}");
+    println!("{:?}", values.binary_search(&12));
+    println!("{:?}", values.binary_search(&100));
+    println!("{:?}", values.binary_search(&-10));
+    println!("{}", values.contains(&7));
+    println!("{:?}", values.iter().position(|value| *value == 7));
+}
+```
+
+Expected output:
+
+```text
+[-3, 7, 12, 21]
+Ok(2)
+Err(4)
+Err(0)
+true
+Some(1)
+```
+
+`binary_search` returns `Result<usize, usize>`, and both arms carry an index:
+
+1. `Ok(i)` — a matching element is at `i`.
+2. `Err(i)` — no match, and `i` is where the value would be inserted to keep the slice
+   sorted.
+
+That `Err` is not a failure to be discarded; it is the insertion point, and it is what makes
+sorted vectors usable as indexes. `contains` answers with a bool and scans; `position` on an
+iterator also scans but gives you the index.
+
+With duplicates, `Ok` names *some* matching index, not necessarily the first. To get the
+whole run, use two partition points:
+
+```rust
+fn main() {
+    let mut values = vec![7, 21, 7, -3, 7];
+    values.sort();
+    println!("{values:?}");
+
+    let low = values.partition_point(|value| *value < 7);
+    let high = values.partition_point(|value| *value <= 7);
+    println!("{low} {high}");
+    println!("{:?}", &values[low..high]);
+
+    values.dedup();
+    println!("{values:?}");
+}
+```
+
+Expected output:
+
+```text
+[-3, 7, 7, 7, 21]
+1 4
+[7, 7, 7]
+[-3, 7, 21]
+```
+
+`partition_point` returns the index where a predicate stops being true, assuming the slice
+is *partitioned* by that predicate — all the true cases first, then all the false ones. A
+sorted slice is partitioned by "less than *x*" for any *x*, which is exactly what the two
+calls exploit. `low..high` is the run of equal values, and its length is the count.
+
+`dedup` removes **consecutive** duplicates. On sorted data that is every duplicate; on
+unsorted data it is almost none. That single word in its documentation is the difference
+between a working deduplication and a silent no-op.
+
+Searching by a key rather than by the whole element is the common case for records:
+
+```rust
+#[derive(Debug)]
+struct Item {
+    sku: String,
+    count: u32,
+}
+
+fn main() {
+    let mut items = vec![
+        Item { sku: String::from("C-3"), count: 1 },
+        Item { sku: String::from("A-1"), count: 3 },
+        Item { sku: String::from("B-2"), count: 2 },
+    ];
+    items.sort_by(|a, b| a.sku.cmp(&b.sku));
+
+    let found = items.binary_search_by_key(&"B-2", |item| item.sku.as_str());
+    println!("{found:?}");
+    match found {
+        Ok(index) => println!("{} {}", items[index].sku, items[index].count),
+        Err(index) => println!("insert at {index}"),
+    }
+
+    let missing = items.binary_search_by_key(&"D-4", |item| item.sku.as_str());
+    println!("{missing:?}");
+}
+```
+
+Expected output:
+
+```text
+Ok(1)
+B-2 2
+Err(3)
+```
+
+The slice must be sorted **by the same key** the search uses. Sort by count and search by
+sku, and the result is meaningless — the method has no way to detect that.
+
+## 5. The slice API around sorting
+
+Slices carry a large surface beyond sorting. The pieces you will reach for most:
+
+| # | Method | What it gives |
+| --- | --- | --- |
+| 1 | `windows(n)` | overlapping subslices of length `n` |
+| 2 | `chunks(n)` | non-overlapping pieces; the last may be shorter |
+| 3 | `split_at(i)` | two borrows, left and right of `i` |
+| 4 | `first` / `last` / `get` | checked access returning `Option` |
+| 5 | `starts_with` / `ends_with` | prefix and suffix tests |
+| 6 | `concat` / `join` | flatten nested slices into an owned vector |
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0, 12.0];
+
+    for window in readings.windows(2) {
+        let mean = (window[0] + window[1]) / 2.0;
+        println!("{mean}");
+    }
+
+    for chunk in readings.chunks(3) {
+        println!("{chunk:?}");
+    }
+
+    let (left, right) = readings.split_at(2);
+    println!("{left:?} {right:?}");
+}
+```
+
+Expected output:
+
+```text
+14.25
+9.25
+4.5
+[7.0, 21.5, -3.0]
+[12.0]
+[7.0, 21.5] [-3.0, 12.0]
+```
+
+`windows(2)` gives three overlapping pairs from four readings — the moving-average shape.
+`chunks(3)` gives one full piece and one short one. Both are iterators over borrowed
+subslices, so nothing is copied. Both panic if given a size of zero, and both yield nothing
+when the size exceeds the length.
+
+In-place mutation has its own small vocabulary:
+
+```rust
+fn main() {
+    let mut values = [7, 21, -3, 12];
+    values.reverse();
+    println!("{values:?}");
+    values.swap(0, 3);
+    println!("{values:?}");
+    values.fill(0);
+    println!("{values:?}");
+}
+```
+
+Expected output:
+
+```text
+[12, -3, 21, 7]
+[7, -3, 21, 12]
+[0, 0, 0, 0]
+```
+
+| # | Method | Effect | Cost |
+| --- | --- | --- | --- |
+| 1 | `reverse` | reverse in place | O(n) |
+| 2 | `swap(i, j)` | exchange two positions | O(1) |
+| 3 | `fill(value)` | overwrite every element by cloning | O(n) |
+| 4 | `rotate_left(k)` / `rotate_right(k)` | move the ends around | O(n) |
+| 5 | `dedup` / `dedup_by` | drop consecutive duplicates | O(n) |
+| 6 | `select_nth_unstable(k)` | partition around the k-th element | O(n) average |
+
+Costs and preconditions for the searching side:
+
+| Operation | Cost | Precondition |
+| --- | --- | --- |
+| `contains` | O(n) | none |
+| `iter().position` | O(n) | none |
+| `binary_search` | O(log n) | sorted by the searched key |
+| `partition_point` | O(log n) | partitioned by the predicate |
+| `sort` family | O(n log n) | a total order |
+| `dedup` | O(n) | duplicates must be adjacent to be removed |
+
+## 6. Engineering notes
+
+**Sort once, search many.** A sorted vector is an excellent read-mostly index: compact,
+cache-friendly, and O(log n) to query. Insertions cost O(n) because elements shift, so a
+write-heavy workload belongs in a map or a tree instead.
+
+**Make the sort key explicit.** `sort_by_key` reads well when the key is cheap. When
+computing it is expensive, `sort_by_cached_key` computes it once per element at the cost of
+memory. When the ordering is multi-part, write `sort_by` with `then_with` rather than
+relying on field declaration order.
+
+**Reach for the unstable variant when equality is invisible.** If equal elements are
+indistinguishable to every observer, stability buys nothing and the unstable sort is
+usually faster and allocation-free. If rows carry an identity beyond the key — an arrival
+order, a timestamp you did not sort on — stability is a correctness requirement.
+
+**Check the precondition, not the result.** `binary_search` on unsorted data returns
+something plausible and wrong. There is no error to catch. `is_sorted` exists for
+assertions in tests and debug builds; use it where the sortedness invariant is non-obvious.
+
+**Text ordering is byte ordering.** `&str` compares by bytes, which for UTF-8 agrees with
+scalar-value order. It is not locale-aware collation: case, accents and language-specific
+rules are not applied. Human-facing alphabetical order for arbitrary languages is a
+crate-level concern.
+
+:::tip Use the Err arm
+
+`binary_search`'s `Err(index)` is the insertion point. Handling both arms turns a lookup
+into an "insert if missing" operation with one search — the same shape the entry API gives
+a map, at the cost of an O(n) insert.
+
+:::
+
+## 7. Common misconceptions
+
+:::warning sort works on any comparable type
+
+`sort` needs a total order. Floats have only a partial one, so `Vec<f64>` is rejected at
+compile time. Use `sort_by` with `total_cmp`, which orders every bit pattern including NaN.
+
+:::
+
+:::warning Unstable means the result is random
+
+Unstable means equal elements may be reordered. The output is still sorted, and for a
+given input and toolchain it is deterministic. What you lose is the promise about ties, not
+sortedness.
+
+:::
+
+:::warning binary_search tells you whether a value is present
+
+It tells you where it is, or where it belongs. Both arms carry an index, and the `Err` arm
+is the more useful one when you are maintaining a sorted collection.
+
+:::
+
+:::warning dedup removes duplicates
+
+It removes *consecutive* duplicates. On unsorted data it usually removes nothing at all.
+Sort first, or use a set when you need to preserve first-seen order.
+
+:::
+
+:::warning A derived ordering compares the fields I care about
+
+It compares every field, in declaration order. Adding or reordering a field silently
+changes the ordering of every sorted collection of that type. Write the comparator when
+the ordering is part of your contract.
+
+:::
+
+:::warning binary_search will notice if the data is unsorted
+
+It will not. The documented result on unsorted input is unspecified and meaningless. The
+precondition is yours to maintain, and a wrong answer looks exactly like a right one.
+
+:::
+
+## 8. Summary
+
+1. Sorting trades an O(n log n) preprocessing step for O(log n) search, O(n) deduplication
+   and deterministic reports; insertions into a sorted vector remain O(n).
+2. The sort family splits on two axes: where the ordering comes from (elements, comparator,
+   key) and whether ties keep their order (stable versus unstable).
+3. Floats need `total_cmp`. Comparators must be total orders; `then_with` breaks ties and
+   only runs when needed.
+4. `binary_search` returns `Ok(index)` for a match and `Err(index)` for the insertion point.
+   With duplicates, `Ok` names some match; two `partition_point` calls bound the whole run.
+5. `dedup` removes consecutive duplicates only. `windows`, `chunks` and `split_at` give
+   borrowed views; `reverse`, `swap`, `fill` and `rotate_*` mutate in place.
+6. Sorted-input preconditions are silent. Maintain them deliberately and assert them where
+   they are not obvious.
+
+### Self-check
+
+1. Why does `vec![7.0, 21.5].sort()` fail to compile, and what is the fix?
+
+:::details Solution
+
+1. `sort` requires a total order; `f64` has only a partial one because of NaN.
+2. Use `sort_by(|a, b| a.total_cmp(b))`.
+3. `total_cmp` orders every bit pattern, placing NaNs at the ends.
+
+:::
+
+2. Two rows tie on the sort key. What does a stable sort guarantee, and what does an
+   unstable one guarantee?
+
+:::details Solution
+
+1. Stable: the two rows keep their pre-sort relative order.
+2. Unstable: nothing about their relative order — either outcome is allowed.
+3. Both guarantee the output is sorted by the key.
+
+:::
+
+3. `binary_search` returns `Err(3)` on a slice of length 3. What does that mean?
+
+:::details Solution
+
+1. The value is absent.
+2. It would be inserted at index 3 — the end — to keep the slice sorted.
+3. The `Err` arm is an insertion point, not a failure to discard.
+
+:::
+
+4. Why does `dedup` leave `[7, 21, 7]` unchanged?
+
+:::details Solution
+
+1. `dedup` removes consecutive duplicates only.
+2. The two 7s are not adjacent, so neither is removed.
+3. Sort first, or use a set plus a vector to deduplicate while keeping first-seen order.
+
+:::
+
+5. You sort items by count and then call `binary_search_by_key` with a sku. What happens?
+
+:::details Solution
+
+1. The result is unspecified and meaningless.
+2. The slice must be sorted by the same key the search compares.
+3. Nothing detects the mismatch; sort by sku or search by count.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: slice](https://doc.rust-lang.org/std/primitive.slice.html) — the sort family, `binary_search`, `partition_point`, `dedup`, `windows` and `chunks`, with their preconditions and complexity.
+2. [std: f64](https://doc.rust-lang.org/std/primitive.f64.html) — `total_cmp` and the total order it defines over all bit patterns.
+3. [std: cmp::Ordering](https://doc.rust-lang.org/std/cmp/enum.Ordering.html) — the three-way comparison result and `then_with`.
+4. [The Book, ch. 13.2: Iterators](https://doc.rust-lang.org/book/ch13-02-iterators.html) — the iterator surface these slice methods return into.

@@ -1,0 +1,656 @@
+---
+title: "Exercises: Sorting and Searching"
+description: Ten exercises on the sort family, stability, float ordering, binary search and insertion points, deduplication, multi-key reports, merging, and a sorted index.
+page_id: 06.06.01 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 6 · Sorting
+tier: Core
+Prerequisites: 06.06.01 lesson — Sorting and Searching
+time: "~75 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Sorting and Searching
+
+Ten problems, rising difficulty: the contracts → sorting floats and integers → predicting
+stability → reading search results → two failures → a deduplication bug → an insertion-point
+refactor → a multi-key report → merging sorted data → a sorted index with fast lookup.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Acceptance output is
+given in `text` blocks. Where a contract leaves the result free, the exercise asks you to
+say so rather than to predict a value.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What is promised (comprehension)
+
+Answer true or false with a one-line reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | `sort` preserves the relative order of equal elements |
+| 2 | `sort_unstable` guarantees equal elements keep their order |
+| 3 | `Vec<f64>` can be sorted with `sort()` |
+| 4 | `binary_search` requires the slice to be sorted by the searched key |
+| 5 | `dedup` removes all duplicates wherever they appear |
+
+:::details Hint
+
+Two are about stability, one about ordering, two about preconditions.
+
+:::
+
+:::details Solution
+
+1. True. That is what "stable" means.
+2. False. It may reorder equal elements; that is the trade for speed and no allocation.
+3. False. Floats lack a total order; use `sort_by` with `total_cmp`.
+4. True. On unsorted input the result is unspecified and meaningless.
+5. False. It removes consecutive duplicates only.
+
+Why it matters: every remaining exercise depends on one of these five contracts, and four
+of the five failures are silent rather than loud.
+
+:::
+
+## Exercise 2 ★ — Sort floats and integers (syntax)
+
+Write a complete program that sorts `[7.0, 21.5, -3.0]` ascending and prints it with `{:?}`,
+then sorts `[21, 7, -3, 12]` descending and prints it. Acceptance — exact output:
+
+```text
+[-3.0, 7.0, 21.5]
+[21, 12, 7, -3]
+```
+
+:::details Hint
+
+Floats need a comparator built from `total_cmp`. For descending integers, swap the
+comparator's arguments.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the element type decides which method is available. Floats have no total
+   order, so the comparator supplies one; integers have one, so reversing the comparison
+   is enough.
+2. Code:
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort_by(|a, b| a.total_cmp(b));
+    println!("{readings:?}");
+
+    let mut counts = vec![21, 7, -3, 12];
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    println!("{counts:?}");
+}
+```
+
+3. Notes: `sort_by` is stable; `sort_unstable_by` is not, and here it does not matter
+   because all four integers are distinct. `Reverse` would express the same intent as
+   `sort_unstable_by_key(|value| Reverse(*value))`. Both bindings need `mut`.
+
+:::
+
+## Exercise 3 ★★ — Predict the ties (prediction)
+
+Predict the full output:
+
+```rust
+fn main() {
+    let mut rows = vec![("C-3", 2), ("A-1", 1), ("B-2", 2), ("D-4", 1)];
+    rows.sort_by_key(|row| row.1);
+    println!("{rows:?}");
+}
+```
+
+Then answer: which parts of that output would no longer be guaranteed if the call were
+`sort_unstable_by_key`?
+
+:::details Hint
+
+Group the rows by key first, then keep each group in its original order.
+
+:::
+
+:::details Solution
+
+1. Reasoning: keys are 2, 1, 2, 1. Ascending order puts the 1s first; stability keeps `A-1`
+   before `D-4` and `C-3` before `B-2`.
+2. Expected output:
+
+```text
+[("A-1", 1), ("D-4", 1), ("C-3", 2), ("B-2", 2)]
+```
+
+3. Notes: with the unstable variant, only the key sequence `1, 1, 2, 2` is guaranteed;
+   which sku sits at each tied position is free. On four elements you may observe the same
+   output anyway — that is an accident of the algorithm and input size, not a contract, and
+   it is exactly the kind of coincidence that makes a stability bug appear only in
+   production.
+
+:::
+
+## Exercise 4 ★★ — Read both arms (code reading)
+
+Predict the output:
+
+```rust
+fn main() {
+    let mut values = vec![21, 7, -3, 12];
+    values.sort();
+    println!("{:?}", values.binary_search(&-3));
+    println!("{:?}", values.binary_search(&21));
+    println!("{:?}", values.binary_search(&0));
+    println!("{:?}", values.binary_search(&100));
+    println!("{}", values.partition_point(|v| *v < 12));
+}
+```
+
+:::details Hint
+
+Write the sorted slice first. For a miss, count how many elements are smaller than the
+target — that count is the insertion index.
+
+:::
+
+:::details Solution
+
+1. Reasoning: sorted, the slice is `[-3, 7, 12, 21]`. Matches are at 0 and 3. Zero belongs
+   between -3 and 7, at index 1; 100 belongs at the end, index 4. Two elements are less
+   than 12.
+2. Expected output:
+
+```text
+Ok(0)
+Ok(3)
+Err(1)
+Err(4)
+2
+```
+
+3. Notes: `Err(4)` is a valid insertion index even though the slice has no index 4 — it
+   means "append". `partition_point` agrees with the `Err` arm whenever the value is
+   absent, and gives the *first* index of a run when it is present, which `Ok` does not
+   promise.
+
+:::
+
+## Exercise 5 ★★★ — Two failures, one silent (error diagnosis)
+
+Both fragments are wrong. For each, say whether the failure is at compile time or in the
+result, state the rule, and give a corrected version.
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort();
+    println!("{readings:?}");
+}
+```
+
+```rust
+fn main() {
+    let values = vec![21, 7, -3, 12];
+    println!("{:?}", values.binary_search(&7));
+}
+```
+
+:::details Hint
+
+The first is about what the element type provides. The second compiles, runs, and lies.
+
+:::
+
+:::details Solution
+
+1. First rule: `sort` requires a total order, which floats do not provide. Rejected at
+   compile time. Correction:
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort_by(|a, b| a.total_cmp(b));
+    println!("{readings:?}");
+}
+```
+
+Expected output:
+
+```text
+[-3.0, 7.0, 21.5]
+```
+
+2. Second rule: `binary_search` assumes the slice is sorted. On `[21, 7, -3, 12]` the
+   documented result is unspecified and meaningless — it may be `Ok` at a wrong index, or
+   `Err` with a wrong insertion point. This is a logic bug, which makes it more dangerous
+   than the compile error.
+3. Correction — establish the precondition:
+
+```rust
+fn main() {
+    let mut values = vec![21, 7, -3, 12];
+    values.sort();
+    println!("{:?}", values.binary_search(&7));
+}
+```
+
+Expected output:
+
+```text
+Ok(1)
+```
+
+Notes: the loud failure teaches the type rule; the silent one teaches that sortedness is
+your invariant, not the method's job to check.
+
+:::
+
+## Exercise 6 ★★★ — The dedup that did nothing (debugging)
+
+This program is meant to remove duplicate readings. It prints the input unchanged.
+
+```rust
+fn main() {
+    let mut values = vec![7, 21, 7, -3, 7];
+    values.dedup();
+    println!("{values:?}");
+}
+```
+
+1. Explain why nothing was removed.
+2. Fix it by sorting first, and give the output.
+3. Give a second fix that preserves first-seen order, and say what it costs.
+
+:::details Hint
+
+Read `dedup`'s contract precisely: which duplicates does it remove?
+
+:::
+
+:::details Solution
+
+1. Reasoning: `dedup` removes consecutive duplicates. In `[7, 21, 7, -3, 7]` no two equal
+   values are adjacent, so it removes nothing.
+2. Sort first:
+
+```rust
+fn main() {
+    let mut values = vec![7, 21, 7, -3, 7];
+    values.sort();
+    values.dedup();
+    println!("{values:?}");
+}
+```
+
+Expected output:
+
+```text
+[-3, 7, 21]
+```
+
+3. Preserving first-seen order needs a set for membership and a vector for order:
+
+```rust
+use std::collections::HashSet;
+
+fn main() {
+    let values = vec![7, 21, 7, -3, 7];
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for value in values {
+        if seen.insert(value) {
+            unique.push(value);
+        }
+    }
+    println!("{unique:?}");
+}
+```
+
+Expected output:
+
+```text
+[7, 21, -3]
+```
+
+Notes: sorting costs O(n log n) and discards the original order; the set costs O(n) average
+plus memory for the set. Neither is universally right — pick by whether order matters.
+
+:::
+
+## Exercise 7 ★★★ — Replace the scan (refactoring)
+
+This function returns the position where a value belongs in a sorted slice. It is correct
+and linear:
+
+```rust
+fn insertion_point(values: &[i32], target: i32) -> usize {
+    let mut index = 0;
+    while index < values.len() && values[index] < target {
+        index += 1;
+    }
+    index
+}
+```
+
+1. Refactor it to a logarithmic call.
+2. Explain why `binary_search`'s `Ok` arm alone would not be an equivalent replacement when
+   the slice contains duplicates.
+3. Give the output for the acceptance rows below.
+
+| # | Call | Required |
+| --- | --- | --- |
+| 1 | `insertion_point(&[-3, 7, 7, 21], 7)` | 1 |
+| 2 | `insertion_point(&[-3, 7, 21], 100)` | 3 |
+| 3 | `insertion_point(&[], 5)` | 0 |
+
+:::details Hint
+
+`partition_point` returns the index where a predicate stops holding. "Less than target" is
+exactly the predicate the loop tests.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the loop counts elements smaller than the target, which is the definition of
+   the partition point on a sorted slice.
+2. Code:
+
+```rust
+fn insertion_point(values: &[i32], target: i32) -> usize {
+    values.partition_point(|value| *value < target)
+}
+
+fn main() {
+    println!("{}", insertion_point(&[-3, 7, 7, 21], 7));
+    println!("{}", insertion_point(&[-3, 7, 21], 100));
+    println!("{}", insertion_point(&[], 5));
+}
+```
+
+Expected output:
+
+```text
+1
+3
+0
+```
+
+3. Notes: `binary_search` returns `Ok(i)` for *some* matching index when duplicates exist,
+   so on row 1 it could legitimately return 1 or 2 — not the first. Mapping both arms to
+   their index would therefore not reproduce the original behaviour. `partition_point`
+   always gives the first, and it also handles the empty slice and the append case without
+   special-casing. The precondition is unchanged: the slice must be sorted.
+
+:::
+
+## Exercise 8 ★★★ — A two-key report (abstraction)
+
+Sort rows of `(sku, count)` by **count descending**, then by **sku ascending** for ties.
+Write the comparator explicitly rather than relying on a derived ordering. Acceptance —
+this program:
+
+```rust
+fn main() {
+    let mut rows = vec![("B-2", 2), ("A-1", 3), ("C-3", 2), ("D-4", 3)];
+    // sort here
+    for (sku, count) in &rows {
+        println!("{sku} {count}");
+    }
+}
+```
+
+prints exactly:
+
+```text
+A-1 3
+D-4 3
+B-2 2
+C-3 2
+```
+
+Then say why sorting twice — first by sku, then by count — also works, and what it requires.
+
+:::details Hint
+
+Compare counts with the arguments swapped for descending, then break ties with `then_with`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the primary comparison decides most pairs; the tie-breaker runs only for
+   equal counts. Swapping the count comparison gives descending without a wrapper.
+2. Code:
+
+```rust
+fn main() {
+    let mut rows = vec![("B-2", 2), ("A-1", 3), ("C-3", 2), ("D-4", 3)];
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    for (sku, count) in &rows {
+        println!("{sku} {count}");
+    }
+}
+```
+
+3. Notes: the two-pass alternative — sort by sku ascending, then by count descending —
+   produces the same result **only because the second sort is stable**, so the sku order
+   survives inside each count group. With `sort_unstable_by` the two-pass version is wrong.
+   The single comparator is clearer and does one pass; the two-pass idiom is worth
+   recognising because it appears in older code. `Reverse` on the count is a third valid
+   formulation.
+
+:::
+
+## Exercise 9 ★★★★ — Merge two sorted slices (algorithmic)
+
+Implement `fn merge(a: &[i32], b: &[i32]) -> Vec<i32>` that combines two sorted slices into
+one sorted vector in linear time, keeping duplicates. Do not sort the result. Acceptance
+rows:
+
+| # | a | b | Result |
+| --- | --- | --- | --- |
+| 1 | `[-3, 7, 21]` | `[0, 12]` | `[-3, 0, 7, 12, 21]` |
+| 2 | `[]` | `[1, 2]` | `[1, 2]` |
+| 3 | `[1, 1]` | `[1]` | `[1, 1, 1]` |
+| 4 | `[]` | `[]` | `[]` |
+
+:::details Hint
+
+Two cursors. Take from whichever side has the smaller head; when one side runs out, copy
+the rest of the other with a slice method.
+
+:::
+
+:::details Solution
+
+1. Reasoning: both inputs are already ordered, so the smallest remaining element is always
+   at one of the two cursors. Each element is examined once, giving O(a + b) — better than
+   concatenating and sorting, which is O(n log n).
+2. Code:
+
+```rust
+fn merge(a: &[i32], b: &[i32]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0;
+    let mut j = 0;
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+fn main() {
+    println!("{:?}", merge(&[-3, 7, 21], &[0, 12]));
+    println!("{:?}", merge(&[], &[1, 2]));
+    println!("{:?}", merge(&[1, 1], &[1]));
+    println!("{:?}", merge(&[], &[]));
+}
+```
+
+Expected output:
+
+```text
+[-3, 0, 7, 12, 21]
+[1, 2]
+[1, 1, 1]
+[]
+```
+
+3. Notes: `<=` rather than `<` makes the merge stable with respect to `a`, which matters
+   when the elements carry identity beyond their value. Exactly one of the two tail copies
+   does any work; the other copies an empty slice. `extend_from_slice` clones from a slice
+   in one call, which is both clearer and faster than a push loop. This is the merge step
+   of merge sort, and the reason sorting is O(n log n): log n levels of linear merges.
+
+:::
+
+## Exercise 10 ★★★★ — A sorted index (integrated, open-ended)
+
+Build `Index`, a read-mostly lookup over items keyed by sku. Requirements: the constructor
+sorts by sku and removes duplicate skus, keeping the first after sorting; `get` returns
+`Option<u32>`; `insert_point` returns the index where a sku belongs, whether present or not.
+Use binary search, not a scan. Acceptance — this program:
+
+```rust
+fn main() {
+    let items = vec![
+        Item { sku: String::from("C-3"), count: 1 },
+        Item { sku: String::from("A-1"), count: 3 },
+        Item { sku: String::from("B-2"), count: 2 },
+        Item { sku: String::from("A-1"), count: 9 },
+    ];
+    let index = Index::new(items);
+    println!("{:?}", index.get("B-2"));
+    println!("{:?}", index.get("A-1"));
+    println!("{:?}", index.get("D-4"));
+    println!("{}", index.insert_point("D-4"));
+    println!("{}", index.insert_point("A-1"));
+    println!("{}", index.len());
+}
+```
+
+prints exactly:
+
+```text
+Some(2)
+Some(3)
+None
+3
+0
+3
+```
+
+Then argue when this design beats a hash map, and when it loses.
+
+:::details Hint
+
+Sort by sku, then `dedup_by` on the sku — after sorting, duplicates are adjacent. Both
+lookup methods can share one `binary_search_by_key` call shape.
+
+:::
+
+:::details Solution
+
+1. Reasoning: sorting establishes the precondition binary search needs and makes
+   duplicates adjacent so `dedup_by` can remove them. One search serves both queries: the
+   `Ok` arm is the found position, the `Err` arm the insertion point.
+2. Code:
+
+```rust
+#[derive(Debug)]
+struct Item {
+    sku: String,
+    count: u32,
+}
+
+struct Index {
+    items: Vec<Item>,
+}
+
+impl Index {
+    fn new(mut items: Vec<Item>) -> Index {
+        items.sort_by(|a, b| a.sku.cmp(&b.sku));
+        items.dedup_by(|a, b| a.sku == b.sku);
+        Index { items }
+    }
+
+    fn get(&self, sku: &str) -> Option<u32> {
+        match self.items.binary_search_by_key(&sku, |item| item.sku.as_str()) {
+            Ok(index) => Some(self.items[index].count),
+            Err(_) => None,
+        }
+    }
+
+    fn insert_point(&self, sku: &str) -> usize {
+        match self.items.binary_search_by_key(&sku, |item| item.sku.as_str()) {
+            Ok(index) => index,
+            Err(index) => index,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+fn main() {
+    let items = vec![
+        Item { sku: String::from("C-3"), count: 1 },
+        Item { sku: String::from("A-1"), count: 3 },
+        Item { sku: String::from("B-2"), count: 2 },
+        Item { sku: String::from("A-1"), count: 9 },
+    ];
+    let index = Index::new(items);
+    println!("{:?}", index.get("B-2"));
+    println!("{:?}", index.get("A-1"));
+    println!("{:?}", index.get("D-4"));
+    println!("{}", index.insert_point("D-4"));
+    println!("{}", index.insert_point("A-1"));
+    println!("{}", index.len());
+}
+```
+
+3. Notes: after sorting, the two `A-1` rows are adjacent and `dedup_by` keeps the first —
+   count 3, not 9. That is a stated policy, not an accident; keeping the *last* would need a
+   different rule. `insert_point("A-1")` is 0 because the sku is present at the front.
+   The design wins when lookups dominate: contiguous storage, no hashing, ordered iteration
+   and range queries for free, and a smaller memory footprint than a hash table. It loses
+   when inserts and removals are frequent, because each shifts elements — O(n) against a
+   hash map's O(1) average. A `BTreeMap` is the middle ground: ordered, O(log n) for both.
+   Valid variants: store `(String, u32)` tuples instead of a struct; keep the sorted vector
+   plus a hash map of sku to index, which is faster to query but must keep two structures in
+   sync. What is not acceptable is a linear `find` inside `get` — it would make the sorting
+   pointless.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the stability and ordering contracts of the sort family;
+- [ ] sort floats with total_cmp and reverse an ordering with a comparator;
+- [ ] predict which ties a stable sort preserves;
+- [ ] read both arms of binary_search and use the Err index;
+- [ ] distinguish a compile-time ordering failure from a silent precondition violation;
+- [ ] debug a dedup that removed nothing, and fix it two ways;
+- [ ] replace a linear insertion-point scan with partition_point;
+- [ ] write a multi-key comparator and explain the stable two-pass alternative;
+- [ ] merge two sorted slices in linear time; and
+- [ ] build a sorted index and argue its trade-off against a map.
