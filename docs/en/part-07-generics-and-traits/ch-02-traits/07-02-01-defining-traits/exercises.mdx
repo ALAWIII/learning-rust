@@ -1,0 +1,663 @@
+---
+title: "Exercises: Defining Traits"
+description: Ten exercises on defining traits, required and default methods, method resolution, the orphan rule, trait scope, refactoring to a trait, and first Iterator implementations.
+page_id: 07.02.01 · exercises
+location: Part 7 · Generics and Traits → 2 · Traits
+tier: Core
+Prerequisites: 07.02.01 lesson — Defining Traits
+time: "~75 min"
+format: Runnable programs and prediction — define traits, implement them, predict resolution, diagnose orphan-rule rejections
+---
+
+# Exercises: Defining Traits
+
+Ten problems, rising difficulty: reading a trait → writing one → default methods → resolution → orphan-rule diagnosis → scope debugging → refactoring → an Iterator impl → prefix sums → an open-ended plugin design. Every program is self-contained.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given where it matters; compare by eye. Try each problem before opening its solution.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the trait (comprehension)
+
+Given this trait:
+
+```rust
+trait Summarize {
+    fn summary(&self) -> String;
+    fn bulleted(&self) -> String {
+        format!("- {}", self.summary())
+    }
+}
+```
+
+1. Which method is required, and which is default?
+2. What must every implementation supply?
+3. For each impl below, say whether the orphan rule permits it, and why.
+
+| # | Impl |
+| --- | --- |
+| 1 | `impl Summarize for Stock` (both defined in this crate) |
+| 2 | `impl Summarize for f64` |
+| 3 | `impl Iterator for Cursor` (Cursor local to this crate) |
+| 4 | `impl Iterator for Vec<f64>` |
+
+:::details Solution
+
+1. `summary` is required (no body); `bulleted` is default (has a body).
+2. Every implementation must supply `summary`. Supplying `bulleted` is optional.
+3. Permitted:
+   1. Yes — local trait, local type.
+   2. Yes — local trait, foreign type; a local trait may be implemented for any type.
+   3. Yes — foreign trait, local type.
+   4. No — foreign trait, foreign type; neither is local.
+
+Why it matters: the orphan rule is about who owns the definitions, not about what the methods do.
+
+:::
+
+## Exercise 2 ★ — Write a trait (syntax)
+
+Define a trait `Named` with a required method `fn name(&self) -> String`. Implement it for `Stock` so that `Available` renders `"available"`, `Reserved` renders `"reserved"`, and `Sold` renders `"sold"`. Call `name()` on `Stock::Available(3)`.
+
+Expected output:
+
+```text
+available
+```
+
+:::details Hint
+
+The trait declares the signature with no body; the impl supplies the body with a `match` over the variants.
+
+:::
+
+:::details Solution
+
+1. Declare the interface, then supply the body for the concrete type.
+2. Complete program:
+
+```rust
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+trait Named {
+    fn name(&self) -> String;
+}
+
+impl Named for Stock {
+    fn name(&self) -> String {
+        match self {
+            Stock::Available(_) => "available".to_string(),
+            Stock::Reserved(_) => "reserved".to_string(),
+            Stock::Sold(_) => "sold".to_string(),
+        }
+    }
+}
+
+fn main() {
+    let stock = Stock::Available(3);
+    println!("{}", stock.name());
+}
+```
+
+3. Output:
+
+```text
+available
+```
+
+Notes: the trait and the impl are separate items. The call finds the impl because the receiver is a `Stock` and the trait is in scope.
+
+:::
+
+## Exercise 3 ★★ — Default and override (code reading)
+
+Predict every printed line.
+
+```rust
+trait Summarize {
+    fn summary(&self) -> String;
+    fn bulleted(&self) -> String {
+        format!("- {}", self.summary())
+    }
+}
+
+struct Celsius(f64);
+struct Fahrenheit(f64);
+
+impl Summarize for Celsius {
+    fn summary(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+impl Summarize for Fahrenheit {
+    fn summary(&self) -> String {
+        format!("{} F", self.0)
+    }
+    fn bulleted(&self) -> String {
+        format!("* {} F", self.0)
+    }
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    let f = Fahrenheit(70.7);
+    println!("{}", c.summary());
+    println!("{}", c.bulleted());
+    println!("{}", f.summary());
+    println!("{}", f.bulleted());
+}
+```
+
+1. Which implementation keeps the default `bulleted`, and which overrides it?
+2. What does the default `bulleted` call, and whose version runs?
+
+:::details Solution
+
+1. Output:
+
+```text
+21.5 C
+- 21.5 C
+70.7 F
+* 70.7 F
+```
+
+2. `Celsius` keeps the default; `Fahrenheit` overrides it.
+3. The default calls `self.summary()` — the required method — and each receiver's own `summary` runs. For `Celsius` that is `21.5 C`, so the default renders `- 21.5 C`.
+
+Why it matters: a default method is built on the required surface; it dispatches to the receiver's own implementations, not to a fixed body.
+
+:::
+
+## Exercise 4 ★★ — Inherent or trait (prediction)
+
+Predict the output, then say how to call the trait version explicitly.
+
+```rust
+struct Sku(String);
+
+impl Sku {
+    fn summary(&self) -> String {
+        "inherent".to_string()
+    }
+}
+
+trait Summarize {
+    fn summary(&self) -> String;
+}
+
+impl Summarize for Sku {
+    fn summary(&self) -> String {
+        "trait".to_string()
+    }
+}
+
+fn main() {
+    let sku = Sku("A-1".to_string());
+    println!("{}", sku.summary());
+}
+```
+
+:::details Hint
+
+Both an inherent method and a trait method are named `summary`. Which does the resolution rule prefer?
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+inherent
+```
+
+2. Inherent methods are considered before trait methods, so `sku.summary()` calls the inherent one.
+3. To call the trait version explicitly, use the fully qualified form:
+
+```rust
+println!("{}", Summarize::summary(&sku));
+```
+
+Notes: the trait impl is still present and usable; the plain call syntax just prefers the inherent method. Disambiguation is only needed when names collide.
+
+:::
+
+## Exercise 5 ★★ — The orphan rejection (error diagnosis)
+
+This impl is rejected. Explain the rule, then fix it with a newtype so the rendering works.
+
+```rust
+use std::fmt;
+
+impl fmt::Display for f64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self} degrees")
+    }
+}
+```
+
+1. State the rule being enforced.
+2. Would it be allowed if `Display` were a trait you defined in this crate?
+3. Give a version that compiles, using a local wrapper.
+
+:::details Solution
+
+1. The orphan rule: a trait impl requires the trait or the type to be local. Here `Display` is foreign and `f64` is foreign, so the impl is rejected.
+2. Yes — a local trait may be implemented for a foreign type.
+3. Wrap `f64` in a local newtype, then implement the foreign trait for the wrapper:
+
+```rust
+use std::fmt;
+
+struct Reading(f64);
+
+impl fmt::Display for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} degrees", self.0)
+    }
+}
+
+fn main() {
+    let reading = Reading(21.5);
+    println!("{reading}");
+}
+```
+
+4. Output:
+
+```text
+21.5 degrees
+```
+
+Notes: inside the impl, `self.0` is a concrete `f64`, so the ordinary `Display` for `f64` renders it. The wrapper is local, which is what makes the impl permitted.
+
+:::
+
+## Exercise 6 ★★★ — The missing import (debugging)
+
+This program fails to compile. Find the cause and fix it.
+
+```rust
+mod summarize {
+    pub trait Summarize {
+        fn summary(&self) -> String;
+    }
+}
+
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+impl summarize::Summarize for Stock {
+    fn summary(&self) -> String {
+        match self {
+            Stock::Available(n) => format!("available: {n}"),
+            Stock::Reserved(n) => format!("reserved: {n}"),
+            Stock::Sold(n) => format!("sold: {n}"),
+        }
+    }
+}
+
+fn main() {
+    let stock = Stock::Available(3);
+    println!("{}", stock.summary());
+}
+```
+
+:::details Hint
+
+The impl exists. Is the trait that names the method visible at the call site?
+
+:::
+
+:::details Solution
+
+1. Cause: the trait `summarize::Summarize` is not in scope in `main`. The impl is valid, but trait methods are callable only where the trait is imported, so the call reports no method named `summary`.
+2. Fix: add the import.
+
+```rust
+use summarize::Summarize;
+```
+
+3. With that line added before `main`, the program prints:
+
+```text
+available: 3
+```
+
+Notes: the impl can be written with the full path; the call needs the trait in scope. This is the `use` machinery from Part 05 applied to traits.
+
+:::
+
+## Exercise 7 ★★★ — Extract a trait (refactoring)
+
+These two types carry duplicated inherent methods. Extract a trait `Label` with a required `label` and a default `tagged` that prefixes `"item: "`. Keep every printed value identical. Show the old-to-new mapping.
+
+```rust
+struct Celsius(f64);
+struct Fahrenheit(f64);
+
+impl Celsius {
+    fn label(&self) -> String {
+        format!("{} C", self.0)
+    }
+    fn tagged(&self) -> String {
+        format!("item: {} C", self.0)
+    }
+}
+
+impl Fahrenheit {
+    fn label(&self) -> String {
+        format!("{} F", self.0)
+    }
+    fn tagged(&self) -> String {
+        format!("item: {} F", self.0)
+    }
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    let f = Fahrenheit(70.7);
+    println!("{}", c.label());
+    println!("{}", c.tagged());
+    println!("{}", f.label());
+    println!("{}", f.tagged());
+}
+```
+
+:::details Solution
+
+1. The `tagged` bodies are identical apart from the label, so `tagged` becomes a default method built on the required `label`.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `Celsius::label` (inherent) | `impl Label for Celsius`, required `label` |
+| 2 | `Celsius::tagged` (inherent) | default `Label::tagged` |
+| 3 | `Fahrenheit::label` (inherent) | `impl Label for Fahrenheit`, required `label` |
+| 4 | `Fahrenheit::tagged` (inherent) | default `Label::tagged` |
+
+3. Refactored program:
+
+```rust
+trait Label {
+    fn label(&self) -> String;
+    fn tagged(&self) -> String {
+        format!("item: {}", self.label())
+    }
+}
+
+struct Celsius(f64);
+struct Fahrenheit(f64);
+
+impl Label for Celsius {
+    fn label(&self) -> String {
+        format!("{} C", self.0)
+    }
+}
+
+impl Label for Fahrenheit {
+    fn label(&self) -> String {
+        format!("{} F", self.0)
+    }
+}
+
+fn main() {
+    let c = Celsius(21.5);
+    let f = Fahrenheit(70.7);
+    println!("{}", c.label());
+    println!("{}", c.tagged());
+    println!("{}", f.label());
+    println!("{}", f.tagged());
+}
+```
+
+4. Output, unchanged:
+
+```text
+21.5 C
+item: 21.5 C
+70.7 F
+item: 70.7 F
+```
+
+Notes: the duplicated `tagged` logic now lives in one default method. No printed message changed, so nothing downstream breaks.
+
+:::
+
+## Exercise 8 ★★★ — A countdown iterator (abstraction)
+
+Implement `Iterator` for a local `Countdown` type so that `Countdown::new(3)` yields `3, 2, 1` and then stops. Use the fixed `type Item = u32;` shape. Demonstrate `collect` and `sum`.
+
+Expected output:
+
+```text
+[3, 2, 1]
+6
+```
+
+:::details Hint
+
+Store the current value; `next` returns it and decrements, stopping at zero. `sum` and `collect` come from the `Iterator` trait once `next` is implemented.
+
+:::
+
+:::details Solution
+
+1. Yield the current value while it is positive, decrementing each call.
+2. Complete program:
+
+```rust
+struct Countdown {
+    current: u32,
+}
+
+impl Countdown {
+    fn new(n: u32) -> Self {
+        Countdown { current: n }
+    }
+}
+
+impl Iterator for Countdown {
+    type Item = u32;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.current == 0 {
+            None
+        } else {
+            let value = self.current;
+            self.current -= 1;
+            Some(value)
+        }
+    }
+}
+
+fn main() {
+    let values: Vec<u32> = Countdown::new(3).collect();
+    println!("{values:?}");
+    let total: u32 = Countdown::new(3).sum();
+    println!("{total}");
+}
+```
+
+3. Output:
+
+```text
+[3, 2, 1]
+6
+```
+
+Notes: one required method, `next`, unlocks `collect` and `sum`. `Countdown::new(0)` yields nothing: `collect` gives `[]` and `sum` gives `0`.
+
+:::
+
+## Exercise 9 ★★★★ — Prefix sums (algorithmic)
+
+Implement `Iterator` for a local `RunningTotal<'a>` that yields the running prefix sums of a readings slice. For `[7.0, 21.5, -3.0]` it yields `7.0, 28.5, 25.5`. Use the fixed `type Item = f64;` shape.
+
+Expected output:
+
+```text
+[7.0, 28.5, 25.5]
+25.5
+```
+
+:::details Hint
+
+Keep a position and an accumulator. Each call adds the next reading to the accumulator and yields it. The last prefix sum equals the total.
+
+:::
+
+:::details Solution
+
+1. Advance the position, add the reading to the accumulator, yield the accumulator.
+2. Complete program:
+
+```rust
+struct RunningTotal<'a> {
+    readings: &'a [f64],
+    pos: usize,
+    acc: f64,
+}
+
+impl<'a> RunningTotal<'a> {
+    fn new(readings: &'a [f64]) -> Self {
+        RunningTotal { readings, pos: 0, acc: 0.0 }
+    }
+}
+
+impl<'a> Iterator for RunningTotal<'a> {
+    type Item = f64;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos < self.readings.len() {
+            self.acc += self.readings[self.pos];
+            self.pos += 1;
+            Some(self.acc)
+        } else {
+            None
+        }
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let sums: Vec<f64> = RunningTotal::new(&readings).collect();
+    println!("{sums:?}");
+    let last = RunningTotal::new(&readings).last();
+    println!("{last:?}");
+}
+```
+
+3. Output:
+
+```text
+[7.0, 28.5, 25.5]
+Some(25.5)
+```
+
+Notes: the prefix sums are `7.0`, `7.0 + 21.5 = 28.5`, `28.5 + (-3.0) = 25.5`, all exactly representable. `last` is a consumer returning the final item as an `Option`; the final prefix sum equals the total.
+
+:::
+
+## Exercise 10 ★★★★ — Design a plugin trait (integrated, open-ended)
+
+Design a trait `Plugin` for the plugin engine you will build later in this Part. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. The trait has at least one required method and at least one default method built on the required surface.
+2. Implement it for two concrete plugins and call both, printing results.
+3. Explain why a heterogeneous registry of plugins cannot be built with the tools of this page alone, and name what later in this Part provides it.
+
+Acceptance: the program runs; both implementations work; the default method is used by at least one implementation; your explanation names the missing capability.
+
+:::details Hint
+
+A plugin can expose a name and a transformation, with a default banner built from the name. A collection holding different concrete plugin types needs a way to treat them uniformly.
+
+:::
+
+:::details Solution
+
+1. Reasoning: a small required surface (a name and a transformation) plus a default banner keeps implementations easy. Calling on concrete types works now; holding different concrete types in one collection needs trait objects, which come later in this Part.
+2. One valid implementation:
+
+```rust
+trait Plugin {
+    fn name(&self) -> &str;
+    fn run(&self, input: &str) -> String;
+    fn banner(&self) -> String {
+        format!("[{}]", self.name())
+    }
+}
+
+struct Upper;
+struct Lower;
+
+impl Plugin for Upper {
+    fn name(&self) -> &str {
+        "upper"
+    }
+    fn run(&self, input: &str) -> String {
+        input.to_uppercase()
+    }
+}
+
+impl Plugin for Lower {
+    fn name(&self) -> &str {
+        "lower"
+    }
+    fn run(&self, input: &str) -> String {
+        input.to_lowercase()
+    }
+}
+
+fn main() {
+    let upper = Upper;
+    let lower = Lower;
+    println!("{}", upper.banner());
+    println!("{}", upper.run("Hello"));
+    println!("{}", lower.banner());
+    println!("{}", lower.run("Hello"));
+}
+```
+
+3. Output:
+
+```text
+[upper]
+HELLO
+[lower]
+hello
+```
+
+4. A heterogeneous registry — one collection holding both `Upper` and `Lower` — needs trait objects (`dyn Plugin`), which arrive later in this Part; a generic runner over any plugin needs a bound, which is the next page. With only concrete types, each call is resolved to its own impl.
+
+Notes: this is the seed of the plugin engine. The trait design is yours; the acceptance criteria are the contract.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] define a trait with required and default methods and implement it for a type;
+- [ ] explain how a call resolves between inherent and trait methods;
+- [ ] state the coherence guarantee and the orphan rule, and predict permitted impls;
+- [ ] recognize the Part 05 error impls as ordinary trait implementations;
+- [ ] explain the `Fn` families as traits distinguished by receiver;
+- [ ] write a first `impl Iterator for` a local type and use the standard consumers; and
+- [ ] refactor duplicated inherent methods into a trait with a default method without changing output.

@@ -1,0 +1,399 @@
+---
+title: Defining Traits
+description: Traits as named sets of methods; required and default methods; implementing a trait for a type; method resolution; the coherence and orphan rules; the Fn families and the first Iterator impl.
+page_id: 07.02.01
+location: Part 7 · Generics and Traits → 2 · Traits
+tier: Core
+Prerequisites: 07.01.01 — Generics
+time: "~60 min lesson + ~75 min exercises"
+format: Concepts and runnable programs — you define traits, implement them, and read the resolution rules
+---
+
+# Defining Traits
+
+You have been calling trait methods since Part 02. Every `{}` and `{:?}` you printed ran a formatting trait; every `.clone()`, every `==`, every iterator adaptor was a trait method. And since Part 05 you have written three trait implementations by hand, as fixed shapes with a note promising the full story later. This page is that story: what a trait is, how you define one, how a call finds the right implementation, and the rule that decides which implementations you are allowed to write.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Define a trait with required methods and default methods, and implement it for a type.
+2. Explain how a method call resolves between inherent methods and trait methods.
+3. State the coherence guarantee and the orphan rule, and predict which implementations are permitted.
+4. Recognize the Part 05 error impls as ordinary trait implementations.
+5. Explain the `Fn`, `FnMut` and `FnOnce` families as traits distinguished by their receiver.
+6. Write a first `impl Iterator for` a local type and use the standard iterator consumers on it.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run`. Programs are labelled A–D; each is self-contained. No dependencies, no flags.
+
+:::
+
+## 1. Why traits exist
+
+A method you write in an `impl Type` block belongs to that one type. But some behavior is shared across many types: rendering a value, comparing two values, duplicating one, yielding items one at a time. Writing that behavior separately for every type is the duplication you removed with generics — except now the duplication is across *types*, not across element types of one container.
+
+A **trait** names a set of methods that a type may provide. You define the interface once; each type supplies its own implementation. The caller writes against the interface, and the right implementation is chosen for the receiver's concrete type.
+
+You already know the shape of this idea from other languages: interfaces in Java and C#, protocols in Swift, type classes in Haskell, concepts in C++20. Rust's version has two distinctive properties you will meet here: implementations are separate from both the trait and the type, and a rule — coherence — decides who may write which implementation.
+
+The three impls you wrote in Part 05 were exactly this mechanism, restricted to fixed shapes. Now the restriction lifts.
+
+## 2. Mental model: a named set of methods
+
+A trait declaration lists method signatures. Some have no body — every implementation must supply them. Some have a body — a default that implementations may keep or replace. An `impl Trait for Type` block connects the two: it says "this type provides these methods for that trait."
+
+Two facts shape the model:
+
+1. A trait adds **behavior**, not data. Implementing a trait for a type does not add fields, change the type's layout, or create a subtype. There is no inheritance here.
+2. A call resolves to the implementation for the receiver's **concrete type**. Inherent methods — the ones in `impl Type` — are considered first; trait methods are considered among the traits in scope.
+
+```mermaid
+flowchart TD
+    C["Method call: value.summary()"] --> I["Inherent method named summary on the type?"]
+    I -->|"yes"| II["Call the inherent method"]
+    I -->|"no"| T["Trait impls for the type, among traits in scope"]
+    T -->|"one match"| TI["Call that trait method"]
+    T -->|"none"| E["Error: no method named summary"]
+    T -->|"several"| A["Error: ambiguous; disambiguate explicitly"]
+```
+
+This diagram is the priority rule, not the full resolution algorithm — receiver adjustments (the automatic referencing you met with methods) still apply. The point to keep: an inherent method of the same name wins over a trait method, and a trait method is only a candidate where its trait is in scope.
+
+## 3. Mechanics
+
+### Defining a trait and implementing it
+
+Program A defines a one-method trait and implements it for the roster's `Stock` enum.
+
+Program A — a trait, an impl, and a call:
+
+```rust
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+trait Summarize {
+    fn summary(&self) -> String;
+}
+
+impl Summarize for Stock {
+    fn summary(&self) -> String {
+        match self {
+            Stock::Available(n) => format!("available: {n}"),
+            Stock::Reserved(n) => format!("reserved: {n}"),
+            Stock::Sold(n) => format!("sold: {n}"),
+        }
+    }
+}
+
+fn main() {
+    let stock = Stock::Available(3);
+    println!("{}", stock.summary());
+}
+```
+
+```text
+available: 3
+```
+
+Read the three pieces separately. The `trait Summarize` block declares the interface: one method, `summary`, taking `&self` and returning a `String`, with no body. The `impl Summarize for Stock` block supplies the body for `Stock`. The call `stock.summary()` finds that impl because the receiver is a `Stock`. The trait and the impl are separate items; neither is inside the other.
+
+### Required methods and default methods
+
+A method with a body in the trait is a **default method**: implementations may keep it or override it. A default method can call the other methods of the trait through `self`. Program B adds a default `bulleted` built on the required `summary`, and shows one type keeping the default and another overriding it.
+
+Program B — a default method, kept and overridden:
+
+```rust
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+struct Sku(String);
+
+impl Sku {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+trait Summarize {
+    fn summary(&self) -> String;
+    fn bulleted(&self) -> String {
+        format!("- {}", self.summary())
+    }
+}
+
+impl Summarize for Stock {
+    fn summary(&self) -> String {
+        match self {
+            Stock::Available(n) => format!("available: {n}"),
+            Stock::Reserved(n) => format!("reserved: {n}"),
+            Stock::Sold(n) => format!("sold: {n}"),
+        }
+    }
+}
+
+impl Summarize for Sku {
+    fn summary(&self) -> String {
+        self.as_str().to_string()
+    }
+    fn bulleted(&self) -> String {
+        format!("* {}", self.as_str())
+    }
+}
+
+fn main() {
+    let stock = Stock::Available(3);
+    let sku = Sku("A-1".to_string());
+    println!("{}", stock.summary());
+    println!("{}", stock.bulleted());
+    println!("{}", sku.summary());
+    println!("{}", sku.bulleted());
+}
+```
+
+```text
+available: 3
+- available: 3
+A-1
+* A-1
+```
+
+`Stock` keeps the default `bulleted`, so it renders `- available: 3`. `Sku` overrides `bulleted`, so it renders `* A-1`. The default method called `self.summary()` — the required method — and each implementation's own `summary` ran. A default method is a convenience built on the required surface, not a fixed behavior every type must share.
+
+### The trait must be in scope
+
+A trait's methods are callable only where the trait is in scope. When the trait lives in another module, import it with `use`. Program C puts the trait in a module and imports it.
+
+Program C — importing the trait to call its methods:
+
+```rust
+mod summarize {
+    pub trait Summarize {
+        fn summary(&self) -> String;
+    }
+}
+
+#[derive(Debug)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+impl summarize::Summarize for Stock {
+    fn summary(&self) -> String {
+        match self {
+            Stock::Available(n) => format!("available: {n}"),
+            Stock::Reserved(n) => format!("reserved: {n}"),
+            Stock::Sold(n) => format!("sold: {n}"),
+        }
+    }
+}
+
+use summarize::Summarize;
+
+fn main() {
+    let stock = Stock::Available(3);
+    println!("{}", stock.summary());
+}
+```
+
+```text
+available: 3
+```
+
+The impl itself can be written with the full path `summarize::Summarize`. The *call* needs the trait in scope: remove the `use summarize::Summarize;` line and the compiler reports that there is no method named `summary` on `Stock` — the impl exists, but the trait that names the method is not visible here. This is the same `use` machinery from Part 05, now applied to traits.
+
+### The Fn families are traits
+
+The closure families you met in Part 06 are traits in the standard library. Each closure automatically implements one of them, chosen by how its body uses its captures. The distinguishing feature is the receiver of the calling method:
+
+| Family | Calling receiver | Callable | Effect on captures |
+| --- | --- | --- | --- |
+| `Fn` | `&self` | many times | reads them |
+| `FnMut` | `&mut self` | many times | mutates them |
+| `FnOnce` | `self` | once | consumes them |
+
+You never write these impls by hand; the compiler generates them for each closure. The receiver contract is the whole story: `Fn` borrows shared, `FnMut` borrows mutable, `FnOnce` takes ownership — exactly the three receivers from Part 04. The bound that accepts any closure, such as `F: FnMut(i32) -> i32`, says "a type implementing this trait"; writing such bounds is the next page.
+
+### A first Iterator implementation
+
+The iterator protocol you formalized in Part 06 is a trait with one required method. Here is the first implementation of it for a type of your own — the cursor that has carried readings since Part 04, now given the impl that makes it a real iterator.
+
+Program D — `impl Iterator for Cursor`:
+
+```rust
+struct Cursor<'a> {
+    readings: &'a [f64],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(readings: &'a [f64]) -> Self {
+        Cursor { readings, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for Cursor<'a> {
+    type Item = f64;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos < self.readings.len() {
+            let value = self.readings[self.pos];
+            self.pos += 1;
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+
+    for value in Cursor::new(&readings) {
+        println!("{value}");
+    }
+
+    let total: f64 = Cursor::new(&readings).sum();
+    println!("{total}");
+}
+```
+
+```text
+7
+21.5
+-3
+25.5
+```
+
+Two shapes here are fixed for now, with their full treatment later in this Part. `type Item = f64;` is an associated type — the iterator chooses what it yields; associated items are covered in full shortly. `Self::Item` in the return type refers to that choice. The `next` method is the one required method of `Iterator`.
+
+The payoff is immediate: because `Cursor` now implements `Iterator`, every adaptor and consumer works on it. The `for` loop desugars through `IntoIterator`, which the standard library provides for every `Iterator`; `.sum()` is a consumer from the same trait. You wrote one method and inherited the whole iterator vocabulary.
+
+Note the coherence angle: `Iterator` is a foreign trait (from the standard library) and `Cursor` is a local type. That combination is permitted — it is the same shape as the Part 05 error impls, which the next section explains.
+
+## 4. Engineering notes
+
+### Coherence and the orphan rule
+
+**Coherence** is the guarantee that, across the whole program, there is at most one implementation of a given trait for a given type. It is what lets separate crates combine without two of them providing conflicting impls for the same pair. The **orphan rule** is the restriction that enforces coherence for impls you write:
+
+| Trait | Type | Permitted? |
+| --- | --- | --- |
+| local | local | yes |
+| local | foreign | yes |
+| foreign | local | yes |
+| foreign | foreign | no |
+
+You may implement your own trait for any type, including standard types. You may implement a standard trait for your own type. You may not implement a standard trait for a standard type — `impl Display for f64` and `impl Iterator for Vec<f64>` are both rejected, because neither the trait nor the type is yours. The rule is about ownership of the definitions, not about capability.
+
+The standard workaround for extending a foreign type with a foreign trait is the newtype you met in Part 04: wrap the foreign type in a local struct, then implement the foreign trait for the wrapper. The wrapper is local, so the impl is permitted.
+
+### Designing a trait
+
+Keep the required surface small: one or a few required methods, with default methods built on top. That is how `Iterator` works — one required `next`, dozens of defaults. A small required surface is easy to implement correctly; the defaults give every implementor the richer vocabulary for free. Prefer a default method when the behavior can be expressed through the required methods; override it only when a type can do better.
+
+### What comes next
+
+This page defined and implemented traits on concrete types. The next page adds bounds, so generic code can accept any type implementing a trait. The standard-traits page gives the contracts of the traits you have used since Part 02. Associated items are formalized shortly, trait objects later in this Part, and supertraits and blanket impls after that.
+
+## 5. Common misconceptions
+
+:::warning A trait is a base class
+
+There is no inheritance here. A trait adds behavior, not fields, and implementing it creates no subtype and no parent-child relationship. A type that implements a trait is not a kind of the trait; it merely provides the trait's methods.
+
+:::
+
+:::warning I can implement any trait for any type
+
+The orphan rule forbids implementing a foreign trait for a foreign type. You need the trait or the type to be local. `impl Display for f64` is rejected; `impl Display for MyWrapper` is fine.
+
+:::
+
+:::warning Default methods are fixed and cannot be changed
+
+A default method is an overridable default. Any implementation may replace it, as `Sku` replaced `bulleted`. Keeping the default is a choice, not a requirement.
+
+:::
+
+:::warning Trait methods work without importing the trait
+
+A trait's methods are callable only where the trait is in scope. The impl may exist, but if the trait is not imported at the call site, the method is not found. Add the `use`.
+
+:::
+
+:::warning Implementing a trait changes the type's layout
+
+An impl adds behavior only. It adds no fields, no tag, no indirection, and changes no size. The type's representation is exactly what it was before the impl.
+
+:::
+
+## 6. Summary
+
+A trait is a named set of methods — required ones every impl must supply, and default ones impls may override. An `impl Trait for Type` block supplies the methods for a concrete type; a call resolves to the impl for the receiver's type, with inherent methods taking priority and trait methods considered only among traits in scope. Coherence guarantees one impl per trait-type pair; the orphan rule enforces it by requiring the trait or the type to be local. The Part 05 error impls were ordinary instances of this system. The `Fn` families are traits distinguished by receiver, and `Iterator` is a trait whose one required method, `next`, unlocks the whole iterator vocabulary for any type that implements it.
+
+### Self-check
+
+1. What is the difference between a required method and a default method in a trait?
+
+:::details Solution
+
+A required method has no body in the trait; every implementation must supply it. A default method has a body; implementations may keep it or override it.
+
+:::
+
+2. Is `impl std::fmt::Display for i32` allowed? Why?
+
+:::details Solution
+
+No. `Display` is a foreign trait and `i32` is a foreign type; the orphan rule requires the trait or the type to be local. Wrapping `i32` in a local newtype makes the impl permitted.
+
+:::
+
+3. A type has an inherent method `summary` and also implements a trait with a method `summary`. Which does `value.summary()` call?
+
+:::details Solution
+
+The inherent method. Inherent methods are considered before trait methods. The trait method can still be called with explicit disambiguation.
+
+:::
+
+4. Why might a trait method not be found even though the impl exists?
+
+:::details Solution
+
+The trait is not in scope at the call site. Trait methods are callable only where the trait is imported; add the `use` declaration.
+
+:::
+
+5. What does coherence guarantee?
+
+:::details Solution
+
+That across the whole program there is at most one implementation of a given trait for a given type, so separate crates cannot provide conflicting impls for the same pair.
+
+:::
+
+6. How is a closure related to the `Fn` traits?
+
+:::details Solution
+
+Each closure automatically implements one of `Fn`, `FnMut` or `FnOnce`, chosen by how its body uses its captures. The families differ by the receiver of the calling method: `&self`, `&mut self`, or `self`.
+
+:::
+
+## 7. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — the language rules for trait declarations, required and default methods, and implementations.
+- [std::iter::Iterator](https://doc.rust-lang.org/std/iter/trait.Iterator.html) — the trait whose one required method, `next`, provides the adaptor and consumer vocabulary.
