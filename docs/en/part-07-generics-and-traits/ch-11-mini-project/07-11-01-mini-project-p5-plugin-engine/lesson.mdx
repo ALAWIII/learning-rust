@@ -1,0 +1,932 @@
+---
+title: "Mini-project P5: Plugin Engine"
+description: A host that runs plugins it has never seen — a dyn-compatible contract, a borrowed registry, validated input at the boundary, a deterministic report, and a three-layer test suite.
+page_id: 07.11.01
+location: Part 7 · Generics and Traits → 11 · Mini-project
+tier: Core
+Prerequisites: 07.10.01 — Higher-Ranked Trait Bounds
+time: "~75 min lesson + ~90 min exercises"
+format: A complete crate — every file inline, plus unit, integration and doc tests
+---
+
+# Mini-project P5: Plugin Engine
+
+Every project so far has been closed. P4's report knew its own levels and services; adding a sixth analysis meant editing the analyzer. This project opens that seam: a host that runs processing stages it has never seen, supplied by the caller, without the host crate knowing their types.
+
+That is the requirement trait objects exist for, and building it uses most of this Part at once — a dyn-compatible contract with a supertrait and a default method, a fallible seam with `From`-free error wrapping, a validating newtype at the boundary, a borrowed registry, and a report whose ordering is a contract.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Design a trait that stays dyn compatible, and say which features you excluded to keep it so.
+2. Build a heterogeneous registry the caller owns and the host borrows.
+3. Wrap a stage failure so the error names the plugin and chains its cause.
+4. Move validation to a boundary newtype so no stage re-checks its input.
+5. Produce a report whose ordering is deterministic and assert it as text.
+6. Organize the crate as modules with a facade, and test it in three layers.
+
+:::note What you will run
+
+Programs A–C are complete standalone programs; run one with plain `cargo run`. The crate in §6 is printed file by file — create it with `cargo new --lib p5-plugin-engine`, then run its suite with `cargo test`. That is the only test reminder in this Part. Every expected output below is hand-derived; compare by eye and trust your run over the page if they differ.
+
+:::
+
+## 1. Why the host must not know the types
+
+P4's analyzer had a fixed set of sections. That was the right shape for a closed report: the levels were an enum, the services were counted in a map, and adding a section was a deliberate edit.
+
+A plugin host has the opposite requirement. The stages are supplied by whoever runs the engine — a scaling factor chosen at runtime, a filter, a limit check with a threshold from configuration. The host crate is compiled before those choices exist, and in a real system before the plugin types are written at all.
+
+Generics cannot express this. A generic `Vec<T>` holds one element type per vector; a generic function accepts one type per call. What the host needs is one collection holding several concrete types behind a shared interface, with the set decided at runtime. That is exactly the capability the trait-objects page identified as the one generics cannot provide.
+
+Three constraints follow, and they shape every decision below:
+
+1. **The contract must be dyn compatible.** No associated constants, no generic methods, no generic associated types. Anything a plugin needs beyond that surface goes elsewhere.
+2. **The host must not own the plugins.** Owning erased values needs an owning pointer, which is the next Part. A borrowed registry is complete on its own and is what this project uses.
+3. **Order is a contract.** A pipeline is a sequence, not a set. Running the same stages in a different order can change the answer, so the report's ordering must be pinned by a test.
+
+## 2. Mental model: host, contract, registry
+
+Three roles, and keeping them separate is most of the design.
+
+The **contract** is a trait the host defines. The **host** is code that calls the contract and nothing else. The **registry** is an ordered collection of trait-object references, built and owned by the caller.
+
+```mermaid
+flowchart TD
+    M["main owns the concrete plugin values"] --> R["registry: ordered slice of references to dyn Plugin"]
+    R --> E["Engine borrows the registry"]
+    B["Batch: validated readings, owned by the caller"] --> E
+    E --> P1["Scale: apply"]
+    E --> P2["DropNegatives: apply"]
+    E --> P3["RejectAbove: apply"]
+    P1 --> O["report text, ordered by registry order"]
+    P2 --> O
+    P3 --> O
+```
+
+Nothing in the diagram allocates for the erasure. `main` owns three values on its stack; the registry holds two-word references to them; the engine borrows the registry. The only allocations are the `Vec<f64>` each stage returns and the report `String` — both ordinary owned data, not dispatch overhead.
+
+The data flow is a fold: each stage takes the previous stage's output. That makes the order dependence explicit and gives the report something honest to print — the count before and after each stage.
+
+## 3. The contract
+
+Program A is the smallest working version: a supertrait for names, a plugin trait with one required method and one default, and two implementors with different layouts.
+
+Program A — the contract and two plugins:
+
+```rust
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Vec<f64>;
+    fn banner(&self) -> String {
+        format!("[{}]", self.name())
+    }
+}
+
+struct Scale {
+    factor: f64,
+}
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Vec<f64> {
+        readings.iter().map(|x| x * self.factor).collect()
+    }
+}
+
+struct DropNegatives;
+
+impl Named for DropNegatives {
+    fn name(&self) -> &str {
+        "drop-negatives"
+    }
+}
+
+impl Plugin for DropNegatives {
+    fn apply(&self, readings: &[f64]) -> Vec<f64> {
+        readings.iter().copied().filter(|x| *x >= 0.0).collect()
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let scale = Scale { factor: 2.0 };
+    let drop = DropNegatives;
+
+    let registry: [&dyn Plugin; 2] = [&scale, &drop];
+    let mut current = readings.to_vec();
+    for plugin in registry {
+        println!("{}", plugin.banner());
+        current = plugin.apply(&current);
+        println!("{current:?}");
+    }
+}
+```
+
+```text
+[scale]
+[14.0, 43.0, -6.0]
+[drop-negatives]
+[14.0, 43.0]
+```
+
+Four design decisions are visible here, and each is a rule from earlier in this Part doing work.
+
+**`Named` is a supertrait, not a method on `Plugin`.** Names are useful beyond plugins, and factoring them out means a second host trait could require them too. The default `banner` calls `self.name()`, which the supertrait bound guarantees exists — and the call works on `dyn Plugin` because a trait object carries its supertrait's methods.
+
+**`banner` is a default method.** Written once, available to every plugin, overridable by any that wants a different rendering. That is the small-required-surface pattern: one method an implementor must write, plus free vocabulary.
+
+**`Scale` has a field; `DropNegatives` has none.** A unit struct is zero-sized, and both fit the same registry because each element is a two-word reference, not the value.
+
+**Nothing here disqualifies the trait.** No associated constant, no generic method, no GAT, no `Self` outside the receiver, no opaque return. Adding any of those later would break every erased use — which is why the contract is worth designing before the plugins exist.
+
+The parameters follow the ownership contracts: `apply` takes `&[f64]`, so arrays, vectors and sub-slices all work, and it returns an owned `Vec` because a stage may change the length.
+
+## 4. Errors at the seam
+
+Program A's stages could not fail, and for two pure transforms that was true. A stage that enforces a limit changes it. The contract becomes fallible, and the host needs an error that says *which* stage failed.
+
+| # | Program A | Program B | Reason |
+| --- | --- | --- | --- |
+| 1 | `fn apply(...) -> Vec<f64>` | `fn apply(...) -> Result<Vec<f64>, PluginError>` | a stage may reject its input |
+| 2 | no error type | `PluginError` with three variants | one variant per case a caller can act on |
+| 3 | loop in `main` | `run` returns `Result` | the failure moves up one layer |
+| 4 | no context | `StageError` names the stage | the host knows the name; the plugin does not |
+
+Program B — the fallible contract and the wrapping seam:
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginError {
+    NoReadings,
+    NotFinite,
+    OutOfRange,
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginError::NoReadings => write!(f, "no readings"),
+            PluginError::NotFinite => write!(f, "not finite"),
+            PluginError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+
+impl Error for PluginError {}
+
+#[derive(Debug)]
+struct StageError {
+    stage: String,
+    cause: PluginError,
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "stage {}: {}", self.stage, self.cause)
+    }
+}
+
+impl Error for StageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError>;
+    fn banner(&self) -> String {
+        format!("[{}]", self.name())
+    }
+}
+
+struct Scale {
+    factor: f64,
+}
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().map(|x| x * self.factor).collect())
+    }
+}
+
+struct RequireFinite;
+
+impl Named for RequireFinite {
+    fn name(&self) -> &str {
+        "require-finite"
+    }
+}
+
+impl Plugin for RequireFinite {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        if readings.is_empty() {
+            return Err(PluginError::NoReadings);
+        }
+        if readings.iter().any(|x| !x.is_finite()) {
+            return Err(PluginError::NotFinite);
+        }
+        Ok(readings.to_vec())
+    }
+}
+
+fn run(plugins: &[&dyn Plugin], readings: &[f64]) -> Result<Vec<f64>, StageError> {
+    let mut current = readings.to_vec();
+    for plugin in plugins {
+        current = plugin.apply(&current).map_err(|cause| StageError {
+            stage: plugin.name().to_string(),
+            cause,
+        })?;
+    }
+    Ok(current)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let check = RequireFinite;
+    let scale = Scale { factor: 2.0 };
+    let registry: [&dyn Plugin; 2] = [&check, &scale];
+
+    match run(&registry, &readings) {
+        Ok(values) => println!("{values:?}"),
+        Err(err) => println!("{err}"),
+    }
+
+    let empty: [f64; 0] = [];
+    match run(&registry, &empty) {
+        Ok(values) => println!("{values:?}"),
+        Err(err) => {
+            println!("{err}");
+            if let Some(cause) = err.source() {
+                println!("  cause: {cause}");
+            }
+        }
+    }
+}
+```
+
+```text
+[14.0, 43.0, -6.0]
+stage require-finite: no readings
+  cause: no readings
+```
+
+The wrapping is `map_err`, not `From`. That is deliberate: a `From<PluginError> for StageError` impl could not fill in the stage name, because the conversion does not know which plugin was running. The host adds that context at the call site, lazily — the closure runs only on the error path.
+
+`StageError` implements the three-part error contract: `Display` for the user, `Debug` for the developer, `source()` for a reporting layer walking the chain. `PluginError` implements `Error` with an empty body because `Debug` and `Display` already exist and every method is defaulted.
+
+Note what the plugin does *not* do: it does not name itself in its error. The host knows the name; the plugin reports the case. That division keeps `PluginError` small and reusable across hosts.
+
+## 5. The borrowed registry
+
+The registry is a slice of trait-object references. Its element type is `&dyn Plugin`, which is sized — two words — even though `dyn Plugin` is not. That is what makes a heterogeneous collection possible at all.
+
+Program C builds one at runtime, which an array cannot do.
+
+Program C — a registry whose length is decided at runtime:
+
+```rust
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Vec<f64>;
+}
+
+struct Scale {
+    factor: f64,
+}
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Vec<f64> {
+        readings.iter().map(|x| x * self.factor).collect()
+    }
+}
+
+struct DropNegatives;
+
+impl Named for DropNegatives {
+    fn name(&self) -> &str {
+        "drop-negatives"
+    }
+}
+
+impl Plugin for DropNegatives {
+    fn apply(&self, readings: &[f64]) -> Vec<f64> {
+        readings.iter().copied().filter(|x| *x >= 0.0).collect()
+    }
+}
+
+fn main() {
+    let scale = Scale { factor: 2.0 };
+    let drop = DropNegatives;
+    let with_filter = true;
+
+    let mut registry: Vec<&dyn Plugin> = Vec::new();
+    registry.push(&scale);
+    if with_filter {
+        registry.push(&drop);
+    }
+
+    let readings = [7.0, 21.5, -3.0];
+    let mut current = readings.to_vec();
+    for plugin in &registry {
+        current = plugin.apply(&current);
+    }
+    println!("stages {}", registry.len());
+    println!("{current:?}");
+}
+```
+
+```text
+stages 2
+[14.0, 43.0]
+```
+
+`Vec<&dyn Plugin>` is an ordinary vector of sized references. It grows, it can be built conditionally, and every element is the same width regardless of what it points at. The plugins themselves stay on `main`'s stack, untouched.
+
+What you cannot write is `Vec<dyn Plugin>`. The rule in prose: `dyn Plugin` is unsized, so it cannot be a collection's element type — elements need a uniform, known size. An owning collection of erased values needs an owning pointer to an unsized value, which is the next Part's topic. The borrowed form here is not a workaround; it is a complete design with a clear contract: **the caller keeps the plugins alive for as long as the registry is used.**
+
+:::important The registry's order is part of the contract
+
+A pipeline is a sequence. Scaling then filtering can differ from filtering then scaling, and a limit check placed before a scale sees different numbers than one placed after. Iterate the registry in order, never through a hash map, and pin the order with a test that asserts the whole rendered report. Exercise 3 asks you to predict exactly this.
+
+:::
+
+## 6. Validated input and the crate layout
+
+Program B's `RequireFinite` stage checks its input on every run. That is the right place for a check a *plugin* needs, but the batch itself has an invariant — non-empty, all finite — and an invariant belongs at the boundary where values enter, not re-checked at every stage.
+
+So the final crate moves it. `Batch` is a newtype with a private field and a `TryFrom` constructor; once you hold a `Batch`, every stage may assume it is non-empty and finite. `RequireFinite` disappears, and a `RejectAbove` stage takes its place as the genuinely fallible plugin.
+
+| # | Program B | Final crate | Effect |
+| --- | --- | --- | --- |
+| 1 | `RequireFinite` plugin | `Batch::try_from` | validation runs once, at the boundary |
+| 2 | `run(&[&dyn Plugin], &[f64])` | `Engine::run(&Batch)` | the signature states the invariant |
+| 3 | free function | `Engine<'a>` holding the registry | the borrow is named in the type |
+| 4 | prints in `main` | `Engine::report` returns `String` | ordering becomes assertable text |
+| 5 | one file | modules plus a facade | structure can change without breaking callers |
+
+Every message is preserved: `no readings`, `not finite`, `out of range`.
+
+```text
+p5-plugin-engine/
+├── Cargo.toml
+├── src/
+│   ├── lib.rs
+│   ├── error.rs
+│   ├── plugin.rs
+│   ├── batch.rs
+│   ├── plugins.rs
+│   └── host.rs
+└── tests/
+    └── engine.rs
+```
+
+Cargo.toml
+
+```toml
+[package]
+name = "p5-plugin-engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+```
+
+`src/lib.rs`
+
+```rust
+mod batch;
+mod error;
+mod host;
+mod plugin;
+mod plugins;
+
+pub use batch::Batch;
+pub use error::{PluginError, StageError};
+pub use host::Engine;
+pub use plugin::{Named, Plugin};
+pub use plugins::{DropNegatives, RejectAbove, Scale};
+```
+
+`src/error.rs`
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginError {
+    NoReadings,
+    NotFinite,
+    OutOfRange,
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginError::NoReadings => write!(f, "no readings"),
+            PluginError::NotFinite => write!(f, "not finite"),
+            PluginError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+
+impl Error for PluginError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageError {
+    pub stage: String,
+    pub cause: PluginError,
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "stage {}: {}", self.stage, self.cause)
+    }
+}
+
+impl Error for StageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+```
+
+`src/plugin.rs`
+
+```rust
+use crate::error::PluginError;
+
+pub trait Named {
+    fn name(&self) -> &str;
+}
+
+pub trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError>;
+
+    fn banner(&self) -> String {
+        format!("[{}]", self.name())
+    }
+}
+```
+
+`src/batch.rs`
+
+```rust
+use crate::error::PluginError;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batch(Vec<f64>);
+
+impl TryFrom<&[f64]> for Batch {
+    type Error = PluginError;
+
+    fn try_from(readings: &[f64]) -> Result<Batch, PluginError> {
+        if readings.is_empty() {
+            return Err(PluginError::NoReadings);
+        }
+        if readings.iter().any(|x| !x.is_finite()) {
+            return Err(PluginError::NotFinite);
+        }
+        Ok(Batch(readings.to_vec()))
+    }
+}
+
+impl Batch {
+    pub fn as_slice(&self) -> &[f64] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_the_canonical_readings() {
+        let batch = Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.as_slice(), &[7.0, 21.5, -3.0]);
+    }
+
+    #[test]
+    fn rejects_an_empty_batch() {
+        let empty: [f64; 0] = [];
+        assert_eq!(Batch::try_from(empty.as_slice()), Err(PluginError::NoReadings));
+    }
+}
+```
+
+`src/plugins.rs`
+
+```rust
+use crate::error::PluginError;
+use crate::plugin::{Named, Plugin};
+
+pub struct Scale {
+    factor: f64,
+}
+
+impl Scale {
+    pub fn new(factor: f64) -> Scale {
+        Scale { factor }
+    }
+}
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().map(|x| x * self.factor).collect())
+    }
+}
+
+pub struct DropNegatives;
+
+impl Named for DropNegatives {
+    fn name(&self) -> &str {
+        "drop-negatives"
+    }
+}
+
+impl Plugin for DropNegatives {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().copied().filter(|x| *x >= 0.0).collect())
+    }
+}
+
+pub struct RejectAbove {
+    limit: f64,
+}
+
+impl RejectAbove {
+    pub fn new(limit: f64) -> RejectAbove {
+        RejectAbove { limit }
+    }
+}
+
+impl Named for RejectAbove {
+    fn name(&self) -> &str {
+        "reject-above"
+    }
+}
+
+impl Plugin for RejectAbove {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        if readings.iter().any(|x| *x > self.limit) {
+            return Err(PluginError::OutOfRange);
+        }
+        Ok(readings.to_vec())
+    }
+}
+```
+
+`src/host.rs`
+
+```rust
+use crate::batch::Batch;
+use crate::error::StageError;
+use crate::plugin::Plugin;
+
+pub struct Engine<'a> {
+    plugins: &'a [&'a dyn Plugin],
+}
+
+impl<'a> Engine<'a> {
+    /// Borrows a registry the caller owns and runs it in order.
+    ///
+    /// ```
+    /// use p5_plugin_engine::{Batch, DropNegatives, Engine, Plugin, Scale};
+    ///
+    /// let scale = Scale::new(2.0);
+    /// let drop = DropNegatives;
+    /// let registry: [&dyn Plugin; 2] = [&scale, &drop];
+    /// let engine = Engine::new(&registry);
+    /// let batch = Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap();
+    /// assert_eq!(engine.run(&batch).unwrap(), vec![14.0, 43.0]);
+    /// ```
+    pub fn new(plugins: &'a [&'a dyn Plugin]) -> Engine<'a> {
+        Engine { plugins }
+    }
+
+    pub fn run(&self, batch: &Batch) -> Result<Vec<f64>, StageError> {
+        let mut current = batch.as_slice().to_vec();
+        for plugin in self.plugins {
+            current = plugin.apply(&current).map_err(|cause| StageError {
+                stage: plugin.name().to_string(),
+                cause,
+            })?;
+        }
+        Ok(current)
+    }
+
+    pub fn report(&self, batch: &Batch) -> Result<String, StageError> {
+        let mut current = batch.as_slice().to_vec();
+        let mut out = String::new();
+        for plugin in self.plugins {
+            let before = current.len();
+            current = plugin.apply(&current).map_err(|cause| StageError {
+                stage: plugin.name().to_string(),
+                cause,
+            })?;
+            out.push_str(&format!(
+                "{} {} -> {}\n",
+                plugin.banner(),
+                before,
+                current.len()
+            ));
+        }
+        let total: f64 = current.iter().sum();
+        out.push_str(&format!("count {}\n", current.len()));
+        out.push_str(&format!("total {total}\n"));
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::{DropNegatives, RejectAbove, Scale};
+
+    fn batch() -> Batch {
+        Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap()
+    }
+
+    #[test]
+    fn order_changes_the_outcome() {
+        let scale = Scale::new(2.0);
+        let guard = RejectAbove::new(30.0);
+        let batch = batch();
+
+        let scale_first: [&dyn Plugin; 2] = [&scale, &guard];
+        let guard_first: [&dyn Plugin; 2] = [&guard, &scale];
+
+        assert!(Engine::new(&scale_first).run(&batch).is_err());
+        assert_eq!(
+            Engine::new(&guard_first).run(&batch).unwrap(),
+            vec![14.0, 43.0, -6.0]
+        );
+    }
+
+    #[test]
+    fn report_is_deterministic() {
+        let scale = Scale::new(2.0);
+        let drop = DropNegatives;
+        let guard = RejectAbove::new(50.0);
+        let registry: [&dyn Plugin; 3] = [&scale, &drop, &guard];
+        let engine = Engine::new(&registry);
+        let batch = batch();
+
+        let first = engine.report(&batch).unwrap();
+        assert_eq!(first, engine.report(&batch).unwrap());
+        assert_eq!(
+            first,
+            "[scale] 3 -> 3\n[drop-negatives] 3 -> 2\n[reject-above] 2 -> 2\ncount 2\ntotal 57\n"
+        );
+    }
+}
+```
+
+The facade in `lib.rs` is the pattern from the modules pages: private internal tree, selected names republished at the root. A caller writes `use p5_plugin_engine::{Batch, Engine, Plugin, Scale};` and never names a module, so the tree can be reorganized without breaking them.
+
+`Engine<'a>` holds `&'a [&'a dyn Plugin]`. One lifetime, because the registry and the references inside it are borrowed for the same region — the caller's. The engine owns nothing, drops nothing, and cannot outlive the plugins it runs.
+
+## 7. Testing the engine
+
+Three layers, one command. Unit tests live beside the code they check; integration tests link the library and see only the facade; the doc test on `Engine::new` is compiled as an external crate.
+
+`tests/engine.rs`
+
+```rust
+use p5_plugin_engine::{
+    Batch, DropNegatives, Engine, Plugin, PluginError, RejectAbove, Scale,
+};
+use std::error::Error;
+
+#[test]
+fn renders_the_canonical_report() {
+    let scale = Scale::new(2.0);
+    let drop = DropNegatives;
+    let guard = RejectAbove::new(50.0);
+    let registry: [&dyn Plugin; 3] = [&scale, &drop, &guard];
+    let batch = Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap();
+
+    let report = Engine::new(&registry).report(&batch).unwrap();
+    assert_eq!(
+        report,
+        "[scale] 3 -> 3\n[drop-negatives] 3 -> 2\n[reject-above] 2 -> 2\ncount 2\ntotal 57\n"
+    );
+}
+
+#[test]
+fn names_the_failing_stage_and_chains_the_cause() {
+    let scale = Scale::new(2.0);
+    let guard = RejectAbove::new(40.0);
+    let registry: [&dyn Plugin; 2] = [&scale, &guard];
+    let batch = Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap();
+
+    let err = Engine::new(&registry).run(&batch).unwrap_err();
+    assert_eq!(err.to_string(), "stage reject-above: out of range");
+    assert_eq!(err.cause, PluginError::OutOfRange);
+    assert_eq!(err.source().unwrap().to_string(), "out of range");
+}
+
+#[test]
+fn rejects_an_empty_batch_at_the_boundary() {
+    let empty: [f64; 0] = [];
+    assert_eq!(
+        Batch::try_from(empty.as_slice()),
+        Err(PluginError::NoReadings)
+    );
+}
+```
+
+Run the suite with `cargo test`. Expected shape, hand-derived — the counts are the contract, the timing and ordering are not:
+
+```sh
+running 4 tests
+test batch::tests::accepts_the_canonical_readings ... ok
+test batch::tests::rejects_an_empty_batch ... ok
+test host::tests::order_changes_the_outcome ... ok
+test host::tests::report_is_deterministic ... ok
+
+test result: ok. 4 passed; 0 failed
+
+running 3 tests
+test rejects_an_empty_batch_at_the_boundary ... ok
+test names_the_failing_stage_and_chains_the_cause ... ok
+test renders_the_canonical_report ... ok
+
+test result: ok. 3 passed; 0 failed
+
+running 1 test
+test src/host.rs - host::Engine<'a>::new (line 9) ... ok
+
+test result: ok. 1 passed; 0 failed
+```
+
+Eight tests: four unit, three integration, one doc. Tests run in parallel with no ordering guarantee, so each builds its own plugins and its own batch — no shared fixture, no dependence on another test's effects.
+
+The report test is the one that earns its keep. It asserts the whole rendered text, so a reordering, a reworded banner or a changed count all fail it. That is the deterministic-report discipline from the log analyzer, applied to a pipeline whose order is genuinely load-bearing.
+
+:::tip Test the order, not just the result
+
+`order_changes_the_outcome` builds two registries from the same two plugins and asserts that one errors while the other succeeds. A test that only checked the happy path would pass after someone silently reversed the loop. When order is part of the contract, write a test that fails if it changes.
+
+:::
+
+## 8. Engineering notes
+
+**Design the contract before the plugins.** Adding an associated constant or a generic method to `Plugin` later breaks every erased use. If a plugin needs per-type configuration, put it in a field, not an associated constant. If it needs a generic helper, mark that method `where Self: Sized` so it stays concrete-only.
+
+**Keep the host ignorant.** `Engine` calls `name`, `apply` and `banner`. It never inspects a concrete type, never downcasts, never special-cases a plugin. The moment it does, the seam is closed again and you have rebuilt P4.
+
+**Validate once, at the boundary.** `Batch`'s constructor is the only place the invariant is checked, and every stage's signature then states it by taking `&Batch`. A stage that re-checks is not wrong, but it is a sign the invariant lives in the wrong place.
+
+**Add context where the context is known.** The plugin reports the case; the host adds the stage name. `map_err` at the call site is the right tool precisely because `From` cannot see the name.
+
+**Borrowed first, owned when you need it.** The borrowed registry requires the caller to keep the plugins alive, which is a real constraint and an honest one. When a host must *own* its plugins — loading them from configuration, returning a registry from a builder — that needs an owning pointer to an unsized value, and the natural shape is a vector of them. That upgrade is the next Part; the trait, the error seam and the report all survive it unchanged, because they were written against the contract rather than the storage.
+
+**Determinism is a design decision.** Registry order, not hash order; a `Vec` of lines, not a map's iteration. If you later add a summary keyed by plugin name, use an ordered map so the report stays assertable.
+
+## 9. Common misconceptions
+
+:::warning The host needs to know which plugin it is running
+
+It does not, and it must not. The whole point is that `Engine` calls the contract on values whose types it cannot name. Downcasting or matching on a name to special-case behaviour closes the seam you built.
+
+:::
+
+:::warning `Vec<dyn Plugin>` is the natural owned registry
+
+It is not a valid type. `dyn Plugin` is unsized and cannot be a collection element. The borrowed `Vec<&dyn Plugin>` works because the reference is sized; an owned registry needs an owning pointer, which is the next Part.
+
+:::
+
+:::warning A default method cannot be called on a trait object
+
+It can, as long as it is dispatchable. `banner` has no generics, no `Self` outside the receiver and no opaque return, so it sits in the vtable like any required method. Supertrait methods are reachable too.
+
+:::
+
+:::warning From is the right way to add the stage name
+
+`From` converts a value without context, so it cannot know which plugin was running. Use `map_err` at the call site, where the name is in scope — and it stays lazy, building the string only on the error path.
+
+:::
+
+:::warning Every stage should validate its input
+
+Once `Batch` guarantees non-empty and finite, re-checking in each stage duplicates the rule and invites drift. Validate at the boundary and let the signatures carry the guarantee.
+
+:::
+
+:::warning The registry can be a HashMap keyed by plugin name
+
+A hash map promises no iteration order, and a pipeline's order changes its result. Use an ordered sequence for the registry; if you need name lookup as well, keep a separate ordered index.
+
+:::
+
+## 10. Summary
+
+P5 is a host that runs stages it has never seen. The contract is a dyn-compatible trait with a `Named` supertrait, one required fallible method and one default method; nothing in it carries an associated constant, a generic method or a GAT, because any of those would disqualify erasure. The registry is an ordered slice of trait-object references the caller owns and the engine borrows, which works because the reference is sized even though the referent is not. Failures are wrapped with `map_err` at the call site so the error names the stage and chains the plugin's cause through `source()`. Input is validated once by a `Batch` newtype with a `TryFrom` constructor, so every stage's signature states the invariant instead of re-checking it. The report is deterministic because the registry is a sequence, and a test asserts the whole rendered text. The crate is a private module tree behind a facade, tested in three layers — four unit, three integration, one doc. The owned-registry upgrade needs an owning pointer and arrives next Part; the contract, the seam and the report survive it unchanged.
+
+### Self-check
+
+1. Why can the registry hold `Scale` and `DropNegatives` when they have different sizes?
+
+:::details Solution
+
+It holds `&dyn Plugin`, which is a sized two-word reference — a data pointer and a vtable pointer. The unsized thing is the referent, not the reference, so every element has the same width.
+
+:::
+
+2. Name two additions to `Plugin` that would break every `dyn Plugin` use.
+
+:::details Solution
+
+An associated constant, and a method with a type parameter. A generic associated type, `Self` outside the receiver, or an opaque return would also disqualify it.
+
+:::
+
+3. Why does the host use `map_err` rather than a `From` impl to build `StageError`?
+
+:::details Solution
+
+The stage name is only known at the call site. `From` converts without that context, so it cannot fill the field. `map_err` runs lazily, only on the error path, where the name is in scope.
+
+:::
+
+4. What does `Batch` buy that a `&[f64]` parameter does not?
+
+:::details Solution
+
+A checked invariant. Every `Batch` is non-empty and finite because the private field is only reachable through the validating constructor, so stages taking `&Batch` may assume it without re-checking.
+
+:::
+
+5. Why must the registry be an ordered sequence rather than a hash map?
+
+:::details Solution
+
+A pipeline's result depends on stage order, and hash maps promise no iteration order. An ordered sequence makes the report deterministic and assertable as text.
+
+:::
+
+6. What would an owned registry require that this project does not use?
+
+:::details Solution
+
+An owning pointer to an unsized value, so the collection owns the erased plugins rather than borrowing them. That is the next Part; the contract and report are unchanged by the upgrade.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Trait objects](https://doc.rust-lang.org/reference/types/trait-object.html) — the unsized rule and the pointer structure the registry relies on.
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — the dyn-compatibility rules the contract is designed around.
+- [std::error::Error](https://doc.rust-lang.org/std/error/trait.Error.html) — the required supertraits and the defaulted `source` the seam implements.
+- [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — naming, ergonomics and error-design conventions the facade follows.

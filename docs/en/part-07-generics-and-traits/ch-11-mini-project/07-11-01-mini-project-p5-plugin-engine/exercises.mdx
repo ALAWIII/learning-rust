@@ -1,0 +1,718 @@
+---
+title: "Exercises: Mini-project P5: Plugin Engine"
+description: Eight exercises on dyn-compatible contract design, registry construction and order, stage-error context, boundary validation, lifetime debugging, and the owned-registry upgrade path.
+page_id: 07.11.01 · exercises
+location: Part 7 · Generics and Traits → 11 · Mini-project
+tier: Core
+Prerequisites: 07.11.01 lesson — Mini-project P5:Plugin Engine
+time: "~90 min"
+format: Code and design — extend the engine, predict reports, and justify each contract decision
+---
+
+# Exercises: Mini-project P5: Plugin Engine
+
+Eight problems, rising difficulty: contract rules → writing a plugin → reading a report → predicting registry forms → diagnosing a disqualified trait → debugging a lifetime → moving validation to the boundary → designing an extension and the upgrade path.
+
+:::note How to work
+
+Every program is complete; run one with plain `cargo run`. Expected output is in `text` blocks; compare by eye. Where a program is meant to be rejected, the exercise says so — the check is that you can state the rule.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What keeps the contract erasable (comprehension)
+
+For each proposed addition to `Plugin`, say whether `dyn Plugin` still compiles, and why.
+
+| # | Addition |
+| --- | --- |
+| 1 | `fn version(&self) -> u32 { 1 }` |
+| 2 | `const KIND: &'static str;` |
+| 3 | `fn merge<T: Plugin>(&self, other: &T) -> String;` |
+| 4 | `fn clone_box(&self) -> Self;` |
+| 5 | `type Config;` with no generics |
+| 6 | `fn describe(&self) -> String where Self: Sized { self.name().to_string() }` |
+
+Then answer:
+
+1. Which two rows can be repaired without losing the method, and how?
+2. Why does `banner` work on `dyn Plugin` but row 6 does not?
+3. Does `Plugin: Named` itself threaten erasure?
+
+:::details Solution
+
+1. Classification:
+   1. Still compiles — an ordinary dispatchable default method.
+   2. Breaks — associated constants are not allowed.
+   3. Breaks — a method type parameter would need an unbounded vtable.
+   4. Breaks — `Self` in return position is unknown at the call.
+   5. Compiles, but every use must pin it, as in `dyn Plugin<Config = f64>`.
+   6. Still compiles — the `where Self: Sized` clause excludes it from dispatch.
+2. Rows 3 and 4. Row 3: add `where Self: Sized`, keeping it concrete-only. Row 4: return an owned pointer to `dyn Plugin` instead of `Self` — that shape needs the next Part; for now, exclude it with `where Self: Sized`.
+3. `banner` is dispatchable, so it has a vtable slot. Row 6 carries `where Self: Sized`, which removes it from the vtable; it is callable on concrete plugins only.
+4. No, provided `Named` is itself dyn compatible. A supertrait disqualifies only when it is disqualified.
+
+Why it matters: these are the decisions you make once, before plugins exist. Changing them later breaks every erased use.
+
+:::
+
+## Exercise 2 ★ — Add a plugin (syntax)
+
+Write an `Offset` plugin that adds a fixed amount to every reading. Implement `Named` and `Plugin` for it, with the name `"offset"`. Run it after `Scale::new(2.0)` on the canonical readings.
+
+Expected output:
+
+```text
+[offset]
+[15.5, 44.5, -4.5]
+```
+
+:::details Hint
+
+The trait's `apply` returns `Result`. A transform that cannot fail wraps its vector in `Ok`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the plugin carries its configuration in a field, not an associated constant, which keeps the trait erasable. It cannot fail, so it always returns `Ok`.
+2. Complete program:
+
+```rust
+#[derive(Debug)]
+enum PluginError {
+    NoReadings,
+}
+
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError>;
+    fn banner(&self) -> String {
+        format!("[{}]", self.name())
+    }
+}
+
+struct Scale {
+    factor: f64,
+}
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().map(|x| x * self.factor).collect())
+    }
+}
+
+struct Offset {
+    amount: f64,
+}
+
+impl Named for Offset {
+    fn name(&self) -> &str {
+        "offset"
+    }
+}
+
+impl Plugin for Offset {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().map(|x| x + self.amount).collect())
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let scale = Scale { factor: 2.0 };
+    let offset = Offset { amount: 1.5 };
+
+    let registry: [&dyn Plugin; 2] = [&scale, &offset];
+    let mut current = readings.to_vec();
+    for plugin in registry {
+        current = plugin.apply(&current).unwrap_or_default();
+    }
+    println!("{}", offset.banner());
+    println!("{current:?}");
+}
+```
+
+3. Output:
+
+```text
+[offset]
+[15.5, 44.5, -4.5]
+```
+
+Notes: `[14.0, 43.0, -6.0]` plus `1.5` gives `[15.5, 44.5, -4.5]`, all exactly representable. `unwrap_or_default` is acceptable here only because neither stage can fail; in the real engine the host propagates with `?` and adds the stage name. `PluginError` is reduced to one variant to keep the program standalone.
+
+:::
+
+## Exercise 3 ★★ — Predict the report (code reading)
+
+Predict the exact report text, then say what changes if the first two plugins swap.
+
+```rust
+fn report(plugins: &[&dyn Plugin], readings: &[f64]) -> String {
+    let mut current = readings.to_vec();
+    let mut out = String::new();
+    for plugin in plugins {
+        let before = current.len();
+        current = plugin.apply(&current).unwrap_or_default();
+        out.push_str(&format!("{} {} -> {}\n", plugin.banner(), before, current.len()));
+    }
+    let total: f64 = current.iter().sum();
+    out.push_str(&format!("count {}\n", current.len()));
+    out.push_str(&format!("total {total}\n"));
+    out
+}
+```
+
+Registry: `Scale::new(2.0)`, `DropNegatives`, `RejectAbove::new(50.0)`. Input: `[7.0, 21.5, -3.0]`. Use the lesson's plugin implementations.
+
+:::details Hint
+
+Walk the batch stage by stage, tracking both the values and the count. The total is printed with `Display`.
+
+:::
+
+:::details Solution
+
+1. Trace: scale gives `[14.0, 43.0, -6.0]`, count 3 to 3. Drop gives `[14.0, 43.0]`, count 3 to 2. Reject at 50 passes both, count 2 to 2. Total `57`.
+2. Report:
+
+```text
+[scale] 3 -> 3
+[drop-negatives] 3 -> 2
+[reject-above] 2 -> 2
+count 2
+total 57
+```
+
+3. Swapping the first two: drop runs on `[7.0, 21.5, -3.0]` giving `[7.0, 21.5]`, count 3 to 2; scale gives `[14.0, 43.0]`, count 2 to 2. The banner lines change order and the counts differ, but the final values and total are the same:
+
+```text
+[drop-negatives] 3 -> 2
+[scale] 2 -> 2
+[reject-above] 2 -> 2
+count 2
+total 57
+```
+
+Notes: this pair commutes in value but not in the report, because the intermediate counts differ. Other pairs do not commute at all — Exercise 6's sibling case in the lesson shows a scale and a limit where order decides success versus failure. That is why the test asserts the whole text, not just the total.
+
+:::
+
+## Exercise 4 ★★ — Which registry forms compile (prediction)
+
+Say for each declaration whether it compiles, and why.
+
+| # | Declaration |
+| --- | --- |
+| 1 | `let r: [&dyn Plugin; 2] = [&scale, &drop];` |
+| 2 | `let mut r: Vec<&dyn Plugin> = Vec::new();` |
+| 3 | `let mut r: Vec<dyn Plugin> = Vec::new();` |
+| 4 | `let r: &[&dyn Plugin] = &registry;` where `registry` is case 1 |
+| 5 | `let p: dyn Plugin = scale;` |
+| 6 | `let p: &dyn Plugin = &scale;` |
+
+Then answer: which of the valid forms lets the number of stages be decided at runtime?
+
+:::details Solution
+
+1. Compiles — the annotation triggers the coercion of each concrete reference to `&dyn Plugin`.
+2. Compiles — the element type is the sized reference.
+3. Rejected — `dyn Plugin` is unsized and cannot be a collection element.
+4. Compiles — an array reference coerces to a slice reference; the element type is unchanged.
+5. Rejected — an unsized type cannot be bound directly.
+6. Compiles — the annotation triggers the coercion.
+7. Case 2. A `Vec` grows, so stages can be pushed conditionally; an array's length is fixed in its type.
+
+Why it matters: the sized/unsized split, not the trait, decides which of these are legal.
+
+:::
+
+## Exercise 5 ★★ — The trait that stopped being erasable (error diagnosis)
+
+Adding one method broke every `dyn Plugin` in the crate. State the rule and give two repairs with different consequences.
+
+```rust
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Vec<f64>;
+    fn combine<T: Plugin>(&self, other: &T) -> String {
+        format!("{}+{}", self.name(), other.name())
+    }
+}
+
+struct Scale;
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Vec<f64> {
+        readings.to_vec()
+    }
+}
+
+fn main() {
+    let scale = Scale;
+    let registry: [&dyn Plugin; 1] = [&scale];
+    println!("{}", registry[0].name());
+}
+```
+
+:::details Hint
+
+The new method has a type parameter. Either exclude it from dispatch, or remove the parameter by taking an erased argument.
+
+:::
+
+:::details Solution
+
+1. Rule: a dispatchable method may not have type parameters — the vtable would need one entry per possible `T`. This disqualifies the whole trait, so `dyn Plugin` is rejected at the annotation, not at a call to `combine`.
+2. Repair 1 — exclude it from dispatch with `where Self: Sized` on the method in the trait; concrete plugins keep it, erased ones lose it:
+
+```rust
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Vec<f64>;
+    fn combine<T: Plugin>(&self, other: &T) -> String
+    where
+        Self: Sized,
+    {
+        format!("{}+{}", self.name(), other.name())
+    }
+}
+```
+
+3. Repair 2 — take an erased argument instead, keeping it dispatchable:
+
+```rust
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Vec<f64>;
+    fn combine(&self, other: &dyn Plugin) -> String {
+        format!("{}+{}", self.name(), other.name())
+    }
+}
+```
+
+4. With either repair the program prints:
+
+```text
+scale
+```
+
+Notes: repair 1 keeps the generic pairing but makes it concrete-only. Repair 2 lets erased callers use it, at the cost of accepting any plugin rather than a matching type. Choose by whether the host needs the method — if it does, repair 2; if only concrete callers do, repair 1.
+
+:::
+
+## Exercise 6 ★★★ — The engine that outlives its plugins (debugging)
+
+This function is rejected. Find the cause and give two distinct fixes.
+
+```rust
+struct Engine<'a> {
+    plugins: &'a [&'a dyn Plugin],
+}
+
+impl<'a> Engine<'a> {
+    fn new(plugins: &'a [&'a dyn Plugin]) -> Engine<'a> {
+        Engine { plugins }
+    }
+}
+
+fn build() -> Engine<'static> {
+    let scale = Scale;
+    let registry: [&dyn Plugin; 1] = [&scale];
+    Engine::new(&registry)
+}
+```
+
+:::details Hint
+
+Both the plugin and the array are local to `build`. What does the returned engine borrow, and how long must that live?
+
+:::
+
+:::details Solution
+
+1. Cause: `registry` and `scale` are locals of `build`, dropped when it returns. The engine borrows the registry, which borrows the plugin, so returning it would leave both borrows dangling. The `'static` annotation makes the demand explicit, but even an inferred lifetime could not outlive the function body.
+2. Fix 1 — the caller owns both, and the engine borrows them:
+
+```rust
+fn main() {
+    let scale = Scale;
+    let registry: [&dyn Plugin; 1] = [&scale];
+    let engine = Engine::new(&registry);
+    println!("{}", engine.plugins.len());
+}
+```
+
+3. Fix 2 — return the owned pieces and let the caller assemble the engine:
+
+```rust
+fn build_plugins() -> Vec<Scale> {
+    vec![Scale]
+}
+
+fn main() {
+    let plugins = build_plugins();
+    let registry: Vec<&dyn Plugin> = plugins.iter().map(|p| p as &dyn Plugin).collect();
+    let engine = Engine::new(&registry);
+    println!("{}", engine.plugins.len());
+}
+```
+
+4. Both print:
+
+```text
+1
+```
+
+Notes: this is the ordinary dangling-borrow rule, not a trait-object rule — erasure does not extend a value's life. Fix 2 is the useful shape: a function may return owned plugins, and the caller builds the registry from them. An engine that *owns* its plugins would remove the caller's obligation entirely; that needs an owning pointer and is the next Part.
+
+:::
+
+## Exercise 7 ★★★ — Move validation to the boundary (refactoring)
+
+The engine below re-checks its input in a plugin. Move the check into a `Batch` newtype so no stage re-checks, keeping every printed message identical. Show the mapping.
+
+```rust
+#[derive(Debug)]
+enum PluginError {
+    NoReadings,
+}
+
+trait Plugin {
+    fn name(&self) -> &str;
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError>;
+}
+
+struct RequireNonEmpty;
+
+impl Plugin for RequireNonEmpty {
+    fn name(&self) -> &str {
+        "require-non-empty"
+    }
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        if readings.is_empty() {
+            return Err(PluginError::NoReadings);
+        }
+        Ok(readings.to_vec())
+    }
+}
+
+fn run(plugins: &[&dyn Plugin], readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+    let mut current = readings.to_vec();
+    for plugin in plugins {
+        current = plugin.apply(&current)?;
+    }
+    Ok(current)
+}
+
+fn main() {
+    let check = RequireNonEmpty;
+    let registry: [&dyn Plugin; 1] = [&check];
+    let empty: [f64; 0] = [];
+    println!("{:?}", run(&registry, &empty));
+    println!("{:?}", run(&registry, &[7.0, 21.5, -3.0]));
+}
+```
+
+:::details Solution
+
+1. Reasoning: non-emptiness is an invariant of the *batch*, not a service one stage provides. A newtype with a private field and a validating `TryFrom` checks it once; every stage signature then states it.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `RequireNonEmpty` plugin | `Batch::try_from` constructor |
+| 2 | `run(&[&dyn Plugin], &[f64])` | `run(&[&dyn Plugin], &Batch)` |
+| 3 | check on every run | check once at construction |
+| 4 | registry of one plugin | empty registry; the check left the pipeline |
+| 5 | `Err(PluginError::NoReadings)` | unchanged message and variant |
+
+3. Refactored program:
+
+```rust
+#[derive(Debug, PartialEq)]
+enum PluginError {
+    NoReadings,
+}
+
+#[derive(Debug)]
+struct Batch(Vec<f64>);
+
+impl TryFrom<&[f64]> for Batch {
+    type Error = PluginError;
+    fn try_from(readings: &[f64]) -> Result<Batch, PluginError> {
+        if readings.is_empty() {
+            return Err(PluginError::NoReadings);
+        }
+        Ok(Batch(readings.to_vec()))
+    }
+}
+
+impl Batch {
+    fn as_slice(&self) -> &[f64] {
+        &self.0
+    }
+}
+
+trait Plugin {
+    fn name(&self) -> &str;
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError>;
+}
+
+struct Double;
+
+impl Plugin for Double {
+    fn name(&self) -> &str {
+        "double"
+    }
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().map(|x| x * 2.0).collect())
+    }
+}
+
+fn run(plugins: &[&dyn Plugin], batch: &Batch) -> Result<Vec<f64>, PluginError> {
+    let mut current = batch.as_slice().to_vec();
+    for plugin in plugins {
+        current = plugin.apply(&current)?;
+    }
+    Ok(current)
+}
+
+fn main() {
+    let empty: [f64; 0] = [];
+    println!("{:?}", Batch::try_from(empty.as_slice()));
+
+    let batch = Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap();
+    let double = Double;
+    let registry: [&dyn Plugin; 1] = [&double];
+    println!("{:?}", run(&registry, &batch));
+}
+```
+
+4. Output:
+
+```text
+Err(NoReadings)
+Ok([14.0, 43.0, -6.0])
+```
+
+Notes: the failure now surfaces at construction rather than mid-pipeline, which is the better place — no stage has run, so there is nothing to unwind. The variant and its message are unchanged. `Double` replaces `RequireNonEmpty` so the registry still demonstrates dispatch; a stage that only validated would now be dead code.
+
+:::
+
+## Exercise 8 ★★★★ — Design an extension and the upgrade path (integrated, open-ended)
+
+Extend the engine with a plugin of your own and decide where its validation belongs. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. A new plugin with configuration in a field, implementing `Named` and `Plugin`, that can genuinely fail.
+2. A registry of at least three plugins with different layouts, built at runtime.
+3. A deterministic report asserted as text.
+4. A written decision for each of: why the configuration is a field rather than an associated constant; where the plugin's validation belongs and why; and what an owned registry would require that this design does not use.
+
+Acceptance: the program runs; the report is deterministic; the failure names its stage; every decision is justified.
+
+:::details Hint
+
+A limit check with a configurable threshold is genuinely fallible. Its threshold is per-instance, which is exactly what an associated constant cannot express.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the threshold varies per instance, so it must be a field — an associated constant is one value per type and would also disqualify erasure. The threshold check is the plugin's own service, so it stays in the plugin; the batch's non-emptiness is an input invariant and stays in `Batch`.
+2. One valid implementation:
+
+```rust
+use std::fmt;
+
+#[derive(Debug, PartialEq)]
+enum PluginError {
+    NoReadings,
+    OutOfRange,
+}
+
+impl fmt::Display for PluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PluginError::NoReadings => write!(f, "no readings"),
+            PluginError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Batch(Vec<f64>);
+
+impl TryFrom<&[f64]> for Batch {
+    type Error = PluginError;
+    fn try_from(readings: &[f64]) -> Result<Batch, PluginError> {
+        if readings.is_empty() {
+            return Err(PluginError::NoReadings);
+        }
+        Ok(Batch(readings.to_vec()))
+    }
+}
+
+impl Batch {
+    fn as_slice(&self) -> &[f64] {
+        &self.0
+    }
+}
+
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError>;
+    fn banner(&self) -> String {
+        format!("[{}]", self.name())
+    }
+}
+
+struct Scale {
+    factor: f64,
+}
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().map(|x| x * self.factor).collect())
+    }
+}
+
+struct DropNegatives;
+
+impl Named for DropNegatives {
+    fn name(&self) -> &str {
+        "drop-negatives"
+    }
+}
+
+impl Plugin for DropNegatives {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        Ok(readings.iter().copied().filter(|x| *x >= 0.0).collect())
+    }
+}
+
+struct RejectAbove {
+    limit: f64,
+}
+
+impl Named for RejectAbove {
+    fn name(&self) -> &str {
+        "reject-above"
+    }
+}
+
+impl Plugin for RejectAbove {
+    fn apply(&self, readings: &[f64]) -> Result<Vec<f64>, PluginError> {
+        if readings.iter().any(|x| *x > self.limit) {
+            return Err(PluginError::OutOfRange);
+        }
+        Ok(readings.to_vec())
+    }
+}
+
+fn report(plugins: &[&dyn Plugin], batch: &Batch) -> Result<String, String> {
+    let mut current = batch.as_slice().to_vec();
+    let mut out = String::new();
+    for plugin in plugins {
+        let before = current.len();
+        current = plugin.apply(&current).map_err(|cause| {
+            format!("stage {}: {}", plugin.name(), cause)
+        })?;
+        out.push_str(&format!("{} {} -> {}\n", plugin.banner(), before, current.len()));
+    }
+    let total: f64 = current.iter().sum();
+    out.push_str(&format!("count {}\ntotal {total}\n", current.len()));
+    Ok(out)
+}
+
+fn main() {
+    let scale = Scale { factor: 2.0 };
+    let drop = DropNegatives;
+    let guard = RejectAbove { limit: 50.0 };
+    let strict = RejectAbove { limit: 40.0 };
+
+    let batch = Batch::try_from([7.0, 21.5, -3.0].as_slice()).unwrap();
+
+    let mut registry: Vec<&dyn Plugin> = Vec::new();
+    registry.push(&scale);
+    registry.push(&drop);
+    registry.push(&guard);
+
+    let text = report(&registry, &batch).unwrap();
+    print!("{text}");
+    assert_eq!(
+        text,
+        "[scale] 3 -> 3\n[drop-negatives] 3 -> 2\n[reject-above] 2 -> 2\ncount 2\ntotal 57\n"
+    );
+
+    let mut tight: Vec<&dyn Plugin> = Vec::new();
+    tight.push(&scale);
+    tight.push(&strict);
+    match report(&tight, &batch) {
+        Ok(text) => print!("{text}"),
+        Err(message) => println!("{message}"),
+    }
+}
+```
+
+3. Output:
+
+```text
+[scale] 3 -> 3
+[drop-negatives] 3 -> 2
+[reject-above] 2 -> 2
+count 2
+total 57
+stage reject-above: out of range
+```
+
+4. The three decisions:
+   1. **Field, not constant.** The limit differs between `guard` and `strict`, two values of the same type. An associated constant is one value per type, so it cannot express this — and it would make `Plugin` non-erasable besides.
+   2. **Validation placement.** Non-emptiness is an invariant of the input, checked once in `Batch::try_from`. The limit check is the plugin's own service and depends on its configuration, so it stays in `apply`. Moving it to `Batch` would require the batch to know every plugin's threshold.
+   3. **Owned registry.** This design borrows: `main` owns the four plugin values and both registries hold references, so the plugins must outlive every report. An owned registry would need an owning pointer to an unsized value — a vector of such pointers — letting a builder return a registry without the caller keeping the plugins alive. That is the next Part; the trait, the error seam and the report text are unchanged by it.
+
+Notes: valid variants include a `Clamp` plugin that cannot fail, a `RejectAbove` that reports the offending value in its error, or a report returning `Vec<String>` instead of one `String`. What is not valid: an associated constant for the threshold; a generic method on `Plugin`; or a hash map for the registry, which would make the report's order unspecified.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state which trait features keep a contract dyn compatible and repair one that is not;
+- [ ] implement a plugin with configuration in a field and a genuinely fallible stage;
+- [ ] predict a pipeline's report and say what changes when stages swap;
+- [ ] choose a legal registry form and build one at runtime;
+- [ ] add stage context with `map_err` where the name is known;
+- [ ] diagnose an engine that outlives the plugins it borrows;
+- [ ] move an input invariant into a boundary newtype without changing a message; and
+- [ ] design an extension and name what the owned-registry upgrade would require.
