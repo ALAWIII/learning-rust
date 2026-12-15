@@ -1,0 +1,471 @@
+---
+title: "Exercises: Adaptors and Consumers"
+description: Seven exercises on adaptor versus consumer classification, map/filter/collect, filter_map, short-circuiting collect, closure parameter types, refactoring loops, and a log-level report.
+page_id: 06.05.02 · exercises
+location: Part 6 · Collections, Strings, Iterators, Closures → 5 · Iterators
+tier: Core
+Prerequisites: 06.05.02 lesson — Adaptors and Consumers
+time: "~60 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Adaptors and Consumers
+
+Seven problems, rising difficulty: classify the surface → build a pipeline → predict a
+chain → read short-circuiting `collect` → diagnose two rejections → refactor a loop → build
+a deterministic log-level report.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Acceptance output is
+given in `text` blocks. Where a chain and a loop are both valid, prefer the one that makes
+the computation's shape clearest.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Adaptor or consumer (comprehension)
+
+Classify each method as adaptor or consumer, and say whether it does work immediately.
+
+| # | Method |
+| --- | --- |
+| 1 | `map` |
+| 2 | `filter` |
+| 3 | `take` |
+| 4 | `inspect` |
+| 5 | `collect` |
+| 6 | `fold` |
+| 7 | `sum` |
+| 8 | `find` |
+
+:::details Hint
+
+Adaptors return iterators. Consumers pull and produce a value or effect.
+
+:::
+
+:::details Solution
+
+1. `map`: adaptor; lazy; no work until pulled.
+2. `filter`: adaptor; lazy.
+3. `take`: adaptor; lazy.
+4. `inspect`: adaptor; lazy; its closure runs only for items pulled.
+5. `collect`: consumer; drives the iterator and builds the target.
+6. `fold`: consumer; visits every item.
+7. `sum`: consumer; visits every item.
+8. `find`: consumer; stops at the first match.
+
+Why it matters: the adaptor/consumer split predicts when side effects run and when
+allocation happens.
+
+:::
+
+## Exercise 2 ★ — Build a pipeline (syntax)
+
+Write a complete program that starts from `[7.0, 21.5, -3.0]`, builds a `Vec<f64>` of the
+non-negative readings doubled, prints it, then prints the sum of the original readings.
+Acceptance — exact output:
+
+```text
+[14.0, 43.0]
+25.5
+```
+
+:::details Hint
+
+Use `copied()` to work with values, `filter` to select, `map` to transform, and `collect`
+to build the vector. The sum is a separate consumer.
+
+:::
+
+:::details Solution
+
+1. Reasoning: selection and transformation are adaptors; collection and summation are
+   consumers. The original array is borrowed, so it remains available for the sum.
+2. Code:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+
+    let positive_doubled: Vec<f64> = readings
+        .iter()
+        .copied()
+        .filter(|value| *value >= 0.0)
+        .map(|value| value * 2.0)
+        .collect();
+    println!("{positive_doubled:?}");
+
+    let sum: f64 = readings.iter().copied().sum();
+    println!("{sum}");
+}
+```
+
+3. Notes: `filter` receives `&f64`, hence `*value`. `map` receives `f64`. The array is not
+   consumed because `iter()` borrows it. Collecting allocates the vector; the adaptor chain
+   itself does not.
+
+:::
+
+## Exercise 3 ★★ — Predict the chain (prediction)
+
+Predict the full output:
+
+```rust
+fn main() {
+    let words = ["alpha", "beta", "gamma", "delta"];
+
+    let picked: Vec<(usize, &str)> = words
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, word)| word.len() > 4)
+        .take(2)
+        .collect();
+    println!("{picked:?}");
+
+    let lengths: Vec<usize> = words.iter().map(|word| word.len()).collect();
+    println!("{lengths:?}");
+}
+```
+
+:::details Hint
+
+Write the lengths first. `enumerate` adds the original index before filtering. `take`
+bounds the result after filtering.
+
+:::
+
+:::details Solution
+
+1. Reasoning: lengths are 5, 4, 5, 5. Filtering keeps indices 0, 2, 3. Taking two keeps
+   indices 0 and 2.
+2. Expected output:
+
+```text
+[(0, "alpha"), (2, "gamma")]
+[5, 4, 5, 5]
+```
+
+3. Notes: the index in `enumerate` is the position in the source, not the position after
+   filtering. `filter`'s closure receives a reference to the tuple, but method calls
+   auto-deref. The second chain maps `&&str` to `usize`; `len` works through the references.
+
+:::
+
+## Exercise 4 ★★★ — Short-circuiting collect (code reading)
+
+Predict the output, then explain why `attempts` is not 3.
+
+```rust
+fn main() {
+    let texts = ["7", "abc", "21.5"];
+    let mut attempts = 0;
+
+    let parsed: Result<Vec<f64>, &'static str> = texts
+        .iter()
+        .map(|text| {
+            attempts += 1;
+            text.parse::<f64>().map_err(|_| "not a number")
+        })
+        .collect();
+    println!("{parsed:?}");
+    println!("attempts {attempts}");
+
+    let values = [Some(7), None, Some(21)];
+    let all: Option<Vec<i32>> = values.into_iter().collect();
+    println!("{all:?}");
+}
+```
+
+:::details Hint
+
+Collecting into `Result` stops at the first `Err`. Collecting into `Option` stops at the
+first `None`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the first parse succeeds, the second fails, and `collect` returns the error
+   without pulling the third item. The `Option` collection sees `None` and returns `None`.
+2. Expected output:
+
+```text
+Err("not a number")
+attempts 2
+None
+```
+
+3. Notes: this is the all-or-nothing policy. If you wanted to skip bad input, use
+   `filter_map(|text| text.parse::<f64>().ok())` instead. The mutable borrow of `attempts`
+   ends when the iterator is dropped after `collect`, so printing it afterwards is legal.
+
+:::
+
+## Exercise 5 ★★★ — Two rejections (error diagnosis)
+
+Both programs are rejected. State the rule for each and give a corrected version.
+
+```rust
+fn main() {
+    let values = [7, -1, 21];
+    let positives: Vec<i32> = values
+        .iter()
+        .copied()
+        .filter(|v| v > 0)
+        .collect();
+    println!("{positives:?}");
+}
+```
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    readings.iter().for_each(|v| {
+        if *v < 0.0 {
+            break;
+        }
+        println!("{v}");
+    });
+}
+```
+
+:::details Hint
+
+The first is about the closure parameter type. The second is about what `break` can target.
+
+:::
+
+:::details Solution
+
+1. First rule: `filter` passes `&i32`, so compare `*v > 0`. Correction:
+
+```rust
+fn main() {
+    let values = [7, -1, 21];
+    let positives: Vec<i32> = values
+        .iter()
+        .copied()
+        .filter(|v| *v > 0)
+        .collect();
+    println!("{positives:?}");
+}
+```
+
+Expected output:
+
+```text
+[7, 21]
+```
+
+2. Second rule: `break` inside a closure cannot break an outer loop. `for_each` is a
+   consumer taking a closure, not a loop form. Correction:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    for v in readings.iter().copied() {
+        if v < 0.0 {
+            break;
+        }
+        println!("{v}");
+    }
+}
+```
+
+Expected output:
+
+```text
+7
+21.5
+```
+
+3. Notes: if the goal is only to find the first negative, use
+   `readings.iter().copied().find(|v| *v < 0.0)`. Choose the consumer that matches the
+   stopping condition.
+
+:::
+
+## Exercise 6 ★★★ — Refactor the loop (refactoring)
+
+Refactor this function into an iterator chain without changing its output.
+
+```rust
+fn non_empty_upper(words: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in words {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_uppercase());
+        }
+    }
+    out
+}
+```
+
+Acceptance: `non_empty_upper(&[" alpha ", "", "beta", "  "])` returns
+`["ALPHA", "BETA"]`.
+
+:::details Hint
+
+`filter_map` can trim, reject empty strings, and produce the uppercase string in one step.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the loop does selection and transformation together. `filter_map` expresses
+   exactly that: return `None` to drop, `Some(value)` to keep.
+2. Code:
+
+```rust
+fn non_empty_upper(words: &[&str]) -> Vec<String> {
+    words
+        .iter()
+        .filter_map(|word| {
+            let trimmed = word.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_uppercase())
+            }
+        })
+        .collect()
+}
+
+fn main() {
+    println!("{:?}", non_empty_upper(&[" alpha ", "", "beta", "  "]));
+}
+```
+
+Expected output:
+
+```text
+["ALPHA", "BETA"]
+```
+
+3. Notes: `to_uppercase` allocates a new `String`; the chain does not remove that cost. A
+   `filter` followed by `map` is also valid, but it trims twice unless you structure it
+   carefully. `filter_map` keeps the trim in one place.
+
+:::
+
+## Exercise 7 ★★★★ — A deterministic level report (integrated, open-ended)
+
+Build `report(lines: &[&str]) -> Vec<(String, usize)>` that counts the first word of each
+non-empty line and returns the counts in alphabetical order. Then find the first line whose
+level is `WARN` or `ERROR`. Use iterator adaptors and consumers where they clarify the
+shape. Acceptance — this program:
+
+```rust
+fn main() {
+    let lines = [
+        "INFO auth ok",
+        "WARN disk full",
+        "INFO auth logout",
+        "ERROR db down",
+        "   ",
+        "WARN cache evicted",
+    ];
+    for (level, count) in report(&lines) {
+        println!("{level} {count}");
+    }
+    let first_alert = lines
+        .iter()
+        .copied()
+        .find(|line| matches!(level(line), "WARN" | "ERROR"));
+    println!("{first_alert:?}");
+}
+```
+
+prints exactly:
+
+```text
+ERROR 1
+INFO 2
+WARN 2
+Some("WARN disk full")
+```
+
+Name one alternative design and its trade-off.
+
+:::details Hint
+
+Use `fold` to accumulate into a `BTreeMap`, then `collect` the map into a vector. `find`
+short-circuits for the first alert.
+
+:::
+
+:::details Solution
+
+1. Reasoning: counting is an accumulation, so `fold` fits. Alphabetical order comes from
+   `BTreeMap`, not from sorting afterwards. The first alert is a search, so `find` fits.
+2. Code:
+
+```rust
+use std::collections::BTreeMap;
+
+fn level(line: &str) -> &str {
+    line.split_whitespace().next().unwrap_or("")
+}
+
+fn report(lines: &[&str]) -> Vec<(String, usize)> {
+    let counts = lines
+        .iter()
+        .copied()
+        .map(level)
+        .filter(|level| !level.is_empty())
+        .fold(BTreeMap::<&str, usize>::new(), |mut acc, level| {
+            *acc.entry(level).or_insert(0) += 1;
+            acc
+        });
+
+    counts
+        .into_iter()
+        .map(|(level, count)| (level.to_string(), count))
+        .collect()
+}
+
+fn main() {
+    let lines = [
+        "INFO auth ok",
+        "WARN disk full",
+        "INFO auth logout",
+        "ERROR db down",
+        "   ",
+        "WARN cache evicted",
+    ];
+    for (level, count) in report(&lines) {
+        println!("{level} {count}");
+    }
+    let first_alert = lines
+        .iter()
+        .copied()
+        .find(|line| matches!(level(line), "WARN" | "ERROR"));
+    println!("{first_alert:?}");
+}
+```
+
+3. Notes: the blank line produces an empty level and is filtered out. The map borrows the
+   input lines; the final vector owns the level strings because the report should outlive
+   the borrow if needed. Alternatives: a `HashMap` plus a sorted key vector gives the same
+   output but adds an ordering step; a plain `for` loop with a `BTreeMap` is also clear and
+   may be preferable if the accumulation grows more branches. What is not acceptable is
+   collecting into a `HashMap` and printing its iteration order directly.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] classify iterator methods as adaptors or consumers;
+- [ ] build a map/filter/collect pipeline with the right closure parameter types;
+- [ ] predict enumerate/filter/take output;
+- [ ] explain short-circuiting collect into Result and Option;
+- [ ] diagnose filter reference errors and break-inside-for_each;
+- [ ] refactor a selection-and-transformation loop into filter_map; and
+- [ ] build a deterministic report with fold, collect and find.

@@ -1,0 +1,567 @@
+---
+title: Adaptors and Consumers
+description: Iterator adaptors and consumers — map, filter, fold, collect, and how lazy chains compare with hand-written loops.
+page_id: 06.05.02
+location: Part 6 · Collections, Strings, Iterators, Closures → 5 · Iterators
+tier: Core
+Prerequisites: 06.05.01 — The Iterator Trait and Laziness
+time: "~50 min lesson + ~60 min exercises"
+format: Code and pipelines — you replace loops with iterator chains and compare output
+---
+
+# Adaptors and Consumers
+
+The previous page opened the box: an iterator is a cursor, and `for` is a consumer that
+pulls from it. This page names the rest of the machinery. You will transform items, drop
+some, combine sources, stop early, and finally turn a pipeline into a value. The goal is not
+to replace every loop. The goal is to recognize the shape of a computation and choose the
+clearest form for it.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Distinguish lazy adaptors from consumers that drive an iterator.
+2. Use `map`, `filter`, `filter_map`, `copied`, `enumerate`, `zip`, `take`, `skip` and `inspect`.
+3. Use consumers: `collect`, `fold`, `sum`, `count`, `min`, `max`, `find`, `any`, `all`, `for_each`.
+4. Collect into `Vec`, `String`, maps, `Result` and `Option`, and say which cases short-circuit.
+5. Replace a hand-written loop with a chain when the chain is clearer, and keep the loop when it is not.
+6. Explain the zero-cost model honestly: no runtime layer, but not a guarantee of identical speed.
+
+:::note What you will run
+
+Every program is complete; type it into your own project and run it with `cargo run` — the
+only command reminder on this page. `collect` is now available; it was deliberately deferred
+until this page. Expected output is given in `text` blocks. Where a chain and a loop are both
+shown, they produce the same result unless the text says otherwise.
+
+:::
+
+## 1. Why a pipeline is not just a shorter loop
+
+A hand-written loop often does three jobs at once:
+
+1. **Transform** each item.
+2. **Select** which items matter.
+3. **Finish** by accumulating, searching, or building a collection.
+
+When those jobs are tangled together, the index arithmetic and the mutation of the result
+hide the actual computation. An iterator pipeline separates them:
+
+```text
+source → adaptors → consumer
+```
+
+The source produces items. Adaptors describe transformations and selections. The consumer
+pulls and produces the final answer. Because adaptors are lazy, the whole chain still does
+one item's worth of work at a time — no intermediate vectors unless you ask for them.
+
+That separation is the payoff. It is also the limit: if the computation needs complex
+branching, early `return`, or named intermediate state, a loop may still be the clearer
+tool. Idiomatic Rust is not "always chain"; it is "make the shape visible."
+
+## 2. Mental model: adaptors describe, consumers drive
+
+| Kind | Examples | What it returns | When work happens |
+| --- | --- | --- | --- |
+| Source | `iter`, `into_iter`, `chars`, `split_whitespace` | an iterator | when pulled |
+| Adaptor | `map`, `filter`, `take`, `inspect` | another iterator | when the new iterator is pulled |
+| Consumer | `collect`, `fold`, `sum`, `find`, `for_each` | a value or effect | immediately, by pulling |
+
+A chain like this:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut pipeline = readings.iter().copied().map(|value| value * 2.0);
+    println!("built");
+    println!("{:?}", pipeline.next());
+}
+```
+
+Expected output:
+
+```
+built
+Some(14.0)
+```
+
+The type of `pipeline` is a nested struct, conceptually:
+
+```rust
+Map<Copied<Iter<'_, f64>>, closure>
+```
+
+You do not write that type. The compiler builds it, specializes it, and usually inlines
+the closure calls. There is no heap allocation just because the chain has three stages.
+Allocation happens when a consumer asks for an owned container, such as `collect` into a
+`Vec` or `String`.
+
+Two ownership rules carry through every adaptor:
+
+1. `iter()` borrows the collection; the pipeline holds that borrow.
+2. `into_iter()` consumes the collection; the pipeline owns the items.
+
+If you need the collection afterwards, borrow. If you are done with it, consume. The
+adaptor chain does not change that decision; it inherits it.
+
+## 3. Adaptors: transform, select, combine
+
+Program A transforms and selects:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+
+    let doubled: Vec<f64> = readings
+        .iter()
+        .copied()
+        .map(|value| value * 2.0)
+        .collect();
+    println!("{doubled:?}");
+
+    let non_negative: Vec<f64> = readings
+        .iter()
+        .copied()
+        .filter(|value| *value >= 0.0)
+        .collect();
+    println!("{non_negative:?}");
+}
+```
+
+Expected output:
+
+```text
+[14.0, 43.0, -6.0]
+[7.0, 21.5]
+```
+
+`copied()` turns an iterator of `&T` into an iterator of `T` when `T` is `Copy`.
+`cloned()` does the same by calling `clone()`, which may allocate. `map` receives each item
+by value; `filter` receives a reference to the item, which is why its closure writes
+`*value`.
+
+`filter_map` combines selection and transformation when the transformation itself may fail
+or be absent:
+
+```rust
+fn main() {
+    let texts = ["7", "abc", "21.5", "-3"];
+    let readings: Vec<f64> = texts
+        .iter()
+        .filter_map(|text| text.parse::<f64>().ok())
+        .collect();
+    println!("{readings:?}");
+    let sum: f64 = readings.iter().copied().sum();
+    println!("{sum}");
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+25.5
+```
+
+`ok()` converts the `Result` into an `Option`, discarding the error. `filter_map` keeps the
+`Some` values and drops the `None`s. This is a policy choice: skip bad input. If bad input
+should fail the whole operation, collect into a `Result` instead — shown below.
+
+Program C combines sources and bounds the work:
+
+```rust
+fn main() {
+    let words = ["alpha", "beta", "gamma", "delta"];
+
+    let seen: Vec<&str> = words
+        .iter()
+        .copied()
+        .inspect(|word| println!("seen {word}"))
+        .take(2)
+        .collect();
+    println!("{seen:?}");
+
+    let numbered: Vec<(usize, &str)> = words.iter().copied().enumerate().collect();
+    println!("{numbered:?}");
+
+    let paired: Vec<(&str, i32)> = words.iter().copied().zip([1, 2, 3]).collect();
+    println!("{paired:?}");
+}
+```
+
+Expected output:
+
+```rust
+seen alpha
+seen beta
+["alpha", "beta"]
+[(0, "alpha"), (1, "beta"), (2, "gamma"), (3, "delta")]
+[("alpha", 1), ("beta", 2), ("gamma", 3)]
+```
+
+`inspect` is a debugging window: it sees a reference to each item and passes it through
+unchanged. Because it is lazy, only the two items pulled by `take(2)` are printed.
+`enumerate` adds a counter. `zip` stops when either source stops, which is why the fourth
+word has no pair.
+
+Common adaptors:
+
+| # | Adaptor | Effect |
+| --- | --- | --- |
+| 1 | `map` | transform each item |
+| 2 | `filter` | keep items whose predicate is true |
+| 3 | `filter_map` | transform and keep only `Some` results |
+| 4 | `copied` / `cloned` | turn references into values |
+| 5 | `enumerate` | pair each item with its index |
+| 6 | `zip` | pair items from two iterators |
+| 7 | `take` / `skip` | bound or offset the sequence |
+| 8 | `inspect` | observe without changing |
+| 9 | `rev` | reverse a double-ended iterator |
+
+`rev` requires an iterator that can move from both ends; not every iterator can. The trait
+bounds are reading shapes for now.
+
+## 4. Consumers: finish the computation
+
+A consumer pulls. Some consumers visit every item; some stop early.
+
+```rust
+fn main() {
+    let readings = [7, 21, -3, 12];
+
+    println!("{}", readings.iter().copied().sum::<i32>());
+    println!("{}", readings.iter().count());
+    println!("{:?}", readings.iter().copied().min());
+    println!("{:?}", readings.iter().copied().max());
+    println!("{:?}", readings.iter().copied().find(|value| *value < 0));
+    println!("{}", readings.iter().copied().any(|value| value < 0));
+    println!("{}", readings.iter().copied().all(|value| value < 100));
+
+    let product = readings.iter().copied().fold(1, |acc, value| acc * value);
+    println!("{product}");
+}
+```
+
+Expected output:
+
+```text
+37
+4
+Some(-3)
+Some(21)
+Some(-3)
+true
+true
+-5292
+```
+
+`sum`, `count`, `min`, `max` and `fold` visit the whole iterator. `find`, `any` and `all`
+can stop early. `min` and `max` require a total order; floats do not provide one, so use
+integers here or an explicit ordering policy later.
+
+`fold` is the general accumulator. It takes an initial value and a closure that combines
+the accumulator with each item. Specialized consumers such as `sum` and `count` are usually
+clearer when they fit; `fold` is for the cases they do not cover.
+
+`collect` turns an iterator into a collection. The target type decides what is built:
+
+```rust
+use std::collections::BTreeMap;
+
+fn main() {
+    let text = "héllo world";
+    let reversed: String = text.chars().rev().collect();
+    let no_spaces: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    println!("{reversed}");
+    println!("{no_spaces}");
+
+    let pairs = [("C-3", 1), ("A-1", 3), ("B-2", 2)];
+    let stock: BTreeMap<&str, u32> = pairs.into_iter().collect();
+    println!("{stock:?}");
+
+    let rendered: Vec<String> = stock
+        .iter()
+        .map(|(sku, count)| format!("{sku} {count}"))
+        .collect();
+    println!("{rendered:?}");
+}
+```
+
+Expected output:
+
+```text
+dlrow olléh
+hélloworld
+{"A-1": 3, "B-2": 2, "C-3": 1}
+["A-1 3", "B-2 2", "C-3 1"]
+```
+
+`collect` can also build `Result` and `Option` containers, and those cases short-circuit:
+
+```rust
+fn parse(text: &str) -> Result<f64, &'static str> {
+    text.trim()
+        .parse::<f64>()
+        .map_err(|_| "not a number")
+}
+
+fn main() {
+    let good = ["7", "21.5", "-3"];
+    let bad = ["7", "abc", "-3"];
+
+    let parsed: Result<Vec<f64>, &'static str> =
+        good.iter().copied().map(parse).collect();
+    println!("{parsed:?}");
+
+    let parsed: Result<Vec<f64>, &'static str> =
+        bad.iter().copied().map(parse).collect();
+    println!("{parsed:?}");
+
+    let values = [Some(7), Some(21), Some(-3)];
+    let all: Option<Vec<i32>> = values.into_iter().collect();
+    println!("{all:?}");
+
+    let values = [Some(7), None, Some(-3)];
+    let all: Option<Vec<i32>> = values.into_iter().collect();
+    println!("{all:?}");
+}
+```
+
+Expected output:
+
+```text
+Ok([7.0, 21.5, -3.0])
+Err("not a number")
+Some([7, 21, -3])
+None
+```
+
+Collecting into `Result<Vec<_>, _>` stops at the first error. Collecting into
+`Option<Vec<_>>` stops at the first `None`. This is the all-or-nothing policy. The
+`filter_map` version above is the skip-bad-input policy. Choose deliberately.
+
+Common consumers:
+
+| # | Consumer | Result | Stops early? |
+| --- | --- | --- | --- |
+| 1 | `collect` | a collection or `Result`/`Option` of one | depends on target |
+| 2 | `fold` | one accumulated value | no |
+| 3 | `sum` / `product` | numeric accumulation | no |
+| 4 | `count` | number of items | no |
+| 5 | `min` / `max` | extreme item, if any | no |
+| 6 | `find` | first matching item | yes |
+| 7 | `position` | index of first match | yes |
+| 8 | `any` / `all` | boolean test | yes |
+| 9 | `for_each` | side effect per item | no |
+
+`for_each` is a consumer, but it is not a loop replacement when you need control flow.
+You cannot `break` or `continue` out of the surrounding loop from inside its closure.
+Use `for`, `find`, or `take_while` when the stopping condition matters.
+
+## 5. Chains versus loops
+
+Both forms below are correct. The chain names the shape; the loop names the steps.
+
+```rust
+fn level(line: &str) -> &str {
+    line.split_whitespace().next().unwrap_or("")
+}
+
+fn main() {
+    let lines = [
+        "INFO auth ok",
+        "WARN disk full",
+        "ERROR db down",
+        "INFO cache warm",
+    ];
+
+    let alerts: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| matches!(level(line), "WARN" | "ERROR"))
+        .collect();
+    println!("{alerts:?}");
+
+    let first_error = lines.iter().copied().find(|line| level(line) == "ERROR");
+    println!("{first_error:?}");
+
+    let mut info_count = 0;
+    for line in lines {
+        if level(line) == "INFO" {
+            info_count += 1;
+        }
+    }
+    println!("info {info_count}");
+}
+```
+
+Expected output:
+
+```text
+["WARN disk full", "ERROR db down"]
+Some("ERROR db down")
+info 2
+```
+
+Use a chain when the computation is a straight-line transformation, selection, or search.
+Use a loop when the body needs to branch heavily, return from the enclosing function,
+update several pieces of state, or explain itself with named intermediate bindings.
+A chain that needs five nested closures is not automatically better than the loop it
+replaced.
+
+## 6. Engineering notes and the performance model
+
+**Name the consumer first.** When reading a pipeline, find the part that pulls: `collect`,
+`fold`, `find`, `for`, or another consumer. Everything before it is a description of work.
+If there is no consumer, the work does not happen.
+
+**Do not collect intermediate stages.** `iter().map(...).filter(...).collect()` builds one
+result. `iter().map(...).collect::<Vec<_>>().into_iter().filter(...).collect()` builds an
+extra vector for no reason unless you needed that owned snapshot.
+
+**Order adaptors by cost and selectivity.** If a cheap predicate drops most items, filter
+before doing expensive work. If the predicate needs the transformed value, map first.
+There is no universal rule; the right order depends on the data.
+
+**Prefer specialized consumers when they say the intent.** `sum` is clearer than a fold
+that adds. `any` is clearer than a fold that ORs. Use `fold` when the accumulation is
+genuinely custom.
+
+**Side effects belong in `inspect` or `for_each`, not hidden in `map`.** A `map` closure
+that logs, mutates external state, or panics is harder to reason about. `inspect` exists
+for observation; `for_each` exists for effects.
+
+The zero-cost model is precise but not magical:
+
+1. Iterator pipelines are ordinary structs and method calls, not a runtime interpreter.
+2. Closures are specialized and usually inlined.
+3. No allocation happens unless a consumer allocates.
+4. Bounds checks and branch prediction still exist; the compiler may remove some, not all.
+5. Release builds are the meaningful comparison. Debug builds keep checks and inhibit
+   inlining.
+
+The honest claim is that iterator chains usually compile to code comparable to a
+hand-written loop, while expressing the shape more clearly. The dishonest claim is that
+every chain is faster than every loop. Measure when it matters.
+
+## 7. Common misconceptions
+
+:::warning Iterator::map and Option::map are the same method
+
+They share a name and a transformation idea, but they live on different types.
+`Option::map` transforms one possibly-absent value immediately. `Iterator::map` builds a
+lazy iterator that transforms each item when pulled. Check the receiver before reasoning
+about behavior.
+
+:::
+
+:::warning filter's closure receives the item by value
+
+`Iterator::filter` passes a reference to the item. On an iterator of `i32`, the closure
+receives `&i32`, so the comparison usually needs `*value`. `map`, by contrast, receives the
+item by value.
+
+:::
+
+:::warning collect is free
+
+`collect` builds the target collection. Collecting into `Vec`, `String`, or a map allocates.
+Collecting into `Result` or `Option` may short-circuit. The adaptor chain before it is lazy;
+the consumer is where the cost lands.
+
+:::
+
+:::warning Iterator chains are always faster than loops
+
+They usually compile to comparable code, but "always" is not a performance model. Data
+shape, inlining, bounds checks, and allocation matter. Prefer the clearer form, then measure
+the hot path in a release build.
+
+:::
+
+:::warning for_each can break or continue
+
+`for_each` takes a closure. `break` and `continue` inside that closure do not control an
+outer loop. Use a `for` loop when you need loop control flow, or a consumer such as `find`
+when you need the first match.
+
+:::
+
+:::warning fold is always the most idiomatic consumer
+
+`fold` is general, but generality can hide intent. If `sum`, `count`, `any`, or `find`
+says exactly what you mean, use it. Reach for `fold` when the accumulation is genuinely
+custom.
+
+:::
+
+## 8. Summary
+
+1. Adaptors are lazy and return iterators; consumers pull and produce a value or effect.
+2. `map` transforms, `filter` selects, `filter_map` does both with `Option`, and
+   `copied`/`cloned` turn references into values.
+3. `enumerate`, `zip`, `take`, `skip`, `inspect` and `rev` shape the sequence.
+4. `collect` builds a target collection; `Result` and `Option` targets short-circuit.
+5. `fold` is the general accumulator; specialized consumers are clearer when they fit.
+6. Chains and loops are both idiomatic. Choose the form that makes the computation's shape
+   visible, and measure performance where it matters.
+
+### Self-check
+
+1. Is `take(10)` a consumer?
+
+:::details Solution
+
+1. No. It is an adaptor: it returns a new iterator.
+2. It does no work until a consumer pulls.
+3. It bounds how many items the consumer can receive.
+
+:::
+
+2. Why does `filter(|value| value > 0)` often fail on an iterator of integers?
+
+:::details Solution
+
+1. `filter` passes `&i32`, not `i32`.
+2. The comparison needs `*value > 0`.
+3. `map` would receive the integer by value.
+
+:::
+
+3. What does `collect::<Result<Vec<_>, _>>()` do on the first error?
+
+:::details Solution
+
+1. It stops pulling and returns `Err`.
+2. Later items are not processed.
+3. This is the all-or-nothing policy, unlike `filter_map` which skips failures.
+
+:::
+
+4. A pipeline is built but never consumed. How many closure calls happen?
+
+:::details Solution
+
+1. Zero.
+2. Adaptors are descriptions of work, not executed work.
+3. The unused iterator is `#[must_use]`, so the compiler warns.
+
+:::
+
+5. When is a `for` loop better than a chain?
+
+:::details Solution
+
+1. When the body needs early `return`, complex branching, or several named state updates.
+2. When a chain would need nested closures that obscure the logic.
+3. Idiomatic means clear, not shortest.
+
+:::
+
+## 9. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: Iterator](https://doc.rust-lang.org/std/iter/trait.Iterator.html) — the full adaptor and consumer surface, with closure parameter types.
+2. [std: iter module](https://doc.rust-lang.org/std/iter/) — sources, traits and helper functions.
+3. [The Book, ch. 13.2: Iterators](https://doc.rust-lang.org/book/ch13-02-iterators.html) — tutorial framing of lazy pipelines.
+4. [The Book, ch. 13.4: Performance](https://doc.rust-lang.org/book/ch13-04-performance.html) — the loops-versus-iterators comparison.
