@@ -1,0 +1,478 @@
+---
+title: Generics
+description: Type parameters on functions, structs, enums and impl blocks; inference and the turbofish; monomorphization and its costs; const generics over array lengths.
+page_id: 07.01.01
+location: Part 7 · Generics and Traits → 1 · Generics
+tier: Core
+Prerequisites: "06.07.01 — Mini-project P4: Log Analyzer"
+time: "~55 min lesson + ~70 min exercises"
+format: Concepts and runnable programs — you write generic items and watch the compiler specialize them
+---
+
+# Generics
+
+You have been using generics since Part 04. Every `Option<f64>`, every `Result<f64, &'static str>`, every `Vec<f64>` and `HashMap<String, u32>` filled a type parameter that someone else declared. This page puts you on the other side of the angle brackets: you declare the parameters, and you learn what the compiler does with them. The payoff is immediate — the concrete helpers you have been writing one type at a time collapse into a single item that works for every type.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Declare type parameters on functions, structs, enums and `impl` blocks.
+2. Supply type arguments by inference and by turbofish, and say when each is required.
+3. Explain monomorphization and split its costs into compile time, binary size and runtime.
+4. Write generic code that uses only operations valid for every type, and recognize when a guarantee is missing.
+5. Read the standard library's generic signatures as ordinary items, not compiler magic.
+6. Use a const generic parameter to accept arrays of any length.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run`. Programs are labelled A–F; each is self-contained, so you never need a previous page's project. No dependencies, no flags.
+
+:::
+
+## 1. Why generics exist
+
+Start with a small task you have done before: return the first element of a slice, or `None` if it is empty. Here it is for readings, and again for the roster's counts.
+
+Program A — the same algorithm, written twice:
+
+```rust
+fn first_reading(readings: &[f64]) -> Option<&f64> {
+    if readings.is_empty() {
+        None
+    } else {
+        Some(&readings[0])
+    }
+}
+
+fn first_count(counts: &[u32]) -> Option<&u32> {
+    if counts.is_empty() {
+        None
+    } else {
+        Some(&counts[0])
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let counts = [3u32, 2, 1];
+
+    if let Some(value) = first_reading(&readings) {
+        println!("{value}");
+    }
+    if let Some(count) = first_count(&counts) {
+        println!("{count}");
+    }
+}
+```
+
+```text
+7
+3
+```
+
+The two bodies are character-for-character identical. Only the element type differs. Nothing about "take the first element, if there is one" cares whether the elements are `f64`, `u32`, or something you define tomorrow. Yet the type system, as you have used it so far, forces one copy per type. Write a third copy for labels and you own three places to fix when the logic changes.
+
+Other languages answer this differently. You can duplicate by hand or with macros. You can accept a universal runtime type — an `Object`, an `any` — and give up static knowledge of what you hold. Or you can generate code per type. Rust's answer is to make the type itself a parameter: declare it once, let the compiler fill it in at each use, and keep full static checking. That is what the rest of this page builds.
+
+The concrete helpers were not wrong. For a single type, a concrete signature is the clearest thing you can write. The cost appears the moment a second type needs the same logic — and that is exactly when a parameter earns its place.
+
+## 2. Mental model: one item, many types
+
+A **type parameter** is a placeholder, declared in angle brackets, that stands for a type to be supplied later. An item with type parameters is written once and usable uniformly at many types; the property is called **parametric polymorphism**. The concrete type supplied for a parameter is a **type argument**.
+
+Two facts shape everything else:
+
+1. The body is checked **once**, against the signature — not once per use. When you write `fn first<T>(...)`, the compiler verifies the body for an unknown `T`, before any call exists.
+2. Therefore the body may only use operations that are valid for **every** type `T` could be. Moving a value, borrowing it, storing it, returning it, wrapping it in `Option` — these work for all types. Comparing two `T`s with `>` does not, because not every type is comparable. You will feel this constraint in the exercises, and the next pages lift it with bounds.
+
+### The shapes you already use are ordinary items
+
+Here are the standard library's declarations, as documented. They are reading shapes; you are not expected to write the `pub` plumbing yet.
+
+```rust
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+```
+
+There is no compiler magic in `Option<T>`. It is a generic enum with one type parameter, exactly like one you could declare yourself. `Result<T, E>` has two: the success type and the error type. `Vec<T>` is a generic struct; `HashMap<K, V>` has two, conventionally named for key and value. When you wrote `Option<f64>` in Part 04, you supplied `f64` as the type argument for `T`.
+
+### What the compiler does with a generic item
+
+The language promises static, per-type checking: each use is validated at its concrete type, and generic code carries no runtime type tags. *How* the compiler delivers that is an implementation choice. rustc's choice is **monomorphization**: it looks at every concrete type a generic item is used with and generates one specialized copy per type, then binds each call site to its copy.
+
+```mermaid
+flowchart TD
+    S["Generic source: fn first with type parameter T"] --> K["rustc checks the body once, for an unknown T"]
+    K --> M["Monomorphization: one specialized copy per concrete type used"]
+    M --> F["Copy for T = f64"]
+    M --> U["Copy for T = u32"]
+    F --> CF["Call with readings binds to the f64 copy"]
+    U --> CU["Call with counts binds to the u32 copy"]
+```
+
+Each **instantiation** is one of those concrete copies. Because the copies are concrete, the optimizer can inline them and treat them exactly like hand-written code. The consequence is the headline: generics add no runtime indirection and no boxing. The price is paid earlier — more copies mean more to compile and more machine code in the binary. Keep "one copy per type" as rustc's documented strategy, not a language guarantee; the guarantee is the static semantics.
+
+## 3. Mechanics: declaring and supplying parameters
+
+### Declaring a type parameter on a function
+
+Put the parameter list between the name and the value parameters. Program B is Program A's two helpers merged into one.
+
+Program B — one generic function serves both element types:
+
+```rust
+fn first<T>(items: &[T]) -> Option<&T> {
+    if items.is_empty() {
+        None
+    } else {
+        Some(&items[0])
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let counts = [3u32, 2, 1];
+    let empty: [f64; 0] = [];
+
+    if let Some(value) = first(&readings) {
+        println!("{value}");
+    }
+    if let Some(count) = first(&counts) {
+        println!("{count}");
+    }
+    println!("{:?}", first(&empty));
+}
+```
+
+```text
+7
+3
+None
+```
+
+Read the signature as: "for any type `T`, `first` takes a slice of `T` and returns an `Option` of a reference to `T`." At `first(&readings)`, inference picks `T = f64`; at `first(&counts)`, `T = u32`. You never wrote those arguments — the compiler derived them from the value arguments. The mirror-image `last` is yours to write in the exercises.
+
+### Supplying arguments explicitly: the turbofish
+
+Inference usually suffices, but sometimes the type argument cannot be derived from the value arguments. `str::parse` is the canonical case: its type parameter is the *output* type, and the input `&str` says nothing about it. You met the turbofish with `collect`; here it is on `parse`.
+
+Program C — the turbofish supplies what inference cannot:
+
+```rust
+fn main() {
+    let text = "21.5";
+
+    let as_float = text.parse::<f64>().unwrap_or(-999.0);
+    let as_int = text.parse::<i32>().unwrap_or(0);
+    println!("{as_float}");
+    println!("{as_int}");
+
+    let readings = [7.0, 21.5, -3.0];
+    let doubled = readings.iter().map(|x| x * 2.0).collect::<Vec<_>>();
+    println!("{doubled:?}");
+}
+```
+
+```text
+21.5
+0
+[14.0, 43.0, -6.0]
+```
+
+`"21.5"` parses cleanly as `f64` and fails as `i32`, so the fallbacks differ. An annotation is an alternative to the turbofish: `let as_float: f64 = text.parse().unwrap_or(-999.0);` gives inference the same information. In `collect::<Vec<_>>`, the `_` asks the compiler to infer the element type from the iterator while you name the container. The turbofish does not change what a function does; it only supplies type arguments.
+
+### Multiple parameters and naming conventions
+
+An item may declare several parameters. `Result<T, E>` and `HashMap<K, V>` are the familiar two-parameter shapes. By convention, a single general parameter is `T`; an error type is `E`; a key and value are `K` and `V`. These are conventions, not keywords — any identifier works, but short UpperCamelCase names are what readers expect.
+
+### Parameters on structs, enums and impl blocks
+
+Structs and enums take parameters the same way functions do. An `impl` block must declare the parameters it uses, directly after `impl`. You can also implement methods for one concrete instantiation only. Program D shows both forms.
+
+Program D — a generic struct, a generic impl, and a concrete impl:
+
+```rust
+#[derive(Debug)]
+struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+impl<T> Pair<T> {
+    fn new(first: T, second: T) -> Self {
+        Pair { first, second }
+    }
+    fn first(&self) -> &T {
+        &self.first
+    }
+    fn second(&self) -> &T {
+        &self.second
+    }
+}
+
+impl Pair<f64> {
+    fn spread(&self) -> f64 {
+        self.second - self.first
+    }
+}
+
+fn main() {
+    let temps = Pair::new(7.0, 21.5);
+    println!("{:?}", temps);
+    println!("{}", temps.spread());
+
+    let skus = Pair::new("A-1", "B-2");
+    println!("{:?}", skus);
+    println!("{}", skus.first());
+}
+```
+
+```text
+Pair { first: 7.0, second: 21.5 }
+14.5
+Pair { first: "A-1", second: "B-2" }
+A-1
+```
+
+`impl<T> Pair<T>` defines methods for *every* instantiation. `impl Pair<f64>` defines `spread` only where `T` is `f64`; calling `skus.spread()` would be rejected, because `Pair<&str>` has no such method. The arithmetic in `spread` is concrete `f64` subtraction — no guarantee about a general `T` is needed. The `#[derive(Debug)]` writes the `Debug` impl for you and adds the requirement that `T` itself implements `Debug`; writing such requirements by hand is the next pages' topic.
+
+A generic enum is the same idea. Program E is a one-value container you could use instead of `Option` when you want your own name for the absence case.
+
+Program E — a generic enum with a method that needs no guarantees:
+
+```rust
+enum Slot<T> {
+    Empty,
+    Full(T),
+}
+
+impl<T> Slot<T> {
+    fn unwrap_or(self, fallback: T) -> T {
+        match self {
+            Slot::Full(value) => value,
+            Slot::Empty => fallback,
+        }
+    }
+}
+
+fn main() {
+    let reading: Slot<f64> = Slot::Full(21.5);
+    let missing: Slot<f64> = Slot::Empty;
+    println!("{}", reading.unwrap_or(-999.0));
+    println!("{}", missing.unwrap_or(-999.0));
+}
+```
+
+```text
+21.5
+-999
+```
+
+`unwrap_or` moves a `T` out or returns the fallback `T`. Both operations are valid for every type, so no bound is needed. This is precisely how the standard library's `Option::unwrap_or` is shaped.
+
+### Lifetimes and type parameters together
+
+A struct may carry both kinds of parameter. Lifetimes come first, then type and const parameters. Here is a borrowed window over a slice — the lifetime rules from Part 03 apply unchanged.
+
+```rust
+struct Window<'a, T> {
+    items: &'a [T],
+}
+
+impl<'a, T> Window<'a, T> {
+    fn new(items: &'a [T]) -> Self {
+        Window { items }
+    }
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let window = Window::new(&readings);
+    println!("{}", window.len());
+}
+```
+
+```text
+3
+```
+
+`Window<'a, T>` borrows a slice of some element type for some region. The two parameters are independent: the lifetime says how long the borrow lives, the type says what is borrowed. Later in this Part you will combine them in more demanding ways.
+
+### Const parameters: generic over a value, not a type
+
+Arrays taught you that the length is part of the type: `[f64; 3]` and `[f64; 5]` are different types. A **const generic parameter** lets one item accept any length. It is declared `const N: usize` and takes a constant *value* rather than a type. Const parameters may be integers, `bool` or `char`; the array-length case uses `usize`.
+
+Program F — one function, any array length:
+
+```rust
+fn mean_of<const N: usize>(readings: [f64; N]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let total: f64 = readings.iter().sum();
+    Some(total / readings.len() as f64)
+}
+
+fn main() {
+    let three = [7.0, 21.5, -3.0];
+    let one = [21.5];
+    let none: [f64; 0] = [];
+
+    println!("{:?}", mean_of(three));
+    println!("{:?}", mean_of(one));
+    println!("{:?}", mean_of(none));
+}
+```
+
+```text
+Some(8.5)
+Some(21.5)
+None
+```
+
+`N` is inferred from the argument: `3`, `1`, `0`. The element type stays concrete `f64`, so the arithmetic needs no guarantee about a general type. This is the machinery behind `[T; N]` itself. Const generics go much deeper — computing with them at compile time is a later topic; here you only need the length-generic shape.
+
+## 4. Worked examples
+
+The programs above are the worked examples for this page: A (the duplication problem), B (the generic merge), C (turbofish), D (generic and concrete impls), E (a generic enum), F (a const parameter). Three habits tie them together.
+
+1. **Reach for a parameter when a second type needs the same logic.** Program A's two bodies became Program B's one. The trigger was duplication, not speculation.
+2. **Keep the body within what every type allows.** `first` borrows and wraps; `Slot::unwrap_or` moves; `mean_of` does concrete `f64` arithmetic. None of them compares, prints or clones a general `T`.
+3. **Let inference work; reach for the turbofish only when it cannot.** `first(&readings)` needs no annotation; `parse::<f64>()` does, because the output type is not determined by the input.
+
+A fourth habit is reading, not writing. With parameters understood, the standard library's signatures stop being opaque. `Vec<T>`, `HashMap<K, V>`, `Option<&T>`, `fn first<T>(items: &[T]) -> Option<&T>` are now sentences you can parse. One wrinkle worth naming: the docs show `Vec` as `Vec<T, A = Global>` — a second, *defaulted* parameter for the allocator. The default covers every use in this book; you can ignore it until allocators are covered much later. A defaulted parameter is simply one you may omit.
+
+## 5. Engineering notes
+
+### The cost model, split honestly
+
+| Aspect | Effect of using generics |
+| --- | --- |
+| Runtime speed | No added indirection or boxing; copies optimize like concrete code |
+| Binary size | Grows with the number of distinct instantiations |
+| Compile time | Grows with instantiations; each copy is compiled separately |
+| Type safety | The body is checked once; every use is checked at its concrete type |
+
+The runtime row is the reason Rust reaches for monomorphization. The size and compile-time rows are the reason not to genericize everything: a helper instantiated at fifty types is fifty copies. Generalize where the duplication is real, and measure if binary size matters for your target.
+
+### What an unbounded parameter can and cannot do
+
+Until you add a guarantee, `T` is opaque. This table is the boundary this page deliberately stays inside.
+
+| Operation on a value of type `T` | Available without a guarantee? |
+| --- | --- |
+| Move, store, return, wrap in `Option` | Yes |
+| Borrow as `&T` or `&mut T` | Yes |
+| Compare with `==` or `>`, add with `+` | No |
+| Print with `{}` or `{:?}`, clone | No |
+| Call a method belonging to `T` | No |
+
+The "No" rows are not dead ends; they are the next pages. A *bound* states the guarantee a parameter must satisfy, and then the operation becomes legal. Everything you wrote here works for every type precisely because it never asked for more.
+
+### Static dispatch, and a preview
+
+Binding each call to a concrete copy at compile time is **static dispatch**. Later in this Part you will meet the alternative — choosing the implementation at runtime through a trait object — and the trade-off between the two. For now, note that generics are the static half, and they are the default you should reach for.
+
+## 6. Common misconceptions
+
+:::warning A generic T works like any or Object
+
+It does not. An unbounded `T` is opaque: the body may only use operations valid for every type. You cannot compare, print or add two `T`s until a bound supplies the guarantee. The static checking is the feature, not a limitation to work around.
+
+:::
+
+:::warning Generics make programs slower at runtime
+
+Monomorphization produces concrete copies with no added indirection or boxing; they optimize like hand-written code. The costs are compile time and binary size, not runtime speed.
+
+:::
+
+:::warning Option and Result are compiler magic
+
+They are ordinary generic items — an enum with one parameter and an enum with two. You wrote the same shape yourself with `Slot<T>`. The library provides them; the language does not privilege them.
+
+:::
+
+:::warning The turbofish changes what a function does
+
+It only supplies type arguments. `parse::<f64>()` and an annotated `let x: f64 = ...parse()` give the same information; the behavior is identical. Use it when inference cannot derive the argument, not as a ritual.
+
+:::
+
+:::warning Arrays of different lengths are the same type
+
+`[f64; 3]` and `[f64; 5]` are distinct types; the length is part of the type. A const generic parameter is what lets one function accept both, by being generic over the length value.
+
+:::
+
+## 7. Summary
+
+A type parameter lets one item serve many types while keeping full static checking. The body is checked once against the signature, so it may only use operations valid for every type; bounds, coming next, lift that restriction. Inference supplies most type arguments; the turbofish supplies the rest, notably output types like `parse`'s. rustc monomorphizes generics into one concrete copy per type used, which is why they cost compile time and binary size but nothing at runtime. `Option`, `Result`, `Vec` and `HashMap` are ordinary generic items, and const parameters extend the same idea from types to values such as array lengths.
+
+### Self-check
+
+1. How many type parameters does `HashMap<K, V>` declare, and what fills them in `HashMap<String, u32>`?
+
+:::details Solution
+
+Two: `K` and `V`. In `HashMap<String, u32>`, `K` is `String` and `V` is `u32`.
+
+:::
+
+2. Why can a generic function without bounds not compare two `T` values with `>`?
+
+:::details Solution
+
+The body is checked once for an unknown `T`, and not every type supports `>`. Without a guarantee that `T` is comparable, the compiler rejects the comparison. A bound supplies that guarantee later.
+
+:::
+
+3. What does rustc do with a generic function used at three concrete types?
+
+:::details Solution
+
+It monomorphizes: generates one specialized copy per concrete type, then binds each call site to its copy. Three types, three copies.
+
+:::
+
+4. When is the turbofish necessary rather than optional?
+
+:::details Solution
+
+When the type argument cannot be inferred from the value arguments — classically an output type, as with `parse::<f64>()`. Otherwise inference suffices and an annotation is an equivalent alternative.
+
+:::
+
+5. Are `[f64; 3]` and `[f64; 5]` the same type? How can one function accept both?
+
+:::details Solution
+
+No; the length is part of the type. A const generic parameter, `const N: usize`, makes the function generic over the length, so one item accepts any `N`.
+
+:::
+
+6. Is `Option<T>` a language primitive?
+
+:::details Solution
+
+No. It is a generic enum in the standard library, declared with one type parameter. You can write the same shape yourself, as `Slot<T>` showed.
+
+:::
+
+## 8. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Generic parameters](https://doc.rust-lang.org/reference/items/generics.html) — the language rules for type, const and lifetime parameters, and where clauses.
+- [The Rust Programming Language — Generic Data Types](https://doc.rust-lang.org/book/ch10-01-syntax.html) — the tutorial treatment, including the monomorphization performance discussion.
+- [std::option::Option](https://doc.rust-lang.org/std/option/enum.Option.html) — the generic enum you have used since Part 04, with its full method list.
+- [std::vec::Vec](https://doc.rust-lang.org/std/vec/struct.Vec.html) — a generic struct; note the defaulted allocator parameter in its declaration.

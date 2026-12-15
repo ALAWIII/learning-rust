@@ -1,0 +1,578 @@
+---
+title: "Exercises: Generics"
+description: Ten exercises on declaring type parameters, inference and the turbofish, monomorphization, the unbounded-T boundary, and const generics over array lengths.
+page_id: 07.01.01 · exercises
+location: Part 7 · Generics and Traits → 1 · Generics
+tier: Core
+Prerequisites: 07.01.01 lesson — Generics
+time: "~70 min"
+format: Runnable programs and prediction — write generic items, predict outputs, diagnose rejections
+---
+
+# Exercises: Generics
+
+Ten problems, rising difficulty: reading parameters → writing a generic function → code reading → prediction → error diagnosis → debugging → refactoring → abstraction → const generics → an open-ended design. Every program is self-contained; reprint nothing from memory.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given where it matters; compare by eye. Try each problem before opening its solution.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Count the parameters (comprehension)
+
+For each item, say how many type parameters it declares and what kind of item it is.
+
+| # | Item |
+| --- | --- |
+| 1 | `Option<T>` |
+| 2 | `Result<T, E>` |
+| 3 | `Vec<T>` |
+| 4 | `HashMap<K, V>` |
+| 5 | `fn first<T>(items: &[T]) -> Option<&T>` |
+
+Then answer:
+
+1. In `HashMap<String, u32>`, what are `K` and `V`?
+2. In `first(&[7.0, 21.5, -3.0])`, what is `T`, and what is the full return type?
+3. Which rows are enums, which are structs, which are functions?
+
+:::details Solution
+
+1. Parameter counts and kinds:
+   1. `Option<T>` — one parameter; enum.
+   2. `Result<T, E>` — two; enum.
+   3. `Vec<T>` — one; struct.
+   4. `HashMap<K, V>` — two; struct.
+   5. `first<T>` — one; function.
+2. `K = String`, `V = u32`.
+3. `T = f64`; the return type is `Option<&f64>` — an option of a reference to the element.
+4. Enums: rows 1 and 2. Structs: rows 3 and 4. Function: row 5.
+
+Why it matters: recognizing the parameter list is the first pass of reading any generic signature.
+
+:::
+
+## Exercise 2 ★ — Write last (syntax)
+
+Write `fn last<T>(items: &[T]) -> Option<&T>`, the mirror image of `first`. Return the final element, or `None` when empty. Run it on the readings, on the counts `[3u32, 2, 1]`, and on an empty `[f64; 0]`.
+
+Expected output:
+
+```text
+-3
+1
+None
+```
+
+:::details Hint
+
+Index the last element with `items.len() - 1`, guarded by an `is_empty` check so the subtraction never underflows.
+
+:::
+
+:::details Solution
+
+1. Guard first, then index. The guard makes `len() - 1` safe.
+2. Complete program:
+
+```rust
+fn last<T>(items: &[T]) -> Option<&T> {
+    if items.is_empty() {
+        None
+    } else {
+        Some(&items[items.len() - 1])
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let counts = [3u32, 2, 1];
+    let empty: [f64; 0] = [];
+
+    println!("{:?}", last(&readings));
+    println!("{:?}", last(&counts));
+    println!("{:?}", last(&empty));
+}
+```
+
+3. Output uses `Debug`, so the references print as `Some(-3.0)`-style values; with `{}` on the unwrapped value you would see `-3`, `1`. The block above matches the `{:?}` form:
+
+```text
+Some(-3.0)
+Some(1)
+None
+```
+
+Notes: the standard library already offers `slice::last`; writing it yourself proves the machinery. If you print with `{}` after unwrapping, the readings line is `-3` as stated in the task — both forms are correct, they are different format traits.
+
+:::
+
+## Exercise 3 ★★ — Read the Pair program (code reading)
+
+Predict every printed line, then answer the two questions.
+
+```rust
+#[derive(Debug)]
+struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+impl<T> Pair<T> {
+    fn new(first: T, second: T) -> Self {
+        Pair { first, second }
+    }
+    fn first(&self) -> &T {
+        &self.first
+    }
+}
+
+impl Pair<f64> {
+    fn spread(&self) -> f64 {
+        self.second - self.first
+    }
+}
+
+fn main() {
+    let a = Pair::new(7.0, 21.5);
+    let b = Pair::new("A-1", "B-2");
+    println!("{:?}", a);
+    println!("{}", a.spread());
+    println!("{:?}", b);
+    println!("{}", b.first());
+}
+```
+
+1. Which concrete instantiations of `Pair` exist in this program?
+2. Would `b.spread()` compile? Why or why not?
+
+:::details Solution
+
+1. Output:
+
+```text
+Pair { first: 7.0, second: 21.5 }
+14.5
+Pair { first: "A-1", second: "B-2" }
+A-1
+```
+
+2. Two instantiations: `Pair<f64>` and `Pair<&str>`.
+3. No. `spread` is defined in `impl Pair<f64>`, so it exists only for `Pair<f64>`. `b` is `Pair<&str>`, which has no `spread` method. The generic `impl<T>` methods (`new`, `first`) exist for both.
+
+Why it matters: a concrete impl adds methods to one instantiation only; the generic impl covers all of them.
+
+:::
+
+## Exercise 4 ★★ — Predict the parse outcomes (prediction)
+
+Predict the three printed values, then rewrite the first line without a turbofish.
+
+```rust
+fn main() {
+    let a = "21.5".parse::<f64>().unwrap_or(-999.0);
+    let b = "21.5".parse::<i32>().unwrap_or(0);
+    let c = "7".parse::<f64>().unwrap_or(-999.0);
+    println!("{a}");
+    println!("{b}");
+    println!("{c}");
+}
+```
+
+:::details Hint
+
+`"21.5"` is a valid float but not a valid integer. The fallback fires only on the error path.
+
+:::
+
+:::details Solution
+
+1. `"21.5"` parses as `f64` → `21.5`. As `i32` it fails, so `unwrap_or(0)` gives `0`. `"7"` parses as `f64` → `7`.
+2. Output:
+
+```text
+21.5
+0
+7
+```
+
+3. Without the turbofish, annotate the binding:
+
+```rust
+let a: f64 = "21.5".parse().unwrap_or(-999.0);
+```
+
+Notes: the type argument is the output type; the input `&str` cannot determine it, so you must supply it by turbofish or annotation. Both give identical behavior.
+
+:::
+
+## Exercise 5 ★★ — Why the generic body is rejected (error diagnosis)
+
+This function is rejected. Explain the rule, answer the question, and give the concrete fix.
+
+```rust
+fn larger<T>(a: T, b: T) -> T {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+```
+
+1. State the rule the compiler is enforcing.
+2. Would it compile if every call site used `f64`? Why?
+3. Give a version that compiles today, for `f64` only.
+4. What will lift the restriction later in this Part?
+
+:::details Solution
+
+1. The body is checked once against the signature, for an unknown `T`. The operator `>` is not valid for every type, so the compiler rejects it without a guarantee that `T` supports ordering.
+2. No. Checking happens when the generic item is written, not per call. Even if all uses are `f64`, the body must be valid for an arbitrary `T`.
+3. Make the type concrete:
+
+```rust
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+```
+
+4. A trait bound — a guarantee that `T` implements the ordering trait — will let the generic version compile. That is the next pages' topic.
+
+Notes: this is the key difference from languages that check a template only when it is instantiated. Rust checks the generic body up front.
+
+:::
+
+## Exercise 6 ★★★ — Fix the inferred element type (debugging)
+
+This program fails to compile. Find the cause and give three distinct fixes.
+
+```rust
+fn main() {
+    let mut readings = Vec::new();
+    readings.push(7);
+    readings.push(21.5);
+    println!("{readings:?}");
+}
+```
+
+:::details Hint
+
+Inference commits to an element type at the first push. What type does `7` suggest, and what does `21.5` require?
+
+:::
+
+:::details Solution
+
+1. Cause: `Vec::new()` starts with an unknown element type. The first push, `7`, is an integer literal, so inference settles on an integer element type. The second push, `21.5`, is a float and mismatches that committed type.
+2. Three fixes:
+   1. Annotate the binding: `let mut readings: Vec<f64> = Vec::new();`
+   2. Turbofish the constructor: `let mut readings = Vec::<f64>::new();`
+   3. Make the first push a float: `readings.push(7.0);`
+3. Corrected program (fix 1):
+
+```rust
+fn main() {
+    let mut readings: Vec<f64> = Vec::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    println!("{readings:?}");
+}
+```
+
+4. Output:
+
+```text
+[7.0, 21.5]
+```
+
+Notes: inference is eager to commit; the first concrete use wins. Naming the element type up front avoids the surprise.
+
+:::
+
+## Exercise 7 ★★★ — Merge three helpers (refactoring)
+
+Merge the three concrete helpers into one generic `first<T>`, keeping every printed value identical. Show the old-to-new mapping.
+
+```rust
+fn first_reading(items: &[f64]) -> Option<&f64> {
+    if items.is_empty() { None } else { Some(&items[0]) }
+}
+fn first_count(items: &[u32]) -> Option<&u32> {
+    if items.is_empty() { None } else { Some(&items[0]) }
+}
+fn first_label(items: &[&str]) -> Option<&&str> {
+    if items.is_empty() { None } else { Some(&items[0]) }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let counts = [3u32, 2, 1];
+    let labels = ["A-1", "B-2", "C-3"];
+    println!("{}", first_reading(&readings).unwrap());
+    println!("{}", first_count(&counts).unwrap());
+    println!("{}", first_label(&labels).unwrap());
+}
+```
+
+:::details Solution
+
+1. The three bodies are identical; only the element type differs, so one parameter covers all three.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `first_reading(&[f64])` | `first::<f64>` (inferred) |
+| 2 | `first_count(&[u32])` | `first::<u32>` (inferred) |
+| 3 | `first_label(&[&str])` | `first::<&str>` (inferred) |
+
+3. Refactored program:
+
+```rust
+fn first<T>(items: &[T]) -> Option<&T> {
+    if items.is_empty() { None } else { Some(&items[0]) }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let counts = [3u32, 2, 1];
+    let labels = ["A-1", "B-2", "C-3"];
+    println!("{}", first(&readings).unwrap());
+    println!("{}", first(&counts).unwrap());
+    println!("{}", first(&labels).unwrap());
+}
+```
+
+4. Output, unchanged:
+
+```text
+7
+3
+A-1
+```
+
+Notes: no printed message changed, so nothing downstream breaks. The refactor removes duplication without altering behavior — the safe kind of change.
+
+:::
+
+## Exercise 8 ★★★ — Split a slice generically (abstraction)
+
+Implement `fn split_first<T>(items: &[T]) -> Option<(&T, &[T])>`: the first element and the remaining slice, or `None` when empty. Then use it in a `while let` loop to print each reading.
+
+Expected output:
+
+```text
+7
+21.5
+-3
+```
+
+:::details Hint
+
+Return `Some((&items[0], &items[1..]))` when non-empty. In the loop, reassign the remaining slice each iteration.
+
+:::
+
+:::details Solution
+
+1. Split with indexing and slicing; walk by reassigning the tail.
+2. Complete program:
+
+```rust
+fn split_first<T>(items: &[T]) -> Option<(&T, &[T])> {
+    if items.is_empty() {
+        None
+    } else {
+        Some((&items[0], &items[1..]))
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut rest: &[f64] = &readings;
+    while let Some((value, tail)) = split_first(rest) {
+        println!("{value}");
+        rest = tail;
+    }
+}
+```
+
+3. Output:
+
+```text
+7
+21.5
+-3
+```
+
+Notes: the slice API already provides `split_first`; writing it generically shows that the same one implementation serves every element type. The loop terminates because each call shortens the slice by one.
+
+:::
+
+## Exercise 9 ★★★★ — Length-generic statistics (algorithmic)
+
+Write `fn sum_of<const N: usize>(readings: [f64; N]) -> f64` and `fn mean_of<const N: usize>(readings: [f64; N]) -> Option<f64>`. Test them at lengths 3, 1 and 0.
+
+Expected output:
+
+```text
+25.5
+Some(8.5)
+Some(21.5)
+None
+```
+
+:::details Hint
+
+`mean_of` returns `None` for the empty array; otherwise divide the sum by `readings.len() as f64`. Arrays of `Copy` elements are themselves `Copy`, so passing by value is cheap for small lengths.
+
+:::
+
+:::details Solution
+
+1. Sum with the iterator consumer; guard the empty case before dividing.
+2. Complete program:
+
+```rust
+fn sum_of<const N: usize>(readings: [f64; N]) -> f64 {
+    readings.iter().sum()
+}
+
+fn mean_of<const N: usize>(readings: [f64; N]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let n = readings.len();
+    Some(sum_of(readings) / n as f64)
+}
+
+fn main() {
+    let three = [7.0, 21.5, -3.0];
+    let one = [21.5];
+    let none: [f64; 0] = [];
+
+    println!("{}", sum_of(three));
+    println!("{:?}", mean_of(three));
+    println!("{:?}", mean_of(one));
+    println!("{:?}", mean_of(none));
+}
+```
+
+3. Output:
+
+```text
+25.5
+Some(8.5)
+Some(21.5)
+None
+```
+
+Notes: `N` is inferred from each argument. The element type is concrete `f64`, so no bound is needed. For large arrays, prefer a slice parameter to avoid copying the whole array by value; the const-generic form is ideal for small, fixed-size batches.
+
+:::
+
+## Exercise 10 ★★★★ — Design a generic slot API (integrated, open-ended)
+
+Extend `Slot<T>` with an API that works for any `T` without bounds. Several designs are valid; yours must meet the acceptance criteria.
+
+```rust
+enum Slot<T> {
+    Empty,
+    Full(T),
+}
+```
+
+Requirements:
+
+1. Implement `unwrap_or(self, fallback: T) -> T`, `is_full(&self) -> bool`, and `as_ref(&self) -> Option<&T>`.
+2. Demonstrate the API at `T = f64` and at `T = &str`, printing results.
+3. List at least three useful methods you could **not** implement without a bound, and name the guarantee each would need.
+
+Acceptance: the program runs at both types; `unwrap_or` returns the value when full and the fallback when empty; your list names a specific guarantee for each impossible method.
+
+:::details Hint
+
+`matches!` answers `is_full` without moving. `as_ref` borrows the payload instead of consuming the slot. For the list, think about what comparing, duplicating or printing a `T` requires.
+
+:::
+
+:::details Solution
+
+1. Reasoning: all three methods only move, borrow or inspect the shape of the slot — operations valid for every `T`. Anything that compares, duplicates or renders the payload needs a guarantee about `T`.
+2. One valid implementation:
+
+```rust
+enum Slot<T> {
+    Empty,
+    Full(T),
+}
+
+impl<T> Slot<T> {
+    fn unwrap_or(self, fallback: T) -> T {
+        match self {
+            Slot::Full(value) => value,
+            Slot::Empty => fallback,
+        }
+    }
+    fn is_full(&self) -> bool {
+        matches!(self, Slot::Full(_))
+    }
+    fn as_ref(&self) -> Option<&T> {
+        match self {
+            Slot::Full(value) => Some(value),
+            Slot::Empty => None,
+        }
+    }
+}
+
+fn main() {
+    let reading: Slot<f64> = Slot::Full(21.5);
+    let missing: Slot<f64> = Slot::Empty;
+    println!("{}", reading.is_full());
+    println!("{}", reading.unwrap_or(-999.0));
+    println!("{}", missing.unwrap_or(-999.0));
+
+    let label: Slot<&str> = Slot::Full("A-1");
+    println!("{:?}", label.as_ref());
+    println!("{}", label.unwrap_or("none"));
+}
+```
+
+3. Output:
+
+```text
+true
+21.5
+-999
+Some("A-1")
+A-1
+```
+
+4. Methods that need a guarantee (any three, with the guarantee named):
+   1. An equality test between two slots — needs `T` to support equality (`PartialEq`).
+   2. A `clone` of the slot — needs `T` to be duplicable (`Clone`).
+   3. A `Display` rendering of the payload — needs `T` to be user-formattable (`Display`).
+   4. A `default` constructor — needs `T` to have a default value (`Default`).
+
+Notes: this is exactly the boundary the lesson drew. The methods you can write today are the ones that never inspect the payload's capabilities; the ones you cannot are the ones a bound will unlock. `Option` itself grows its richer methods the same way.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] declare type parameters on functions, structs, enums and impl blocks;
+- [ ] supply type arguments by inference and by turbofish, and know when each is required;
+- [ ] explain monomorphization and its compile-time, binary-size and runtime costs;
+- [ ] stay inside the operations valid for an unbounded `T`, and name what a missing guarantee would unlock;
+- [ ] read `Option`, `Result`, `Vec` and `HashMap` signatures as ordinary generic items;
+- [ ] use a const generic parameter to accept arrays of any length; and
+- [ ] refactor duplicated concrete helpers into one generic item without changing printed output.
