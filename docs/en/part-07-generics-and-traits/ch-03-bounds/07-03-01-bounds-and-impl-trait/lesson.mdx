@@ -1,0 +1,551 @@
+---
+title: Bounds and impl Trait
+description: Trait bounds as two-sided contracts, where clauses, impl Trait in argument and return position, and the edition-2024 capture rules you control with use.
+page_id: 07.03.01
+location: Part 7 · Generics and Traits → 3 · Bounds
+tier: Core
+Prerequisites: 07.02.01 — Defining Traits
+time: "~60 min lesson + ~75 min exercises"
+format: Code and contracts — you write bounds, predict which calls compile, and choose a capture set
+---
+
+# Bounds and impl Trait
+
+The generics page left you at a wall. `fn larger<T>(a: T, b: T)` with `a > b` was rejected, and the reason was structural: the body is checked once, for an unknown `T`, and not every type supports `>`. You could move a `T`, borrow it, store it, return it — nothing more. This page removes the wall. A **trait bound** is how you state what a type argument must be able to do, and `impl Trait` is the shorthand for the two positions where a bound most often appears.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Write trait bounds on functions, types and `impl` blocks, and read them as contracts.
+2. Use a `where` clause when the parameter list gets crowded, and say what it can express that inline bounds cannot.
+3. Explain the two-sided check: the body assumes the bound, every call site proves it.
+4. Use `impl Trait` in argument position, and name the two things it cannot do.
+5. Use `impl Trait` in return position, and state exactly what a caller may rely on.
+6. Apply the edition-2024 capture rules, and narrow them deliberately with `use<..>`.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–G. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose; error wording is not a stability promise.
+
+:::
+
+## 1. Why the wall was there
+
+Here is the rejection you met in the exercises, written out in full:
+
+```rust
+fn larger<T>(a: T, b: T) -> T {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn main() {
+    println!("{}", larger(7.0, 21.5));
+}
+```
+
+This does not compile. The rule in prose: the body of a generic item is checked once, against its own signature, before any call exists. `>` is not an operation every type supports, so the compiler refuses it — and it refuses it even though the only call in the program uses `f64`. Adding a second call at `String` would not change the diagnosis; the body was already wrong on its own terms.
+
+The fix is to say what `T` must support. Program A adds one bound and the wall is gone.
+
+Program A — a bound, and the calls it permits:
+
+```rust
+fn largest<T: PartialOrd>(items: &[T]) -> Option<&T> {
+    let mut best = items.first()?;
+    for item in items {
+        if item > best {
+            best = item;
+        }
+    }
+    Some(best)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let counts = [3u32, 2, 1];
+    let labels = ["A-1", "B-2", "C-3"];
+    let empty: [f64; 0] = [];
+
+    println!("{:?}", largest(&readings));
+    println!("{:?}", largest(&counts));
+    println!("{:?}", largest(&labels));
+    println!("{:?}", largest(&empty));
+}
+```
+
+```text
+Some(21.5)
+Some(3)
+Some("C-3")
+None
+```
+
+Read `T: PartialOrd` as "`T` must implement the partial-ordering trait". Inside the body, `>` is now legal because the bound promises it. At each call, the compiler checks the concrete type: `f64`, `u32` and `&str` all implement `PartialOrd`, so all three calls are accepted. A type that does not implement it would be rejected at the call, not inside the body.
+
+Two things did not change. The function is still monomorphized — one copy per concrete type, no runtime type tags, no indirection. And the empty case is still handled by `Option`, using `?` on the `Option` that `first` returns, exactly as in Part 05.
+
+One honest caveat about this particular bound. `PartialOrd` is *partial*: for floats, comparisons involving `NaN` are false, so a `NaN` in the slice can quietly lose or win. That is the ordering distinction you met when sorting floats, and `total_cmp` remains the tool when you need a total order. The bound gives you `>`; it does not give you a total order. The contracts of the ordering traits are the next page.
+
+## 2. Mental model: a contract checked at both ends
+
+A bound is not a filter that runs at runtime, and it is not a set of types. It is a **requirement** attached to a parameter, and it is checked in two places with two different meanings:
+
+| # | Where | What the compiler does | What you get |
+| --- | --- | --- | --- |
+| 1 | Inside the generic body | Assumes the bound holds for the parameter | Permission to use exactly the methods the bound promises |
+| 2 | At every call site | Proves the concrete type argument satisfies the bound | A guarantee that the body's assumptions are met |
+
+Both halves matter. Without the first, you could not write the body at all — that was the wall. Without the second, the body's assumptions would be unchecked claims. Together they let the compiler verify a generic item once and then trust it at every use.
+
+Three consequences worth holding on to:
+
+1. **A bound is part of your API.** Adding a bound to a public generic function breaks callers whose types do not satisfy it. Removing one does not. This is the same compatibility reasoning as changing a signature.
+2. **Bounds cost nothing at runtime.** They constrain which instantiations are legal; they do not add a check, a tag or a level of indirection to the generated code. Static dispatch, as before.
+3. **The bound is a ceiling on the body, not a floor on the caller.** A caller may pass a type with far more capabilities than the bound asks for; the body still may only use what the bound promises.
+
+`impl Trait` is a bound wearing different syntax. In argument position it declares an anonymous type parameter with a bound. In return position it declares an opaque type: a concrete type the caller is not told, known only by the traits it implements. Those are different mechanisms, and §4 and §5 take them separately.
+
+## 3. Mechanics: writing bounds
+
+### Inline bounds and multiple bounds
+
+The bound goes after the parameter name, separated by a colon. Several bounds on one parameter join with `+`. Program B asks for two traits at once, which is exactly what a function that prints both renderings needs.
+
+Program B — two bounds on one parameter:
+
+```rust
+use std::fmt::{Debug, Display};
+
+fn show<T: Display + Debug>(label: &str, value: &T) {
+    println!("{label}: {value} / {value:?}");
+}
+
+fn main() {
+    show("reading", &7.0);
+    show("count", &3u32);
+    show("label", &"A-1");
+}
+```
+
+```text
+reading: 7 / 7.0
+count: 3 / 3
+label: A-1 / "A-1"
+```
+
+`T: Display + Debug` reads "`T` must implement both". The body uses `{}` and `{:?}`, and each is licensed by one of the two bounds. The output also shows why the two traits are separate contracts: `Display` renders `7.0` as `7`, `Debug` keeps the `.0`, and `Debug` quotes text. What each of those traits promises is the next page.
+
+### Where clauses
+
+A `where` clause states the same bounds after the signature. It means exactly the same thing; it reads better once there are several parameters or several bounds each. Program C is Program B's idea with two parameters.
+
+Program C — the same contract, written as a where clause:
+
+```rust
+use std::fmt::Display;
+
+fn pair_report<T, U>(first: &T, second: &U) -> String
+where
+    T: Display,
+    U: Display,
+{
+    format!("{first} then {second}")
+}
+
+fn main() {
+    println!("{}", pair_report(&7.0, &21.5));
+    println!("{}", pair_report(&"A-1", &3u32));
+}
+```
+
+```text
+7 then 21.5
+A-1 then 3
+```
+
+`where` has one capability inline bounds do not: it can bound a type that is not a bare parameter. The Reference's own examples include bounds on `String`, on `i32`, and on an associated type such as `T::Item`. You will want that third form when associated items are formalized later in this Part; for now, note that the clause is not restricted to the names in the angle brackets.
+
+### Bounds on impl blocks
+
+A bound on an `impl` block gives those methods only to the instantiations that satisfy it. This is the general form of the concrete `impl Pair<f64>` you wrote on the generics page.
+
+Program D — a method that exists only for displayable payloads:
+
+```rust
+use std::fmt::Display;
+
+struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+impl<T> Pair<T> {
+    fn new(first: T, second: T) -> Self {
+        Pair { first, second }
+    }
+}
+
+impl<T: Display> Pair<T> {
+    fn render(&self) -> String {
+        format!("{} / {}", self.first, self.second)
+    }
+}
+
+fn main() {
+    let readings = Pair::new(7.0, 21.5);
+    println!("{}", readings.render());
+}
+```
+
+```text
+7 / 21.5
+```
+
+`new` is available for every `Pair<T>`. `render` exists only where `T: Display`, so `Pair<f64>` has it and a `Pair` of some non-displayable type would not. Notice where the bound is *not*: the struct definition is plain `struct Pair<T>`. That is the idiomatic placement — the type can exist and be stored without the bound, and only the methods that need the capability ask for it.
+
+This also discharges a note from the generics page. `#[derive(Debug)]` on a generic struct generates a bounded impl of exactly this shape: `impl<T: Debug> Debug for Pair<T>`. The derive was writing a bound for you all along.
+
+## 4. impl Trait in argument position
+
+In argument position, `impl Trait` declares a generic parameter without naming it. These two signatures accept the same calls:
+
+```rust
+fn show_named<T: Display>(value: &T) {
+    println!("{value}");
+}
+
+fn show_anon(value: &impl Display) {
+    println!("{value}");
+}
+
+fn main() {
+    show_named(&7.0);
+    show_anon(&7.0);
+}
+```
+
+```text
+7
+7
+```
+
+The anonymous form is convenient, and it has two limits that follow directly from its being anonymous:
+
+| # | Form | Can the caller name the type? | Can the body relate two parameters? |
+| --- | --- | --- | --- |
+| 1 | `fn f<T: Display>(a: &T, b: &T)` | yes, with a turbofish | yes — both must be the same type |
+| 2 | `fn f(a: &impl Display, b: &impl Display)` | no | no — two independent types |
+
+So `fn f<T: Display>(a: &T, b: &T)` forces one type for both arguments, while the anonymous form declares two separate parameters that may differ. And because an anonymous parameter has no name, there is nothing for a turbofish to supply: you cannot write `show_anon::<f64>(...)`. Reach for a named parameter when you need either capability; otherwise the anonymous form is less to read.
+
+### The payoff: functions that take closures
+
+You have been passing closures to the library since Part 06 — `map`, `filter`, `sort_by_key`, `unwrap_or_else`. Every one of those parameters is a generic with an `Fn`-family bound. Now you can write the receiving side. Program E is the function you were calling, written by you.
+
+Program E — accepting closures through bounds:
+
+```rust
+fn apply_twice(f: impl Fn(f64) -> f64, x: f64) -> f64 {
+    f(f(x))
+}
+
+fn count_matching(readings: &[f64], test: impl Fn(f64) -> bool) -> usize {
+    let mut n = 0;
+    for value in readings {
+        if test(*value) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", apply_twice(|x| x * 2.0, 7.0));
+    println!("{}", apply_twice(|x| x + 1.5, 7.0));
+    println!("{}", count_matching(&readings, |x| x > 0.0));
+}
+```
+
+```text
+28
+10
+2
+```
+
+`impl Fn(f64) -> f64` is a bound like any other: the parameter must be a type implementing that trait, and the body may call it through a shared receiver. The families you met on the traits page are exactly the vocabulary here — `Fn` for a closure that only reads its captures, `FnMut` for one that mutates them, `FnOnce` for one that consumes them. A parameter bounded by `FnMut` needs `mut` on the binding, because calling it takes `&mut self`:
+
+```rust
+fn count_running(readings: &[f64], mut test: impl FnMut(f64) -> bool) -> usize {
+    let mut n = 0;
+    for value in readings {
+        if test(*value) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut total = 0.0;
+    let hits = count_running(&readings, |value| {
+        total += value;
+        total > 10.0
+    });
+    println!("{hits}");
+}
+```
+
+```text
+2
+```
+
+The closure mutates `total`, so it implements `FnMut` and not `Fn`; the running totals are `7.0`, `28.5`, `25.5`, and two of the three exceed `10.0`. Each closure still gets its own concrete type and its own monomorphized copy of the receiving function — a generic over closures is not a function pointer, and it does not erase the closure's identity.
+
+## 5. impl Trait in return position
+
+In return position, `impl Trait` does not declare a parameter. It declares an **opaque type**: the function returns one concrete type, chosen by the body, and the caller is told only that it implements the stated traits. The concrete identity is the **hidden type**.
+
+Program F is the case that motivates the whole feature — returning an iterator whose real type is unnameable in practice.
+
+Program F — returning an iterator without naming its type:
+
+```rust
+fn doubled(readings: &[f64]) -> impl Iterator<Item = f64> {
+    readings.iter().map(|x| x * 2.0)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let values: Vec<f64> = doubled(&readings).collect();
+    println!("{values:?}");
+    let total: f64 = doubled(&readings).sum();
+    println!("{total}");
+}
+```
+
+```text
+[14.0, 43.0, -6.0]
+51
+```
+
+The hidden type here is the `map` adaptor wrapping a slice iterator and a closure — a type you could not reasonably write out, and which changes if you edit the body. Naming it in the signature would weld your API to that expression. `impl Iterator<Item = f64>` states the contract instead: you get an iterator of `f64`, and nothing else is promised. The `Item = f64` part pins what the iterator yields; that associated-item binding is formalized later in this Part, and you have been reading it since the iterator pages.
+
+What a caller may and may not do:
+
+| # | Caller action | Allowed? |
+| --- | --- | --- |
+| 1 | Bind with `let`, call the promised trait's methods | yes |
+| 2 | Pass it to a generic function bounded by that trait | yes |
+| 3 | Write the concrete type in an annotation or a struct field | no — it is hidden |
+| 4 | Rely on any capability beyond the stated bounds | no |
+| 5 | Assume two calls return different types | no — one hidden type per function |
+
+That last row is the one that surprises people. An opaque return type is not "any type implementing the trait"; it is one specific type, fixed by the body. This is rejected:
+
+```rust
+fn pick(flag: bool) -> impl Iterator<Item = f64> {
+    if flag {
+        [7.0, 21.5].into_iter()
+    } else {
+        vec![7.0].into_iter()
+    }
+}
+
+fn main() {
+    println!("{:?}", pick(true).collect::<Vec<f64>>());
+}
+```
+
+The rule in prose: the two branches produce different concrete types — an array's iterator and a vector's iterator — and an opaque return type must resolve to a single hidden type. The compiler reports a mismatch between the arms. Unify the branches and it compiles:
+
+```rust
+fn pick(flag: bool) -> impl Iterator<Item = f64> {
+    if flag {
+        vec![7.0, 21.5].into_iter()
+    } else {
+        vec![-3.0].into_iter()
+    }
+}
+
+fn main() {
+    println!("{:?}", pick(true).collect::<Vec<f64>>());
+    println!("{:?}", pick(false).collect::<Vec<f64>>());
+}
+```
+
+```text
+[7.0, 21.5]
+[-3.0]
+```
+
+Choosing genuinely different types at runtime is what trait objects are for, later in this Part. Note what `impl Trait` in return position is *not*: it is not dynamic dispatch. There is no vtable, no boxing, no allocation implied by the signature. The caller gets a concrete value of a concrete type it cannot name, and calls on it are static.
+
+## 6. The capture rules you are writing under
+
+An opaque type may mention generic parameters from its function's scope — but only those it **captures**. The set it captures is part of the contract, because a captured lifetime constrains how long the returned value may be used.
+
+In edition 2024, the rule is: without a `use<..>` bound, a return-position `impl Trait` captures **every** generic parameter in scope — type parameters, const parameters, and lifetime parameters, including elided ones. Program F relied on this: `doubled` captures the anonymous lifetime of its slice argument, which is why the returned iterator may borrow from `readings` and why it cannot outlive them.
+
+Sometimes capturing everything is more than you want. Program G takes a borrow it does not actually need in its result, and says so.
+
+Program G — narrowing the capture set with use:
+
+```rust
+use std::fmt::Display;
+
+fn label_for(_readings: &[f64]) -> impl Display + use<> {
+    "readings"
+}
+
+fn static_label() -> impl Display + 'static {
+    let readings = [7.0, 21.5, -3.0];
+    label_for(&readings)
+}
+
+fn main() {
+    println!("{}", static_label());
+}
+```
+
+```text
+readings
+```
+
+`use<>` names an empty capture set: the opaque type mentions no generic parameter of `label_for`, so it carries no lifetime from the call. That is what lets `static_label` return it under a `'static` bound even though the array it was called with is local. Delete `+ use<>` and the program is rejected: the opaque type would capture the argument's lifetime, and a value tied to a local array cannot satisfy `'static`.
+
+The forms you will write:
+
+| # | Bound | Capture set |
+| --- | --- | --- |
+| 1 | `impl Trait` | every generic parameter in scope, lifetimes included |
+| 2 | `impl Trait + use<>` | nothing |
+| 3 | `impl Trait + use<T>` | the type parameter `T` only |
+| 4 | `impl Trait + use<'a, T>` | the named lifetime and type parameter |
+
+Two limits follow from the mechanics. An anonymous argument-position parameter has no name, so it cannot appear in a `use<..>` list — if you need to control its capture, give it a name. And narrowing the set is a promise: if the hidden type genuinely needs a lifetime you excluded, the body is rejected, because the opaque type is not allowed to mention it.
+
+:::important Choose the capture set on purpose
+
+Capturing everything is the safe default and is usually right — a returned iterator that borrows should capture the borrow. Reach for `use<>` when the result is genuinely independent of the inputs and callers need it to outlive them. It is an API decision, not a workaround: you are promising the result holds nothing borrowed.
+
+:::
+
+## 7. Engineering notes
+
+**Ask for the weakest bound that lets the body work.** `PartialOrd` accepts floats; `Ord` does not. A bound naming a concrete container accepts one collection where a bound naming an iterator or a conversion trait would accept many. Every extra requirement is a caller you turn away, and adding one later is a breaking change.
+
+**Put bounds on impls, not on the type definition.** Program D's `struct Pair<T>` carries no bound; only `render` asks for `Display`. A bound on the struct itself propagates to every impl and every use, including uses that never needed the capability.
+
+**Prefer named parameters when the type appears twice.** Two arguments that must share a type, a return type that must match an argument, or a caller who may need a turbofish — all of these need a name. The anonymous form is for a single, single-use bound.
+
+**Return-position `impl Trait` buys you freedom to change the body.** That is its main engineering value: the hidden type can change without touching callers. The price is that callers cannot name it. If a caller genuinely needs to store the value in a named field or write it in a signature, return the concrete type instead.
+
+**Read the library's signatures now.** With bounds understood, a signature such as `fn sort_by_key<K, F>(&mut self, f: F) where F: FnMut(&T) -> K, K: Ord` is a sentence you can parse: two parameters, a key-extraction closure that may mutate its captures, and a key type that must be totally ordered. That is the whole contract, and it explains why the key function is called the way it is.
+
+**Bounds are the static half of the story.** Later in this Part you will meet the dynamic half — choosing an implementation at runtime — and the trade-off between them. Everything on this page is resolved at compile time.
+
+## 8. Common misconceptions
+
+:::warning A bound filters types at runtime
+
+Nothing runs. A bound is checked at each call site during compilation, and the generic item is monomorphized as before. There is no runtime test, no type tag and no indirection added by a bound.
+
+:::
+
+:::warning impl Trait in return position means dynamic dispatch
+
+It does not. The function returns one concrete hidden type, calls are static, and no allocation or vtable is implied. Choosing between different concrete types at runtime is trait objects, later in this Part.
+
+:::
+
+:::warning I can turbofish an impl Trait argument
+
+An argument-position `impl Trait` declares an anonymous parameter, so there is no name to supply. If callers need to specify the type, declare a named parameter with a bound instead.
+
+:::
+
+:::warning A bound lets the body do anything the concrete type can do
+
+The body may use only what the bound promises. A caller may pass a type with many more capabilities; the generic body still cannot reach them. That is the ceiling half of the two-sided contract.
+
+:::
+
+:::warning Returning impl Trait lets each branch return a different type
+
+One function, one hidden type. Two branches producing different concrete types are rejected. Unify them, or use a trait object when the choice genuinely belongs to runtime.
+
+:::
+
+:::warning use is only about lifetimes
+
+`use<..>` controls the whole capture set — type and const parameters as well as lifetimes. `use<>` excludes all of them, which is a stronger promise than merely dropping a lifetime.
+
+:::
+
+## 9. Summary
+
+A trait bound is a requirement on a type argument, checked twice with different meanings: the generic body may assume it, and every call site must prove it. Bounds are written inline after the parameter or in a `where` clause, which means the same thing and can additionally bound types that are not bare parameters. A bounded `impl` block gives methods only to the instantiations that satisfy the bound, which is how derives work on generic types. Argument-position `impl Trait` is an anonymous bounded parameter — convenient, but unnameable and unable to relate two arguments. Return-position `impl Trait` is an opaque type with one hidden concrete type per function: static dispatch, no implied allocation, and freedom to change the body without breaking callers. In edition 2024 an opaque return type captures every in-scope generic parameter including lifetimes, and `use<..>` narrows that set deliberately.
+
+### Self-check
+
+1. A generic function's body uses `>` on a `T`. Where is the bound checked, and what does each check mean?
+
+:::details Solution
+
+Twice. Inside the body, the compiler assumes `T` satisfies the bound and permits `>`. At each call site, it proves the concrete type argument implements the trait. Without the bound, the body is rejected on its own terms, regardless of the calls.
+
+:::
+
+2. What can a `where` clause express that an inline bound cannot?
+
+:::details Solution
+
+It can bound a type that is not a bare parameter — for example `String`, `i32`, or an associated type like `T::Item`. Otherwise the two forms mean the same thing.
+
+:::
+
+3. Give two things a named parameter can do that an argument-position `impl Trait` cannot.
+
+:::details Solution
+
+Be supplied by a turbofish, and relate two arguments so they must share one type. Two `impl Trait` arguments are two independent anonymous parameters.
+
+:::
+
+4. What may a caller rely on about a value returned as `impl Iterator<Item = f64>`?
+
+:::details Solution
+
+Only that it is an iterator yielding `f64`. The concrete type is hidden and fixed for that function; the caller cannot name it, store it in a named field, or use any capability beyond the stated bounds.
+
+:::
+
+5. Why does `fn pick(flag: bool) -> impl Iterator<Item = f64>` fail when its branches return an array iterator and a vector iterator?
+
+:::details Solution
+
+An opaque return type resolves to one hidden concrete type. The branches produce two different types, so they cannot both be the hidden type. Unify them, or use a trait object for a genuine runtime choice.
+
+:::
+
+6. In edition 2024, what does an opaque return type capture by default, and what does `use<>` change?
+
+:::details Solution
+
+Every generic parameter in scope — types, consts and lifetimes, including elided ones. `use<>` names an empty capture set, so the opaque type mentions none of them and carries no lifetime from the call.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — trait declarations, bounds on `Self`, and supertraits.
+- [The Rust Reference — Generic parameters](https://doc.rust-lang.org/reference/items/generics.html) — parameter syntax and the `where` clause, including bounds on types that are not parameters.
+- [Edition Guide — RPIT lifetime capture rules](https://doc.rust-lang.org/edition-guide/rust-2024/rpit-lifetime-capture.html) — the primary source for the capture rule and for precise capturing with `use<..>`.
+- [The Rust Programming Language — Generic Data Types](https://doc.rust-lang.org/book/ch10-01-syntax.html) — tutorial framing, including the ordering-bound rejection this page opens with.

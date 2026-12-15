@@ -1,0 +1,616 @@
+---
+title: "Exercises: Bounds and impl Trait"
+description: Ten exercises on reading and writing bounds, where clauses, argument and return position impl Trait, capture sets, and generic functions that take closures.
+page_id: 07.03.01 · exercises
+location: Part 7 · Generics and Traits → 3 · Bounds
+tier: Core
+Prerequisites: 07.03.01 lesson — Bounds and impl Trait
+time: "~75 min"
+format: Code and prediction — write bounds, predict which calls compile, choose a capture set
+---
+
+# Exercises: Bounds and impl Trait
+
+Ten problems, rising difficulty: reading bounds → writing one → code reading → prediction → error diagnosis → debugging an opaque return → refactoring → a closure-taking abstraction → a keyed algorithm → an open-ended capture-set design. Every program is self-contained.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a program is meant to be rejected, the exercise says so — the check is that you can state the rule, not that you match a message.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the contracts (comprehension)
+
+For each signature, say what the body is permitted to do and what every caller must prove.
+
+| # | Signature |
+| --- | --- |
+| 1 | `fn f<T: Display>(value: &T)` |
+| 2 | `fn f<T: Display + Debug>(value: &T)` |
+| 3 | `fn f(value: &impl Display)` |
+| 4 | `fn f<T, U>(a: &T, b: &U) where T: Display, U: Debug` |
+| 5 | `fn f<T: PartialOrd>(a: T, b: T) -> T` |
+
+Then answer:
+
+1. Which of these can a caller turbofish?
+2. In row 4, must `T` and `U` be the same type?
+3. In row 5, may the body print `a` with `{}`?
+
+:::details Solution
+
+1. Permitted and required:
+   1. Body may format with `{}`; caller proves `T: Display`.
+   2. Body may format with `{}` and `{:?}`; caller proves both traits.
+   3. Same as row 1, with an anonymous parameter.
+   4. Body may format `a` with `{}` and `b` with `{:?}`; caller proves `T: Display` and `U: Debug` separately.
+   5. Body may compare with `<`, `>`, `<=`, `>=`; caller proves `T: PartialOrd`.
+2. Rows 1, 2, 4 and 5 — every named parameter can be supplied. Row 3 cannot: the parameter is anonymous.
+3. No. `T` and `U` are independent parameters with independent bounds.
+4. No. `PartialOrd` promises ordering, not formatting. Printing needs a `Display` bound as well.
+
+Why it matters: the bound is a ceiling on the body, not a description of what the concrete type happens to support.
+
+:::
+
+## Exercise 2 ★ — Write the mirror bound (syntax)
+
+Write `fn smallest<T: PartialOrd>(items: &[T]) -> Option<&T>`, returning the smallest element or `None` when empty. Run it on the readings and on an empty `[f64; 0]`.
+
+Expected output:
+
+```text
+Some(-3.0)
+None
+```
+
+:::details Hint
+
+Start from `items.first()?` and flip the comparison. The bound is the same one the lesson used for `largest`.
+
+:::
+
+:::details Solution
+
+1. The bound licenses `<`; the `Option` handles the empty case with `?`.
+2. Complete program:
+
+```rust
+fn smallest<T: PartialOrd>(items: &[T]) -> Option<&T> {
+    let mut best = items.first()?;
+    for item in items {
+        if item < best {
+            best = item;
+        }
+    }
+    Some(best)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+    println!("{:?}", smallest(&readings));
+    println!("{:?}", smallest(&empty));
+}
+```
+
+3. Output:
+
+```text
+Some(-3.0)
+None
+```
+
+Notes: on floats this inherits the partial-order caveat — a `NaN` compares false against everything, so it can never become `best` after the first element. When you need a total order, compare with `total_cmp` instead of `<`.
+
+:::
+
+## Exercise 3 ★★ — Read the bounded impl (code reading)
+
+Predict every printed line, then answer the two questions.
+
+```rust
+use std::fmt::Display;
+
+struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+impl<T> Pair<T> {
+    fn new(first: T, second: T) -> Self {
+        Pair { first, second }
+    }
+}
+
+impl<T: Display> Pair<T> {
+    fn render(&self) -> String {
+        format!("{} / {}", self.first, self.second)
+    }
+}
+
+fn pair_report<T, U>(first: &T, second: &U) -> String
+where
+    T: Display,
+    U: Display,
+{
+    format!("{first} then {second}")
+}
+
+fn main() {
+    let readings = Pair::new(7.0, 21.5);
+    println!("{}", readings.render());
+    println!("{}", pair_report(&7.0, &"A-1"));
+}
+```
+
+1. Which methods does `Pair<T>` have for every `T`, and which only for some?
+2. Would `pair_report(&7.0, &7.0)` compile if `U`'s bound were `Debug` instead of `Display`?
+
+:::details Solution
+
+1. Output:
+
+```text
+7 / 21.5
+7 then A-1
+```
+
+2. `new` is in the unbounded `impl<T> Pair<T>`, so every instantiation has it. `render` is in `impl<T: Display> Pair<T>`, so only instantiations whose payload implements `Display` have it.
+3. No. The body formats `second` with `{}`, which needs `Display`. A `Debug` bound would license `{:?}` only, so the body would be rejected.
+
+Why it matters: bounds on impls are how a type offers extra methods to capable payloads without restricting the type itself.
+
+:::
+
+## Exercise 4 ★★ — Named or anonymous (prediction)
+
+For each call, say whether it compiles, and why.
+
+```rust
+use std::fmt::Display;
+
+fn named<T: Display>(a: &T, b: &T) {
+    println!("{a} {b}");
+}
+
+fn anon(a: &impl Display, b: &impl Display) {
+    println!("{a} {b}");
+}
+
+fn main() {
+    named(&7.0, &21.5);
+    anon(&7.0, &"A-1");
+    named(&7.0, &"A-1");
+    anon::<f64>(&7.0, &21.5);
+}
+```
+
+:::details Hint
+
+One of these signatures ties its two arguments to a single type; the other declares two independent parameters. And an anonymous parameter has no name to supply.
+
+:::
+
+:::details Solution
+
+1. `named(&7.0, &21.5)` — compiles. Both arguments are `f64`, so one `T` serves both.
+2. `anon(&7.0, &"A-1")` — compiles. The two `impl Display` parameters are independent, so different types are fine.
+3. `named(&7.0, &"A-1")` — rejected. Both arguments share `T`, and `f64` and `&str` cannot both be it. The rule is a type mismatch between the arguments.
+4. `anon::<f64>(...)` — rejected. The parameters are anonymous; there is no name for a turbofish to supply.
+5. Removing the two rejected calls leaves:
+
+```text
+7 21.5
+7 A-1
+```
+
+Notes: choose a named parameter when the arguments must share a type or callers may need to specify it; otherwise the anonymous form is shorter.
+
+:::
+
+## Exercise 5 ★★ — The missing bound (error diagnosis)
+
+This generic function is rejected. State the rule, fix it, and say what the fix costs callers.
+
+```rust
+fn render<T>(value: T) -> String {
+    format!("value: {value}")
+}
+
+fn main() {
+    println!("{}", render(7.0));
+}
+```
+
+1. State the rule the compiler enforces.
+2. Would it compile if every call passed an `f64`?
+3. Give the corrected function and its output.
+4. What does adding the bound cost callers?
+
+:::details Solution
+
+1. The body is checked once for an unknown `T`. Formatting with `{}` requires the `Display` trait, and an unbounded `T` is not known to implement it.
+2. No. Checking happens when the item is written, not per instantiation.
+3. Corrected:
+
+```rust
+use std::fmt::Display;
+
+fn render<T: Display>(value: T) -> String {
+    format!("value: {value}")
+}
+
+fn main() {
+    println!("{}", render(7.0));
+}
+```
+
+4. Output:
+
+```text
+value: 7
+```
+
+5. Callers whose types do not implement `Display` can no longer call it. Adding a bound to a public generic function is a breaking change; removing one is not.
+
+Notes: `Display` renders `7.0` as `7`. If you wanted the `.0` kept, the bound would be `Debug` and the placeholder `{:?}` — a different contract, not a formatting tweak.
+
+:::
+
+## Exercise 6 ★★★ — Two hidden types (debugging)
+
+This function is rejected. Find the cause and give two distinct fixes.
+
+```rust
+fn pick(flag: bool) -> impl Iterator<Item = f64> {
+    if flag {
+        [7.0, 21.5].into_iter()
+    } else {
+        vec![-3.0].into_iter()
+    }
+}
+
+fn main() {
+    println!("{:?}", pick(true).collect::<Vec<f64>>());
+}
+```
+
+:::details Hint
+
+An opaque return type has one hidden concrete type. What are the two branch types here?
+
+:::
+
+:::details Solution
+
+1. Cause: the branches produce different concrete types — an array's owning iterator and a vector's owning iterator. An opaque return type must resolve to a single hidden type, so the arms mismatch.
+2. Fix 1 — make both branches vectors:
+
+```rust
+fn pick(flag: bool) -> impl Iterator<Item = f64> {
+    if flag {
+        vec![7.0, 21.5].into_iter()
+    } else {
+        vec![-3.0].into_iter()
+    }
+}
+
+fn main() {
+    println!("{:?}", pick(true).collect::<Vec<f64>>());
+    println!("{:?}", pick(false).collect::<Vec<f64>>());
+}
+```
+
+3. Fix 2 — make both branches arrays of the same length, so the type is identical:
+
+```rust
+fn pick(flag: bool) -> impl Iterator<Item = f64> {
+    if flag {
+        [7.0, 21.5].into_iter()
+    } else {
+        [-3.0, 0.0].into_iter()
+    }
+}
+
+fn main() {
+    println!("{:?}", pick(true).collect::<Vec<f64>>());
+    println!("{:?}", pick(false).collect::<Vec<f64>>());
+}
+```
+
+4. Outputs, respectively:
+
+```text
+[7.0, 21.5]
+[-3.0]
+```
+
+```text
+[7.0, 21.5]
+[-3.0, 0.0]
+```
+
+Notes: fix 2 changes the yielded items to keep the array length equal — an array's length is part of its type. When the choice between genuinely different types belongs to runtime, that is a trait object, later in this Part.
+
+:::
+
+## Exercise 7 ★★★ — Merge with a bound (refactoring)
+
+Merge the three concrete helpers into one bounded generic. Keep every printed value identical and show the old-to-new mapping.
+
+```rust
+fn render_reading(value: f64) -> String {
+    format!("value: {value}")
+}
+fn render_count(value: u32) -> String {
+    format!("value: {value}")
+}
+fn render_label(value: &str) -> String {
+    format!("value: {value}")
+}
+
+fn main() {
+    println!("{}", render_reading(7.0));
+    println!("{}", render_count(3));
+    println!("{}", render_label("A-1"));
+}
+```
+
+:::details Solution
+
+1. The bodies are identical and each needs only `{}` formatting, so one `Display` bound covers all three.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `render_reading(f64)` | `render::<f64>` (inferred) |
+| 2 | `render_count(u32)` | `render::<u32>` (inferred) |
+| 3 | `render_label(&str)` | `render::<&str>` (inferred) |
+
+3. Refactored program:
+
+```rust
+use std::fmt::Display;
+
+fn render<T: Display>(value: T) -> String {
+    format!("value: {value}")
+}
+
+fn main() {
+    println!("{}", render(7.0));
+    println!("{}", render(3u32));
+    println!("{}", render("A-1"));
+}
+```
+
+4. Output, unchanged:
+
+```text
+value: 7
+value: 3
+value: A-1
+```
+
+Notes: the bound is the minimum the body needs — `Display` alone, not `Display + Debug`. Asking for more would turn away callers without buying anything.
+
+:::
+
+## Exercise 8 ★★★ — A closure-taking abstraction (abstraction)
+
+Write two functions over a readings slice:
+
+1. `count_matching(readings: &[f64], test: impl Fn(f64) -> bool) -> usize` — how many readings pass a stateless test.
+2. `count_running(readings: &[f64], test: impl FnMut(f64) -> bool) -> usize` — the same, but the test may mutate its captures.
+
+Demonstrate the second with a closure that keeps a running total and reports whether it exceeds `10.0`.
+
+Expected output:
+
+```text
+2
+2
+```
+
+:::details Hint
+
+A parameter bounded by `FnMut` needs `mut` on the binding, because calling it takes a mutable receiver. The running totals are `7.0`, `28.5`, `25.5`.
+
+:::
+
+:::details Solution
+
+1. The receiver contract decides the family: a test that only reads is `Fn`; one that mutates a capture is `FnMut`, and the parameter binding must be `mut`.
+2. Complete program:
+
+```rust
+fn count_matching(readings: &[f64], test: impl Fn(f64) -> bool) -> usize {
+    let mut n = 0;
+    for value in readings {
+        if test(*value) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn count_running(readings: &[f64], mut test: impl FnMut(f64) -> bool) -> usize {
+    let mut n = 0;
+    for value in readings {
+        if test(*value) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", count_matching(&readings, |x| x > 0.0));
+
+    let mut total = 0.0;
+    let hits = count_running(&readings, |value| {
+        total += value;
+        total > 10.0
+    });
+    println!("{hits}");
+}
+```
+
+3. Output:
+
+```text
+2
+2
+```
+
+Notes: the stateless test passes `7.0` and `21.5`. The running totals are `7.0`, `28.5`, `25.5`, so the second and third calls report true. Each closure has its own concrete type, so each call monomorphizes its own copy — no function pointer, no erasure.
+
+:::
+
+## Exercise 9 ★★★★ — Select by a measured key (algorithmic)
+
+Write `fn longest<T, F>(items: &[T], measure: F) -> Option<&T> where F: Fn(&T) -> usize`: the item with the largest measure, first wins on ties, `None` when empty. Use a `where` clause.
+
+Acceptance rows:
+
+| # | Input | Measure | Result |
+| --- | --- | --- | --- |
+| 1 | `["A-1", "B-22", "C-333"]` | text length | `Some("C-333")` |
+| 2 | `["ab", "cd"]` | text length | `Some("ab")` |
+| 3 | empty `&[&str]` | text length | `None` |
+
+:::details Hint
+
+Seed with `items.first()?` and its measure, then walk `&items[1..]`. Replace only on a strictly greater measure — that is what makes the first winner survive a tie.
+
+:::
+
+:::details Solution
+
+1. Carry the best item and its measure together so the closure is called once per item. Strict `>` preserves the first on ties.
+2. Complete program:
+
+```rust
+fn longest<T, F>(items: &[T], measure: F) -> Option<&T>
+where
+    F: Fn(&T) -> usize,
+{
+    let mut best = items.first()?;
+    let mut best_len = measure(best);
+    for item in &items[1..] {
+        let len = measure(item);
+        if len > best_len {
+            best = item;
+            best_len = len;
+        }
+    }
+    Some(best)
+}
+
+fn main() {
+    let labels = ["A-1", "B-22", "C-333"];
+    let tied = ["ab", "cd"];
+    let empty: [&str; 0] = [];
+
+    println!("{:?}", longest(&labels, |s| s.len()));
+    println!("{:?}", longest(&tied, |s| s.len()));
+    println!("{:?}", longest(&empty, |s| s.len()));
+}
+```
+
+3. Output:
+
+```text
+Some("C-333")
+Some("ab")
+None
+```
+
+Notes: `&items[1..]` is safe because `first()?` already returned on the empty case. The measure is `usize`, so the comparison is concrete and needs no ordering bound on `T` — the only bound is on the closure. `len()` on text counts bytes, which is the right measure here and the wrong one for user-perceived characters.
+
+:::
+
+## Exercise 10 ★★★★ — Design a reporting API (integrated, open-ended)
+
+Design a function that turns a readings slice into an iterator of owned `String` lines. Two capture-set designs are valid; pick one, justify it, and demonstrate the consequence.
+
+Requirements:
+
+1. The function returns `impl Iterator<Item = String>`.
+2. State the capture set you chose, explicitly if you narrow it.
+3. Demonstrate the consequence: either the returned iterator must be consumed while the source is alive, or it can outlive the source.
+4. Name the cost of your design and of the alternative.
+
+Acceptance: the program runs; the capture set is stated; the demonstration matches the claim; both costs are named.
+
+:::details Hint
+
+A `map` over `iter()` still holds the borrow, even though it yields owned strings. To capture nothing, the body must stop borrowing before it returns — which means collecting.
+
+:::
+
+:::details Solution
+
+1. Reasoning: yielding owned `String`s does not by itself remove the borrow — the adaptor still holds the slice iterator. Capturing the borrow is allocation-free but ties the result to the source. Capturing nothing requires materializing the lines first, which allocates.
+2. Both designs in one program:
+
+```rust
+fn report_borrowed(readings: &[f64]) -> impl Iterator<Item = String> {
+    readings.iter().map(|x| format!("reading {x}"))
+}
+
+fn report_owned(readings: &[f64]) -> impl Iterator<Item = String> + use<> {
+    let lines: Vec<String> = readings.iter().map(|x| format!("reading {x}")).collect();
+    lines.into_iter()
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    for line in report_borrowed(&readings) {
+        println!("{line}");
+    }
+
+    let lines = {
+        let temp = [7.0, 21.5, -3.0];
+        report_owned(&temp)
+    };
+    for line in lines {
+        println!("{line}");
+    }
+}
+```
+
+3. Output:
+
+```text
+reading 7
+reading 21.5
+reading -3
+reading 7
+reading 21.5
+reading -3
+```
+
+4. The capture sets and costs:
+   1. `report_borrowed` names no `use<..>`, so it captures the slice's lifetime. Cost: the result cannot outlive the source. Benefit: no intermediate collection.
+   2. `report_owned` names `use<>`, so it captures nothing and the result outlives `temp` — that is what the block demonstrates. Cost: one `Vec` allocation plus the per-line `String`s already needed. Benefit: the caller may store or return the iterator freely.
+
+Notes: replacing `report_owned` with `report_borrowed` inside the block is rejected — the returned opaque type would carry `temp`'s borrow out of the block. Valid variants: capturing only the lifetime with `use<'_>` to be explicit; taking the slice by value as an array and capturing nothing; returning `Vec<String>` directly when an iterator is not needed. What is not valid: claiming `use<>` while the body still returns a borrowing adaptor — the hidden type would mention a lifetime the capture set excludes, and the body is rejected.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] read a bound as a two-sided contract and say what each side gets;
+- [ ] write inline bounds and `where` clauses, and bound an `impl` block;
+- [ ] choose between a named parameter and argument-position `impl Trait`, and justify it;
+- [ ] return an opaque type and state exactly what a caller may rely on;
+- [ ] diagnose a two-hidden-types rejection and repair it two ways;
+- [ ] write generic functions that accept `Fn` and `FnMut` closures;
+- [ ] implement a keyed selection with a closure bound and a stated tie rule; and
+- [ ] choose a capture set with `use<..>` and name its cost.
