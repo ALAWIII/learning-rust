@@ -1,0 +1,661 @@
+---
+title: "Exercises: Standard Traits"
+description: Ten exercises on the trait map, hand-written Display, Copy versus Clone, derived ordering, float sorting, a broken Hash/Eq pair, refactoring to derives, and choosing a type's trait surface.
+page_id: 07.04.01 · exercises
+location: Part 7 · Generics and Traits → 4 · Std traits
+tier: Core
+Prerequisites: 07.04.01 lesson — Standard Traits
+time: "~80 min"
+format: Code and contracts — predict outputs, diagnose silent breakage, and justify each trait decision
+---
+
+# Exercises: Standard Traits
+
+Ten problems, rising difficulty: the trait map → writing `Display` → reading `Copy` and `Clone` → predicting derived order → diagnosing a float sort → debugging a broken hash → refactoring to derives → a float newtype's trait surface → an ordered tally → choosing a full trait surface for a validating type.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an implementation detail or a contract is broken, the exercise says so rather than asserting a result.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Read the trait map (comprehension)
+
+For each item, name the trait that makes it work and say whether a derive could have written it.
+
+| # | Usage |
+| --- | --- |
+| 1 | `println!("{value:?}")` |
+| 2 | `println!("{value}")` on your own type |
+| 3 | `let b = a;` where `a` stays usable and owns a `String` |
+| 4 | `readings.sort()` on `Vec<Level>` |
+| 5 | `counts.get(&key)` on a `HashMap` |
+| 6 | `Config { port: 8080, ..Default::default() }` |
+
+Then answer:
+
+1. Which two traits must a `HashMap` key implement?
+2. Which trait does `BTreeMap` need instead, and why is that a different requirement?
+3. Which usage in the table is impossible as written, and why?
+
+:::details Solution
+
+1. Traits and derivability:
+   1. `Debug` — derivable.
+   2. `Display` — not derivable, hand-written.
+   3. `Clone` — derivable, but the usage shown needs `.clone()`; see question 3.
+   4. `Ord` — derivable, pulling in `Eq`, `PartialOrd`, `PartialEq`.
+   5. `Hash` and `Eq` — both derivable.
+   6. `Default` — derivable.
+2. `Eq + Hash`. The hash selects a bucket; equality confirms the key inside it.
+3. `BTreeMap` needs `Ord`, because it keeps keys in sorted order rather than bucketing them. A hash gives no ordering information.
+4. Row 3. A type owning a `String` cannot be `Copy`, so `let b = a;` moves `a` and it is no longer usable. The duplication must be written `a.clone()`.
+
+Why it matters: reading a bound error starts with knowing which trait the syntax demands.
+
+:::
+
+## Exercise 2 ★ — Write Display (syntax)
+
+Implement `Display` for `Celsius(f64)` so it renders one decimal place followed by ` C`. Print the value with `{}`, then print it again using `to_string()` without implementing anything extra.
+
+Expected output:
+
+```text
+21.5 C
+21.5 C
+```
+
+:::details Hint
+
+The method is `fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`, and `write!` returns exactly that type. Precision is `{:.1}`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `Display` is hand-written; `to_string()` comes from the library's blanket coverage of every `Display` type, so no second impl is needed.
+2. Complete program:
+
+```rust
+use std::fmt;
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+impl fmt::Display for Celsius {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.1} C", self.0)
+    }
+}
+
+fn main() {
+    let reading = Celsius(21.5);
+    println!("{reading}");
+    println!("{}", reading.to_string());
+}
+```
+
+3. Output:
+
+```text
+21.5 C
+21.5 C
+```
+
+Notes: implementing `ToString` yourself would duplicate the library's machinery. The `Debug` derive is separate — `{:?}` on this type prints `Celsius(21.5)`, a different rendering for a different audience.
+
+:::
+
+## Exercise 3 ★★ — Copy, Clone and moves (code reading)
+
+Predict the output. Then say which single changed line would make the program fail to compile, and why.
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone)]
+struct Label(String);
+
+fn main() {
+    let a = Celsius(21.5);
+    let b = a;
+    println!("{a:?} {b:?}");
+
+    let x = Label("A-1".to_string());
+    let y = x.clone();
+    println!("{x:?} {y:?}");
+
+    let z = y;
+    println!("{z:?}");
+}
+```
+
+:::details Hint
+
+One of these types duplicates on assignment; the other moves. And cloning borrows, so the source survives.
+
+:::
+
+:::details Solution
+
+1. Output:
+
+```text
+Celsius(21.5) Celsius(21.5)
+Label("A-1") Label("A-1")
+Label("A-1")
+```
+
+2. `Celsius` is `Copy`, so `let b = a;` duplicates and `a` stays usable. `Label` owns a `String`, so it is not `Copy`; `x.clone()` borrows `x` and duplicates, leaving `x` usable. `let z = y;` moves `y`.
+3. Adding `println!("{y:?}");` after the last line fails: `y` was moved into `z`. The rule is a use-after-move, not a trait problem.
+
+Why it matters: `Copy` is what decides whether assignment leaves the source alive. It is a property of the type, not of the syntax.
+
+:::
+
+## Exercise 4 ★★ — Predict the derived order (prediction)
+
+Predict the full output.
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Record {
+    level: u8,
+    service: String,
+}
+
+fn main() {
+    let mut records = vec![
+        Record { level: 2, service: "db".to_string() },
+        Record { level: 1, service: "auth".to_string() },
+        Record { level: 2, service: "auth".to_string() },
+    ];
+    records.sort();
+    for record in &records {
+        println!("{} {}", record.level, record.service);
+    }
+}
+```
+
+Then answer: what happens to the order if the two fields are declared in the opposite order?
+
+:::details Hint
+
+Derived `Ord` is lexicographic over fields in declaration order. The first difference decides.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `level` is compared first; ties are broken by `service`, whose own `Ord` is byte order.
+2. Output:
+
+```text
+1 auth
+2 auth
+2 db
+```
+
+3. Swapping the field declarations makes `service` the primary key, so the order becomes `1 auth`, `2 auth`, `2 db` sorted by service first — here `auth` before `db`, giving `1 auth`, `2 auth`, `2 db` only by coincidence of this data. With the original data the reordered struct sorts to `1 auth`, `2 auth`, `2 db`; a data set such as `(2, "auth")` and `(1, "db")` would separate the two orders visibly.
+
+Notes: the safe statement is the rule, not the coincidence — reordering fields changes the comparison order silently. If the order is a contract, pin it with a test that asserts the rendered output.
+
+:::
+
+## Exercise 5 ★★ — The float sort rejection (error diagnosis)
+
+This program is rejected. State the rule, give the repair, and explain why the repair is honest rather than a workaround.
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort();
+    println!("{readings:?}");
+}
+```
+
+1. State the rule the compiler enforces.
+2. Give a version that compiles and its output.
+3. Why does `f64` lack the required trait?
+
+:::details Solution
+
+1. `sort` requires the element type to implement `Ord`. `f64` implements `PartialOrd` but not `Ord`, so the bound is unsatisfied.
+2. Repair with the total-order comparator:
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort_by(|a, b| a.total_cmp(b));
+    println!("{readings:?}");
+}
+```
+
+3. Output:
+
+```text
+[-3.0, 7.0, 21.5]
+```
+
+4. `NaN` is unordered against every value including itself, so no total order exists over all `f64` values under the ordinary comparison. `total_cmp` supplies one by ordering bit patterns, placing NaNs at the ends. Naming it at the call site states which order you mean instead of pretending the ordinary comparison is total.
+
+Notes: the same reasoning applies to `max`, `min` and `binary_search` — all require `Ord`. Use the `_by` forms with `total_cmp` for floats.
+
+:::
+
+## Exercise 6 ★★★ — The map that loses a key (debugging)
+
+This program compiles and then reports `None` for a key it contains. Find the cause, state the broken rule, and give two fixes.
+
+```rust
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone)]
+struct Sku {
+    code: String,
+    display: String,
+}
+
+impl PartialEq for Sku {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+    }
+}
+
+impl Eq for Sku {}
+
+impl Hash for Sku {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.code.hash(state);
+        self.display.hash(state);
+    }
+}
+
+fn main() {
+    let mut counts: HashMap<Sku, u32> = HashMap::new();
+    counts.insert(
+        Sku { code: "A-1".to_string(), display: "A-1".to_string() },
+        3,
+    );
+    let probe = Sku { code: "A-1".to_string(), display: "a-1".to_string() };
+    println!("{}", probe == Sku { code: "A-1".to_string(), display: "A-1".to_string() });
+    println!("{:?}", counts.get(&probe));
+}
+```
+
+:::details Hint
+
+The equality says these two keys are the same. Do their hashes agree? The map uses the hash first.
+
+:::
+
+:::details Solution
+
+1. Cause: `PartialEq` compares only `code`, but `Hash` feeds both `code` and `display`. The probe is equal to the stored key yet hashes differently, so the map looks in a bucket where the entry is not.
+2. Broken rule: equal values must hash equally. This is a documented contract, not a compiler check — which is why the program builds cleanly.
+3. Expected on a normal run:
+
+```text
+true
+None
+```
+
+The `None` is not a guaranteed result. Once the contract is broken the map's behaviour is unspecified; a hash collision could even make it succeed. That unpredictability is the bug.
+
+4. Fix 1 — hash only what equality compares:
+
+```rust
+impl Hash for Sku {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.code.hash(state);
+    }
+}
+```
+
+5. Fix 2 — compare everything the hash covers, by deriving both:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Sku {
+    code: String,
+    display: String,
+}
+```
+
+6. With fix 1 the probe finds the entry and prints `Some(3)`. With fix 2 the probe is a *different* key (its `display` differs), so `None` is then correct.
+
+Notes: the two fixes encode two different domains — "identity is the code" versus "identity is the whole record". Pick the one your domain means, then make the other trait agree. Deriving both from the same fields is the safest default.
+
+:::
+
+## Exercise 7 ★★★ — Replace hand-written comparison (refactoring)
+
+This program sorts with a hand-written comparison and a hand-written insertion sort. Replace both with the standard traits and methods, keeping the output identical. Show the old-to-new mapping.
+
+```rust
+#[derive(Debug, Clone)]
+struct Record {
+    level: u8,
+    service: String,
+}
+
+impl Record {
+    fn precedes(&self, other: &Record) -> bool {
+        if self.level != other.level {
+            return self.level < other.level;
+        }
+        self.service < other.service
+    }
+}
+
+fn sort_records(records: &mut [Record]) {
+    for i in 1..records.len() {
+        let mut j = i;
+        while j > 0 && records[j].precedes(&records[j - 1]) {
+            records.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+}
+
+fn main() {
+    let mut records = vec![
+        Record { level: 2, service: "db".to_string() },
+        Record { level: 1, service: "auth".to_string() },
+        Record { level: 2, service: "auth".to_string() },
+    ];
+    sort_records(&mut records);
+    for record in &records {
+        println!("{} {}", record.level, record.service);
+    }
+}
+```
+
+:::details Solution
+
+1. Reasoning: `precedes` is exactly lexicographic order over `(level, service)` — precisely what derived `Ord` produces for these fields in this declaration order. The insertion sort is a stable sort, which `sort` also is.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `Record::precedes` | derived `PartialOrd` and `Ord` |
+| 2 | `self.level != other.level` | derived `PartialEq` |
+| 3 | `sort_records` insertion sort | `slice::sort` |
+| 4 | `#[derive(Debug, Clone)]` | plus `PartialEq, Eq, PartialOrd, Ord` |
+
+3. Refactored program:
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Record {
+    level: u8,
+    service: String,
+}
+
+fn main() {
+    let mut records = vec![
+        Record { level: 2, service: "db".to_string() },
+        Record { level: 1, service: "auth".to_string() },
+        Record { level: 2, service: "auth".to_string() },
+    ];
+    records.sort();
+    for record in &records {
+        println!("{} {}", record.level, record.service);
+    }
+}
+```
+
+4. Output, unchanged:
+
+```text
+1 auth
+2 auth
+2 db
+```
+
+Notes: the refactor is only valid because the domain order matches the declaration order. If it did not — say severity should sort descending — the derive would be wrong and a hand-written `Ord` or an explicit comparator would be the right tool. Field order is now load-bearing; a test asserting this output is what keeps it honest.
+
+:::
+
+## Exercise 8 ★★★ — A float newtype's trait surface (abstraction)
+
+Build `Celsius(f64)` with a deliberate trait surface: derivable traits that are valid for a float payload, a hand-written `Display`, and no traits that would make a false promise.
+
+Requirements:
+
+1. Derive the comparison and duplication traits that are valid; leave out the ones that are not.
+2. Implement `Display` rendering one decimal place and ` C`.
+3. Sort a vector of them and print it.
+4. State which traits you refused and why, and whether deriving `Hash` would make the type usable as a map key.
+
+Acceptance: the program runs, sorting works, and each refusal is justified.
+
+:::details Hint
+
+A float payload can be compared partially and duplicated by bytes. It cannot promise reflexivity or a total order.
+
+:::
+
+:::details Solution
+
+1. Reasoning: every derived trait must be satisfied by the payload. `f64` is `Debug`, `Clone`, `Copy`, `PartialEq`, `PartialOrd` — so the newtype can derive those. It is not `Eq` or `Ord`, so those derives would be rejected.
+2. Complete program:
+
+```rust
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+struct Celsius(f64);
+
+impl fmt::Display for Celsius {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.1} C", self.0)
+    }
+}
+
+fn main() {
+    let a = Celsius(21.5);
+    let b = a;
+    println!("{a} {b}");
+    println!("{}", a == b);
+
+    let mut readings = vec![Celsius(21.5), Celsius(-3.0), Celsius(7.0)];
+    readings.sort_by(|x, y| x.0.total_cmp(&y.0));
+    println!("{readings:?}");
+}
+```
+
+3. Output:
+
+```text
+21.5 C 21.5 C
+true
+[Celsius(-3.0), Celsius(7.0), Celsius(21.5)]
+```
+
+4. Refusals and the hash question:
+   1. `Eq` refused — `NaN` is not equal to itself, so reflexivity would be a false promise; the derive would also be rejected because `f64` is not `Eq`.
+   2. `Ord` refused — no total order exists under the ordinary float comparison.
+   3. `Default` is a design choice here, not a correctness one: `Celsius(0.0)` is a meaningful temperature, so deriving it would be acceptable. Refusing it is also valid if zero is not a meaningful default in your domain.
+   4. Deriving `Hash` would compile, because `f64` implements `Hash`. It would still not make the type a map key: the missing bound is `Eq`.
+
+Notes: valid variants include wrapping the payload in a total-order scheme, or storing a fixed-point integer instead of a float to earn the full ladder. Both change the domain representation, which is a bigger decision than adding a derive.
+
+:::
+
+## Exercise 9 ★★★★ — An ordered tally (algorithmic)
+
+Write two functions over service names:
+
+1. `fn tally(services: &[&str]) -> Vec<(String, usize)>` — counts per service, ordered by name.
+2. `fn busiest(counts: &[(String, usize)]) -> Option<&(String, usize)>` — the highest count, breaking ties by the alphabetically first name.
+
+Acceptance rows:
+
+| # | Input | Expected |
+| --- | --- | --- |
+| 1 | tally of `["db","auth","db","cache","auth","db"]` | `[("auth", 2), ("cache", 1), ("db", 3)]` |
+| 2 | busiest of that tally | `Some(("db", 3))` |
+| 3 | busiest of `[("db", 2), ("auth", 2)]` | `Some(("auth", 2))` |
+| 4 | busiest of an empty slice | `None` |
+
+:::details Hint
+
+An ordered map needs `Ord` on its key, and `String` has it. For the tie-break, compare counts first and then names in reverse — with `max_by`, "greater" means "preferred".
+
+:::
+
+:::details Solution
+
+1. Reasoning: `BTreeMap` keeps keys sorted because `String: Ord`, so the tally is ordered without a separate sort. For `busiest`, the comparator must make the preferred entry compare greater: higher count wins, and on equal counts the smaller name must win, so the name comparison is reversed.
+2. Complete program:
+
+```rust
+use std::collections::BTreeMap;
+
+fn tally(services: &[&str]) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for service in services {
+        *counts.entry((*service).to_string()).or_insert(0) += 1;
+    }
+    counts.into_iter().collect()
+}
+
+fn busiest(counts: &[(String, usize)]) -> Option<&(String, usize)> {
+    counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+}
+
+fn main() {
+    let counts = tally(&["db", "auth", "db", "cache", "auth", "db"]);
+    println!("{counts:?}");
+    println!("{:?}", busiest(&counts));
+
+    let tied = vec![("db".to_string(), 2), ("auth".to_string(), 2)];
+    println!("{:?}", busiest(&tied));
+
+    let empty: Vec<(String, usize)> = Vec::new();
+    println!("{:?}", busiest(&empty));
+}
+```
+
+3. Output:
+
+```text
+[("auth", 2), ("cache", 1), ("db", 3)]
+Some(("db", 3))
+Some(("auth", 2))
+None
+```
+
+Notes: `then_with` runs the tie-break only when the first comparison is `Equal`, so the name comparison is not wasted work on distinct counts. A `HashMap` would give the same counts but no order, and the report would then need an explicit sort — the ordered collection buys the ordering with its `Ord` requirement. `String`'s order is byte order, which is what "alphabetically first" means here and is not a locale-aware collation.
+
+:::
+
+## Exercise 10 ★★★★ — Choose a trait surface (integrated, open-ended)
+
+Design the full trait surface for `Port(u16)`, whose invariant is that every value is at least 1024, enforced by a smart constructor returning `Option<Port>`. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. Decide, for each of `Debug`, `Display`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord`, `Hash` and `Default`: derive it, hand-write it, or refuse it — with a one-line reason.
+2. Demonstrate the type as a `HashMap` key and in sorted order.
+3. Print a deterministic report, so the output does not depend on map iteration order.
+
+Acceptance: the program runs; the report is deterministic; every trait decision is justified; the invariant cannot be broken through any trait you implemented.
+
+:::details Hint
+
+The payload is a plain integer, so most derives are valid. The interesting decisions are `Display`, which has no derive, and `Default`, which has no valid zero.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `u16` satisfies the whole comparison and hashing ladder, so those derives are sound and the invariant is preserved by them — they only compare or duplicate existing values, never construct new ones. `Default` is the one trait that *constructs*, so it is the one that can break the invariant.
+2. One valid implementation:
+
+```rust
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Port(u16);
+
+impl Port {
+    fn new(value: u16) -> Option<Port> {
+        if value >= 1024 {
+            Some(Port(value))
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for Port {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+fn main() {
+    let mut seen: HashMap<Port, u32> = HashMap::new();
+    for value in [8080u16, 80, 8080, 9000] {
+        if let Some(port) = Port::new(value) {
+            *seen.entry(port).or_insert(0) += 1;
+        }
+    }
+
+    let mut ports: Vec<Port> = seen.keys().copied().collect();
+    ports.sort();
+    for port in ports {
+        println!("{port} {}", seen[&port]);
+    }
+}
+```
+
+3. Output:
+
+```text
+8080 2
+9000 1
+```
+
+4. Decision table:
+
+| # | Trait | Decision | Reason |
+| --- | --- | --- | --- |
+| 1 | `Debug` | derive | developer rendering of a plain integer wrapper |
+| 2 | `Display` | hand-write | user rendering; no derive exists |
+| 3 | `Clone` | derive | duplication of a `Copy` payload |
+| 4 | `Copy` | derive | small value, silent duplication is unsurprising |
+| 5 | `PartialEq` | derive | identity is the number |
+| 6 | `Eq` | derive | integer equality is reflexive |
+| 7 | `PartialOrd` | derive | numeric order is meaningful for ports |
+| 8 | `Ord` | derive | total order, consistent with `Eq` |
+| 9 | `Hash` | derive | covers exactly the field `PartialEq` compares |
+| 10 | `Default` | refuse | the derived value would be `Port(0)`, which the constructor rejects |
+
+Notes: valid variants include hand-writing `Default` to return a documented valid port, providing an associated constant instead of `Default`, or refusing `Ord` if numeric port order is meaningless in your domain. What is not valid: deriving `Default` and relying on callers to validate afterwards — the trait would then be a second, unguarded constructor. Sorting the keys before printing is what makes the report deterministic; map iteration order is not a contract.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the trait behind each piece of syntax and say whether it is derivable;
+- [ ] write `Display` by hand and explain what arrives free with it;
+- [ ] distinguish `Copy` from `Clone` as a semantic decision and predict which assignments move;
+- [ ] state the consistency rules linking `Eq`, `Ord` and `Hash`;
+- [ ] explain why floats stop at the partial rungs and sort them with `total_cmp`;
+- [ ] diagnose a map that loses a key because `Hash` and `Eq` disagree;
+- [ ] refactor hand-written comparison into derives and say when that is unsafe;
+- [ ] use `Default` and `unwrap_or_default` deliberately, and refuse `Default` on an invariant-bearing type; and
+- [ ] choose and justify a complete trait surface for a domain type.

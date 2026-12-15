@@ -1,0 +1,583 @@
+---
+title: Standard Traits
+description: The contracts behind Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash and Default, plus the error contract — what each promises, what deriving generates, and what the compiler cannot check.
+page_id: 07.04.01
+location: Part 7 · Generics and Traits → 4 · Std traits
+tier: Core
+Prerequisites: 07.03.01 — Bounds and impl Trait
+time: "~65 min lesson + ~80 min exercises"
+format: Code and contracts — you read each promise, predict what deriving generates, and find the silent breakages
+---
+
+# Standard Traits
+
+You have been deriving these since Part 03 and calling them since Part 02. `#[derive(Debug, Clone)]` was two words that made `{:?}` and `.clone()` work. `{}` worked because someone wrote a `Display` impl. `HashMap` accepted your key because it implemented two traits you never named. This page opens the box: what each of those traits promises, what the derive actually generates, and — the part that matters most — which promises the compiler cannot check for you.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Name the trait behind each piece of syntax you already use, and say whether it is derivable.
+2. Write `Display` by hand and explain what you get for free alongside it.
+3. Distinguish `Copy` from `Clone` as a semantic decision, not a performance hint.
+4. State the consistency rules linking `Eq`, `Ord` and `Hash`, and predict what breaks when they are violated.
+5. Explain why floats are `PartialEq` but not `Eq`, and choose the right sorting tool.
+6. Decide when `Default` must not be derived, and use `unwrap_or_default` deliberately.
+7. Read the `std::error::Error` contract as three parts with distinct audiences.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–H. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose.
+
+:::
+
+## 1. Why the contracts matter
+
+Two things can go wrong with a trait, and only one of them is a compile error.
+
+The first is forgetting to implement it. That is loud: `{:?}` on a type without `Debug` is rejected, `sort()` on a vector of floats is rejected, a `HashMap` key without `Hash` is rejected. The compiler tells you exactly which bound is missing, and since the last page you can read that message as a sentence.
+
+The second is implementing it *incorrectly*. That is silent. A `Hash` impl that disagrees with your `Eq` impl compiles cleanly and then loses entries in a map. A derived `Ord` on a struct whose fields you later reorder compiles cleanly and silently changes your report's sort order. A derived `Default` on a type with a validating constructor compiles cleanly and hands out a value the constructor exists to reject.
+
+None of those is a type error. The trait system checks that an implementation *exists* and that its signatures match. It does not check that the implementation obeys the prose in the documentation. That prose is the **trait contract**, and it is the subject of this page.
+
+This is also why the standard library's traits are worth learning as a set rather than as eleven unrelated APIs. They interlock: `Eq` is a promise about `PartialEq`, `Ord` is a promise about `Eq`, `Hash` is a promise about `Eq`. Break one and a data structure three modules away misbehaves.
+
+## 2. Mental model: a promise the compiler cannot check
+
+A trait implementation is a claim. The compiler verifies the shape of the claim; the library and your callers trust the content. Here is the map of the traits this page covers — the syntax each one powers, and whether a derive can write it for you.
+
+| # | Trait | Powers | Derivable |
+| --- | --- | --- | --- |
+| 1 | `Debug` | `{:?}`, `{:#?}`, assertion failure messages | yes |
+| 2 | `Display` | `{}`, `.to_string()` | no — hand-written |
+| 3 | `Clone` | `.clone()` | yes |
+| 4 | `Copy` | assignment and return duplicate instead of move | yes |
+| 5 | `PartialEq` | `==`, `!=`, `assert_eq!` | yes |
+| 6 | `Eq` | eligibility as a hash-map key | yes |
+| 7 | `PartialOrd` | `<`, `<=`, `>`, `>=` | yes |
+| 8 | `Ord` | `sort`, `binary_search`, `BTreeMap`, `max`/`min` | yes |
+| 9 | `Hash` | eligibility as a hash-map key | yes |
+| 10 | `Default` | `Default::default()`, `unwrap_or_default`, `..Default::default()` | yes |
+| 11 | `Error` | the error ecosystem and source chains | no — hand-written or generated |
+
+Three consistency rules hold the set together. They are documented requirements, not compiler checks:
+
+| # | Rule | In words |
+| --- | --- | --- |
+| 1 | `Eq` over `PartialEq` | every value equals itself; equality is symmetric and transitive |
+| 2 | `Ord` over `Eq` | `cmp` returns `Equal` exactly when `==` is true, and the order is total |
+| 3 | `Hash` over `Eq` | if two values are equal, their hashes are equal |
+
+Rule 3 is one-directional. Unequal values may share a hash — that is a collision, and the map resolves it by comparing keys with `Eq`. What must never happen is equal values with *different* hashes: the map looks in one bucket and the entry lives in another.
+
+A useful way to hold the whole page: `Debug` and `Display` are about rendering, `Clone` and `Copy` about duplication, `PartialEq`/`Eq`/`PartialOrd`/`Ord` about comparison, `Hash` about bucketing, `Default` about starting values. `Error` borrows two of them and adds a chain.
+
+## 3. Formatting: Debug and Display
+
+Two traits, two audiences, one method signature. Both declare `fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result`, and the placeholder chooses which one runs.
+
+`Debug` is derivable and developer-facing: it shows the type's shape, including variant names and field names. `Display` is hand-written and user-facing: it shows what a reader of your program should see. Program A puts both on the roster's `Stock`.
+
+Program A — derived `Debug`, hand-written `Display`:
+
+```rust
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stock {
+    Available(u32),
+    Reserved(u32),
+    Sold(u32),
+}
+
+impl fmt::Display for Stock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Stock::Available(n) => write!(f, "available: {n}"),
+            Stock::Reserved(n) => write!(f, "reserved: {n}"),
+            Stock::Sold(n) => write!(f, "sold: {n}"),
+        }
+    }
+}
+
+fn main() {
+    let stock = Stock::Available(3);
+    println!("{stock:?}");
+    println!("{stock}");
+    println!("{}", stock.to_string());
+}
+```
+
+```text
+Available(3)
+available: 3
+available: 3
+```
+
+Three things to take from this.
+
+The `fmt` body writes into the supplied formatter with `write!`, which returns `fmt::Result` — the same `Result` you have been propagating since Part 05, here returned straight through. You do not build a `String`; the caller decides where the bytes go.
+
+`Display` cannot be derived. There is no algorithm that knows what your type should say to a user. That is why the error enums of Part 05 needed a hand-written `Display` even when everything else was derived.
+
+The third line is free. The library provides `ToString` for *every* type implementing `Display`, and `to_string()` comes from it. You never implement `ToString` yourself; implementing `Display` is the whole job. That blanket coverage is a pattern you will see formalised later in this Part.
+
+:::important Debug is not a serialization format
+
+Derived `Debug` shows the current field names, variant names and structure. Reordering a field or renaming a variant changes the output, and nothing promises otherwise. Use it for diagnostics and assertion messages. For a wire format or a stored format, define the format explicitly — serialization is a later topic.
+
+:::
+
+## 4. Duplication: Clone and Copy
+
+`Clone` is a method: `fn clone(&self) -> Self`. It duplicates a value explicitly, and it may run arbitrary code and allocate. `Copy` is a marker with no methods: it says that duplicating this type by copying its bytes is valid, so assignment, argument passing and return duplicate instead of moving.
+
+Program B shows both on canonical shapes.
+
+Program B — a `Copy` newtype and a `Clone`-only wrapper:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone)]
+struct Label(String);
+
+fn main() {
+    let a = Celsius(21.5);
+    let b = a;
+    println!("{a:?} {b:?}");
+
+    let x = Label("A-1".to_string());
+    let y = x.clone();
+    println!("{x:?} {y:?}");
+}
+```
+
+```text
+Celsius(21.5) Celsius(21.5)
+Label("A-1") Label("A-1")
+```
+
+`a` is still usable after `let b = a;` because `Celsius` is `Copy`. `x` is still usable after `x.clone()` because cloning borrows rather than moves. Writing `let y = x;` instead would move `x` and make the last line an error — `Label` owns a `String`, so it cannot be `Copy`.
+
+The dependency runs one way: `Copy` requires `Clone`. A `Copy` type must still offer `.clone()`, and that clone must produce the same result as a byte copy. This is why you derive them together, `#[derive(Clone, Copy)]`, and why deriving `Copy` alone is rejected. The requirement-of-another-trait shape is a supertrait; those are formalised later in this Part.
+
+What makes a type eligible for `Copy`: every part of it must be `Copy`. Numbers, `bool`, `char`, shared references and tuples or arrays of `Copy` types qualify. `String`, `Vec<T>` and `&mut T` do not — the first two own a buffer that would then have two owners, and the third is an exclusive loan that duplication would break.
+
+:::tip Copy is a semantic decision, not a speed hint
+
+Deriving `Copy` changes what assignment *means*: the source stays usable. Ask "is it correct for this value to silently duplicate on every assignment and every call?", not "is it cheap?". A large array of `f64` is `Copy` and copies every byte each time it is passed; a small `String` is not `Copy` at any size. If silent duplication would be surprising, leave the type move-only and let callers write `.clone()` where they mean it.
+
+:::
+
+`Clone` has a second, provided method, `clone_from(&mut self, source: &Self)`, whose default assigns a fresh clone into `*self`. Overriding it lets a type reuse an existing allocation instead of dropping and reallocating. Deriving gives you the default; reach for the override only when measurement says it matters.
+
+## 5. Equality and order: PartialEq, Eq, PartialOrd, Ord
+
+Four traits in a ladder, each rung adding a promise.
+
+`PartialEq` supplies `==` and `!=`. Its contract is symmetry and transitivity — not reflexivity. `Eq` is a marker asserting the missing piece: every value equals itself. `PartialOrd` supplies the comparison operators through `partial_cmp`, which returns `Option<Ordering>`: `Some(Less)`, `Some(Equal)`, `Some(Greater)`, or `None` for values that cannot be ordered. `Ord` supplies `cmp`, which returns `Ordering` with no `Option` — a total order, consistent with `Eq`.
+
+Program C derives the whole ladder on the log analyzer's severity enum, where declaration order *is* the domain order.
+
+Program C — derived ordering follows declaration order:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+fn main() {
+    let mut levels = vec![Level::Info, Level::Error, Level::Debug];
+    levels.sort();
+    println!("{levels:?}");
+    println!("{}", Level::Warn > Level::Info);
+    println!("{:?}", Level::Info.cmp(&Level::Info));
+}
+```
+
+```text
+[Debug, Info, Error]
+true
+Equal
+```
+
+The derive compares enum values by variant declaration order, and struct values field by field in declaration order — lexicographic, first difference wins. That is exactly the comparison you would write by hand, and Exercise 7 has you replace the hand-written version with the derive.
+
+Floats sit one rung lower, deliberately. Program D shows why.
+
+Program D — floats are partial on both ladders:
+
+```rust
+fn main() {
+    let nan = f64::NAN;
+    println!("{}", nan == nan);
+    println!("{:?}", nan.partial_cmp(&1.0));
+    println!("{}", 0.0 == -0.0);
+}
+```
+
+```text
+false
+None
+true
+```
+
+`NaN` is not equal to itself, so reflexivity fails and `f64` cannot be `Eq`. `NaN` is unordered against everything, so `partial_cmp` returns `None` and `f64` cannot be `Ord`. And the last line is the second problem: `0.0` and `-0.0` compare equal while carrying different bits, so a hash over the bits could not agree with equality. Floats therefore implement `PartialEq` and `PartialOrd` but not `Eq` or `Ord`.
+
+The consequence is a rejection you will meet the moment you try to sort readings:
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort();
+}
+```
+
+This does not compile. The rule in prose: `sort` requires its element type to implement `Ord`, and `f64` does not. The repair is the total-order comparison you already know:
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort_by(|a, b| a.total_cmp(b));
+    println!("{readings:?}");
+}
+```
+
+```text
+[-3.0, 7.0, 21.5]
+```
+
+`total_cmp` orders every bit pattern, including both zeros and both NaNs, so it supplies the total order the sort needs without pretending `f64` has one.
+
+:::warning Field order is part of your API when you derive Ord
+
+A derived `Ord` compares fields in declaration order. Moving a field in the struct definition silently changes every sort, every `BTreeMap` ordering and every `max` that uses it — with no compile error and no test failure unless a test asserts the order. If the domain order is not the declaration order, write `Ord` by hand or sort with an explicit comparator. If it is, keep a test that pins the rendered order, as the log analyzer's report does.
+
+:::
+
+## 6. Hashing: Hash agrees with Eq
+
+`Hash` supplies `fn hash<H: Hasher>(&self, state: &mut H)`, feeding the value's content into a hasher. A `HashMap` key needs `Eq + Hash`: the hash picks the bucket, equality confirms the key inside it.
+
+Program E uses the roster's sku as a key. The `String` here stands in for the validating newtype of the CLI tool, so the demo stays on one page.
+
+Program E — a derived key:
+
+```rust
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Sku(String);
+
+fn main() {
+    let mut counts: HashMap<Sku, u32> = HashMap::new();
+    counts.insert(Sku("A-1".to_string()), 3);
+    counts.insert(Sku("B-2".to_string()), 2);
+    println!("{:?}", counts.get(&Sku("A-1".to_string())));
+    println!("{}", counts.len());
+}
+```
+
+```text
+Some(3)
+2
+```
+
+The lookup builds a *new* `Sku` with the same content. It finds the entry because the derived `Hash` and the derived `PartialEq` both look at the same bytes. That agreement is the whole contract, and deriving both from the same fields is the easiest way to keep it.
+
+Break the agreement and nothing warns you. If you write `PartialEq` by hand to compare only some fields, but derive `Hash` over all of them, two values your equality calls identical will hash differently and land in different buckets. The map then reports `None` for a key it contains. Exercise 6 walks that bug end to end.
+
+The rule for hand-written impls: **hash exactly the fields your equality compares, and no others.** If `Eq` ignores a field, `Hash` must ignore it too.
+
+Two related facts worth knowing. `f64` does implement `Hash` — over its bits — but since it is not `Eq` it still cannot be a map key; the missing bound is `Eq`, not `Hash`. And ordered collections take the other route: `BTreeMap` and `BTreeSet` need `Ord`, not `Hash`, which is why they can order their keys and hash maps cannot.
+
+## 7. Defaults: Default and the validation trap
+
+`Default` supplies `fn default() -> Self`: a sensible empty or zero value. Numbers default to zero, `bool` to `false`, `String` and `Vec` to empty, `Option` to `None`. Deriving it on a struct takes each field's default; deriving it on an enum requires marking one unit variant with `#[default]`.
+
+Program F shows the two useful faces of `Default` and the type that must refuse it.
+
+Program F — a validating constructor beside a defaulted config:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Port(u16);
+
+impl Port {
+    fn new(value: u16) -> Option<Port> {
+        if value >= 1024 {
+            Some(Port(value))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Config {
+    port: u16,
+    verbose: bool,
+}
+
+fn main() {
+    println!("{:?}", Port::new(80));
+    println!("{:?}", Port::new(8080));
+
+    let config = Config { port: 8080, ..Default::default() };
+    println!("{config:?}");
+    println!("{:?}", Config::default());
+}
+```
+
+```text
+None
+Some(Port(8080))
+Config { port: 8080, verbose: false }
+Config { port: 0, verbose: false }
+```
+
+`Config` is a plain bag of settings with no invariant, so `Default` is exactly right, and `..Default::default()` fills the fields you did not name — the struct update syntax from Part 04, now with a principled source for the rest.
+
+`Port` is different. It carries an invariant: every value is at least 1024, enforced by the constructor. Notice that `Default` is *not* in its derive list, and that is deliberate.
+
+:::warning Never derive Default on a type with an invariant
+
+Adding `Default` to `Port`'s derive list would generate `Port(0)` — a value the smart constructor exists to reject. The compiler would accept it, callers would trust it, and the invariant would be broken by the standard library's own vocabulary. If a valid default exists, implement `Default` by hand and return a value the constructor would accept; if none exists, do not implement it at all. The same reasoning applies to any derive that can produce a value your constructor validates: `Default` is the common one, but check the others against your invariant too.
+
+:::
+
+`Default` is also what `unwrap_or_default` reaches for. Program G shows the three shapes you have been calling since Part 04.
+
+Program G — defaults as fallbacks:
+
+```rust
+fn main() {
+    let readings: Vec<f64> = Vec::default();
+    println!("{} {}", readings.len(), readings.capacity());
+
+    let missing: Option<f64> = None;
+    println!("{}", missing.unwrap_or_default());
+
+    let text: Option<String> = None;
+    println!("{:?}", text.unwrap_or_default());
+
+    let count: Result<u32, &str> = Err("not a count");
+    println!("{}", count.unwrap_or_default());
+}
+```
+
+```text
+0 0
+0
+""
+0
+```
+
+`Vec::default()` is `Vec::new()` — empty, and no allocation, which is the capacity guarantee from the vector page. `Option::unwrap_or_default` and `Result::unwrap_or_default` both need the payload type to implement `Default`; the `Result` version discards the error, so use it only when the failure genuinely does not matter to the caller.
+
+That last sentence is the engineering judgement. `unwrap_or_default` is the quietest extraction in the language: no panic, no fallback expression, no error handling. It is right when the default is a meaningful answer — an empty list of results, a zero count. It is wrong when it hides a failure that a caller should have seen, which is the recoverability decision from Part 05 wearing a shorter spelling.
+
+## 8. The error contract
+
+`std::error::Error` is the ecosystem's agreement about what an error type offers. It requires `Debug` and `Display`, and defaults every method it declares — so once those two exist, `impl Error for MyError {}` is a complete implementation.
+
+Three parts, three audiences:
+
+| # | Part | Audience | Contract |
+| --- | --- | --- | --- |
+| 1 | `Display` | the user reading the message | one clear sentence describing what failed |
+| 2 | `Debug` | the developer reading a log or assertion | the structure, including payloads |
+| 3 | `source()` | code walking the cause chain | the underlying error, or `None` |
+
+Program H is the reading error from Part 05, written out with the contract visible.
+
+Program H — the three parts on a canonical error enum:
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber(std::num::ParseFloatError),
+}
+
+impl fmt::Display for ReadingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadingError::Empty => write!(f, "empty input"),
+            ReadingError::NotANumber(_) => write!(f, "not a number"),
+        }
+    }
+}
+
+impl Error for ReadingError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ReadingError::Empty => None,
+            ReadingError::NotANumber(err) => Some(err),
+        }
+    }
+}
+
+fn parse_reading(text: &str) -> Result<f64, ReadingError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    trimmed.parse::<f64>().map_err(ReadingError::NotANumber)
+}
+
+fn main() {
+    for text in ["21.5", "  ", "abc"] {
+        match parse_reading(text) {
+            Ok(value) => println!("{value}"),
+            Err(err) => {
+                println!("{err}");
+                if let Some(cause) = err.source() {
+                    println!("  cause: {cause}");
+                }
+            }
+        }
+    }
+}
+```
+
+```text
+21.5
+empty input
+not a number
+  cause: invalid float literal
+```
+
+Every message here is the one Part 05 printed; nothing is reworded. What is new is knowing which contract each line satisfies. `empty input` and `not a number` are `Display`. The `cause:` line comes from `source()` returning the wrapped parse error, whose own `Display` supplies `invalid float literal`. The `Empty` variant returns `None` because there is no underlying cause — not every failure has one.
+
+The `dyn` in the `source` signature is the library's, not a design of yours; read it as a shape. Trait objects are later in this Part.
+
+The division of labour is the point. `Display` is what you show a user; `Debug` is what you show yourself; `source` is what a reporting layer walks to build a chain. The derive-based error crate you used in Part 05 generates all three from attributes, which is why its output looked like this without the boilerplate.
+
+## 9. Engineering notes
+
+**Derive by default, hand-write when the derived shape is wrong.** Derived `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` are almost always right for plain data. Hand-write `Display` always; hand-write `Ord` when the domain order differs from declaration order; hand-write `Hash` whenever you hand-write `PartialEq`.
+
+**Read the contract section, not just the method list.** This is the documentation habit from Part 01 applied to traits: the prose above the methods is where the promises live, and the compiler will not enforce them for you.
+
+**Keep the ladder complete when a type is a key or a sort target.** A hash-map key needs `Eq + Hash`; a sorted or tree-ordered collection needs `Ord`, which pulls in `Eq`, `PartialOrd` and `PartialEq`. Deriving the full set together is cheaper than discovering the missing rung at the call site.
+
+**Costs differ by trait.** `Copy` duplication is a byte copy, cheap for small values and proportional to size for large ones. `Clone` on a `String` or `Vec` allocates. Derived `Hash` on a `String` walks its bytes. Derived `Debug` formats every field. None of these is free in general; none of them adds a runtime layer either.
+
+**Bounds propagate through derives.** On a generic type, each derive adds the corresponding bound to its parameters — the bounded impl from the last page. A `Pair<T>` deriving `Clone` is cloneable exactly when `T` is.
+
+**Prefer an explicit comparator for floats.** `sort_by(total_cmp)` and `max_by(total_cmp)` say what order you mean. Reaching for a wrapper that forces a total order is a later option; the comparator is available now and reads clearly.
+
+## 10. Common misconceptions
+
+:::warning Deriving means the compiler verified the behavior
+
+A derive generates an implementation from the type's shape. It does not check that the shape is what your domain wants. Derived `Ord` follows declaration order whether or not that is your severity order; derived `Default` produces zeros whether or not zero is valid.
+
+:::
+
+:::warning Copy is a performance optimization
+
+`Copy` changes semantics: assignment and argument passing duplicate silently and the source stays usable. It is not a hint that a type is small, and a large `Copy` array copies every byte on every pass. Decide by meaning, then measure.
+
+:::
+
+:::warning Eq is PartialEq with a shorter name
+
+`Eq` adds a promise `PartialEq` does not make: every value equals itself. Floats cannot make it because `NaN != NaN`, which is why they implement one and not the other, and why they cannot be map keys.
+
+:::
+
+:::warning Hash must produce a unique number per value
+
+Hashes may collide; the map resolves collisions with `Eq`. The requirement is the other direction: equal values must hash equally. A hand-written `Hash` that covers a field your `PartialEq` ignores breaks that, silently.
+
+:::
+
+:::warning Default is always safe to derive
+
+Not on a type with an invariant. Deriving it on a validating newtype hands out a value the constructor rejects. Implement it by hand only if a valid default exists, and otherwise leave the trait unimplemented.
+
+:::
+
+:::warning I should implement ToString to get to_string
+
+Implement `Display` instead. The library provides `ToString` for every `Display` type, so `to_string()` arrives free. Writing `ToString` yourself duplicates that machinery and can drift from your `Display`.
+
+:::
+
+## 11. Summary
+
+The standard traits are contracts, and the compiler checks only that an implementation exists with the right signature. `Debug` is derivable and developer-facing; `Display` is hand-written and user-facing, and brings `to_string()` with it. `Clone` duplicates explicitly and may allocate; `Copy` is a marker making duplication implicit, requires `Clone`, and is a semantic choice rather than a speed hint. `PartialEq` gives equality without reflexivity, `Eq` adds reflexivity, `PartialOrd` gives a possibly-incomparable order, and `Ord` gives a total order that must agree with `Eq`. Floats stop at the partial rungs because `NaN` is unordered and not self-equal, so sorting them takes `total_cmp`. `Hash` must agree with `Eq` in one direction — equal values hash equally — and hash-map keys need both. `Default` supplies a sensible empty value and must not be derived on a type whose constructor validates. `Error` requires `Debug` and `Display` and defaults everything else, with `source()` exposing the cause chain.
+
+### Self-check
+
+1. Which of `Debug` and `Display` can be derived, and which placeholder selects each?
+
+:::details Solution
+
+`Debug` is derivable and selected by `{:?}` or `{:#?}`. `Display` cannot be derived — it is hand-written — and is selected by `{}`.
+
+:::
+
+2. Why must a `Copy` type also implement `Clone`, and what must its `clone` do?
+
+:::details Solution
+
+`Copy` requires `Clone`. Since `Copy` says byte duplication is valid, `clone` must produce the same result as that byte copy; the derived pair does exactly that.
+
+:::
+
+3. Why is `f64` not `Eq`, and what does that prevent?
+
+:::details Solution
+
+`NaN` is not equal to itself, so equality is not reflexive. Without `Eq` a float cannot be a `HashMap` or `HashSet` key, and without `Ord` a `Vec<f64>` cannot use `sort()` directly.
+
+:::
+
+4. A hand-written `PartialEq` compares only the `id` field. What must a hand-written `Hash` do?
+
+:::details Solution
+
+Hash only `id`. Equal values must hash equally, so any field equality ignores must also be ignored by the hash, or equal keys land in different buckets.
+
+:::
+
+5. Why is deriving `Default` on a validating newtype a bug?
+
+:::details Solution
+
+The derive builds a value from each field's default without running the constructor, so it can produce a value the invariant forbids — such as a port of zero. Implement `Default` by hand only if a valid default exists.
+
+:::
+
+6. What does implementing `Display` give you besides `{}`?
+
+:::details Solution
+
+`to_string()`, through the library's `ToString` implementation that covers every `Display` type. You never implement `ToString` yourself.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std::fmt](https://doc.rust-lang.org/std/fmt/index.html) — the formatting traits, the `Formatter` contract, and the placeholder grammar.
+- [std::clone::Clone](https://doc.rust-lang.org/std/clone/trait.Clone.html) — `clone` and the provided `clone_from`, including the cost expectations.
+- [std::marker::Copy](https://doc.rust-lang.org/std/marker/trait.Copy.html) — the marker's requirements and which types qualify.
+- [std::cmp::Ord](https://doc.rust-lang.org/std/cmp/trait.Ord.html) — the total-order contract and its required consistency with `Eq`.
+- [std::hash::Hash](https://doc.rust-lang.org/std/hash/trait.Hash.html) — the equal-values-hash-equally requirement, stated directly.
+- [std::default::Default](https://doc.rust-lang.org/std/default/trait.Default.html) — the derive, including `#[default]` on enum variants.
+- [std::error::Error](https://doc.rust-lang.org/std/error/trait.Error.html) — the required supertraits and the defaulted `source`.
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — the language rules behind declarations, supertraits and implementations.
