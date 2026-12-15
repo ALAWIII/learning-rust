@@ -1,0 +1,578 @@
+---
+title: "Exercises: Associated Items"
+description: Eight exercises on parameter versus associated type, declaring and bounding associated items, associated constants, Iterator implementations, and choosing an item lifetime.
+page_id: 07.06.01 · exercises
+location: Part 7 · Generics and Traits → 6 · Associated items
+tier: Core
+Prerequisites: 07.06.01 lesson — Associated Items
+time: "~70 min"
+format: Code and contracts — choose associated items, predict which bounds apply, and justify an item lifetime
+---
+
+# Exercises: Associated Items
+
+Eight problems, rising difficulty: classifying trait shapes → writing an associated type → reading associated constants → predicting which bounds accept a call → diagnosing a conflicting impl → debugging an unconstrained projection → a trait combining both kinds → choosing an item lifetime.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a program is meant to be rejected, the exercise says so — the check is that you can state the rule.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Parameter or associated item (comprehension)
+
+For each trait shape, say whether the named item should be a type parameter or an associated type, and why.
+
+| # | Trait and item |
+| --- | --- |
+| 1 | `From`'s source type |
+| 2 | `Iterator`'s yielded type |
+| 3 | `AsRef`'s view target |
+| 4 | `Add`'s result type |
+| 5 | `TryFrom`'s error type |
+| 6 | `Add`'s right-hand operand type |
+
+Then answer:
+
+1. State the design rule in one sentence.
+2. Which of these can a single type implement more than once?
+3. Why does `cursor.next()` need no type annotation?
+
+:::details Solution
+
+1. Classification:
+   1. Parameter — many sources convert into one target.
+   2. Associated type — one item type per iterator.
+   3. Parameter — a type may offer several views.
+   4. Associated type — one result per operand pair.
+   5. Associated type — one failure type per conversion.
+   6. Parameter, with a default — a type may add several operand types.
+2. The rule: if a type may implement the trait many times with different choices, use a parameter; if there should be exactly one choice per type, use an associated item.
+3. Rows 1, 3 and 6 — the parameterized ones. `Celsius` implementing both `From<f64>` and `From<i32>` is the example from the lesson.
+4. Because `Item` is associated: the receiver's type determines it, so there is exactly one applicable `next`.
+
+Why it matters: this classification is the first decision in designing any trait, and changing it later breaks every call site.
+
+:::
+
+## Exercise 2 ★ — Declare and supply an associated type (syntax)
+
+Define a trait `Unit` with an associated type `Scalar` and a required method `fn amount(&self) -> Self::Scalar`. Implement it for `Celsius(f64)` with `Scalar = f64` and for `Count(u32)` with `Scalar = u32`. Print both amounts.
+
+Expected output:
+
+```text
+21.5
+3
+```
+
+:::details Hint
+
+The trait declares `type Scalar;` with no value. Each impl writes `type Scalar = ...;` and may name the concrete type in the method signature.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the trait cannot know the scalar type, so its signature uses `Self::Scalar`; each impl fixes it once.
+2. Complete program:
+
+```rust
+trait Unit {
+    type Scalar;
+    fn amount(&self) -> Self::Scalar;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Count(u32);
+
+impl Unit for Celsius {
+    type Scalar = f64;
+    fn amount(&self) -> f64 {
+        self.0
+    }
+}
+
+impl Unit for Count {
+    type Scalar = u32;
+    fn amount(&self) -> u32 {
+        self.0
+    }
+}
+
+fn main() {
+    let t = Celsius(21.5);
+    let c = Count(3);
+    println!("{}", t.amount());
+    println!("{}", c.amount());
+}
+```
+
+3. Output:
+
+```text
+21.5
+3
+```
+
+Notes: writing `fn amount(&self) -> Self::Scalar` in the impls would be equally correct — both spellings name the same type. Naming the concrete type is clearer when it is short.
+
+:::
+
+## Exercise 3 ★★ — Read the associated constants (code reading)
+
+Predict every printed line, then answer the two questions.
+
+```rust
+trait Bounded {
+    const MIN: u16;
+    const MAX: u16;
+    fn value(&self) -> u16;
+    fn in_range(&self) -> bool {
+        self.value() >= Self::MIN && self.value() <= Self::MAX
+    }
+}
+
+struct Port(u16);
+struct Percent(u16);
+
+impl Bounded for Port {
+    const MIN: u16 = 1024;
+    const MAX: u16 = u16::MAX;
+    fn value(&self) -> u16 {
+        self.0
+    }
+}
+
+impl Bounded for Percent {
+    const MIN: u16 = 0;
+    const MAX: u16 = 100;
+    fn value(&self) -> u16 {
+        self.0
+    }
+}
+
+fn main() {
+    println!("{}", Port(80).in_range());
+    println!("{}", Port(8080).in_range());
+    println!("{}", Percent(50).in_range());
+    println!("{}", Percent(150).in_range());
+    println!("{} {}", Percent::MIN, Percent::MAX);
+}
+```
+
+1. Where is `in_range` defined, and how many times is it written?
+2. Do `MIN` and `MAX` occupy space inside a `Port` value?
+
+:::details Solution
+
+1. Output:
+
+```text
+false
+true
+true
+false
+0 100
+```
+
+2. `in_range` is a default method written once in the trait. Neither impl overrides it; each supplies only the constants and `value`.
+3. No. Associated constants are compile-time values attached to the implementation. `Port` is a one-field tuple struct and its layout is unaffected by the impl.
+
+Why it matters: a default method reading `Self::` constants is written once and specializes per impl — the same economy `Iterator` gets from one required method.
+
+:::
+
+## Exercise 4 ★★ — Which calls satisfy the bound (prediction)
+
+Given these two functions, say for each call whether it compiles, and why.
+
+```rust
+use std::fmt::Debug;
+
+fn total<I>(items: I) -> f64
+where
+    I: Iterator<Item = f64>,
+{
+    items.sum()
+}
+
+fn show_all<I>(items: I)
+where
+    I: Iterator,
+    I::Item: Debug,
+{
+    for item in items {
+        println!("{item:?}");
+    }
+}
+```
+
+| # | Call |
+| --- | --- |
+| 1 | `total([7.0, 21.5, -3.0].into_iter())` |
+| 2 | `total([3u32, 2, 1].into_iter())` |
+| 3 | `show_all([7.0, 21.5].into_iter())` |
+| 4 | `show_all(["A-1", "B-2"].into_iter())` |
+| 5 | `total([7.0, 21.5].into_iter().map(\|x\| x as u32))` |
+
+:::details Hint
+
+One function pins the associated type; the other only requires a capability. Ask which of the two each call satisfies.
+
+:::
+
+:::details Solution
+
+1. Compiles — the array's owning iterator has `Item = f64`, satisfying the equality constraint.
+2. Rejected — `Item` is `u32`, and the constraint pins it to `f64`. The rule is an unsatisfied associated-type equality, not a missing `Iterator` impl.
+3. Compiles — `f64` implements `Debug`, so the projection bound holds.
+4. Compiles — `&str` implements `Debug`. The item type differs from row 3 and that is fine: the bound does not pin it.
+5. Rejected — after `map`, `Item` is `u32`, so the equality constraint fails again.
+
+Notes: `show_all` accepts strictly more iterators than `total` for exactly this reason. Pin the associated type only when the function's own signature depends on it — `total` returns `f64`, so it must.
+
+:::
+
+## Exercise 5 ★★ — The second impl (error diagnosis)
+
+This pair of impls is rejected. State the rule and give two distinct repairs.
+
+```rust
+struct Readings(Vec<f64>);
+
+impl Iterator for Readings {
+    type Item = f64;
+    fn next(&mut self) -> Option<f64> {
+        self.0.pop()
+    }
+}
+
+impl Iterator for Readings {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        Some(self.0.len())
+    }
+}
+```
+
+1. State the rule the compiler enforces.
+2. Would it be allowed if `Item` were a type parameter of `Iterator` instead?
+3. Give a repair that keeps both behaviours available.
+
+:::details Solution
+
+1. Coherence: at most one impl of a given trait for a given type. Two `Iterator` impls for `Readings` conflict, whatever their associated types are.
+2. If the item type were a parameter, the two impls would be `Iterator<f64>` and `Iterator<usize>` — different trait instantiations, so no conflict. That is precisely the design `Iterator` declined, because it would make every `next` call ambiguous.
+3. Repair — two wrapper types, one impl each:
+
+```rust
+struct Readings(Vec<f64>);
+
+struct Values(Readings);
+struct Lengths(Readings);
+
+impl Iterator for Values {
+    type Item = f64;
+    fn next(&mut self) -> Option<f64> {
+        self.0.0.pop()
+    }
+}
+
+impl Iterator for Lengths {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.0.0.is_empty() {
+            None
+        } else {
+            Some(self.0.0.len())
+        }
+    }
+}
+
+fn main() {
+    let values: Vec<f64> = Values(Readings(vec![7.0, 21.5, -3.0])).collect();
+    println!("{values:?}");
+    let lengths: Vec<usize> = Lengths(Readings(vec![7.0, 21.5, -3.0])).collect();
+    println!("{lengths:?}");
+}
+```
+
+4. Output:
+
+```text
+[-3.0, 21.5, 7.0]
+[3, 2, 1]
+```
+
+Notes: `pop` takes from the back, so the values arrive reversed — a property of this impl, not of `Iterator`. A second valid repair is one wrapper plus an adaptor: implement `Iterator` once and use `map` or `enumerate` for the other view, which avoids a second type entirely.
+
+:::
+
+## Exercise 6 ★★★ — The unconstrained projection (debugging)
+
+This generic function is rejected. Find the cause and give two distinct fixes with different trade-offs.
+
+```rust
+fn show_first<I>(mut items: I)
+where
+    I: Iterator,
+{
+    match items.next() {
+        Some(item) => println!("{item}"),
+        None => println!("nothing"),
+    }
+}
+
+fn main() {
+    show_first([7.0, 21.5, -3.0].into_iter());
+}
+```
+
+:::details Hint
+
+The body formats the item with `{}`. What does the signature promise about `I::Item`?
+
+:::
+
+:::details Solution
+
+1. Cause: the signature only promises `I: Iterator`. Nothing says the item type implements `Display`, so formatting it with `{}` is not licensed. The body is checked once against the signature, as with any generic item.
+2. Fix 1 — bound the projection, keeping the item type open:
+
+```rust
+use std::fmt::Display;
+
+fn show_first<I>(mut items: I)
+where
+    I: Iterator,
+    I::Item: Display,
+{
+    match items.next() {
+        Some(item) => println!("{item}"),
+        None => println!("nothing"),
+    }
+}
+
+fn main() {
+    show_first([7.0, 21.5, -3.0].into_iter());
+    show_first(["A-1", "B-2"].into_iter());
+}
+```
+
+3. Fix 2 — pin the associated type:
+
+```rust
+fn show_first<I>(mut items: I)
+where
+    I: Iterator<Item = f64>,
+{
+    match items.next() {
+        Some(item) => println!("{item}"),
+        None => println!("nothing"),
+    }
+}
+
+fn main() {
+    show_first([7.0, 21.5, -3.0].into_iter());
+}
+```
+
+4. Fix 1's output:
+
+```text
+7
+A-1
+```
+
+5. Fix 2's output:
+
+```text
+7
+```
+
+Notes: fix 1 is the better API — it accepts any displayable item, including text, and the body needs nothing more. Fix 2 turns away every non-`f64` iterator for no benefit. `mut items` is required in both because `next` takes `&mut self`.
+
+:::
+
+## Exercise 7 ★★★ — A trait with both kinds (abstraction)
+
+Design a trait `Scale` carrying an associated constant `SYMBOL: &'static str` and an associated type `Value`, with a required method `fn degrees(&self) -> Self::Value`. Then write a generic `render` that formats the degrees followed by the symbol.
+
+Requirements:
+
+1. Implement `Scale` for `Celsius(f64)` with symbol `"C"` and for `Fahrenheit(f64)` with symbol `"F"`.
+2. `render` must work for both, and must bound the associated type rather than pin it.
+3. Print both renderings.
+
+Acceptance:
+
+```text
+21.5 C
+70.7 F
+```
+
+:::details Hint
+
+The generic function needs two things from `S`: the constant, which comes free with the trait bound, and a formatting capability on `S::Value`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `S: Scale` gives access to `S::SYMBOL` and to `degrees`. Formatting the value needs a bound on the projection, so `S::Value: Display` — not a pinned type, which would reject one of the two impls if their value types ever differed.
+2. Complete program:
+
+```rust
+use std::fmt::Display;
+
+trait Scale {
+    const SYMBOL: &'static str;
+    type Value;
+    fn degrees(&self) -> Self::Value;
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Fahrenheit(f64);
+
+impl Scale for Celsius {
+    const SYMBOL: &'static str = "C";
+    type Value = f64;
+    fn degrees(&self) -> f64 {
+        self.0
+    }
+}
+
+impl Scale for Fahrenheit {
+    const SYMBOL: &'static str = "F";
+    type Value = f64;
+    fn degrees(&self) -> f64 {
+        self.0
+    }
+}
+
+fn render<S>(scale: S) -> String
+where
+    S: Scale,
+    S::Value: Display,
+{
+    format!("{} {}", scale.degrees(), S::SYMBOL)
+}
+
+fn main() {
+    println!("{}", render(Celsius(21.5)));
+    println!("{}", render(Fahrenheit(70.7)));
+}
+```
+
+3. Output:
+
+```text
+21.5 C
+70.7 F
+```
+
+Notes: `S::SYMBOL` is reachable from the trait bound alone — no extra bound is needed for a constant. A valid variant moves `render` into the trait as a default method with `where Self::Value: Display` on the method, so every impl gets it without a free function. Both are idiomatic; the default-method form keeps the rendering beside the trait it belongs to.
+
+:::
+
+## Exercise 8 ★★★★ — Choose an item lifetime (integrated, open-ended)
+
+Build an iterator that yields consecutive non-overlapping pairs of readings: for `[7.0, 21.5, -3.0]` it yields `[7.0, 21.5]` then `[-3.0]`. Three item designs are valid; pick one, implement it, and justify the choice.
+
+Requirements:
+
+1. Implement the iterator and print the collected chunks.
+2. State whether your items borrow from the iterator or from data the iterator holds a reference to.
+3. Say whether your design can `collect`, and why.
+4. Name the two designs you did not choose and one cost of each.
+
+Acceptance: the program runs, the output matches, and the justification answers all three questions.
+
+:::details Hint
+
+If the readings live outside the iterator, a lifetime parameter on the struct is enough and the items outlive each call. If they live inside it, you need a generic associated type — and collecting becomes impossible.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the deciding question is ownership of the buffer. Borrowing an external slice lets the item lifetime be the struct's lifetime, independent of each call, so items may be held across calls and collected. Owning the buffer forces a lending shape.
+2. Chosen design — borrow an external slice, plain associated type:
+
+```rust
+struct Chunks<'a> {
+    readings: &'a [f64],
+    pos: usize,
+}
+
+impl<'a> Chunks<'a> {
+    fn new(readings: &'a [f64]) -> Self {
+        Chunks { readings, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for Chunks<'a> {
+    type Item = &'a [f64];
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.readings.len() {
+            return None;
+        }
+        let end = (self.pos + 2).min(self.readings.len());
+        let chunk = &self.readings[self.pos..end];
+        self.pos = end;
+        Some(chunk)
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let chunks: Vec<&[f64]> = Chunks::new(&readings).collect();
+    println!("{chunks:?}");
+
+    let empty: [f64; 0] = [];
+    let none: Vec<&[f64]> = Chunks::new(&empty).collect();
+    println!("{none:?}");
+}
+```
+
+3. Output:
+
+```text
+[[7.0, 21.5], [-3.0]]
+[]
+```
+
+4. The three answers for this design:
+   1. The items borrow from `readings`, which the struct holds a reference to — not from the iterator.
+   2. Yes, it collects. `Item` is `&'a [f64]`, fixed for the whole iterator, so holding one chunk does not conflict with the next `&mut self` call.
+   3. Cost: the caller must keep the source alive for `'a`, so the iterator cannot own its data.
+
+5. The two designs not chosen:
+   1. **Owned items** — `type Item = Vec<f64>`, copying each chunk. Collects freely and owns nothing borrowed, but allocates one vector per chunk.
+   2. **Lending with a GAT** — the iterator owns the buffer and `type Item<'a> = &'a [f64] where Self: 'a`. No allocation and full ownership, but items cannot be held across calls, so it cannot collect and is not usable as a trait object.
+
+Notes: the empty case yields nothing and collects to an empty vector — no special-casing needed, because the guard runs before any slicing. Valid variants include yielding `&'a [f64]` with a configurable chunk size stored as a field, or yielding `(usize, &'a [f64])` to carry the start index. What is not valid: claiming `type Item = &[f64]` without a lifetime — an elided lifetime in an associated type position has nothing to bind to, and the compiler asks for it explicitly.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] decide between a type parameter and an associated type by counting possible impls;
+- [ ] declare an associated type, supply it, and name it from inside and outside the impl;
+- [ ] constrain an associated type with an equality constraint or a bound on the projection, and choose between them;
+- [ ] declare associated constants and use them in a default method;
+- [ ] disambiguate an associated item with a fully qualified path;
+- [ ] read `Iterator` and `IntoIterator` in full and explain why their item types are associated;
+- [ ] diagnose a conflicting second impl and repair it with a wrapper; and
+- [ ] choose an item lifetime and state whether the design can collect.

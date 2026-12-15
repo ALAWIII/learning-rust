@@ -1,0 +1,567 @@
+---
+title: Associated Items
+description: Associated types and constants as outputs an implementation chooses, how they differ from type parameters, bounds on associated types, Iterator read in full, and a bounded first look at generic associated types.
+page_id: 07.06.01
+location: Part 7 · Generics and Traits → 6 · Associated items
+tier: Core
+Prerequisites: 07.05.01 — Operators and Conversions
+time: "~60 min lesson + ~70 min exercises"
+format: Code and contracts — you choose associated items, predict which bounds apply, and read Iterator in full
+---
+
+# Associated Items
+
+Three shapes you have been writing as fixed forms come due on this page. `type Item = f64;` in an iterator impl. `type Output = Point;` in an operator impl. `type Error = PortError;` in a conversion impl. Each was labelled a shape whose meaning arrives later. This is later.
+
+The question they all answer is the same: when a trait needs a type, who picks it — the caller, or the implementation? The answer decides whether that type is a parameter or an associated item, and it is the single most useful design rule in the trait system.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Decide whether a trait's type should be a parameter or an associated type, and justify the choice.
+2. Declare an associated type, supply it in an impl, and name it from inside and outside.
+3. Constrain an associated type with an equality constraint or with a bound on the projection.
+4. Declare and use an associated constant, including inside a default method.
+5. Read `Iterator` and `IntoIterator` in full and explain why `Item` is associated.
+6. Recognize the lending problem a generic associated type solves, and its limits.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–G. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose.
+
+:::
+
+## 1. Why the item type is not a parameter
+
+Start with a trait whose type genuinely is a parameter. `From<T>` takes the source type as a parameter, and that is what lets one target type accept many sources.
+
+Program A — one type, two conversions, both legitimate:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+impl From<f64> for Celsius {
+    fn from(value: f64) -> Celsius {
+        Celsius(value)
+    }
+}
+
+impl From<i32> for Celsius {
+    fn from(value: i32) -> Celsius {
+        Celsius(value as f64)
+    }
+}
+
+fn main() {
+    let a = Celsius::from(21.5);
+    let b = Celsius::from(7i32);
+    println!("{a:?} {b:?}");
+
+    let c: Celsius = 21.5f64.into();
+    println!("{c:?}");
+}
+```
+
+```text
+Celsius(21.5) Celsius(7.0)
+Celsius(21.5)
+```
+
+Two impls of the same trait for the same type, differing only in the parameter. Nothing is ambiguous: the argument's type selects the impl. This is what a parameter is for — a choice the *caller* makes, once per use.
+
+Now imagine `Iterator` had been written that way, as `Iterator<T>` with `fn next(&mut self) -> Option<T>`. A cursor over readings could then implement `Iterator<f64>`, `Iterator<&f64>` and `Iterator<String>` simultaneously. Every one of those is a plausible design. And every call would become ambiguous: `cursor.next()` would have three candidate impls and no argument to distinguish them. You would write `Iterator::<f64>::next(&mut cursor)` at every call site, and generic code would carry the item type as a second parameter everywhere.
+
+The language's answer is to let the implementation make the choice instead, exactly once. `Iterator` declares `type Item;`, the impl writes `type Item = f64;`, and `cursor.next()` has one meaning. That is an **associated type**.
+
+## 2. Mental model: inputs and outputs
+
+A trait's generic parameters are inputs. Its associated items are outputs.
+
+| # | Question the trait asks | Kind | Chosen by | Example |
+| --- | --- | --- | --- | --- |
+| 1 | what type am I converting from? | type parameter | each impl, many allowed | `From<T>` |
+| 2 | what type am I adding? | type parameter | each impl, many allowed | `Add<Rhs>` |
+| 3 | what type do I yield? | associated type | the impl, exactly one | `Iterator::Item` |
+| 4 | what type do I produce? | associated type | the impl, exactly one | `Add::Output` |
+| 5 | what value characterizes this type? | associated const | the impl, exactly one | a minimum, a label |
+
+The design rule follows directly: **if a type may implement the trait many times with different choices, use a parameter; if there should be exactly one choice per type, use an associated item.**
+
+Applied to traits you already know:
+
+| # | Trait | Shape | Reason |
+| --- | --- | --- | --- |
+| 1 | `From<T>` | parameter | many source types convert into one target |
+| 2 | `AsRef<T>` | parameter | a type may offer several views |
+| 3 | `Add<Rhs = Self>` | parameter with a default | a type may add several operand types |
+| 4 | `Add::Output` | associated type | one result type per operand pair |
+| 5 | `Iterator::Item` | associated type | one item type per iterator |
+| 6 | `TryFrom::Error` | associated type | one failure type per conversion |
+
+`Add` shows both kinds in one trait, which is why it is worth reading in full:
+
+```rust
+pub trait Add<Rhs = Self> {
+    type Output;
+    fn add(self, rhs: Rhs) -> Self::Output;
+}
+```
+
+`Rhs` is an input with a default, so `Point + Point` works without naming it while `String + &str` can pick a different one. `Output` is an output: once you fix the operand types, the result type is determined. That is the fixed shape from the operators page, now explained.
+
+Two consequences of "exactly one" are worth holding on to. An associated type is *determined by* the implementing type, so knowing `I` knows `I::Item` — which is what makes inference work through iterator chains. And an implementation cannot hedge: you may not write two `Iterator` impls for one type with different `Item`s, because coherence permits only one impl of that trait for that type.
+
+## 3. Associated types: declaring, choosing, naming
+
+A trait declares an associated type without a value. Each impl supplies one. Inside the trait and its impls, `Self::Name` refers to the choice.
+
+Program B — a trait with one associated type, two impls:
+
+```rust
+trait Field {
+    type Value;
+    fn read(&self) -> Self::Value;
+}
+
+struct Temperature {
+    celsius: f64,
+}
+
+struct Count {
+    n: u32,
+}
+
+impl Field for Temperature {
+    type Value = f64;
+    fn read(&self) -> f64 {
+        self.celsius
+    }
+}
+
+impl Field for Count {
+    type Value = u32;
+    fn read(&self) -> u32 {
+        self.n
+    }
+}
+
+fn main() {
+    let t = Temperature { celsius: 21.5 };
+    let c = Count { n: 3 };
+    println!("{}", t.read());
+    println!("{}", c.read());
+}
+```
+
+```text
+21.5
+3
+```
+
+The trait's signature says `Self::Value` because it does not know the choice yet. Each impl may write the concrete type, as here, or repeat `Self::Value` — both name the same type. Writing the concrete type is usually clearer at the impl; `Self::Value` is clearer when the choice is long or nested.
+
+Outside the impl, an associated type is named through a projection: `Temperature::Value`, or `Count::Value`. When more than one trait in scope declares the same name, the plain form is ambiguous and the fully qualified form resolves it — `<Temperature as Field>::Value`. Program E shows the same disambiguation for a constant.
+
+An associated type may itself carry bounds in the declaration, and it may be given a default in the trait. Defaults for associated types are a narrower feature than defaults for parameters; the shape you will meet constantly is the plain declaration shown here.
+
+## 4. Bounding an associated type
+
+Generic code needs to say something about the associated type. Two forms, two different meanings.
+
+Program C — pinning the type versus requiring a capability:
+
+```rust
+use std::fmt::Debug;
+
+fn total<I>(items: I) -> f64
+where
+    I: Iterator<Item = f64>,
+{
+    items.sum()
+}
+
+fn show_all<I>(items: I)
+where
+    I: Iterator,
+    I::Item: Debug,
+{
+    for item in items {
+        println!("{item:?}");
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", total(readings.into_iter()));
+    show_all(readings.into_iter());
+    show_all(["A-1", "B-2"].into_iter());
+}
+```
+
+```text
+25.5
+7.0
+21.5
+-3.0
+"A-1"
+"B-2"
+```
+
+`I: Iterator<Item = f64>` is an **equality constraint**. It says the associated type is exactly `f64`, so the body may do `f64` arithmetic and return `f64`. An iterator of `u32` does not satisfy it.
+
+`I::Item: Debug` is a **bound on the projection**. It says nothing about which type `Item` is, only that it implements `Debug`. That is why `show_all` accepts both the float iterator and the text iterator: two different item types, one shared capability.
+
+| # | Form | Meaning | Accepts |
+| --- | --- | --- | --- |
+| 1 | `I: Iterator<Item = f64>` | the item type is exactly `f64` | only `f64` iterators |
+| 2 | `I: Iterator, I::Item: Debug` | the item type is debuggable | any iterator with a `Debug` item |
+| 3 | `I: Iterator<Item: Debug>` | same as row 2, written inline | any iterator with a `Debug` item |
+
+Row 3 is the inline spelling of row 2 and means the same thing; the `where` form is easier to read once there are several bounds. Both were reading shapes on the bounds page; the mechanism is now yours.
+
+The choice is an API decision. Pin the type when the function's own signature depends on it — `total` returns `f64`, so it must know. Bound the projection when the function only needs a capability, because that accepts strictly more callers for the same body.
+
+## 5. Associated constants
+
+A trait may declare a constant instead of a type. The declaration gives a name and a type; each impl supplies the value. Default methods can use it through `Self::NAME`.
+
+Program D — a range described by constants, checked by a default method:
+
+```rust
+trait Bounded {
+    const MIN: u16;
+    const MAX: u16;
+    fn value(&self) -> u16;
+    fn in_range(&self) -> bool {
+        self.value() >= Self::MIN && self.value() <= Self::MAX
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Port(u16);
+
+impl Bounded for Port {
+    const MIN: u16 = 1024;
+    const MAX: u16 = u16::MAX;
+    fn value(&self) -> u16 {
+        self.0
+    }
+}
+
+fn main() {
+    let a = Port(80);
+    let b = Port(8080);
+    println!("{} {}", a.in_range(), b.in_range());
+    println!("{} {}", Port::MIN, Port::MAX);
+    println!("{}", <Port as Bounded>::MAX);
+}
+```
+
+```text
+false true
+1024 65535
+65535
+```
+
+The default `in_range` is written once in the trait and works for every impl, because it reads `Self::MIN` and `Self::MAX` — whatever the implementation chose. That is the same default-method mechanism from the traits page, now parameterized by a value rather than only by a method.
+
+`Port::MIN` reads the constant through the type, which requires the trait to be in scope. `<Port as Bounded>::MAX` names it explicitly and needs no import. The constants on primitive types — `u16::MAX`, `f64::EPSILON` — are the same idea attached to the type itself rather than through a trait.
+
+Constants are evaluated at compile time. They are not fields, they occupy no space in the value, and reading one costs nothing at runtime.
+
+Program E — two traits declaring the same name, disambiguated:
+
+```rust
+trait MetricScale {
+    const LABEL: &'static str;
+}
+
+trait ImperialScale {
+    const LABEL: &'static str;
+}
+
+#[derive(Debug)]
+struct Temperature(f64);
+
+impl MetricScale for Temperature {
+    const LABEL: &'static str = "celsius";
+}
+
+impl ImperialScale for Temperature {
+    const LABEL: &'static str = "fahrenheit";
+}
+
+fn main() {
+    println!("{}", <Temperature as MetricScale>::LABEL);
+    println!("{}", <Temperature as ImperialScale>::LABEL);
+}
+```
+
+```text
+celsius
+fahrenheit
+```
+
+Writing `Temperature::LABEL` here is rejected: two applicable items are in scope and the compiler will not guess. The rule is ambiguity, not a missing impl. The fully qualified form is the resolution, and it works for associated types and functions too.
+
+## 6. Iterator, fully read
+
+Here is the declaration, with the provided methods elided:
+
+```rust
+pub trait Iterator {
+    type Item;
+    fn next(&mut self) -> Option<Self::Item>;
+}
+```
+
+One associated type, one required method. Everything else — the adaptors and consumers you have used since the iterator pages — is a provided method built on those two.
+
+Program F is the cursor whose impl was a fixed shape earlier, now with every part explained.
+
+Program F — the cursor, its item type, and the consumers it unlocks:
+
+```rust
+struct Cursor<'a> {
+    readings: &'a [f64],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(readings: &'a [f64]) -> Self {
+        Cursor { readings, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for Cursor<'a> {
+    type Item = f64;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos < self.readings.len() {
+            let value = self.readings[self.pos];
+            self.pos += 1;
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+fn total<I: Iterator<Item = f64>>(items: I) -> f64 {
+    items.sum()
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+
+    println!("{}", total(Cursor::new(&readings)));
+
+    let doubled: Vec<f64> = Cursor::new(&readings).map(|x| x * 2.0).collect();
+    println!("{doubled:?}");
+
+    let labels: Vec<String> = Cursor::new(&readings).map(|x| format!("{x}")).collect();
+    println!("{labels:?}");
+}
+```
+
+```text
+25.5
+[14.0, 43.0, -6.0]
+["7", "21.5", "-3"]
+```
+
+Read what the associated type buys. `total` pins `Item = f64` and can therefore return `f64`. The `map` adaptors know their input type from `Item`, so the closure parameter needs no annotation. `collect` knows the element type of the target from the iterator's `Item`, so `Vec<f64>` and `Vec<String>` are inferred from the annotation on the binding. None of that would work if the item type were a free parameter the caller had to supply at each step.
+
+The `impl Iterator<Item = f64>` you wrote in return position on the bounds page is the same equality constraint, applied to an opaque type: the hidden iterator's item type is pinned to `f64`, and nothing else about it is promised.
+
+`for` loops reach the trait through a second one:
+
+```rust
+pub trait IntoIterator {
+    type Item;
+    type IntoIter: Iterator<Item = Self::Item>;
+    fn into_iter(self) -> Self::IntoIter;
+}
+```
+
+Two associated types, and the second one is bounded by the first. That declaration is the whole `for` story: the loop calls `into_iter`, gets a value whose type implements `Iterator` with the same `Item`, and drives `next`. It also explains the three forms you have used — a shared reference, a mutable reference and an owned collection each have their own `IntoIterator` impl with a different `Item` and a different `IntoIter`.
+
+Note that `IntoIterator::Item` is associated too, for the same reason: one collection type yields one item type per receiving form.
+
+## 7. Generic associated types: a bounded first look
+
+An associated type is one fixed type. Sometimes the item needs a lifetime that depends on the *call*, not on the type — and a plain associated type cannot express that.
+
+The problem has a name: a **lending iterator** yields items that borrow from the iterator itself. Each item is valid only until the next call, because the next call needs exclusive access to the very data the item points into. A plain `type Item = &'a [f64]` would fix `'a` for the whole iterator, which is a different and weaker promise.
+
+A **generic associated type** — a GAT — is an associated type with its own generic parameters, usually a lifetime.
+
+Program G — an iterator that lends chunks of its own buffer:
+
+```rust
+trait Lending {
+    type Item<'a>
+    where
+        Self: 'a;
+    fn next(&mut self) -> Option<Self::Item<'_>>;
+}
+
+struct Chunks {
+    data: Vec<f64>,
+    pos: usize,
+}
+
+impl Lending for Chunks {
+    type Item<'a> = &'a [f64] where Self: 'a;
+    fn next(&mut self) -> Option<Self::Item<'_>> {
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        let end = (self.pos + 2).min(self.data.len());
+        let chunk = &self.data[self.pos..end];
+        self.pos = end;
+        Some(chunk)
+    }
+}
+
+fn main() {
+    let mut chunks = Chunks { data: vec![7.0, 21.5, -3.0], pos: 0 };
+    while let Some(chunk) = chunks.next() {
+        println!("{chunk:?}");
+    }
+}
+```
+
+```text
+[7.0, 21.5]
+[-3.0]
+```
+
+Three parts to read. The declaration `type Item<'a>` says the associated type takes a lifetime. The `where Self: 'a` clause is the required outlives bound: the implementing type must live at least as long as the item's region, which is what makes lending sound. And `Self::Item<'_>` in `next` ties that lifetime to the `&mut self` borrow, so each item's validity ends when the next call begins.
+
+The consequence is a real restriction, not a stylistic one. You cannot collect these items into a vector: holding the first chunk while calling `next` again would keep a shared borrow alive across an exclusive one, which the borrow checker forbids. That is the same aliasing rule from Part 03, applied to an iterator's own buffer. A lending API is therefore a `while let` API, not a `collect` API.
+
+:::important This is an introduction, and the boundary is deliberate
+
+`Lending` here is our own trait — the standard library has no lending-iterator trait. The example shows the one problem GATs solve that nothing else does: an item whose lifetime depends on the call. Broader GAT design, and the async-trait patterns that also use them, are later topics. What you need now is to recognize the shape and know why a plain associated type cannot express it.
+
+:::
+
+Two limits worth knowing immediately, both following from the rules for trait objects on the next page: a trait with an associated constant is not dyn compatible, and neither is a trait with a generic associated type. So `Bounded` and `Lending` cannot be used as `dyn Bounded` or `dyn Lending`. Plain associated types are fine when pinned at the use site — `dyn Iterator<Item = f64>` is the ordinary form.
+
+Most iterators do not need a GAT. When the items borrow from data the iterator merely *holds a reference to*, rather than data it owns, a plain associated type with a lifetime parameter on the struct is enough — and it collects normally. Exercise 8 builds exactly that contrast.
+
+## 8. Engineering notes
+
+**Choose by counting impls.** Ask "could a type legitimately implement this trait twice with different choices?" If yes, parameter. If no, associated item. Getting this wrong is an API break to fix later: turning a parameter into an associated type changes every call site and every bound.
+
+**Bound the projection unless the signature needs the type.** `I::Item: Display` accepts more callers than `I: Iterator<Item = String>`. Pin the type only when your own return type or arithmetic depends on it.
+
+**Associated constants belong to the type, not the value.** A minimum, a maximum, a label, a version — facts that are the same for every instance. They cost no storage and no runtime read. If the value differs per instance, it is a field or a method, not a constant.
+
+**Keep the required surface small.** `Iterator` is the model: one associated type, one required method, dozens of provided ones. When you design a trait, ask what the minimum an implementor must supply is, and build the rest as defaults reading `Self::` items.
+
+**Disambiguate rather than rename.** Two traits sharing an associated item name is normal in a large codebase. The fully qualified path is the intended tool; renaming your trait to avoid a collision makes your API worse for no reason.
+
+**Associated items and trait objects interact.** Associated constants and GATs both make a trait unusable as a trait object. If you expect callers to need dynamic dispatch, that constrains the trait's design — the next page gives the full rule set.
+
+## 9. Common misconceptions
+
+:::warning An associated type is a generic parameter with different syntax
+
+They differ in who chooses and how many choices exist. A parameter is an input the caller supplies, and a type may implement the trait once per parameter value. An associated type is an output the implementation fixes once, so knowing the type knows the associated type.
+
+:::
+
+:::warning I can implement Iterator twice for one type with different item types
+
+Coherence permits one impl of a trait for a type. Two `Iterator` impls for the same type conflict, regardless of their `Item` choices. If you need two item types, use two wrapper types.
+
+:::
+
+:::warning Item = f64 and I::Item: Display mean the same thing
+
+The first pins the associated type exactly; only `f64` iterators satisfy it. The second requires a capability and accepts any iterator whose item is displayable. They accept different sets of callers.
+
+:::
+
+:::warning Associated constants are stored in each value
+
+They are compile-time facts attached to the implementation, not fields. Reading one costs nothing and adds no bytes to the type's layout.
+
+:::
+
+:::warning Any iterator that yields references needs a GAT
+
+Only when the items borrow from the iterator itself. If they borrow from data the iterator holds a reference to, a lifetime parameter on the struct and a plain associated type suffice — and that version collects normally.
+
+:::
+
+:::warning Associated items do not affect trait objects
+
+They do. A trait with an associated constant, or with a generic associated type, is not dyn compatible. Plain associated types are usable when pinned at the use site.
+
+:::
+
+## 10. Summary
+
+A trait's parameters are inputs chosen per impl and may vary across many impls; its associated items are outputs each impl fixes exactly once. That is why `From<T>` and `AsRef<T>` take parameters while `Iterator::Item`, `Add::Output` and `TryFrom::Error` are associated types — and why `cursor.next()` needs no disambiguation. An associated type is declared without a value, supplied in the impl, named `Self::Name` inside and `Type::Name` or `<Type as Trait>::Name` outside. Generic code constrains it either with an equality constraint, pinning the type, or with a bound on the projection, requiring only a capability. Associated constants are compile-time facts an impl supplies, usable in default method bodies through `Self::NAME`. `Iterator` is one associated type plus one required method; `IntoIterator` adds a second associated type bounded by the first, which is the whole `for` story. A generic associated type gives the associated type its own lifetime, which is what a lending iterator needs — at the cost of not being able to hold items across calls, and of not being usable as a trait object.
+
+### Self-check
+
+1. A trait needs a type that a given implementing type should choose exactly once. Parameter or associated type?
+
+:::details Solution
+
+An associated type. Exactly one choice per implementing type is the associated-item case; a parameter would allow many impls and make calls ambiguous.
+
+:::
+
+2. Why is `From<T>`'s source a parameter rather than an associated type?
+
+:::details Solution
+
+Because one target type legitimately converts from many sources. Each source is a separate impl, and the argument's type selects between them.
+
+:::
+
+3. What is the difference between `I: Iterator<Item = f64>` and `I: Iterator, I::Item: Debug`?
+
+:::details Solution
+
+The first pins the item type to exactly `f64`. The second only requires that whatever the item type is implements `Debug`, so it accepts iterators of many item types.
+
+:::
+
+4. Where does a default method read an associated constant from, and what does that cost at runtime?
+
+:::details Solution
+
+Through `Self::NAME`, resolved to the implementation's choice. Nothing at runtime — constants are compile-time values and add no storage to the type.
+
+:::
+
+5. Why does `IntoIterator` declare two associated types, and how are they related?
+
+:::details Solution
+
+`Item` is what the iteration yields and `IntoIter` is the iterator value produced. `IntoIter` is bounded by `Iterator<Item = Self::Item>`, so the two agree — which is what makes the `for` desugaring type-check.
+
+:::
+
+6. When does an iterator need a generic associated type rather than a lifetime parameter on the struct?
+
+:::details Solution
+
+When its items borrow from the iterator itself, so their validity ends at the next call. If the items borrow from data the struct merely holds a reference to, a plain associated type with a struct lifetime is enough.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — associated item declarations, defaults, and the dyn-compatibility rules this page's limits come from.
+- [The Rust Reference — Generic parameters](https://doc.rust-lang.org/reference/items/generics.html) — where clauses, including bounds on an associated type such as `T::Item`.
+- [std::iter::Iterator](https://doc.rust-lang.org/std/iter/trait.Iterator.html) — the associated `Item` and the provided surface built on `next`.
+- [std::iter::IntoIterator](https://doc.rust-lang.org/std/iter/trait.IntoIterator.html) — the two associated types and the bound linking them.
+- [std::ops::Add](https://doc.rust-lang.org/std/ops/trait.Add.html) — a trait carrying both a defaulted parameter and an associated `Output`.
