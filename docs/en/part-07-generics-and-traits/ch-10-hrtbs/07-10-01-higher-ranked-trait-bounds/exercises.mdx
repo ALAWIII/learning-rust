@@ -1,0 +1,531 @@
+---
+title: "Exercises: Higher-Ranked Trait Bounds"
+description: Eight exercises on early versus late bound lifetimes, Fn elision, explicit for binders on custom traits, outlives bounds, and signatures mixing regions with generics.
+page_id: 07.10.01 · exercises
+location: Part 7 · Generics and Traits → 10 · HRTBs
+tier: Core
+Prerequisites: 07.10.01 lesson — Higher-Ranked Trait Bounds
+time: "~70 min"
+format: Code and regions — predict which bound a call satisfies, and repair the one that is too strong
+---
+
+# Exercises: Higher-Ranked Trait Bounds
+
+Eight problems, rising difficulty: classifying quantifiers → writing a bound → reading a callback → predicting acceptance → diagnosing a local-borrow rejection → debugging a missing outlives clause → a lifetime-parameterized trait → designing a callback API.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a program is meant to be rejected, the exercise says so — the check is that you can state the rule.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Classify the quantifier (comprehension)
+
+For each bound, say whether the lifetime is early-bound or late-bound, and who chooses the region.
+
+| # | Bound |
+| --- | --- |
+| 1 | `fn f<'a, F: Fn(&'a str)>(g: F, s: &'a str)` |
+| 2 | `fn f<F: Fn(&str)>(g: F)` |
+| 3 | `fn f<F: for<'a> Fn(&'a str)>(g: F)` |
+| 4 | `fn f<F: for<'a> Fn(&'a str) -> &'a str>(g: F)` |
+| 5 | `fn f<'a, T: Measure<'a>>(m: T)` |
+| 6 | `fn f<T: for<'a> Measure<'a>>(m: T)` |
+
+Then answer:
+
+1. Which pairs mean the same thing?
+2. In row 4, what relates the output region to the input?
+3. Which rows let the body call the callback on a borrow of a local it creates?
+
+:::details Solution
+
+1. Classification:
+   1. Early-bound — the caller of `f` fixes `'a`.
+   2. Late-bound — elision produces `for<'a>`; each use inside `f` picks a region.
+   3. Late-bound — explicit binder.
+   4. Late-bound — explicit binder, with input and output tied per call.
+   5. Early-bound — one member of the trait family.
+   6. Late-bound — the whole family.
+2. Rows 2 and 3 are identical; rows 1 and 5 share the early-bound shape, and rows 3 and 6 share the late-bound one.
+3. Ordinary output elision: with one input reference, the output takes that input's region — inside each instantiation of the binder.
+4. Rows 2, 3, 4 and 6.
+
+Why it matters: the quantifier, not the closure, decides whether a body may call a callback at more than one region.
+
+:::
+
+## Exercise 2 ★ — Write the binder (syntax)
+
+Write `fn twice<F>(f: F, text: &str)` where `F` is a callback taking a string slice, calling it once on `text` and once on a `String` the function creates itself. Write the bound with an explicit `for` binder.
+
+Expected output:
+
+```text
+reserve A-1
+local text
+```
+
+:::details Hint
+
+The local's borrow is shorter than any region the caller could have chosen. The binder belongs inside the bound, not in the parameter list.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the body uses two different regions, so the callback must be valid at every region. An explicit `for<'a>` states that.
+2. Complete program:
+
+```rust
+fn twice<F>(f: F, text: &str)
+where
+    F: for<'a> Fn(&'a str),
+{
+    f(text);
+    let local = String::from("local text");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    twice(printer, "reserve A-1");
+}
+```
+
+3. Output:
+
+```text
+reserve A-1
+local text
+```
+
+Notes: `F: Fn(&str)` is exactly equivalent and shorter — elision introduces the same binder. The explicit form is worth writing when you want the quantification visible in a public signature. The local borrow is passed explicitly with `as_str()`, keeping the conversion spelled out.
+
+:::
+
+## Exercise 3 ★★ — Read the borrowing callback (code reading)
+
+Predict the output, then answer the two questions.
+
+```rust
+fn pick<F>(f: F, text: &str) -> String
+where
+    F: for<'a> Fn(&'a str) -> &'a str,
+{
+    let owned = String::from("restock B-2 10");
+    let a = f(text);
+    let b = f(owned.as_str());
+    format!("{a}|{b}")
+}
+
+fn main() {
+    let last_word: for<'a> fn(&'a str) -> &'a str =
+        |s: &str| s.split_whitespace().next_back().unwrap_or("");
+    println!("{}", pick(last_word, "reserve A-1"));
+    println!("{}", pick(last_word, "single"));
+}
+```
+
+1. How many distinct regions does `'a` take across one call of `pick`?
+2. Could `pick` return `&str` instead of `String`? Why?
+
+:::details Solution
+
+1. Output:
+
+```text
+A-1|10
+single|10
+```
+
+2. Two — one for the caller's `text`, one for the local `owned`. The binder is instantiated per call.
+3. No, not with a single named output region. The two results borrow different regions, and only one of them is the caller's. Returning an owned `String` is the honest signature; a `&str` return would have to promise one region covering both, which the local cannot satisfy.
+
+Why it matters: a higher-ranked output region is chosen per call, so it cannot be named by the caller. Owned returns are the usual resolution, not a workaround.
+
+:::
+
+## Exercise 4 ★★ — Predict acceptance (prediction)
+
+Given these two functions, say for each call whether it compiles.
+
+```rust
+fn early<'a, F>(f: F, text: &'a str)
+where
+    F: Fn(&'a str),
+{
+    f(text);
+}
+
+fn late<F>(f: F, text: &str)
+where
+    F: Fn(&str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+```
+
+| # | Call |
+| --- | --- |
+| 1 | `early(\|s: &str\| println!("{s}"), "A-1")` |
+| 2 | `late(\|s: &str\| println!("{s}"), "A-1")` |
+| 3 | `early(\|s: &str\| println!("{s}"), String::from("B-2").as_str())` |
+| 4 | adding a local-borrow call inside `early` |
+
+:::details Hint
+
+Both closures are the same. The difference is what each signature demands, and what its body does with it.
+
+:::
+
+:::details Solution
+
+1. Compiles. One call, one region — the early-bound `'a` is fixed to the argument's borrow and the body uses only that.
+2. Compiles. The late-bound callback works at the caller's region and at the local's.
+3. Compiles. The temporary `String` lives to the end of the statement, which covers the call; `'a` is instantiated to that region.
+4. Rejected. Adding `let local = String::from("x"); f(local.as_str());` inside `early` demands a second, shorter region, and `'a` was already fixed by the caller to a region covering the whole call.
+
+Notes: rows 1 and 3 show that an early-bound signature is fine when the body uses exactly one region. It is the *second* region that forces the binder — not the presence of a callback.
+
+:::
+
+## Exercise 5 ★★ — The local that does not live long enough (error diagnosis)
+
+This program is rejected. State the rule and give two distinct repairs.
+
+```rust
+fn apply<'a, F>(f: F, text: &'a str)
+where
+    F: Fn(&'a str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    let owned = String::from("A-1");
+    apply(printer, owned.as_str());
+}
+```
+
+1. State the rule the compiler enforces.
+2. Is the closure at fault?
+3. Give two repairs, and say which is the better API.
+
+:::details Solution
+
+1. Rule: `'a` is a parameter of `apply`, fixed by the caller to a region covering the whole call. `local` is created inside the body and dropped at its end, so a borrow of it occupies a strictly shorter region and does not satisfy `Fn(&'a str)`.
+2. No. `|s: &str| println!("{s}")` is valid at every region. The signature demands more than the body can supply.
+3. Repair 1 — elide, which introduces the binder:
+
+```rust
+fn apply<F>(f: F, text: &str)
+where
+    F: Fn(&str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    let owned = String::from("A-1");
+    apply(printer, owned.as_str());
+}
+```
+
+4. Repair 2 — write the binder explicitly:
+
+```rust
+fn apply<F>(f: F, text: &str)
+where
+    F: for<'a> Fn(&'a str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    let owned = String::from("A-1");
+    apply(printer, owned.as_str());
+}
+```
+
+5. Both print:
+
+```text
+A-1
+local
+```
+
+Notes: the two repairs are semantically identical; choose by readability. Cloning `local` into something with a longer region is not a repair — the problem is the quantifier, not the data. Moving `local` outside the function and passing it in would also compile, but it changes the API for the caller's convenience rather than fixing the signature.
+
+:::
+
+## Exercise 6 ★★★ — The missing outlives clause (debugging)
+
+This impl is rejected. Find the cause, fix it, and demonstrate two constructions with different length orderings.
+
+```rust
+struct View<'a, 'b> {
+    text: &'a str,
+    label: &'b str,
+}
+
+impl<'a, 'b> View<'a, 'b> {
+    fn longest(&self) -> &'b str {
+        if self.text.len() >= self.label.len() {
+            self.text
+        } else {
+            self.label
+        }
+    }
+}
+```
+
+:::details Hint
+
+One branch returns a `&'a str` where `&'b str` is promised. What must be true of the two regions for that to be sound?
+
+:::
+
+:::details Solution
+
+1. Cause: `self.text` has type `&'a str`. Returning it as `&'b str` requires `'a` to cover `'b`, and nothing in the signature states that. The compiler cannot infer it from the field types.
+2. Fix — add the outlives clause to the impl, and demonstrate both branches:
+
+```rust
+struct View<'a, 'b> {
+    text: &'a str,
+    label: &'b str,
+}
+
+impl<'a, 'b> View<'a, 'b>
+where
+    'a: 'b,
+{
+    fn longest(&self) -> &'b str {
+        if self.text.len() >= self.label.len() {
+            self.text
+        } else {
+            self.label
+        }
+    }
+}
+
+fn main() {
+    let text = String::from("reserve A-1");
+    let label = String::from("tag");
+    let view = View { text: text.as_str(), label: label.as_str() };
+    println!("{}", view.longest());
+
+    let short = String::from("x");
+    let long_label = String::from("a longer label");
+    let other = View { text: short.as_str(), label: long_label.as_str() };
+    println!("{}", other.longest());
+}
+```
+
+3. Output:
+
+```text
+reserve A-1
+a longer label
+```
+
+Notes: the clause moves the obligation to the construction site. Both `View` values declare the text before the label, so the text's region covers the label's. Reversing a declaration order makes the *construction* fail instead — which is the right place for the error, because that is where the regions are decided. Putting the clause on the struct definition would also compile, but it would constrain every use of `View`, including ones that never call `longest`.
+
+:::
+
+## Exercise 7 ★★★ — A lifetime-parameterized trait (abstraction)
+
+Build a trait whose method borrows at a region and returns a piece of that borrow.
+
+Requirements:
+
+1. `trait First<'a>` with `fn first(&self, text: &'a str) -> &'a str`.
+2. A unit struct implementing it for every region, returning the first whitespace-separated word or `""`.
+3. `fn two<F>(f: F, text: &str) -> String` bounded so the implementor works at any region, calling it on the caller's text and on a local `String`.
+
+Acceptance:
+
+```text
+reserve restock
+```
+
+:::details Hint
+
+The impl must be generic over the trait's lifetime. The bound must quantify over that lifetime rather than fix it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the trait's output borrows the input, so the region belongs on the trait. Implementing for every region makes the type a member of the whole family, and `for<'a>` is the bound that demands the whole family.
+2. Complete program:
+
+```rust
+trait First<'a> {
+    fn first(&self, text: &'a str) -> &'a str;
+}
+
+struct Word;
+
+impl<'a> First<'a> for Word {
+    fn first(&self, text: &'a str) -> &'a str {
+        text.split_whitespace().next().unwrap_or("")
+    }
+}
+
+fn two<F>(f: F, text: &str) -> String
+where
+    F: for<'x> First<'x>,
+{
+    let owned = String::from("restock B-2 10");
+    let a = f.first(text);
+    let b = f.first(owned.as_str());
+    format!("{a} {b}")
+}
+
+fn main() {
+    println!("{}", two(Word, "reserve A-1"));
+}
+```
+
+3. Output:
+
+```text
+reserve restock
+```
+
+Notes: naming `'a` in `two`'s parameter list and writing `F: First<'a>` would fix one region and reject the local call — the same failure as Exercise 5, one level up. The binder's name is arbitrary; `'x` is used here to show it is local to the bound and unrelated to the trait's own parameter name. A valid variant drops the trait's lifetime entirely by returning `String`, which removes the need for `for` at the cost of an allocation per call.
+
+:::
+
+## Exercise 8 ★★★★ — Design a callback API (integrated, open-ended)
+
+Design a small formatting API that mixes regions and generics. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. A view struct holding a borrowed slice, with a method returning an element at the struct's own region rather than the receiver's.
+2. A function taking a callback bounded so it works at any region, called on both the caller's data and a local.
+3. One outlives bound, stated where the obligation can be discharged by the constructor.
+4. A written decision for each of: why the callback's binder is late, why the view's method names the outer region, and where the outlives clause belongs.
+
+Acceptance: the program runs; the output is deterministic; the callback is called at two regions; every decision is justified.
+
+:::details Hint
+
+The view's element type needs a formatting bound. The callback can be an ordinary `Fn` with elided lifetimes — the binder is then implicit.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the view borrows data that outlives the view value, so its accessor should return the data's region. The callback is used at two regions, so it must be late-bound. The outlives clause belongs on the impl, so the constructor discharges it.
+2. One valid implementation:
+
+```rust
+use std::fmt::Debug;
+
+struct Window<'a, T> {
+    items: &'a [T],
+}
+
+impl<'a, T> Window<'a, T> {
+    fn new(items: &'a [T]) -> Self {
+        Window { items }
+    }
+    fn first(&self) -> Option<&'a T> {
+        self.items.first()
+    }
+}
+
+struct Labelled<'a, 'b> {
+    text: &'a str,
+    tag: &'b str,
+}
+
+impl<'a, 'b> Labelled<'a, 'b>
+where
+    'a: 'b,
+{
+    fn preferred(&self) -> &'b str {
+        if self.text.is_empty() {
+            self.tag
+        } else {
+            self.text
+        }
+    }
+}
+
+fn report<F, T>(f: F, window: &Window<'_, T>)
+where
+    F: Fn(&str),
+    T: Debug,
+{
+    match window.first() {
+        Some(value) => f(&format!("{value:?}")),
+        None => f("empty"),
+    }
+    let local = String::from("local line");
+    f(local.as_str());
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let window = Window::new(&readings);
+    report(|line| println!("[{line}]"), &window);
+
+    let text = String::from("reserve A-1");
+    let tag = String::from("tag");
+    let labelled = Labelled { text: text.as_str(), tag: tag.as_str() };
+    println!("{}", labelled.preferred());
+
+    let empty_text = String::new();
+    let fallback = Labelled { text: empty_text.as_str(), tag: tag.as_str() };
+    println!("{}", fallback.preferred());
+}
+```
+
+3. Output:
+
+```text
+[7.0]
+[local line]
+reserve A-1
+tag
+```
+
+4. The three decisions:
+   1. **Late-bound callback.** `report` calls `f` on a formatted temporary and on a local `String`. Two regions, so an early-bound `'a` in the parameter list would reject the second call. `F: Fn(&str)` elides to `for<'a> Fn(&'a str)`, which is what the body needs.
+   2. **Outer region on the accessor.** `first` returns `Option<&'a T>`, borrowing the underlying slice rather than the window. A caller may hold the element after the window value is gone, which the elided `&T` form would forbid.
+   3. **Outlives clause on the impl.** `preferred` may return `self.text` as `&'b str`, so `'a: 'b` is required. Placing it on the impl puts the obligation at the construction site, where declaration order decides it; both `Labelled` values declare the text before the tag.
+
+Notes: valid variants include making `report` generic over the window's region explicitly, returning `String` from `preferred` to drop the outlives clause entirely, or writing the callback's binder as `for<'a>` for visibility. What is not valid: naming `'a` in `report`'s parameter list and still calling the callback on the local — that is Exercise 5's rejection; or dropping `'a: 'b` while keeping the `&'b str` return.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] distinguish an early-bound lifetime parameter from a late-bound `for` binder;
+- [ ] recognize that elided lifetimes in `Fn` bounds are already higher-ranked;
+- [ ] expand `Fn(&str) -> &str` into its quantified form;
+- [ ] put a lifetime on your own trait and bound a generic over the whole family;
+- [ ] diagnose a local-borrow rejection as a signature problem rather than a closure problem;
+- [ ] state an outlives bound between two regions and place it where the constructor discharges it;
+- [ ] distinguish `'a: 'b` from `T: 'a`; and
+- [ ] read a signature mixing lifetime and type parameters, and choose which region a method returns.

@@ -1,0 +1,464 @@
+---
+title: Higher-Ranked Trait Bounds
+description: Bounds quantified over every lifetime rather than one, the for binder, the higher-ranked bounds that Fn elision already writes for you, and outlives bounds between regions.
+page_id: 07.10.01
+location: Part 7 · Generics and Traits → 10 · HRTBs
+tier: Core
+Prerequisites: 07.09.01 — Advanced Types
+time: "~55 min lesson + ~70 min exercises"
+format: Code and regions — you predict which lifetimes a bound fixes, and widen it to accept any
+---
+
+# Higher-Ranked Trait Bounds
+
+Every bound you have written fixes its parameters once. `T: Display` picks a type; `I: Iterator<Item = f64>` picks an item type; `F: Fn(f64) -> f64` picks a signature. Lifetimes look like they work the same way — and that appearance is the trap this page removes.
+
+A lifetime written as a function's parameter is chosen by the *caller*, once, before the body runs. A lifetime a callback must accept is chosen *per call*, inside the body, as many times as the body likes. Those are different quantifications, and the difference decides whether a perfectly reasonable function compiles.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why a caller-chosen lifetime is too strong for a callback used at several regions.
+2. Read and write `for<'a>` and say what it quantifies over.
+3. Recognize that elided lifetimes in `Fn` bounds are already higher-ranked.
+4. Put a lifetime parameter on your own trait and bound a generic over all of its instantiations.
+5. Write an outlives bound between two regions, and one between a type and a region.
+6. Combine lifetime and type parameters in one signature and predict what each constrains.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–E. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose.
+
+:::
+
+## 1. Why one lifetime is not enough
+
+Lifetimes in structs, the `'static` region and the idea of one region outliving another were introduced with the second lifetimes page. This page completes that idea, so a quick recall is worth it: a lifetime is a compile-time region during which a borrow is valid, and `'a: 'b` says region `'a` is at least as long as `'b`.
+
+Now consider a function that takes a callback and calls it twice — once on the caller's text, once on a string it creates itself.
+
+```rust
+fn apply<'a, F>(f: F, text: &'a str)
+where
+    F: Fn(&'a str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    let owned = String::from("A-1");
+    apply(printer, owned.as_str());
+}
+```
+
+This does not compile. The rule in prose: `'a` is a parameter of `apply`, so the caller fixes it, and it must cover the whole call — including the caller's `owned`. The second call passes a borrow of `local`, which is created inside the body and dropped at the end of it. That region is strictly shorter than `'a`, so the borrow does not satisfy the bound.
+
+Notice what is *not* wrong. The closure is fine: `|s: &str| println!("{s}")` works on a borrow of any length. The signature is what is too strong. It demanded a callback for one specific region, when the function needs a callback that works for *every* region it happens to use.
+
+That is the whole problem. The fix is not a longer lifetime or a clone; it is a different quantifier.
+
+## 2. Mental model: for every region, not one
+
+A generic lifetime parameter says "there exists a region, chosen by the caller, that this works for". A **higher-ranked trait bound** says "this works for every region". The keyword is `for`, and it binds a lifetime inside the bound rather than in the parameter list.
+
+| # | Written | Quantification | Who picks the region |
+| --- | --- | --- | --- |
+| 1 | `fn f<'a, F: Fn(&'a str)>(...)` | one region, fixed per call of `f` | the caller of `f` |
+| 2 | `fn f<F: for<'a> Fn(&'a str)>(...)` | every region | each use inside `f` |
+| 3 | `fn f<F: Fn(&str)>(...)` | every region — same as row 2 | each use inside `f` |
+
+Row 3 is the surprise, and the next section is about it. First, the vocabulary that makes the table readable.
+
+A lifetime fixed once by the caller is **early-bound**. A lifetime quantified inside the bound, chosen fresh at each use, is **late-bound**. The distinction is not cosmetic: an early-bound lifetime constrains everything in the body to one region, while a late-bound one lets each call site inside the body pick its own.
+
+Two consequences worth holding on to:
+
+**A higher-ranked bound is a stronger promise from the implementor and a weaker demand from the caller.** The closure must work at any region — but the function may then use it anywhere. That trade is exactly what a callback API wants.
+
+**You cannot opt out of it by naming a lifetime.** Writing `<'a>` in the parameter list makes it early-bound by construction. To get the other quantification, the lifetime must be bound by `for` inside the bound, or elided in a position where elision produces `for`.
+
+## 3. The higher-ranked bound you already write
+
+Since the closures page you have been passing callbacks to `map`, `filter`, `sort_by_key` and `unwrap_or_else`. Every one of those parameters takes a bound with elided lifetimes — and elision in the `Fn` family produces a higher-ranked bound automatically.
+
+`F: Fn(&str)` *means* `F: for<'a> Fn(&'a str)`. You have been writing HRTBs for several chapters without the keyword.
+
+Program A is the opening function with the quantifier corrected.
+
+Program A — a callback usable at any region:
+
+```rust
+fn apply<F>(f: F, text: &str)
+where
+    F: Fn(&str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    let owned = String::from("A-1");
+    apply(printer, owned.as_str());
+}
+```
+
+```text
+A-1
+local
+```
+
+Nothing changed except the signature: `'a` is gone from the parameter list, and the bound's lifetime is elided — which makes it higher-ranked. The body may now call `f` on the caller's borrow and on a local one, because the bound promises the closure works at both.
+
+Writing the quantifier explicitly is equivalent and sometimes clearer:
+
+```rust
+fn apply<F>(f: F, text: &str)
+where
+    F: for<'a> Fn(&'a str),
+{
+    f(text);
+    let local = String::from("local");
+    f(local.as_str());
+}
+
+fn main() {
+    let printer = |s: &str| println!("{s}");
+    apply(printer, "A-1");
+}
+```
+
+```text
+A-1
+local
+```
+
+Elision inside the `Fn` sugar follows the ordinary input/output rules, then quantifies everything it introduced:
+
+| # | You write | It means |
+| --- | --- | --- |
+| 1 | `Fn(&str)` | `for<'a> Fn(&'a str)` |
+| 2 | `Fn(&str) -> &str` | `for<'a> Fn(&'a str) -> &'a str` |
+| 3 | `Fn(&str, &str) -> &str` | `for<'a, 'b> Fn(&'a str, &'b str) -> &'a str` |
+| 4 | `Fn(&str) -> String` | `for<'a> Fn(&'a str) -> String` |
+
+Row 2 ties the output to the input, per call. Row 3 has two inputs, so the output follows the first — the same elision rule as ordinary functions. Row 4 returns an owned value, so nothing is tied.
+
+Program B uses row 2: a callback that borrows from its argument and returns a piece of it, called at two different regions.
+
+Program B — a borrowing callback, quantified over all regions:
+
+```rust
+fn transform<F>(f: F, text: &str) -> String
+where
+    F: for<'a> Fn(&'a str) -> &'a str,
+{
+    let owned = String::from("restock B-2 10");
+    let from_caller = f(text);
+    let from_local = f(owned.as_str());
+    format!("{from_caller} {from_local}")
+}
+
+fn main() {
+    let first_word: for<'a> fn(&'a str) -> &'a str =
+        |s| s.split_whitespace().next().unwrap_or("");
+
+    println!("{}", transform(first_word, "reserve A-1"));
+}
+```
+
+```text
+reserve restock
+```
+
+Each call gets its own `'a`. The first result borrows the caller's text; the second borrows `owned`, which lives to the end of `transform`. Both are used before their regions end, so the borrow checker is satisfied — and neither result escapes the function, because the return type is an owned `String`.
+
+That last point is a real constraint, not an accident of this example. A higher-ranked callback's output lifetime is chosen per call, so a result cannot be returned under one fixed outer region unless something else guarantees it. Returning owned data, as here, is the usual resolution.
+
+## 4. Explicit for on your own traits
+
+The `Fn` sugar hides the binder. A trait you declare with a lifetime parameter does not — and there you write `for` yourself.
+
+Program C declares a trait parameterized by the region of the text it reads, and a generic that accepts an implementor working at any region.
+
+Program C — a lifetime-parameterized trait, bound higher-ranked:
+
+```rust
+trait Measure<'a> {
+    fn measure(&self, text: &'a str) -> usize;
+}
+
+struct Words;
+
+impl<'a> Measure<'a> for Words {
+    fn measure(&self, text: &'a str) -> usize {
+        text.split_whitespace().count()
+    }
+}
+
+fn measure_both<M>(m: M, first: &str, second: &str) -> usize
+where
+    M: for<'a> Measure<'a>,
+{
+    m.measure(first) + m.measure(second)
+}
+
+fn main() {
+    let owned = String::from("reserve A-1");
+    let total = measure_both(Words, owned.as_str(), "restock B-2 10");
+    println!("{total}");
+}
+```
+
+```text
+5
+```
+
+Three pieces to read.
+
+The trait takes a lifetime parameter, so `Measure<'a>` is a family of traits — one per region. The impl is generic over that same lifetime: `impl<'a> Measure<'a> for Words` says `Words` implements every member of the family. That blanket-over-regions impl is what makes the next part possible.
+
+The bound `M: for<'a> Measure<'a>` requires exactly that: an implementor of the whole family, not one member. Inside the body, `first` and `second` have different anonymous regions, and each call picks the instantiation it needs.
+
+Replacing the bound with an early-bound one breaks it. Naming `'a` in `measure_both`'s parameter list and writing `M: Measure<'a>` would fix one region for both calls, and the two arguments would have to be unified to it — which fails as soon as one of them is a local created inside the function, exactly as in §1.
+
+The design rule: **put the lifetime on the trait when the trait's methods genuinely borrow at that region, and bind it with `for` when the generic must work at any region.** If the trait's methods return only owned data, it may not need a lifetime parameter at all — reach for one only when a signature ties an input region to an output.
+
+## 5. Outlives bounds between regions
+
+The second lifetimes page introduced `'a: 'b` as a shape. Here is what it is for.
+
+When a struct holds two references at different regions, a method may need to return one of them under the *other's* region. That is only sound if the returned region is at least as long as the promised one — and the compiler will not assume it. You state it.
+
+Program D — two regions, one outlives bound:
+
+```rust
+struct View<'a, 'b> {
+    text: &'a str,
+    label: &'b str,
+}
+
+impl<'a, 'b> View<'a, 'b>
+where
+    'a: 'b,
+{
+    fn longest(&self) -> &'b str {
+        if self.text.len() >= self.label.len() {
+            self.text
+        } else {
+            self.label
+        }
+    }
+}
+
+fn main() {
+    let text = String::from("reserve A-1");
+    let label = String::from("tag");
+    let view = View { text: text.as_str(), label: label.as_str() };
+    println!("{}", view.longest());
+
+    let short = String::from("x");
+    let long_label = String::from("a longer label");
+    let other = View { text: short.as_str(), label: long_label.as_str() };
+    println!("{}", other.longest());
+}
+```
+
+```text
+reserve A-1
+a longer label
+```
+
+`longest` promises `&'b str`. One branch returns `self.label`, already `&'b str`. The other returns `self.text`, which is `&'a str` — and that is only acceptable as `&'b str` because the `where 'a: 'b` clause guarantees it. Remove the clause and the method is rejected: the compiler cannot prove the text's region covers the label's.
+
+The bound is a requirement on whoever constructs the `View`, discharged at the construction site. In `main`, `text` is declared before `label`, so its region covers the label's; the second `View` is built the same way. Reverse the declaration order and the construction fails instead — the obligation moves to the caller, which is where it belongs.
+
+Two forms of outlives bound exist, and they say different things:
+
+| # | Bound | Reads as | Typical use |
+| --- | --- | --- | --- |
+| 1 | `'a: 'b` | region `'a` covers region `'b` | returning one of two borrows under the other's region |
+| 2 | `T: 'a` | type `T` holds no reference shorter than `'a` | a struct storing `&'a T`, or a bound on erased data |
+
+Row 2 is about a *type*, not a region: `T: 'a` says every reference inside `T` lives at least `'a`. An owned type such as `String` satisfies `T: 'static` because it holds no borrows at all — the distinction between a `'static` reference and a `'static` bound, which the lifetimes pages drew, is exactly this.
+
+## 6. Lifetimes and generics together
+
+A signature may carry both kinds of parameter. Lifetimes come first, then types and consts — the ordering rule from the generics page. Each constrains something different, and reading them separately is the skill.
+
+Program E revisits the borrowed window from the generics page, now with a method whose output outlives the borrow of `self`.
+
+Program E — a generic window with an explicit outer region:
+
+```rust
+use std::fmt::Debug;
+
+struct Window<'a, T> {
+    items: &'a [T],
+}
+
+impl<'a, T> Window<'a, T> {
+    fn new(items: &'a [T]) -> Self {
+        Window { items }
+    }
+    fn first(&self) -> Option<&'a T> {
+        self.items.first()
+    }
+}
+
+fn show<'a, T>(window: &Window<'a, T>)
+where
+    T: Debug,
+{
+    match window.first() {
+        Some(value) => println!("{value:?}"),
+        None => println!("empty"),
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let labels = ["A-1", "B-2"];
+    let empty: [f64; 0] = [];
+
+    show(&Window::new(&readings));
+    show(&Window::new(&labels));
+    show(&Window::new(&empty));
+}
+```
+
+```text
+7.0
+"A-1"
+empty
+```
+
+Read `first` carefully: `fn first(&self) -> Option<&'a T>`. The receiver is borrowed at some anonymous region; the returned reference is at `'a`, the region of the underlying slice. Those are independent, and that is the point — the value you get back borrows the *data*, not the window. It stays valid after the window itself is gone, as long as the data lives.
+
+Writing `fn first(&self) -> Option<&T>` would elide to the receiver's region instead, tying the result to the window borrow. Both compile; they promise different things, and the explicit `'a` is the more useful contract for a view type.
+
+`show` carries both parameter kinds and reads cleanly once separated: `'a` is the region of the window's data, `T` is the element type, and the only bound is `T: Debug`. The function never needs to know `'a` — it borrows the window, calls a method, and prints. That is typical: **lifetime parameters often appear in a signature only to be passed through, while the bounds do the actual work.**
+
+:::important This is an introduction, and the boundary is deliberate
+
+The binder here quantifies over lifetimes in callback and view signatures. That is the everyday use, and it is what you need to read the standard library's closure-taking APIs and to write your own. Higher-ranked bounds also appear in async trait design and in some advanced trait machinery; those belong to later Parts, and nothing on this page depends on them.
+
+:::
+
+## 7. Engineering notes
+
+**Reach for elision first.** `F: Fn(&str)` already gives the higher-ranked bound. Write `for<'a>` explicitly when you need to name the region — to relate two parameters, to put it on your own trait, or to make the quantification visible in a public signature.
+
+**A named lifetime in the parameter list is a decision.** It makes the region early-bound and fixes it for the whole body. If the body creates a local and passes a borrow of it to the callback, that decision is wrong. Move the binder into the bound.
+
+**Check who discharges an outlives bound.** `where 'a: 'b` on an impl moves the obligation to whoever constructs the value. That is usually right — the constructor knows the declaration order. Putting it on the struct definition instead constrains every use, including uses that never needed it.
+
+**Return owned data from higher-ranked callbacks when the result escapes.** A per-call output region cannot be named by the caller. Returning `String` rather than `&str` is not a workaround; it is the honest signature for "the result may come from any of several regions".
+
+**Do not add a lifetime parameter to a trait speculatively.** If every method returns owned data, the trait needs no region. Add one when a method genuinely ties an input borrow to an output, and then decide whether callers need `for`.
+
+**Read the two quantifiers separately in a mixed signature.** Lifetimes say how long borrows live; type parameters and bounds say what the values can do. A signature with three lifetimes and one bound is usually simpler than it looks.
+
+## 8. Common misconceptions
+
+:::warning A lifetime parameter and a for binder mean the same thing
+
+They quantify differently. A parameter is fixed once by the caller, for the whole body. A `for` binder is chosen fresh at each use inside the body. Substituting one for the other changes which programs compile.
+
+:::
+
+:::warning Fn(&str) fixes one lifetime for the callback
+
+It does not. Elided lifetimes in the `Fn` sugar become higher-ranked automatically, so `Fn(&str)` is `for<'a> Fn(&'a str)`. That is why the same closure works on a local borrow and a long-lived one.
+
+:::
+
+:::warning The closure is what needs fixing when a local borrow is rejected
+
+Usually the signature is at fault. A closure written `|s: &str| ...` already works at any region; a bound naming an early-bound lifetime is what demands more than the body can supply.
+
+:::
+
+:::warning 'a: 'b means the two regions are equal
+
+It means `'a` is at least as long as `'b` — one direction only. The reverse does not follow, and neither does equality.
+
+:::
+
+:::warning T: 'static means the value is a static reference
+
+It means the type contains no reference shorter than `'static`, which every owned type satisfies. A `String` meets `T: 'static`; it is not a `&'static str`.
+
+:::
+
+:::warning A method returning &T always borrows from self
+
+Only under elision. `fn first(&self) -> Option<&'a T>` returns a reference into the underlying data at the struct's own region, independent of the receiver borrow. The two contracts differ, and the explicit form is often the useful one.
+
+:::
+
+## 9. Summary
+
+A generic lifetime parameter is early-bound: the caller fixes one region for the whole body. A higher-ranked trait bound is late-bound: `for<'a>` requires an implementor that works at every region, and each use inside the body picks its own. That is why a function taking `F: Fn(&'a str)` cannot call the callback on a local borrow, while `F: Fn(&str)` can — elision in the `Fn` sugar already produces `for<'a> Fn(&'a str)`, with input and output lifetimes related by the ordinary elision rules. Traits you declare with a lifetime parameter form a family, an impl generic over that lifetime covers the whole family, and `for<'a> Trait<'a>` is the bound that demands the whole family rather than one member. Outlives bounds state obligations the compiler will not infer: `'a: 'b` says one region covers another, and `T: 'a` says a type holds no shorter borrows. Lifetime and type parameters coexist in one signature, lifetimes first, and a method may return the struct's own region rather than the receiver's — a stronger and often more useful contract for view types.
+
+### Self-check
+
+1. What is the difference between `F: Fn(&'a str)` with `'a` a function parameter and `F: for<'a> Fn(&'a str)`?
+
+:::details Solution
+
+The first fixes one region chosen by the caller, covering the whole body. The second requires a callback valid at every region, so each call inside the body may use a different one — including a borrow of a local.
+
+:::
+
+2. What does `F: Fn(&str) -> &str` expand to?
+
+:::details Solution
+
+`F: for<'a> Fn(&'a str) -> &'a str`. Elision ties the output to the single input, and the introduced lifetime is quantified by `for`.
+
+:::
+
+3. A trait is declared `trait Read<'a>`. What does `impl<'a> Read<'a> for Words` provide, and what bound demands all of it?
+
+:::details Solution
+
+It implements every member of the lifetime-parameterized family. The bound `M: for<'a> Read<'a>` requires the whole family; `M: Read<'a>` with an early-bound `'a` requires only one member.
+
+:::
+
+4. Why does returning `self.text` as `&'b str` need `where 'a: 'b`?
+
+:::details Solution
+
+`self.text` is `&'a str`. Handing it back as `&'b str` is only sound if `'a` covers `'b`, and the compiler will not assume that. The clause states the obligation, which the construction site then discharges.
+
+:::
+
+5. Does `String` satisfy `T: 'static`? Is it a `&'static str`?
+
+:::details Solution
+
+It satisfies the bound, because it holds no references at all. It is not a `&'static str` — the bound constrains what borrows a type contains, not whether the value is a static reference.
+
+:::
+
+6. What does `fn first(&self) -> Option<&'a T>` promise that `fn first(&self) -> Option<&T>` does not?
+
+:::details Solution
+
+That the result borrows the underlying data at the struct's region `'a`, independent of the receiver borrow. The elided form ties the result to the borrow of `self` instead, so it cannot outlive that borrow.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference — Generic parameters](https://doc.rust-lang.org/reference/items/generics.html) — the `for` binder in where clauses, and the rule that it introduces lifetime parameters only.
+- [The Rust Reference — Traits](https://doc.rust-lang.org/reference/items/traits.html) — trait parameters, supertrait bounds and the declarations these bounds attach to.
+- [std::ops::Fn](https://doc.rust-lang.org/std/ops/trait.Fn.html) — the closure trait family whose elided lifetimes are higher-ranked.
+- [The Rust Reference — Trait and lifetime bounds](https://doc.rust-lang.org/reference/trait-bounds.html) — outlives syntax for regions and for types, and the higher-ranked form.
