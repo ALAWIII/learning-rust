@@ -1,0 +1,589 @@
+---
+title: "Exercises: Advanced Types"
+description: Eight exercises on newtype identity and cost, aliases versus wrappers, zero-sized layout, PhantomData, and the never type in ordinary signatures.
+page_id: 07.09.01 · exercises
+location: Part 7 · Generics and Traits → 9 · Advanced types
+tier: Core
+Prerequisites: 07.09.01 lesson — Advanced Types
+time: "~70 min"
+format: Code and layout — choose a type-level tool, predict sizes, and discharge an impossible branch
+---
+
+# Exercises: Advanced Types
+
+Eight problems, rising difficulty: classifying the tools → writing a newtype → reading alias behaviour → predicting sizes → diagnosing an unused parameter → refactoring aliases into wrappers → a typed-handle abstraction → designing a type-level surface.
+
+:::note How to work
+
+Put each program in `src/main.rs` and run it with plain `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a size is a layout fact rather than a guarantee, the exercise says so.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Classify the tool (comprehension)
+
+For each need, name the tool: newtype, type alias, zero-sized marker, or the never type.
+
+| # | Need |
+| --- | --- |
+| 1 | a port number that must not accept a stock count |
+| 2 | a shorter spelling of `Result<T, MyError>` |
+| 3 | an error type for an operation that cannot fail |
+| 4 | distinguishing `Handle<Temperature>` from `Handle<Port>` while storing only an index |
+| 5 | a behaviour-only plugin implementor with no data |
+| 6 | a distance in meters that must not be added to a distance in feet |
+
+Then answer:
+
+1. Which of these introduces no new type?
+2. Which has values but no storage, and which has no values?
+3. Which one lets you implement a foreign trait?
+
+:::details Solution
+
+1. Classification:
+   1. Newtype.
+   2. Type alias, with its own generic parameter.
+   3. The never type, or its alias `Infallible`.
+   4. A zero-sized marker — `PhantomData<T>`.
+   5. A unit struct, which is zero-sized.
+   6. Newtype.
+2. Row 2. The compiler sees through it, so nothing new is introduced.
+3. Rows 4 and 5 have values occupying zero bytes. Row 3 has no values at all.
+4. The newtype rows, 1 and 6. A newtype is a local type, so a foreign trait may be implemented for it. An alias is the underlying type and gives no ownership.
+
+Why it matters: the choice is made by asking what should fail to compile, not by which spelling is shorter.
+
+:::
+
+## Exercise 2 ★ — Write a newtype (syntax)
+
+Write `Port(u16)` with a private field, a validating constructor `new(value: u16) -> Option<Port>` accepting only values at least 1024, and an accessor `value(&self) -> u16`. Print the results for 80 and 8080, and the value of the accepted one.
+
+Expected output:
+
+```text
+None
+Some(Port(8080))
+8080
+```
+
+:::details Hint
+
+Derive `Debug` so the option prints. The accessor is an ordinary method returning the field; nothing converts automatically.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the field is private to the module, so the constructor is the only way in and every `Port` satisfies the invariant. The accessor is explicit.
+2. Complete program:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Port(u16);
+
+impl Port {
+    fn new(value: u16) -> Option<Port> {
+        if value >= 1024 {
+            Some(Port(value))
+        } else {
+            None
+        }
+    }
+    fn value(&self) -> u16 {
+        self.0
+    }
+}
+
+fn main() {
+    let rejected = Port::new(80);
+    let accepted = Port::new(8080);
+    println!("{rejected:?}");
+    println!("{accepted:?}");
+    println!("{}", accepted.unwrap_or(Port(1024)).value());
+}
+```
+
+3. Output:
+
+```text
+None
+Some(Port(8080))
+8080
+```
+
+Notes: `Port` does not inherit `u16`'s arithmetic or formatting. `{}` on a `Port` needs a `Display` impl; `{:?}` works because `Debug` is derived. That non-inheritance is the point of the wrapper, not an omission.
+
+:::
+
+## Exercise 3 ★★ — Alias or wrapper (code reading)
+
+Predict the output, then say which additional line would be rejected and why.
+
+```rust
+type Meters = f64;
+type Feet = f64;
+
+#[derive(Debug, Clone, Copy)]
+struct Length(f64);
+
+fn double(value: Meters) -> Meters {
+    value * 2.0
+}
+
+fn main() {
+    let m: Meters = 1.75;
+    let f: Feet = 5.0;
+    println!("{}", double(m));
+    println!("{}", double(f));
+    println!("{}", m + f);
+
+    let wrapped = Length(1.75);
+    println!("{wrapped:?}");
+}
+```
+
+1. Which line demonstrates that aliases add no checking?
+2. Would `double(wrapped)` compile?
+3. Would `Length(1.0) + Length(2.0)` compile?
+
+:::details Solution
+
+1. Output:
+
+```text
+3.5
+10
+6.75
+Length(1.75)
+```
+
+2. The `m + f` line, and `double(f)`. Both mix `Meters` and `Feet` freely because both are `f64`.
+3. No. `Length` is a distinct type and `double` takes `f64`; a newtype does not convert automatically.
+4. No. `Length` has no `Add` impl. A newtype inherits none of its field's operators.
+
+Why it matters: rows 2 and 3 are the same design decision seen from two sides — the alias permits the mix, the wrapper forbids it until you opt in.
+
+:::
+
+## Exercise 4 ★★ — Predict the sizes (prediction)
+
+Predict every printed value on a 64-bit target, and say which lines are layout facts rather than guarantees.
+
+```rust
+use std::mem::size_of;
+
+struct Marker;
+
+#[derive(Debug)]
+struct Wrapper(u32);
+
+fn main() {
+    println!("{}", size_of::<Marker>());
+    println!("{}", size_of::<[Marker; 500]>());
+    println!("{}", size_of::<Wrapper>());
+    println!("{}", size_of::<Option<Marker>>());
+    println!("{}", size_of::<std::marker::PhantomData<String>>());
+    println!("{}", size_of::<(u32, Marker)>());
+}
+```
+
+:::details Hint
+
+Zero times anything is zero. But an enum still needs to distinguish its variants, and a tuple still aligns its non-empty member.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the first two are zero because their elements are zero-sized. `Wrapper` matches its field. `Option<Marker>` needs a discriminant. `PhantomData` is zero regardless of its parameter. The tuple's size is its non-empty member's, padded to alignment.
+2. Output:
+
+```text
+0
+0
+4
+1
+0
+4
+```
+
+3. All six are layout observations on this target, not language guarantees. The default representation lets the compiler choose. What you can rely on is the reasoning: zero-sized elements contribute nothing, and an enum needs enough space to distinguish variants that carry no spare patterns.
+4. `size_of::<Option<Marker>>() == 1` is the line most people get wrong — a zero-sized payload does not make a zero-sized enum.
+
+Notes: adding `#[repr(transparent)]` to `Wrapper` would make the equality with `u32` a guarantee rather than an observation.
+
+:::
+
+## Exercise 5 ★★ — The unused parameter (error diagnosis)
+
+This declaration is rejected. State the rule and give two distinct repairs with different meanings.
+
+```rust
+struct Handle<T> {
+    index: u32,
+}
+
+fn main() {
+    let h: Handle<f64> = Handle { index: 0 };
+    println!("{}", h.index);
+}
+```
+
+1. State the rule the compiler enforces.
+2. Give a repair that keeps the parameter meaningful.
+3. Give a repair that removes the parameter, and say when it is the right one.
+
+:::details Hint
+
+The parameter is declared but appears in no field. Either tell the compiler the type logically involves it, or admit that it does not.
+
+:::
+
+:::details Solution
+
+1. Rule: a struct must use every type parameter it declares. `T` appears in no field, so the compiler cannot determine the intended relationship and rejects the declaration. Const parameters are exempt from this rule.
+2. Repair 1 — keep the parameter with a zero-sized marker:
+
+```rust
+use std::marker::PhantomData;
+
+struct Handle<T> {
+    index: u32,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Handle<T> {
+    fn new(index: u32) -> Handle<T> {
+        Handle { index, _marker: PhantomData }
+    }
+}
+
+fn main() {
+    let h: Handle<f64> = Handle::new(0);
+    println!("{}", h.index);
+}
+```
+
+3. Repair 2 — drop the parameter:
+
+```rust
+struct Handle {
+    index: u32,
+}
+
+fn main() {
+    let h = Handle { index: 0 };
+    println!("{}", h.index);
+}
+```
+
+4. Both print:
+
+```text
+0
+```
+
+Notes: repair 1 is right when the parameter carries real meaning — an index into a table of `T` must not be usable as an index into a table of something else. Repair 2 is right when the parameter was speculative. Adding `PhantomData` purely to silence the error, with no meaning behind it, buys a type distinction nobody needs.
+
+:::
+
+## Exercise 6 ★★★ — Aliases to wrappers (refactoring)
+
+This program mixes units silently. Refactor it so the mix does not compile, keeping the printed values identical. Show the mapping and the line that becomes an error.
+
+```rust
+type Meters = f64;
+type Feet = f64;
+
+fn to_feet(m: Meters) -> Feet {
+    m * 3.280839895013123
+}
+
+fn main() {
+    let distance: Meters = 1.0;
+    let converted = to_feet(distance);
+    println!("{converted:.2}");
+    println!("{:.2}", to_feet(2.0));
+}
+```
+
+:::details Hint
+
+Two newtypes over `f64`, each with an accessor. The conversion takes one and returns the other, so passing the wrong one becomes a type error.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the aliases are the same type, so nothing stops a feet value reaching a meters parameter. Two distinct wrappers make the direction of the conversion explicit in the signature.
+2. Mapping:
+
+| # | Old | New |
+| --- | --- | --- |
+| 1 | `type Meters = f64` | `struct Meters(f64)` |
+| 2 | `type Feet = f64` | `struct Feet(f64)` |
+| 3 | `to_feet(m: Meters) -> Feet` | same signature, now genuinely distinct types |
+| 4 | arithmetic on the bare floats | arithmetic on the accessed fields, rewrapped |
+| 5 | `to_feet(2.0)` | `to_feet(Meters(2.0))` |
+
+3. Refactored program:
+
+```rust
+#[derive(Debug, Clone, Copy)]
+struct Meters(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Feet(f64);
+
+impl Meters {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+impl Feet {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+fn to_feet(m: Meters) -> Feet {
+    Feet(m.value() * 3.280839895013123)
+}
+
+fn main() {
+    let distance = Meters(1.0);
+    let converted = to_feet(distance);
+    println!("{:.2}", converted.value());
+    println!("{:.2}", to_feet(Meters(2.0)).value());
+}
+```
+
+4. Output, unchanged:
+
+```text
+3.28
+6.56
+```
+
+5. The line that becomes an error is `to_feet(converted)` — passing a `Feet` where `Meters` is required. With the aliases it compiled and produced a wrong number.
+
+Notes: a `From<Meters> for Feet` impl is a natural next step and would let `Feet::from(distance)` replace the named function; the named function is kept here so the mapping stays one-to-one. Adding `#[repr(transparent)]` to both wrappers would make their layout equivalence with `f64` a guarantee. The conversion factor is a domain constant, not a layout fact.
+
+:::
+
+## Exercise 7 ★★★ — A typed handle abstraction (abstraction)
+
+Build a tiny typed table.
+
+Requirements:
+
+1. `struct Table<T>` holding a `Vec<T>`.
+2. `struct Handle<T>` storing only a `u32` index, with a zero-sized marker tying it to `T`.
+3. `Table::insert(&mut self, value: T) -> Handle<T>` and `Table::get(&self, handle: Handle<T>) -> Option<&T>`.
+4. Two tables of different types; demonstrate that each handle only works with its own table.
+5. Print the size of a handle and the looked-up values.
+
+Acceptance:
+
+```text
+21.5
+8080
+4
+```
+
+:::details Hint
+
+The handle's marker is what stops a temperature handle reaching a port table. Store the index as `u32` and convert to `usize` at the lookup.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the index is an integer, but its *meaning* depends on which table it names. `PhantomData<T>` encodes that meaning at no storage cost, so the checker rejects a cross-table lookup.
+2. Complete program:
+
+```rust
+use std::marker::PhantomData;
+use std::mem::size_of;
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy)]
+struct Port(u16);
+
+struct Table<T> {
+    items: Vec<T>,
+}
+
+struct Handle<T> {
+    index: u32,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        Handle { index: self.index, _marker: PhantomData }
+    }
+}
+
+impl<T> Copy for Handle<T> {}
+
+impl<T> Table<T> {
+    fn new() -> Table<T> {
+        Table { items: Vec::new() }
+    }
+    fn insert(&mut self, value: T) -> Handle<T> {
+        let index = self.items.len() as u32;
+        self.items.push(value);
+        Handle { index, _marker: PhantomData }
+    }
+    fn get(&self, handle: Handle<T>) -> Option<&T> {
+        self.items.get(handle.index as usize)
+    }
+}
+
+fn main() {
+    let mut temperatures: Table<Celsius> = Table::new();
+    let mut ports: Table<Port> = Table::new();
+
+    let t = temperatures.insert(Celsius(21.5));
+    let p = ports.insert(Port(8080));
+
+    println!("{}", temperatures.get(t).unwrap_or(&Celsius(0.0)).0);
+    println!("{}", ports.get(p).unwrap_or(&Port(0)).0);
+    println!("{}", size_of::<Handle<Celsius>>());
+}
+```
+
+3. Output:
+
+```text
+21.5
+8080
+4
+```
+
+Notes: `temperatures.get(p)` is rejected — `Handle<Port>` is not `Handle<Celsius>`. The handle is four bytes; the marker adds nothing. `Clone` and `Copy` are written by hand rather than derived because a derive would add a `T: Copy` bound the handle does not need — it stores no `T`. That is a real design point: the marker expresses a typing relationship, not ownership, so the handle can be `Copy` even when `T` is not. A `PhantomData<T>` does affect auto traits, so this handle's `Send`/`Sync` follow `T`; the concurrency Part covers what that means.
+
+:::
+
+## Exercise 8 ★★★★ — Design a type-level surface (integrated, open-ended)
+
+Design the type-level surface for a small measurement pipeline. Several designs are valid; yours must meet the acceptance criteria.
+
+Requirements:
+
+1. Two quantities that share a representation but must not be interchangeable.
+2. One generic alias removing repetition from your signatures.
+3. One operation whose failure type is uninhabited, consumed without a placeholder value.
+4. One zero-sized type used meaningfully — a state marker, a behaviour-only implementor, or an unstored parameter.
+5. A written decision for each of the four, naming what would go wrong with the obvious alternative.
+
+Acceptance: the program runs; the output is deterministic; the impossible branch is discharged with an empty match; every decision is justified.
+
+:::details Hint
+
+The infallible operation is the one that only rearranges a value it already holds. The zero-sized type can be the marker tying a wrapper to the quantity it belongs to.
+
+:::
+
+:::details Solution
+
+1. Reasoning: two wrappers give identity; an alias gives brevity without pretending to give safety; a doubling operation on an already-valid value cannot fail, so its error type is `!`; and a marker parameter distinguishes a labelled value without storing the label's type.
+2. One valid implementation:
+
+```rust
+use std::marker::PhantomData;
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Celsius(f64);
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Kelvin(f64);
+
+type Measurement<T> = Result<T, &'static str>;
+
+struct Tagged<T> {
+    label: &'static str,
+    value: f64,
+    _marker: PhantomData<T>,
+}
+
+impl Celsius {
+    fn new(value: f64) -> Measurement<Celsius> {
+        if value.is_finite() && value >= -273.15 {
+            Ok(Celsius(value))
+        } else {
+            Err("out of range")
+        }
+    }
+    fn doubled(self) -> Result<Celsius, !> {
+        Ok(Celsius(self.0 * 2.0))
+    }
+}
+
+fn main() {
+    let c = match Celsius::new(21.5) {
+        Ok(c) => c,
+        Err(message) => {
+            println!("{message}");
+            return;
+        }
+    };
+
+    let doubled = match c.doubled() {
+        Ok(value) => value,
+        Err(never) => match never {},
+    };
+    println!("{doubled:?}");
+
+    let tagged: Tagged<Celsius> = Tagged {
+        label: "sensor-1",
+        value: 21.5,
+        _marker: PhantomData,
+    };
+    println!("{} {}", tagged.label, tagged.value);
+
+    println!("{:?}", Celsius::new(-300.0));
+    println!("{}", Kelvin(294.65) == Kelvin(294.65));
+}
+```
+
+3. Output:
+
+```text
+Celsius(43.0)
+sensor-1 21.5
+Err("out of range")
+true
+```
+
+4. The four decisions:
+   1. **Two newtypes, not two aliases.** With aliases, adding a Celsius to a Kelvin compiles and produces a meaningless number. The wrappers make it a type error, and `#[repr(transparent)]` guarantees no layout cost.
+   2. **A generic alias for the result.** `Measurement<T>` removes the repeated error type from every signature. Making it a newtype instead would wrap every result and force conversions for no benefit — there is nothing to distinguish.
+   3. **An uninhabited error for `doubled`.** It only multiplies a value that already passed validation, so no failure exists. `Result<Celsius, !>` says that precisely, and the empty match proves the branch unreachable. An error enum with an unreachable variant would force a placeholder arm the compiler cannot check.
+   4. **A zero-sized marker in `Tagged`.** The label is text, but the *quantity* the tag belongs to is a type-level fact. `PhantomData<T>` records it at no storage cost, so a `Tagged<Celsius>` is not a `Tagged<Kelvin>`. Storing an extra `T` would duplicate the value the tag describes.
+
+Notes: valid variants include making `doubled` return `Celsius` directly, since it cannot fail — the `Result` form is here to exercise the uninhabited error type; adding `From<Celsius> for Kelvin` for the physical conversion; or replacing the marker with a state marker on a builder. What is not valid: aliases for the two quantities, which would defeat requirement 1; or a `panic!("impossible")` in the error arm, which asserts what the empty match proves.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose between a newtype and an alias by what should fail to compile;
+- [ ] explain a single-field wrapper's cost and make the layout equivalence a guarantee;
+- [ ] write a generic type alias and say what it does not introduce;
+- [ ] predict which types are zero-sized, including arrays and enums of them;
+- [ ] use `PhantomData` for an unstored parameter and name what it affects;
+- [ ] refactor unit aliases into wrappers without changing printed output;
+- [ ] build a typed handle that stores only an index; and
+- [ ] use `!` in an ordinary signature and discharge it with an empty match.

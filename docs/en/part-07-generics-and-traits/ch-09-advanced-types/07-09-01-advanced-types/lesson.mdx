@@ -1,0 +1,524 @@
+---
+title: Advanced Types
+description: Newtypes for identity without cost, aliases for convenience without protection, zero-sized types and PhantomData, and the never type as the type with no values.
+page_id: 07.09.01
+location: Part 7 · Generics and Traits → 9 · Advanced types
+tier: Core
+Prerequisites: 07.08.01 — Advanced Traits
+time: "~60 min lesson + ~70 min exercises"
+format: Code and layout — you choose a type-level tool, predict sizes, and read an uninhabited branch
+---
+
+# Advanced Types
+
+Four tools you have been using in provisional form come due here. The newtype was introduced as a way to make illegal states unrepresentable, with a note that its full treatment comes later. The type alias was introduced as its contrast — a name that checks nothing. Zero-sized types were named when the unit type arrived. And the never type has been the type of `return` and `panic!` since expressions were taught, without ever being written down.
+
+This page gives each of them its full shape, and adds the one member of the family you have not met: `PhantomData`, the zero-sized marker that tells the compiler about a parameter you do not store.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between a newtype and an alias by asking whether the compiler should distinguish them.
+2. Explain what a single-field wrapper costs, and make the layout equivalence a guarantee.
+3. Write a generic type alias and say what it does and does not introduce.
+4. Predict which types are zero-sized, including arrays and wrappers of them.
+5. Use `PhantomData` to carry a type parameter a struct does not store, and say what it affects.
+6. Use `!` as an ordinary type, read an empty match, and explain never-to-any coercion.
+
+:::note What you will run
+
+Every program below is complete. Put one in `src/main.rs` and run it with plain `cargo run` — that is the only command reminder on this page. Programs are labelled A–F. Where a program is shown because the compiler rejects it, the page says so and states the rule in prose. Sizes printed by these programs are layout facts on your target, not language guarantees; the page flags which is which.
+
+:::
+
+## 1. Why a name is not enough
+
+You have a distance in meters and a distance in feet, both `f64`. Writing `type Meters = f64;` makes the code read better and changes nothing else: the compiler still sees one type, and adding a meters value to a feet value compiles cleanly and produces a wrong number.
+
+You have a port number and a stock count, both integers. Passing a count where a port belongs compiles cleanly too.
+
+The problem is that a *name* and a *type* are different things. A name is for readers. A type is for the checker. When the domain says "these two are not interchangeable", you need the checker to agree, and only a new type does that.
+
+The opposite problem also exists. Sometimes you want a shorter name for a long type, with no new identity at all — `Result<T, MyError>` written once instead of at every signature. That is an alias, and using a newtype there would be a mistake: it would wrap every value and force conversions where none are needed.
+
+And sometimes you want a type that carries no data whatsoever: a label distinguishing one generic instantiation from another, a state marker, a parameter you need for typing but not for storage. Those are zero-sized types, and one of them exists precisely to be a compile-time annotation.
+
+Finally, there is a type with no values at all. You have been producing values of it — every `return`, every `panic!` — and it turns out to be useful in ordinary signatures too.
+
+Four tools, four questions. The rest of the page takes them in turn.
+
+## 2. Mental model: four kinds of type-level tool
+
+| # | Tool | New identity? | Storage | What it is for |
+| --- | --- | --- | --- | --- |
+| 1 | Newtype | yes | same as its field | making two representations non-interchangeable |
+| 2 | Type alias | no | none of its own | shortening a name, fixing part of a generic type |
+| 3 | Zero-sized type | yes | zero bytes | markers, states, unused-parameter annotations |
+| 4 | Never type | yes | no values exist | proving a branch or a return impossible |
+
+Two axes hold the table together. The first is whether the compiler treats the tool as a *distinct* type: newtypes, markers and `!` are distinct; aliases are not. The second is whether values of it exist at all: a zero-sized type has values that occupy no bytes, while `!` has no values whatsoever. Those are different statements, and confusing them is the most common error on this page.
+
+A useful check when choosing: ask what should happen if a caller passes the wrong thing. If the answer is "it should not compile", you need a new type. If the answer is "there is no wrong thing, it is the same type", you need an alias.
+
+## 3. Newtype: identity without cost
+
+A newtype is a single-field tuple struct. It gives a representation a distinct identity, optionally an invariant, and — this is the part worth measuring — no runtime overhead worth speaking of.
+
+Program A — two temperatures that cannot be confused, and what they cost:
+
+```rust
+use std::mem::size_of;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Celsius(f64);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fahrenheit(f64);
+
+impl Celsius {
+    fn new(value: f64) -> Option<Celsius> {
+        if value.is_finite() && value >= -273.15 {
+            Some(Celsius(value))
+        } else {
+            None
+        }
+    }
+    fn degrees(&self) -> f64 {
+        self.0
+    }
+}
+
+fn main() {
+    let a = Celsius::new(21.5);
+    let b = Celsius::new(-300.0);
+    println!("{a:?}");
+    println!("{b:?}");
+    println!("{}", a.unwrap_or(Celsius(0.0)).degrees());
+
+    println!("{}", Celsius(21.5) == Celsius(21.5));
+    println!("{} {}", size_of::<Celsius>(), size_of::<f64>());
+    println!("{}", size_of::<Celsius>() == size_of::<Fahrenheit>());
+}
+```
+
+```text
+Some(Celsius(21.5))
+None
+21.5
+true
+8 8
+true
+```
+
+The validating constructor is the pattern from the modelling page: the field is private to the module, so `new` is the only sanctioned way in, and every `Celsius` in the program satisfies the invariant. The accessor is explicit — no automatic conversion to `f64` is involved, and none is added by the newtype.
+
+Now the identity. This line is rejected:
+
+```rust
+fn main() {
+    let mixed = Celsius(21.5) == Fahrenheit(70.7);
+}
+```
+
+The rule in prose: `Celsius` and `Fahrenheit` are distinct types, and no `PartialEq` implementation relates them. Both wrap `f64`, and that is exactly the confusion the newtype exists to prevent. With aliases the same line would compile.
+
+The size lines are the cost model. A single-field tuple struct adds no discriminant and no pointer — there is nothing to tag and nothing to indirect through. On current toolchains its size equals its field's, which is what the `8 8` shows. That equality is a layout observation, not a language promise: the default representation permits the compiler to choose a layout. When you want the equivalence to be a *guarantee*, say so:
+
+```rust
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+```
+
+`#[repr(transparent)]` promises that the wrapper has the same layout and calling convention as its single non-zero-sized field. It is an ordinary safe attribute, and it is what library authors use when a wrapper must be interchangeable with its field at the binary level. The full layout rules — alignment, padding, the other representations — are a later topic.
+
+:::tip Newtype is a design decision, not a performance one
+
+Reach for a newtype when two values with the same representation mean different things, or when a type carries an invariant. The cost is one constructor call and one accessor, both usually inlined away. Do not reach for it to "make things faster"; reach for it to make wrong code fail to compile.
+
+:::
+
+One limit worth stating: a newtype does not inherit its field's methods or traits. `Celsius` has no `+` until you implement `Add`, no `{}` until you implement `Display`, and no automatic conversion to `f64`. That is deliberate — the whole point is that the wrapper is a different type — and it is why the operator and conversion traits exist.
+
+## 4. Type aliases: a name, not a type
+
+`type Name = Type;` introduces a second name for an existing type. The compiler treats them as interchangeable everywhere: in signatures, in impls, in trait bounds. An alias adds no checking and no wrapping.
+
+Aliases may take their own generic parameters, which is where they earn their keep. Program B shows both uses.
+
+Program B — aliases shorten, but do not protect:
+
+```rust
+type Meters = f64;
+type Feet = f64;
+
+type ReadingResult<T> = Result<T, &'static str>;
+
+fn double(distance: Meters) -> Meters {
+    distance * 2.0
+}
+
+fn parse(text: &str) -> ReadingResult<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+fn main() {
+    let m: Meters = 1.75;
+    let f: Feet = 5.0;
+    println!("{}", double(m));
+    println!("{}", double(f));
+
+    println!("{:?}", parse("21.5"));
+    println!("{:?}", parse("  "));
+    println!("{:?}", parse("abc"));
+}
+```
+
+```text
+3.5
+10
+Ok(21.5)
+Err("empty input")
+Err("not a number")
+```
+
+`double(f)` compiles. `Feet` and `Meters` are both `f64`, so the checker sees nothing wrong — which is precisely the failure the newtype would have caught. The alias bought readability and nothing else.
+
+`ReadingResult<T>` is the useful shape: a generic alias that fixes part of a type. The standard library uses the same pattern for its own error-carrying results, and a crate with one domain error type often defines exactly this. Note what it does *not* do: it does not create a new `Result`, does not let you implement traits for it, and does not appear in error messages as a distinct type — the compiler sees through it.
+
+Two consequences follow from "the compiler sees through it":
+
+| # | Question | Alias | Newtype |
+| --- | --- | --- | --- |
+| 1 | Can a value of the underlying type be passed directly? | yes | no |
+| 2 | Can you implement a trait for the name itself? | it implements for the underlying type | yes, it is local |
+| 3 | Does the orphan rule see a new local type? | no | yes |
+| 4 | Does it appear as a distinct type in diagnostics? | usually expanded | yes |
+
+Row 2 is the one that surprises people. Writing `impl MyTrait for Meters` is writing `impl MyTrait for f64`, which the orphan rule forbids. The alias gives you no ownership. If you need to implement a foreign trait, you need a real local type — a newtype.
+
+One alias in the standard library is worth knowing now: `Infallible`, the error type of a conversion that cannot fail, is an alias of the never type. That is the bridge to the last section of this page.
+
+## 5. Zero-sized types
+
+A **zero-sized type** has values, but those values occupy no storage. You have used several: `()` is the unit type, a unit struct like `struct Marker;` has no fields, and `[u8; 0]` is an array of nothing.
+
+Program C — measuring the empty things:
+
+```rust
+use std::mem::size_of;
+
+struct Marker;
+
+fn main() {
+    println!("unit {}", size_of::<()>());
+    println!("unit struct {}", size_of::<Marker>());
+    println!("empty array {}", size_of::<[u8; 0]>());
+    println!("thousand units {}", size_of::<[(); 1000]>());
+    println!("phantom {}", size_of::<std::marker::PhantomData<f64>>());
+    println!("option of unit {}", size_of::<Option<()>>());
+}
+```
+
+```text
+unit 0
+unit struct 0
+empty array 0
+thousand units 0
+phantom 0
+option of unit 1
+```
+
+The first five are the point: a thousand unit values still occupy nothing, because a thousand times zero is zero. The last line is the nuance worth remembering. `Option<()>` must distinguish `None` from `Some(())`, and `()` has no spare bit pattern to encode that distinction, so the enum needs a discriminant. A zero-sized payload does not make a zero-sized wrapper. The niche reasoning behind that is the enum-layout topic, treated in full later.
+
+Zero-sized values are real values. You can bind them, pass them, return them, put them in a `Vec`, and compare them. What you cannot do is take a meaningful address of one — many values of a zero-sized type can share an address, because they need no distinct storage.
+
+The library takes advantage of this. A `Vec` of a zero-sized element type never allocates, and its capacity is reported as the maximum `usize` — the std documentation states both explicitly. A thousand markers cost nothing to store.
+
+Three uses you will meet:
+
+1. **Unit structs as behaviour-only types.** The plugin implementors on the trait-objects page were unit structs: all they carried was an implementation, no data.
+2. **State markers.** A generic parameter whose only job is to say which state a value is in — a connection that is open or closed, a buffer that is sealed or writable. The state lives in the type, so an operation on the wrong state does not compile. This is often called type-state.
+3. **Unused-parameter annotations.** The subject of the next section.
+
+## 6. PhantomData
+
+A struct must use every type and lifetime parameter it declares. This is rejected:
+
+```rust
+struct Handle<T> {
+    index: u32,
+}
+
+fn main() {
+    let h: Handle<f64> = Handle { index: 0 };
+}
+```
+
+The rule in prose: the parameter `T` is declared and never used in the struct's fields, so the compiler cannot tell what relationship the struct is supposed to have with `T`, and it rejects the declaration. Const parameters are the exception — they may be declared unused.
+
+Sometimes you genuinely want the parameter without storing a value of it. A typed index into a table is the classic case: the index is a `u32`, but an index into a table of temperatures must not be usable as an index into a table of ports. `PhantomData<T>` is the zero-sized marker that says "this type logically involves a `T`".
+
+Program D — a typed handle that stores only an integer:
+
+```rust
+use std::marker::PhantomData;
+use std::mem::size_of;
+
+#[derive(Debug)]
+struct Celsius(f64);
+
+#[derive(Debug)]
+struct Port(u16);
+
+struct Handle<T> {
+    index: u32,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Handle<T> {
+    fn new(index: u32) -> Handle<T> {
+        Handle { index, _marker: PhantomData }
+    }
+    fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+fn main() {
+    let temperature: Handle<Celsius> = Handle::new(0);
+    let port: Handle<Port> = Handle::new(1);
+
+    println!("{} {}", temperature.index(), port.index());
+    println!("{:?}", Celsius(21.5));
+    println!("{} {}", size_of::<Handle<Celsius>>(), size_of::<u32>());
+}
+```
+
+```text
+0 1
+Celsius(21.5)
+4 4
+```
+
+The handle is four bytes — exactly the integer. The marker adds nothing to the layout, and it makes `Handle<Celsius>` and `Handle<Port>` different types. Assigning one to the other is rejected as a type mismatch, which is the whole purpose.
+
+`PhantomData` is not only a typing trick. Because the compiler treats the struct as logically involving a `T`, the marker also affects three things beyond name identity:
+
+| # | Affected | What the marker communicates |
+| --- | --- | --- |
+| 1 | Variance | how the struct's subtyping relates to `T`'s |
+| 2 | Drop checking | whether a `T` may be dropped through this value |
+| 3 | Auto traits | whether the struct is `Send` or `Sync`, following `T` |
+
+Row 3 is the one to remember from the previous page: auto traits are derived structurally from fields, so a struct with no `T` field would otherwise be `Send` regardless of `T`. Adding `PhantomData<T>` makes it follow `T`. The concurrency Part gives that its full treatment; the point here is that the marker is not inert.
+
+`PhantomData` works for lifetimes too, with the same zero cost, when a type needs a region parameter it does not store as a reference.Choosing the precise marker form — a plain `PhantomData<T>` says the value logically owns a `T`, and other forms say less — is a finer design question than this page needs; the plain form is the right default when you are expressing "this type is about `T`".
+
+:::important PhantomData is a claim, not a container
+
+It stores nothing and drops nothing. Writing `PhantomData<T>` tells the compiler to reason as though a `T` were involved; it does not create one, keep one alive, or run its destructor. If your type really owns a value, store the value.
+
+:::
+
+## 7. The never type
+
+`!` is the type with no values. You have been producing values of it since expressions were taught: `return`, `break`, `continue`, `panic!`, `todo!` and an infinite `loop` all have type `!`, because none of them finishes normally and hands a value back.
+
+An uninhabited type is useful for exactly one reason: since no value of it can exist, code that would need one cannot run. The compiler exploits that with **never-to-any coercion** — an expression of type `!` may stand where any type is expected, because the coercion can never actually be exercised.
+
+Program E — `!` in a branch and in a signature:
+
+```rust
+fn first_or(items: &[f64], fallback: f64) -> f64 {
+    match items.first() {
+        Some(value) => *value,
+        None => return fallback,
+    }
+}
+
+fn doubled(value: f64) -> Result<f64, !> {
+    Ok(value * 2.0)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let empty: [f64; 0] = [];
+    println!("{}", first_or(&readings, -999.0));
+    println!("{}", first_or(&empty, -999.0));
+
+    let result = doubled(21.5);
+    let value = match result {
+        Ok(v) => v,
+        Err(never) => match never {},
+    };
+    println!("{value}");
+}
+```
+
+```text
+7
+-999
+43
+```
+
+Two things to read here.
+
+In `first_or`, the `None` arm is a `return`, whose type is `!`. The match must produce an `f64` for the other arm, and `!` coerces to `f64`, so the arms agree. This is why diverging expressions fit into typed positions at all — it is the same mechanism that lets `panic!` appear in a match arm.
+
+In `doubled`, `!` is written as an ordinary type argument: `Result<f64, !>` is a result whose error variant cannot be constructed. The consumer then writes `match never {}` — an **empty match**. It has no arms because there are no values to match, and the compiler accepts it as exhaustive. That is a proof, not a shortcut: the branch is unreachable, and the empty match is how you say so without inventing a placeholder value.
+
+`Infallible` is the standard library's name for the same idea. It is an alias of `!`, and it appears wherever the library needs to say "this cannot fail".
+
+Program F — the conversion that cannot fail, discharged:
+
+```rust
+use std::convert::Infallible;
+
+#[derive(Debug, Clone, Copy)]
+struct Celsius(f64);
+
+impl From<f64> for Celsius {
+    fn from(value: f64) -> Celsius {
+        Celsius(value)
+    }
+}
+
+fn main() {
+    let converted: Result<Celsius, Infallible> = Celsius::try_from(21.5);
+    let c = match converted {
+        Ok(c) => c,
+        Err(never) => match never {},
+    };
+    println!("{c:?}");
+}
+```
+
+```text
+Celsius(21.5)
+```
+
+This is the note from the conversions page, paid off. The library provides `TryFrom<U> for T` wherever `U: Into<T>`, and its error type is `Infallible` — because an infallible conversion has no failure to report. Writing `From` therefore gives you a `TryFrom` whose error type is uninhabited, and the empty match is how a caller discharges it.
+
+Two facts about `!` worth holding straight. It is not `()`: the unit type has exactly one value and occupies zero bytes, while `!` has no values at all. And a function returning `!` never returns normally — it diverges. That is a stronger promise than returning `()`, and callers may rely on it.
+
+## 8. Engineering notes
+
+**Choose by what should fail to compile.** If mixing two values is a bug, use a newtype. If it is meaningless because they are the same thing, use an alias. If the distinction is only about which generic instantiation you have, a zero-sized marker parameter is enough.
+
+**Make the layout promise explicit when it matters.** A single-field wrapper is the same size as its field in practice; `#[repr(transparent)]` makes it a guarantee. Use it when the wrapper crosses an interface where layout is part of the contract.
+
+**Keep newtype accessors explicit.** No automatic conversion is added by the wrapper, and none should be improvised. An `as_str`-style accessor or a `From` impl states the conversion; the automatic reference conversion is a separate mechanism, still ahead of us.
+
+**Use generic aliases to remove repetition, not to add safety.** `type Result<T> = std::result::Result<T, MyError>` is a readability win. It is not a new type, and implementing a trait for it implements for the underlying type.
+
+**Reach for `PhantomData` when the parameter is real but unstored.** A typed index, a state marker, a lifetime the type logically borrows. Do not reach for it to silence an unused-parameter error you caused by declaring a parameter you do not need — delete the parameter instead.
+
+**Prefer an uninhabited error type over a dummy one.** `Result<T, !>` says the operation cannot fail, and the empty match proves it at the consumer. An error enum with an unreachable variant, or a `panic!("impossible")` in the error arm, says the same thing less precisely and checks less.
+
+**Zero-sized does not mean free of consequences.** A ZST still participates in typing, in auto traits through `PhantomData`, and in enum layout when wrapped. Measure with `size_of` rather than assuming.
+
+## 9. Common misconceptions
+
+:::warning A type alias creates a new type
+
+It does not. The compiler treats the alias and its target as the same type everywhere, so values pass freely between them and no checking is added. Only a new type — a newtype — makes them non-interchangeable.
+
+:::
+
+:::warning A newtype costs an allocation or an indirection
+
+Neither. A single-field tuple struct adds no tag and no pointer; its size equals its field's on current toolchains, and `#[repr(transparent)]` makes that a guarantee. The constructor and accessor are ordinary functions the optimizer inlines.
+
+:::
+
+:::warning A zero-sized type has no values
+
+It has values; they occupy no storage. `()` has exactly one, a unit struct has exactly one, and you can bind, pass and collect them. The type with no values is `!`, which is a different statement.
+
+:::
+
+:::warning Option of a zero-sized type is also zero-sized
+
+Not in general. The enum must still distinguish its variants, and a payload with no spare bit patterns cannot encode that, so a discriminant is added. `Option<()>` is one byte on current toolchains.
+
+:::
+
+:::warning PhantomData stores or keeps a value alive
+
+It stores nothing and drops nothing. It is a compile-time annotation affecting identity, variance, drop checking and auto traits. If the type genuinely owns a value, store the value.
+
+:::
+
+:::warning ! is just a spelling for the unit type
+
+They are opposites in a sense: `()` has one value and zero size, `!` has no values at all. A function returning `()` returns normally; a function returning `!` never does.
+
+:::
+
+## 10. Summary
+
+A newtype is a single-field tuple struct giving a representation a distinct identity and optionally an invariant, at no meaningful runtime cost; `#[repr(transparent)]` turns the layout equivalence with its field into a guarantee. A type alias introduces a second name for the same type, optionally with its own generic parameters, and adds no checking — the compiler sees through it, including for the orphan rule. Zero-sized types have values that occupy no storage: unit, unit structs, empty arrays, and arrays of them; a zero-sized payload does not make a zero-sized enum, because the discriminant still needs space. `PhantomData<T>` is the zero-sized marker that lets a struct declare a parameter it does not store, affecting identity, variance, drop checking and auto traits while adding no bytes. `!` is the uninhabited type: it coerces to any type because no value of it can exist, it is written in ordinary positions such as `Result<T, !>`, and a consumer discharges the impossible branch with an empty match. `Infallible` is its alias, and it is the error type of the library's infallible `TryFrom`.
+
+### Self-check
+
+1. You want two `f64`-backed quantities to be non-interchangeable. Alias or newtype?
+
+:::details Solution
+
+A newtype. An alias is the same type to the compiler, so mixing them compiles. A single-field tuple struct creates a distinct type, and mixing becomes a type error.
+
+:::
+
+2. What does a single-field tuple struct add to its field's layout, and how do you make that a guarantee?
+
+:::details Solution
+
+Nothing in practice — no tag, no pointer, same size on current toolchains. `#[repr(transparent)]` makes the same-layout promise a guarantee rather than an observation.
+
+:::
+
+3. Why is `impl MyTrait for MyAliasOfF64` rejected when `MyTrait` is foreign?
+
+:::details Solution
+
+The alias is `f64`, so the impl is for a foreign type with a foreign trait. The orphan rule requires one of them to be local, and an alias introduces no local type.
+
+:::
+
+4. Is `[(); 1000]` zero-sized? Is `Option<()>`?
+
+:::details Solution
+
+The array is: a thousand zero-sized elements occupy nothing. `Option<()>` is not — the enum needs a discriminant to distinguish its variants, and `()` offers no spare bit pattern, so it is one byte on current toolchains.
+
+:::
+
+5. What does `PhantomData<T>` cost, and what does it affect?
+
+:::details Solution
+
+Zero bytes. It makes the struct involve `T` for typing, variance, drop checking and auto-trait derivation, without storing or dropping any `T`.
+
+:::
+
+6. Why is `Err(never) => match never {}` accepted, and what does it prove?
+
+:::details Solution
+
+The bound value has an uninhabited type, so there are no cases to cover and an armless match is exhaustive. It proves the branch unreachable without inventing a placeholder value.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: the never type](https://doc.rust-lang.org/std/primitive.never.html) — the uninhabited type, never-to-any coercion, and the infallible-result patterns.
+- [std::marker::PhantomData](https://doc.rust-lang.org/std/marker/struct.PhantomData.html) — the marker's purpose and the properties it communicates.
+- [std::convert::Infallible](https://doc.rust-lang.org/std/convert/enum.Infallible.html) — the error type of conversions that cannot fail.
+- [The Rust Reference — Type layout](https://doc.rust-lang.org/reference/type-layout.html) — the default representation and what `repr(transparent)` guarantees.
+- [std::vec::Vec](https://doc.rust-lang.org/std/vec/struct.Vec.html) — the documented zero-sized-element behaviour: no allocation, maximum reported capacity.
