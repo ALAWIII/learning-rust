@@ -1,0 +1,666 @@
+---
+title: Interior Mutability
+description: Mutation through a shared reference — Cell's whole-value swaps, RefCell's runtime borrow guards, the Rc plus RefCell combination, and the cycle it makes constructible.
+page_id: 08.05.01
+location: Part 8 · Smart Pointers and Resource Management → 5 · Interior mutability
+tier: Intermediate
+Prerequisites: 08.04.01 — Rc and Weak
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you predict borrow conflicts, then observe them
+---
+
+# Interior Mutability
+
+Every mutation so far has needed `&mut` — an exclusive borrow the compiler proved. The
+`Rc` page ended on the wall that creates: several owners share one value, `Rc` gives no
+`DerefMut`, and `make_mut` hands you a *private copy* rather than the shared thing.
+Interior mutability is the sanctioned way through: types that mutate their contents
+through `&self`, a shared reference. The rule does not change — many readers or one
+writer, never both — only where it is checked. `Cell<T>` avoids handing out references
+at all and swaps whole values. `RefCell<T>` hands out guarded references and checks the
+rule at runtime, panicking on conflict. Together with `Rc` they give shared ownership
+*and* shared mutation, which is what makes graph-shaped structures expressible — and,
+as the previous page promised, what makes reference cycles constructible. This page
+builds one, watches it leak, and fixes it.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what interior mutability is and why it does not weaken aliasing XOR mutability.
+2. Use `Cell` for `Copy` values and for non-`Copy` values through `replace` and `take`.
+3. Use `RefCell`'s guarded borrows and say exactly when a borrow ends.
+4. Predict a runtime borrow conflict, and choose between the panicking and `try` doors.
+5. Combine `Rc` with `RefCell` for shared mutation, and contrast it with `make_mut`.
+6. Construct a reference cycle, observe the leak, and break it with `Weak`.
+7. Say why neither `Cell` nor `RefCell` is `Sync`, and name `UnsafeCell` as the primitive.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder on this page. One program panics on purpose and
+one leaks on purpose; both say so before you run them. Panic wording is paraphrased and
+flagged. Still closed: threads and the `Sync`-capable primitives (the concurrency Part),
+`UnsafeCell` usage and `unsafe` (Part 13), and the guard-mapping helpers whose fallible
+variants are not stable on this toolchain.
+
+:::
+
+## 1. Why shared access needed mutation
+
+Three designs the tools so far refuse:
+
+1. A counter inside an otherwise read-only API. A cache or a statistics collector wants
+   `fn record(&self)` — callers hold `&self`, and the object is logically the same
+   object after the call. With a plain `u32` field, `record` needs `&mut self`, which
+   infects every caller with exclusivity they do not otherwise need.
+2. Several owners, one mutable value. The `Rc` page's registry of readings: two reports
+   share one buffer, and now a third component must append to it. `Rc::make_mut` clones
+   on write, so the append lands in a private copy the others never see. That is the
+   wrong semantics — they are meant to see it.
+3. A node that must be edited after construction. A parent owns children; a child points
+   back at its parent. Building that shape needs assigning a field *after* the value is
+   already inside an `Rc`. The previous page could only describe the resulting cycle,
+   because closing the loop needs exactly this capability.
+
+Other languages answer differently. In Java or Python every object field is mutable
+through any reference and the runtime does not check aliasing at all; in C you would
+cast away `const` and hope. C++ has `mutable` members for the narrow cache case. Rust's
+answer is to make the exception *explicit in the type*: a field wrapped in `Cell` or
+`RefCell` announces "this one may change through shared access", and the wrapper — not
+the caller, not a cast — enforces the discipline.
+
+The primitive underneath both is `UnsafeCell`, the only legal way to mutate through a
+shared reference. It is named here and never used: writing your own wrapper over it
+requires `unsafe` and belongs to Part 13. `Cell` and `RefCell` are the two safe wrappers
+the standard library provides, and they take opposite approaches to the same problem.
+
+## 2. Mental model: the same rule, a different clock
+
+Aliasing XOR mutability has not been suspended. It has moved.
+
+`Cell<T>` never hands out a reference to its contents. You copy a value out (`get`,
+`Copy` only), write a whole value in (`set`), or swap (`replace`, `take`). Because no
+reference to the interior ever escapes, there is nothing to alias — no flag, no check,
+no panic path.
+
+`RefCell<T>` does hand out references, wrapped in guards. It keeps a borrow state and
+checks it on every `borrow` and `borrow_mut`. The guard is an RAII value: when it drops,
+the borrow is released. Conflict is a panic, or a `Result` if you ask through the `try`
+doors.
+
+```mermaid
+flowchart LR
+    U["unborrowed"] -->|"borrow"| S["shared borrowed"]
+    S -->|"last Ref guard drops"| U
+    U -->|"borrow_mut"| M["mutably borrowed"]
+    M -->|"RefMut guard drops"| U
+    S -.->|"borrow_mut panics"| C["conflict"]
+    M -.->|"borrow panics"| C
+```
+
+Any number of shared guards may coexist; a mutable guard excludes everything. The
+dotted edges are the two conflicts, and they are runtime events.
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `Cell::get` requires `T: Copy`; `set` and `replace` do not; `take` requires `Default` | Library contract |
+| 2 | `RefCell` permits many `Ref` guards or one `RefMut` guard, never both | Library contract |
+| 3 | A conflicting `borrow`/`borrow_mut` panics; the `try` forms return `Err` | Documented behavior |
+| 4 | A borrow is released when its guard drops | Documented behavior |
+| 5 | Neither `Cell` nor `RefCell` is `Sync`; both are `Send` when `T` is `Send` | Library contract, compiler-enforced |
+| 6 | The borrow-state representation and the check's cost | Implementation detail |
+
+Row 4 is the one experienced Rust programmers get wrong first. Compile-time borrows end
+at *last use* — non-lexical lifetimes. A `RefCell` borrow ends at *guard drop*, which is
+scope end unless you drop it sooner. The runtime flag knows nothing about your last use.
+
+## 3. Cell: whole-value mutation
+
+Program A puts a counter behind a shared reference:
+
+```rust
+use std::cell::Cell;
+
+struct Counter {
+    hits: Cell<u32>,
+}
+
+impl Counter {
+    fn new() -> Counter {
+        Counter { hits: Cell::new(0) }
+    }
+
+    fn record(&self) {
+        self.hits.set(self.hits.get() + 1);
+    }
+
+    fn hits(&self) -> u32 {
+        self.hits.get()
+    }
+}
+
+fn main() {
+    let counter = Counter::new();
+    counter.record();
+    counter.record();
+    counter.record();
+    println!("hits {}", counter.hits());
+    let shared: &Counter = &counter;
+    shared.record();
+    println!("hits {}", counter.hits());
+}
+```
+
+Expected output:
+
+```text
+hits 3
+hits 4
+```
+
+No `mut` anywhere — not on the binding, not on the receiver. `record(&self)` reads the
+old value with `get`, adds one, writes it back with `set`. Both are `&self` methods on
+`Cell`, and `get` needs `T: Copy` because it copies the value out rather than lending a
+reference. The last two lines are the point: a plain `&Counter` calls `record` and the
+count changes.
+
+This is the narrow, cheap tool. There is no borrow flag to consult and no way to panic;
+the only operations are whole-value reads and writes. Reach for it for counters, flags
+and small `Copy` state inside an otherwise shared API.
+
+## 4. Cell without Copy: replace and take
+
+`Cell` is not restricted to `Copy` types — only `get` is. For a non-`Copy` value you
+move whole values in and out:
+
+```rust
+use std::cell::Cell;
+
+fn main() {
+    let slot: Cell<String> = Cell::new(String::from("A-1"));
+    let old = slot.replace(String::from("B-2"));
+    println!("{old}");
+    let taken = slot.take();
+    println!("{taken}");
+    let empty = slot.take();
+    println!("empty {empty:?}");
+}
+```
+
+Expected output:
+
+```text
+A-1
+B-2
+empty ""
+```
+
+`replace` installs the new value and returns the old one — no bound at all. `take`
+returns the current value and leaves `T::default()` behind, which is why it needs
+`Default`; `String`'s default is the empty string and allocates nothing. These are the
+`mem::replace` and `mem::take` you already know, wearing a `&self` receiver. The second
+`take` finds the default and hands back `""`.
+
+`slot.get()` here would be rejected: the compiler reports an unsatisfied `Copy` bound.
+That is the design, not an oversight — lending a `&String` into the cell would let a
+caller hold it across a `set`, and there is no flag to catch that. `Cell` refuses to
+create the hazard; `RefCell` accepts it and guards it. `into_inner` unwraps the cell
+when you own it and want the value back.
+
+## 5. RefCell: guards that borrow at runtime
+
+Program C reads and then mutates through guards:
+
+```rust
+use std::cell::RefCell;
+
+fn main() {
+    let readings = RefCell::new(vec![7.0, 21.5, -3.0]);
+    {
+        let view = readings.borrow();
+        let total: f64 = view.iter().sum();
+        println!("{total}");
+        println!("len {}", view.len());
+    }
+    readings.borrow_mut().push(12.0);
+    println!("{:?}", readings.borrow());
+}
+```
+
+Expected output:
+
+```text
+25.5
+3
+[7.0, 21.5, -3.0, 12.0]
+```
+
+Again no `mut` on the binding: `borrow` and `borrow_mut` both take `&self`. `view` is a
+`Ref<Vec<f64>>` — a guard that derefs to the vector, so `iter` and `len` reach it through
+the `Deref` mechanism you now own. The block is deliberate: the guard drops at the
+closing brace, releasing the shared borrow, and only then may `borrow_mut` succeed.
+
+`readings.borrow_mut().push(12.0)` creates a temporary `RefMut`, pushes through its
+`DerefMut`, and drops the guard at the end of the statement. The final `borrow` prints
+through the guard's `Debug`, which forwards to the contents.
+
+The guard is the whole design. It is an RAII value in exactly the sense the Drop page
+taught: acquiring it takes the borrow, dropping it releases the borrow, and every exit
+path from the scope releases it. What the compiler did for you with regions, the guard
+now does for you with a destructor.
+
+## 6. Conflicts: panic and try
+
+Here is the conflict, on purpose. This program compiles and then panics:
+
+```rust
+use std::cell::RefCell;
+
+fn main() {
+    let slot = RefCell::new(String::from("A-1"));
+    let view = slot.borrow();
+    let edit = slot.borrow_mut();
+    edit.push_str(" restock");
+    println!("{view}");
+}
+```
+
+Trimmed panic transcript — paraphrased and flagged; the wording is current library
+behavior, not a stability promise, and the location depends on your file:
+
+```sh
+thread 'main' panicked at src/main.rs:
+already borrowed: BorrowMutError
+```
+
+The rule in prose: `view` is a live shared guard — it is used after the mutation — and
+`borrow_mut` demands exclusivity. This is the same conflict the borrow checker would
+have rejected at compile time for a plain `String`, reported at runtime instead. That
+trade is the entire cost of `RefCell`: the error moved from build time to run time.
+
+The `try` doors report the conflict as a value:
+
+```rust
+use std::cell::RefCell;
+
+fn main() {
+    let slot = RefCell::new(String::from("A-1"));
+    let view = slot.borrow();
+    println!("try_borrow_mut {}", slot.try_borrow_mut().is_err());
+    println!("try_borrow {}", slot.try_borrow().is_ok());
+    drop(view);
+    println!("try_borrow_mut {}", slot.try_borrow_mut().is_ok());
+    if let Ok(mut edit) = slot.try_borrow_mut() {
+        edit.push_str(" restock");
+    }
+    println!("{}", slot.borrow());
+}
+```
+
+Expected output:
+
+```text
+try_borrow_mut true
+try_borrow true
+try_borrow_mut true
+A-1 restock
+```
+
+`try_borrow_mut` fails while a shared guard lives; `try_borrow` succeeds, because shared
+borrows coexist. `drop(view)` releases the borrow immediately — the explicit-release
+spelling from the Drop page — and the mutable door opens. The error types are the unit
+structs `BorrowError` and `BorrowMutError`; they implement the standard error traits, so
+they compose with the `?` operator in a function returning a boxed error.
+
+Choose by policy, exactly as with indexing versus `get`: if a conflict is a bug in your
+code, let `borrow_mut` panic and find it; if a conflict is an expected state — a
+re-entrant callback, a best-effort update — take the `try` door and handle `Err`.
+
+## 7. Rc plus RefCell: shared owners, shared mutation
+
+`Rc` gives several owners; `RefCell` gives mutation through shared access. Composed, they
+give several owners any of whom may mutate the one shared value:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn main() {
+    let readings = Rc::new(RefCell::new(vec![7.0, 21.5, -3.0]));
+    let writer = Rc::clone(&readings);
+    let reader = Rc::clone(&readings);
+    println!("strong {}", Rc::strong_count(&readings));
+    writer.borrow_mut().push(12.0);
+    let total: f64 = reader.borrow().iter().sum();
+    println!("{total}");
+    println!("{:?}", readings.borrow());
+}
+```
+
+Expected output:
+
+```text
+strong 3
+37.5
+[7.0, 21.5, -3.0, 12.0]
+```
+
+Three owners, one buffer, and the append is visible to all of them: 25.5 plus 12.0 is
+37.5. Read the layers outward — `Rc` owns the `RefCell`, the `RefCell` owns the vector;
+`writer.borrow_mut()` derefs through the `Rc` to the `RefCell` and takes a mutable guard.
+
+Contrast the two mutation stories, because they answer different questions:
+
+| # | Tool | Who sees the change | Cost | Failure mode |
+| --- | --- | --- | --- | --- |
+| 1 | `Rc::make_mut` | only the mutating handle (clone-on-write) | clone when shared | none |
+| 2 | `Rc<RefCell<T>>` | every owner (shared mutation) | runtime borrow check | panic or `Err` on conflict |
+
+The hazard is the same conflict as §6, now across owners: hold a `Ref` from one handle
+while another calls `borrow_mut`, and the program panics. The compiler cannot see it —
+the handles are separate values — so the discipline is yours: keep guards short, and
+never hold one across a call into code that might borrow the same cell. Exercise 6
+debugs exactly that.
+
+## 8. The cycle, constructed and fixed
+
+The `Rc` page described a cycle it could not build, because closing the loop needs
+mutation through a shared handle. Now it can be built. This program leaks on purpose:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+struct Node {
+    name: &'static str,
+    peer: RefCell<Option<Rc<Node>>>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        println!("dropping {}", self.name);
+    }
+}
+
+fn main() {
+    let a = Rc::new(Node { name: "A-1", peer: RefCell::new(None) });
+    let b = Rc::new(Node { name: "B-2", peer: RefCell::new(None) });
+    *a.peer.borrow_mut() = Some(Rc::clone(&b));
+    *b.peer.borrow_mut() = Some(Rc::clone(&a));
+    println!("a strong {}", Rc::strong_count(&a));
+    println!("b strong {}", Rc::strong_count(&b));
+    drop(a);
+    drop(b);
+    println!("end");
+}
+```
+
+Expected output — hand-derived, and the observation is what is *missing*:
+
+```text
+a strong 2
+b strong 2
+end
+```
+
+No `dropping` line ever prints. Each node's count was 2: one external handle plus the
+other node's `peer`. Dropping both external handles takes each count to 1, not 0, so
+neither destructor runs and neither allocation is freed during the run. The memory is
+unreachable and still allocated — the memory-leak class, safe and wasteful, exactly as
+the taxonomy promised. The operating system reclaims it at process exit; that is not
+the same as your cleanup running.
+
+The fix is directional ownership: one edge strong, the back-edge weak.
+
+```rust
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+struct Node {
+    name: &'static str,
+    child: RefCell<Option<Rc<Node>>>,
+    parent: RefCell<Option<Weak<Node>>>,
+}
+
+impl Node {
+    fn new(name: &'static str) -> Rc<Node> {
+        Rc::new(Node {
+            name,
+            child: RefCell::new(None),
+            parent: RefCell::new(None),
+        })
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        println!("dropping {}", self.name);
+    }
+}
+
+fn main() {
+    let parent = Node::new("A-1");
+    let child = Node::new("B-2");
+    *parent.child.borrow_mut() = Some(Rc::clone(&child));
+    *child.parent.borrow_mut() = Some(Rc::downgrade(&parent));
+    println!("parent strong {}", Rc::strong_count(&parent));
+    println!("child strong {}", Rc::strong_count(&child));
+    let seen = child
+        .parent
+        .borrow()
+        .as_ref()
+        .and_then(|weak| weak.upgrade())
+        .map(|node| node.name);
+    println!("child sees {seen:?}");
+}
+```
+
+Expected output:
+
+```text
+parent strong 1
+child strong 2
+child sees Some("A-1")
+dropping A-1
+dropping B-2
+```
+
+The parent's count is 1 — the child holds only a `Weak`. At scope end the locals unwind
+in reverse declaration order: `child` drops to count 1 (the parent still owns it), then
+`parent` reaches 0, prints its line, and its fields drop in declaration order — the
+`child` field releases the last strong handle to `B-2`, which prints its line. Both
+destructors ran; nothing leaked. The upgraded handle inside the `map` is a temporary
+owner that drops at the end of that statement, which is why it does not inflate the
+count.
+
+This is the shape to reach for: own downward with `Rc`, point upward with `Weak`, and
+use `RefCell` for the fields you must assign after construction. The arena page later in
+this Part shows the index-based alternative that avoids both the counts and the knot.
+
+## 9. Engineering notes
+
+Choosing the tool:
+
+| # | Need | Reach for |
+| --- | --- | --- |
+| 1 | small `Copy` state behind `&self` | `Cell<T>` |
+| 2 | whole-value swap of a non-`Copy` field | `Cell::replace` / `take` |
+| 3 | one owner, guarded references to contents | `RefCell<T>` |
+| 4 | several owners, private copies on write | `Rc<T>` with `make_mut` |
+| 5 | several owners, shared mutation | `Rc<RefCell<T>>` |
+| 6 | shared mutation across threads | the concurrency Part's lock types |
+
+Cost model. `Cell` adds no bookkeeping: its operations are moves, copies and swaps, and
+there is no panic path. `RefCell` keeps a borrow state and checks it on each borrow;
+the representation and the check's cost are implementation details, and the check is
+real runtime work. Both offer `get_mut(&mut self)`, which skips the discipline entirely
+because a mutable borrow of the wrapper already proves exclusivity — the free door when
+you have it.
+
+Keep guards short. A guard is a value with a destructor, so its borrow lasts to scope
+end, not to last use. Three habits: scope reads in blocks; `drop(guard)` when you need
+the borrow gone now; never return a guard from a public method whose callers might hold
+it across another call into the same cell. Return an owned snapshot instead, or take a
+closure that receives the borrow. Re-entrancy is the runtime version of the
+iterator-invalidation story: a callback that borrows while you hold a guard is a
+conflict the compiler cannot see.
+
+Interior mutability is an API decision, not a workaround. A `&self` method that mutates
+is promising that the object stays logically valid across the call; document that the
+field is interior-mutable. Do not reach for `RefCell` to silence a borrow error you
+could fix by restructuring — that trades a build-time error for a production panic.
+The `Vec` page's advice stands: restructure the loop first.
+
+`Send` and `Sync`, named and closed. Both wrappers are `Send` when their contents are,
+and neither is ever `Sync`: the borrow state is not atomic, so sharing one across
+threads would be a data race on the flag itself. The compiler enforces this through the
+auto traits. The concurrency Part owns the `Sync`-capable equivalents; no thread code
+here.
+
+## 10. Common misconceptions
+
+:::warning Interior mutability breaks aliasing XOR mutability
+
+It enforces the same rule at a different time. `Cell` never lends a reference, so there
+is nothing to alias; `RefCell` guards every reference and panics on conflict. The
+guarantee is unchanged; only the checking clock moved.
+
+:::
+
+:::warning RefCell is the fix when the borrow checker complains
+
+It moves the error from compile time to run time. Restructure first — shorten the
+borrow, copy the value, split the loop. Reach for `RefCell` when the design genuinely
+needs shared mutation, not to silence a diagnostic.
+
+:::
+
+:::warning Cell hands out references to its contents
+
+It never does. `get` copies (`Copy` only); `set`, `replace` and `take` move whole values.
+That is why it needs no flag and cannot panic — and why `get` on a `String` is rejected.
+
+:::
+
+:::warning A RefCell borrow ends at its last use
+
+It ends when the guard drops — scope end, or an explicit `drop`. Non-lexical lifetimes
+are a compile-time analysis; the runtime flag knows nothing about your last use. Scope
+your reads.
+
+:::
+
+:::warning `Rc<RefCell<T>>` gives each owner a private copy
+
+It gives every owner the same value; all see each mutation. `Rc::make_mut` is the
+private-copy tool. Choosing between them is choosing semantics, not ergonomics.
+
+:::
+
+:::warning RefCell is fine across threads when T is Send
+
+`RefCell` is never `Sync`, whatever `T` is, because its borrow state is non-atomic.
+`Send` only says the value may move to another thread. The concurrency Part owns the
+thread-safe primitives.
+
+:::
+
+:::warning A cycle built with RefCell is undefined behavior
+
+It is a safe leak: unreachable memory that stays allocated and whose destructors never
+run. No dangling access, no double free. Break it with a `Weak` back-edge or use an
+arena.
+
+:::
+
+## 11. Summary
+
+- Interior mutability mutates through `&self`. The aliasing rule is unchanged; only
+  where it is checked moves.
+- `Cell<T>` swaps whole values and never lends references: `get` (`Copy`), `set`,
+  `replace`, `take` (`Default`), `into_inner`. No flag, no panic path.
+- `RefCell<T>` lends guarded references: `borrow` gives `Ref`, `borrow_mut` gives
+  `RefMut`, both deref to the contents. Conflict panics; `try_borrow`/`try_borrow_mut`
+  return `Result`.
+- A borrow ends at guard drop, not last use. Scope reads in blocks or `drop` the guard.
+- `Rc<RefCell<T>>` is shared ownership plus shared mutation — every owner sees the
+  change, unlike `make_mut`'s private copy. Conflicts across owners are your discipline.
+- With `RefCell`, cycles become constructible: two strong edges keep both counts at 1
+  and no destructor runs. Own downward with `Rc`, point upward with `Weak`.
+- Neither wrapper is `Sync`; both are `Send` when `T` is. `UnsafeCell` is the primitive
+  underneath, named here and used only in Part 13.
+
+### Self-check
+
+1. How do `Cell` and `RefCell` differ in mechanism?
+
+:::details Solution
+
+`Cell` never lends a reference: it copies or moves whole values, so it needs no borrow
+state and cannot panic.
+`RefCell` lends guarded references and checks a runtime borrow state on each borrow.
+`Cell::get` needs `Copy`; `RefCell` works with any type.
+
+:::
+
+2. Why does `let readings = RefCell::new(vec![...])` need no `mut`?
+
+:::details Solution
+
+`borrow` and `borrow_mut` take `&self`; the mutation happens inside the wrapper.
+Exclusivity is enforced by the runtime borrow state, not by the binding's mutability.
+The same is true of `Cell::set`.
+
+:::
+
+3. When does a `RefCell` borrow end?
+
+:::details Solution
+
+When its guard drops — at scope end, or at an explicit `drop(guard)`.
+Not at last use: non-lexical lifetimes are a compile-time analysis and do not apply.
+This is why reads are scoped in blocks.
+
+:::
+
+4. What happens on a conflicting `borrow_mut`, and what is the alternative?
+
+:::details Solution
+
+It panics with a borrow-conflict message naming `BorrowMutError`.
+`try_borrow_mut` returns `Err(BorrowMutError)` instead — failure as a value.
+Choose by policy: panic for a bug, `try` for an expected state.
+
+:::
+
+5. Why compose `Rc` with `RefCell`, and what does it cost?
+
+:::details Solution
+
+`Rc` gives several owners but no mutable access; `RefCell` gives mutation through shared
+access. Together, any owner may mutate the one shared value and all see the change.
+The cost is a runtime check and the possibility of a panic when guards overlap across
+owners.
+
+:::
+
+6. Why is neither wrapper `Sync`, and what is underneath them?
+
+:::details Solution
+
+Their borrow state is non-atomic, so sharing one across threads would race on the state
+itself; the library marks them accordingly and the compiler enforces it.
+Both are safe wrappers over `UnsafeCell`, the primitive that permits mutation through a
+shared reference.
+Using `UnsafeCell` directly requires `unsafe` and belongs to Part 13.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: Cell](https://doc.rust-lang.org/std/cell/struct.Cell.html) — the primary source for `get`, `set`, `replace`, `take` and their bounds.
+- [std: RefCell](https://doc.rust-lang.org/std/cell/struct.RefCell.html) — guarded borrows, the `try` doors, and the panic conditions.
+- [std: cell module](https://doc.rust-lang.org/std/cell/index.html) — the module-level story of shareable mutable containers and when to choose each.
+- [Reference: Interior mutability](https://doc.rust-lang.org/reference/interior-mutability.html) — the language-level definition and the `UnsafeCell` primitive.
+- [The Book, ch. 15.5: RefCell](https://doc.rust-lang.org/book/ch15-05-interior-mutability.html) — tutorial framing of runtime borrow tracking and the `Rc` combination.

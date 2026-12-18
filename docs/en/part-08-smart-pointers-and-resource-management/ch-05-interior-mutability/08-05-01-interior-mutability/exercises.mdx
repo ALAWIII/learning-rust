@@ -1,0 +1,799 @@
+---
+title: "Exercises: Interior Mutability"
+description: Ten exercises on Cell and RefCell, guard lifetimes, runtime borrow conflicts, shared mutation, a memoized algorithm, and a leak-free parent-child tree.
+page_id: 08.05.01 · exercises
+location: Part 8 · Smart Pointers and Resource Management → 5 · Interior mutability
+tier: Intermediate
+Prerequisites: 08.05.01 lesson — Interior Mutability
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Interior Mutability
+
+Ten problems, rising difficulty: the contract → writing a `Cell` field → predicting
+whole-value swaps → reading guard scopes → diagnosing a conflict → debugging a
+cross-owner panic → refactoring an exclusive API → a shared-log abstraction → a memoized
+algorithm → a leak-free tree.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Two exercises involve a panic and a leak on
+purpose; both say so. Panic wording is paraphrased and flagged. No threads anywhere.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Contract or choice (comprehension)
+
+For each statement, answer true or false and name the source (library contract,
+documented behavior, or implementation detail):
+
+| # | Statement |
+| --- | --- |
+| 1 | `Cell::get` requires `T: Copy` |
+| 2 | `RefCell::borrow_mut` needs the binding to be declared `mut` |
+| 3 | A `RefCell` borrow ends at the guard's last use, like a compile-time borrow |
+| 4 | `Rc<RefCell<T>>` gives each owner a private copy of the value |
+| 5 | `RefCell<T>` is `Sync` when `T` is `Sync` |
+
+:::details Hint
+
+One is about a bound, one about receivers, one about the checking clock, one about
+sharing semantics, one about threads. Re-read the contract table in §2.
+
+:::
+
+:::details Solution
+
+1. True. `get` copies the value out rather than lending a reference — library contract.
+   `set` and `replace` have no bound; `take` needs `Default`.
+2. False. `borrow_mut` takes `&self`; the wrapper enforces exclusivity at runtime.
+3. False. It ends when the guard drops — scope end or explicit `drop`. Non-lexical
+   lifetimes are compile-time only.
+4. False. Every owner shares one value and sees every mutation. `Rc::make_mut` is the
+   private-copy tool.
+5. False. `RefCell` is never `Sync`: its borrow state is non-atomic — library contract,
+   compiler-enforced.
+
+Why it matters: every prediction below is one of these rules applied.
+
+:::
+
+## Exercise 2 ★ — A counter behind shared access (syntax)
+
+Write a complete program defining `Tally` with a `Cell<u32>` field, a `bump(&self)`
+method and a `count(&self)` accessor. In `main`, build one without `mut`, bump twice,
+print the count, then call `bump` through a `&Tally` binding and print again.
+Acceptance — exact output:
+
+```text
+count 2
+count 3
+```
+
+:::details Hint
+
+`Cell::new(0)`, then `self.0.set(self.0.get() + 1)`. Neither the binding nor the
+receiver needs `mut`.
+
+:::
+
+:::details Solution
+
+Reasoning: the field is interior-mutable, so `&self` suffices; `get` copies the `u32`
+out and `set` writes the new one back.
+
+Code:
+
+```rust
+use std::cell::Cell;
+
+struct Tally(Cell<u32>);
+
+impl Tally {
+    fn new() -> Tally {
+        Tally(Cell::new(0))
+    }
+
+    fn bump(&self) {
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn count(&self) -> u32 {
+        self.0.get()
+    }
+}
+
+fn main() {
+    let tally = Tally::new();
+    tally.bump();
+    tally.bump();
+    println!("count {}", tally.count());
+    let shared: &Tally = &tally;
+    shared.bump();
+    println!("count {}", tally.count());
+}
+```
+
+Notes: a plain `u32` field would force `bump(&mut self)` and reject the `shared.bump()`
+call. `Cell` adds no borrow state and cannot panic; it is the right tool for small
+`Copy` state. This type is `Send` but not `Sync`.
+
+:::
+
+## Exercise 3 ★★ — Predict the swaps (prediction)
+
+Predict the full output:
+
+```rust
+use std::cell::Cell;
+
+fn main() {
+    let slot: Cell<String> = Cell::new(String::from("A-1"));
+    let old = slot.replace(String::from("B-2"));
+    println!("{old}");
+    let taken = slot.take();
+    println!("{taken}");
+    slot.set(String::from("C-3"));
+    let inner = slot.into_inner();
+    println!("{inner}");
+    let empty: Cell<String> = Cell::new(String::new());
+    println!("empty {:?}", empty.take());
+}
+```
+
+Then answer: which call would be rejected if you replaced `take` with `get`, and why?
+
+:::details Hint
+
+Track two columns per line: what came back, and what the cell holds afterwards.
+`take` installs the default; `into_inner` consumes the cell.
+
+:::
+
+:::details Solution
+
+Reasoning: `replace` returns the old value and installs the new; `take` returns the
+current value and leaves `String::default()`; `set` overwrites; `into_inner` hands the
+value back by consuming the cell.
+
+Expected output:
+
+```text
+A-1
+B-2
+C-3
+empty ""
+```
+
+Notes: `get` would be rejected on `Cell<String>` — the compiler reports an unsatisfied
+`Copy` bound, because `get` copies the contents out and `String` is not `Copy`. `take`
+needs `Default` instead, and `String`'s default allocates nothing. `into_inner` takes
+`self`, so `slot` is unusable afterwards.
+
+:::
+
+## Exercise 4 ★★ — Read the guard scopes (code reading)
+
+Predict the full output, then say which line would change if the inner block's braces
+were removed:
+
+```rust
+use std::cell::RefCell;
+
+fn main() {
+    let slot = RefCell::new(String::from("A-1"));
+    println!("mut {}", slot.try_borrow_mut().is_ok());
+    {
+        let a = slot.borrow();
+        let b = slot.borrow();
+        println!("shared {} {}", a.len(), b.len());
+        println!("mut {}", slot.try_borrow_mut().is_err());
+    }
+    println!("mut {}", slot.try_borrow_mut().is_ok());
+    let edit = slot.borrow_mut();
+    println!("shared {}", slot.try_borrow().is_err());
+    drop(edit);
+    println!("shared {}", slot.try_borrow().is_ok());
+}
+```
+
+:::details Hint
+
+Two shared guards coexist; a mutable guard excludes everything. Guards drop at scope
+end or at `drop`. The `try` doors report the state as a boolean here.
+
+:::
+
+:::details Solution
+
+Reasoning: the first mutable attempt succeeds on an unborrowed cell. Inside the block
+two `Ref` guards coexist, so the mutable attempt fails. The block ends, both guards
+drop, and the mutable door opens again. A held `RefMut` then excludes shared borrows
+until `drop(edit)`.
+
+Expected output:
+
+```text
+mut true
+shared 3 3
+mut true
+mut true
+shared true
+shared true
+```
+
+Notes: removing the braces keeps `a` and `b` alive to the end of `main`, so the third
+line's `try_borrow_mut` would fail and print `false` — and the later `slot.borrow_mut()`
+would panic outright. The temporary guards created inside the `println!` calls drop at
+the end of their statements, which is why they never interfere.
+
+:::
+
+## Exercise 5 ★★ — Name the conflict (error diagnosis)
+
+This program compiles and then panics:
+
+```rust
+use std::cell::RefCell;
+
+fn main() {
+    let readings = RefCell::new(vec![7.0, 21.5, -3.0]);
+    let view = readings.borrow();
+    readings.borrow_mut().push(12.0);
+    println!("{}", view.len());
+}
+```
+
+1. State the rule it breaks, in prose, and name the error type.
+2. Explain why the compiler did not catch it.
+3. Give two fixes; show one as a complete program with its output.
+
+:::details Hint
+
+`view` is used after the mutation, so the shared guard is still live. What does
+`borrow_mut` demand? The Drop page's explicit-release spelling is one fix.
+
+:::
+
+:::details Solution
+
+1. Rule: a `RefCell` permits many shared guards or one mutable guard, never both. `view`
+   is live at the last line, so `borrow_mut` conflicts and panics with a borrow-conflict
+   message naming `BorrowMutError` (wording paraphrased and flagged).
+2. The borrow is tracked by the cell's runtime state, not by the compiler. Both calls
+   take `&self`, so there is no compile-time exclusivity to check — that is precisely
+   the trade `RefCell` makes.
+3. Fixes: end the shared borrow before mutating (`drop(view)` or a block), or take the
+   `try_borrow_mut` door and handle `Err`.
+
+```rust
+use std::cell::RefCell;
+
+fn main() {
+    let readings = RefCell::new(vec![7.0, 21.5, -3.0]);
+    {
+        let view = readings.borrow();
+        println!("{}", view.len());
+    }
+    readings.borrow_mut().push(12.0);
+    println!("{:?}", readings.borrow());
+}
+```
+
+Expected output:
+
+```text
+3
+[7.0, 21.5, -3.0, 12.0]
+```
+
+Notes: the block prints first and releases the guard at its closing brace. Reordering
+alone is not enough if the guard is still live — the release is what matters.
+
+:::
+
+## Exercise 6 ★★★ — The cross-owner panic (debugging)
+
+The author expects `37.5` and gets a panic. Find the bug, explain it, and fix it.
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn main() {
+    let data = Rc::new(RefCell::new(vec![7.0, 21.5, -3.0]));
+    let writer = Rc::clone(&data);
+    let reader = Rc::clone(&data);
+    let view = reader.borrow();
+    writer.borrow_mut().push(12.0);
+    let total: f64 = view.iter().sum();
+    println!("{total}");
+}
+```
+
+Acceptance: the fixed program prints exactly `37.5`.
+
+:::details Hint
+
+The handles are different values but the cell is the same. How long does `view` live?
+Move the read after the write, or scope it.
+
+:::
+
+:::details Solution
+
+Reasoning: `reader` and `writer` point at one allocation. `view` is a shared guard on
+that cell, live until the end of `main` because it is used at the sum. `writer.borrow_mut()`
+demands exclusivity on the same cell and panics. The compiler cannot see the aliasing
+because the two handles are separate values.
+
+Fix — write first, then read through a temporary guard:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn main() {
+    let data = Rc::new(RefCell::new(vec![7.0, 21.5, -3.0]));
+    let writer = Rc::clone(&data);
+    let reader = Rc::clone(&data);
+    writer.borrow_mut().push(12.0);
+    let total: f64 = reader.borrow().iter().sum();
+    println!("{total}");
+}
+```
+
+Expected output:
+
+```text
+37.5
+```
+
+Notes: the temporary `Ref` in the sum statement drops at the end of that statement.
+Scoping the original read in a block before the write is an equally valid fix. The
+general discipline: never hold a guard across a call that might borrow the same cell —
+including calls through other `Rc` handles.
+
+:::
+
+## Exercise 7 ★★★ — Relax the receiver (refactoring)
+
+A statistics type forces exclusivity on every caller:
+
+```rust
+struct Hits {
+    count: u32,
+}
+
+impl Hits {
+    fn new() -> Hits {
+        Hits { count: 0 }
+    }
+
+    fn record(&mut self) {
+        self.count += 1;
+    }
+
+    fn count(&self) -> u32 {
+        self.count
+    }
+}
+```
+
+1. Explain why `let view: &Hits = &hits; view.record();` is rejected.
+2. Refactor so `record` works through `&Hits`, keeping every printed message. Acceptance
+   — a program that records twice, prints, records through a `&Hits`, prints again,
+   outputs exactly:
+
+```text
+count 2
+count 3
+```
+
+3. State what the refactor adds to the type's contract and what it does not buy.
+
+:::details Hint
+
+The field is a small `Copy` value. Which wrapper needs no borrow state and cannot
+panic?
+
+:::
+
+:::details Solution
+
+1. `record` takes `&mut self`, which needs an exclusive borrow; `view` is a shared
+   reference, so the call is rejected at compile time.
+2. Code:
+
+```rust
+use std::cell::Cell;
+
+struct Hits {
+    count: Cell<u32>,
+}
+
+impl Hits {
+    fn new() -> Hits {
+        Hits { count: Cell::new(0) }
+    }
+
+    fn record(&self) {
+        self.count.set(self.count.get() + 1);
+    }
+
+    fn count(&self) -> u32 {
+        self.count.get()
+    }
+}
+
+fn main() {
+    let hits = Hits::new();
+    hits.record();
+    hits.record();
+    println!("count {}", hits.count());
+    let view: &Hits = &hits;
+    view.record();
+    println!("count {}", hits.count());
+}
+```
+
+3. Added to the contract: the field is interior-mutable, so `&self` methods may change
+   observable state — document it. Not bought: thread safety. `Hits` is still not
+   `Sync`, and `Cell` is the right choice only because the state is small and `Copy`;
+   a `Vec` field would need `RefCell` and would bring panic risk with it.
+
+Notes: the binding no longer needs `mut`, and callers holding shared references can
+record. If the type later needs to lend references to its contents, `Cell` will not
+suffice — that is the `RefCell` decision, with its runtime cost.
+
+:::
+
+## Exercise 8 ★★★ — A shared log (abstraction)
+
+Design `SharedLog` so several handles append to one log. Requirements:
+
+1. `new()` starts empty; `share(&self)` returns another handle to the same log.
+2. `push(&self, line: &str)` appends through shared access.
+3. `snapshot(&self) -> Vec<String>` returns the contents **without letting a guard
+   escape** the method.
+4. `len(&self) -> usize`.
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let a = SharedLog::new();
+    let b = a.share();
+    a.push("A-1");
+    b.push("B-2");
+    println!("len {}", a.len());
+    println!("{:?}", b.snapshot());
+    println!("same {}", Rc::ptr_eq(&a.lines, &b.lines));
+}
+```
+
+prints exactly:
+
+```text
+len 2
+["A-1", "B-2"]
+same true
+```
+
+Name one alternative design and its trade-off. Several designs are valid.
+
+:::details Hint
+
+The field is `Rc<RefCell<Vec<String>>>`. `snapshot` clones the vector out of a
+temporary guard — returning the guard itself would push the borrow discipline onto
+every caller.
+
+:::
+
+:::details Solution
+
+Reasoning: `Rc` gives several handles; `RefCell` lets each append through `&self`. The
+API returns owned data so no guard outlives the call, which removes the cross-owner
+hazard from the caller's side.
+
+Code:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+struct SharedLog {
+    lines: Rc<RefCell<Vec<String>>>,
+}
+
+impl SharedLog {
+    fn new() -> SharedLog {
+        SharedLog { lines: Rc::new(RefCell::new(Vec::new())) }
+    }
+
+    fn share(&self) -> SharedLog {
+        SharedLog { lines: Rc::clone(&self.lines) }
+    }
+
+    fn push(&self, line: &str) {
+        self.lines.borrow_mut().push(String::from(line));
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.lines.borrow().clone()
+    }
+
+    fn len(&self) -> usize {
+        self.lines.borrow().len()
+    }
+}
+
+fn main() {
+    let a = SharedLog::new();
+    let b = a.share();
+    a.push("A-1");
+    b.push("B-2");
+    println!("len {}", a.len());
+    println!("{:?}", b.snapshot());
+    println!("same {}", Rc::ptr_eq(&a.lines, &b.lines));
+}
+```
+
+Notes:
+
+1. `snapshot` clones — a real cost, paid to keep the borrow inside the method. A
+   `with_lines(&self, f: impl FnOnce(&[String]))` variant avoids the clone by lending a
+   view for the duration of a closure; the caller cannot hold it.
+2. Alternatives: `RefCell<Vec<String>>` without `Rc` (one owner, `&self` mutation, no
+   sharing); a plain `&mut Vec` API (compile-time safety, but exclusive access only).
+   What is not valid: returning `Ref<'_, Vec<String>>` from `snapshot` and letting
+   callers hold it while others push — that is Exercise 6's panic waiting to happen.
+
+:::
+
+## Exercise 9 ★★★★ — Memoize with interior mutability (algorithmic)
+
+Implement `Memo` with `fn fib(&self, n: usize) -> u64` computing Fibonacci numbers
+(`F(0) = 0`, `F(1) = 1`) with a cache, so each `n >= 2` is computed once. Requirements:
+
+1. The cache is `RefCell<Vec<Option<u64>>>`, sized `n + 1` at construction.
+2. A `Cell<u32>` counts how many values were actually computed.
+3. `fib` takes `&self`. **No guard may be held across a recursive call.**
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let memo = Memo::new(50);
+    println!("{}", memo.fib(50));
+    println!("computes {}", memo.computes.get());
+}
+```
+
+prints exactly:
+
+```text
+12586269025
+computes 49
+```
+
+State the complexity with and without the cache.
+
+:::details Hint
+
+Read the cache slot into a local so the guard drops at the end of that statement, then
+recurse, then store. Holding `borrow()` across the recursion would conflict with the
+`borrow_mut()` deeper in.
+
+:::
+
+:::details Solution
+
+Reasoning: each `n >= 2` is computed once and stored, so 49 values (2 through 50) are
+computed. The cache read must release its guard before recursing, because the recursive
+calls take mutable guards on the same cell.
+
+Code:
+
+```rust
+use std::cell::{Cell, RefCell};
+
+struct Memo {
+    cache: RefCell<Vec<Option<u64>>>,
+    computes: Cell<u32>,
+}
+
+impl Memo {
+    fn new(n: usize) -> Memo {
+        Memo {
+            cache: RefCell::new(vec![None; n + 1]),
+            computes: Cell::new(0),
+        }
+    }
+
+    fn fib(&self, n: usize) -> u64 {
+        if n < 2 {
+            return n as u64;
+        }
+        let cached = self.cache.borrow()[n];
+        if let Some(value) = cached {
+            return value;
+        }
+        let value = self.fib(n - 1) + self.fib(n - 2);
+        self.computes.set(self.computes.get() + 1);
+        self.cache.borrow_mut()[n] = Some(value);
+        value
+    }
+}
+
+fn main() {
+    let memo = Memo::new(50);
+    println!("{}", memo.fib(50));
+    println!("computes {}", memo.computes.get());
+}
+```
+
+Notes:
+
+1. `let cached = self.cache.borrow()[n];` copies the `Option<u64>` out; the temporary
+   `Ref` drops at the end of that statement, so no guard is live during the recursion.
+   Writing `if let Some(v) = self.cache.borrow()[n]` and recursing inside a later branch
+   is fine too, but binding the copy first makes the release obvious.
+2. O(n) time and O(n) space with the cache; naive recursion is exponential. Recursion
+   depth is n, which is fine at 50 and is the same stack-depth caveat the linked-list
+   page later in this Part addresses.
+3. `Cell` counts without a borrow state; `RefCell` guards the vector because the cache
+   lends indexed access. Mixing the two wrappers by role is typical.
+
+:::
+
+## Exercise 10 ★★★★ — A tree that does not leak (integrated, open-ended)
+
+Build a parent-child tree with `RefCell` fields assigned after construction, and prove
+it does not leak. Requirements:
+
+1. `Node { name, children: RefCell<Vec<Rc<Node>>>, parent: RefCell<Option<Weak<Node>>> }`,
+   with a `Drop` impl printing `dropping {name}`.
+2. `Node::new(name) -> Rc<Node>` and an `add_child(parent: &Rc<Node>, child: &Rc<Node>)`
+   that pushes a strong handle into the parent and a weak back-edge into the child.
+3. `descendants(&self) -> usize` counting all nodes below, recursively.
+4. Build the chain `A-1 -> B-2 -> C-3`.
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let root = Node::new("A-1");
+    let b = Node::new("B-2");
+    let c = Node::new("C-3");
+    Node::add_child(&root, &b);
+    Node::add_child(&b, &c);
+    println!("descendants {}", root.descendants());
+    println!("root strong {}", Rc::strong_count(&root));
+    let sees = b.parent.borrow().as_ref().and_then(|w| w.upgrade()).is_some();
+    println!("b sees parent {sees}");
+}
+```
+
+prints exactly:
+
+```text
+descendants 2
+root strong 1
+b sees parent true
+dropping A-1
+dropping B-2
+dropping C-3
+```
+
+Explain why the root's strong count is 1, why the drop lines appear in that order, and
+what would change with two siblings instead of a chain. Name one alternative design.
+
+:::details Hint
+
+The back-edge is weak, so it adds no strong count. At scope end the locals unwind in
+reverse declaration order; then the root's fields drop in declaration order, releasing
+the chain one link at a time.
+
+:::
+
+:::details Solution
+
+Reasoning: children are owned strongly downward, parents referenced weakly upward, so
+no cycle exists. The root has one strong handle (the local); `b` and `c` each have two
+(local plus parent's vector). Dropping the locals leaves the chain owned by the root,
+and the root's destructor cascade releases it.
+
+Code:
+
+```rust
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+struct Node {
+    name: &'static str,
+    children: RefCell<Vec<Rc<Node>>>,
+    parent: RefCell<Option<Weak<Node>>>,
+}
+
+impl Node {
+    fn new(name: &'static str) -> Rc<Node> {
+        Rc::new(Node {
+            name,
+            children: RefCell::new(Vec::new()),
+            parent: RefCell::new(None),
+        })
+    }
+
+    fn add_child(parent: &Rc<Node>, child: &Rc<Node>) {
+        *child.parent.borrow_mut() = Some(Rc::downgrade(parent));
+        parent.children.borrow_mut().push(Rc::clone(child));
+    }
+
+    fn descendants(&self) -> usize {
+        let mut total = 0;
+        for child in self.children.borrow().iter() {
+            total += 1 + child.descendants();
+        }
+        total
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        println!("dropping {}", self.name);
+    }
+}
+
+fn main() {
+    let root = Node::new("A-1");
+    let b = Node::new("B-2");
+    let c = Node::new("C-3");
+    Node::add_child(&root, &b);
+    Node::add_child(&b, &c);
+    println!("descendants {}", root.descendants());
+    println!("root strong {}", Rc::strong_count(&root));
+    let sees = b.parent.borrow().as_ref().and_then(|w| w.upgrade()).is_some();
+    println!("b sees parent {sees}");
+}
+```
+
+Notes:
+
+1. Root strong count is 1 because the only strong handle to it is the local; `b`'s
+   back-edge is `Weak`. That is the whole leak-avoidance design.
+2. Drop order: locals unwind reverse-declared (`c`, `b`, `root`), each decrementing but
+   not reaching zero except the root. The root's `drop` prints first, then its fields
+   drop in declaration order — `children` releases `B-2`, whose own cascade releases
+   `C-3`.
+3. With two siblings under one parent, the two child drop lines could appear in either
+   order: `Vec` element drop order is unspecified, as the collections and Drop pages
+   both state. The chain is used here so the acceptance block is deterministic.
+4. `descendants` holds the parent's guard while recursing into children — safe because
+   each child has its *own* cell. Guards are per-cell, not per-tree.
+5. Alternatives: an arena with indices (the arena page later in this Part — no counts,
+   no weak edges, stale-index risk instead); `Rc::new_cyclic` to tie the knot during
+   construction (a reading shape here). What is not valid: a strong parent edge while
+   the parent owns the child — that is the cycle from the lesson, and no destructor
+   would run.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state what interior mutability changes and what it does not;
+- [ ] put small `Copy` state behind `&self` with `Cell`;
+- [ ] predict `replace`, `take` and `into_inner` on a non-`Copy` cell;
+- [ ] read guard scopes and predict `try_borrow` outcomes;
+- [ ] name the runtime conflict rule and repair it two ways;
+- [ ] debug a cross-owner panic in an `Rc` plus `RefCell` design;
+- [ ] refactor an exclusive API to shared access and state the contract change;
+- [ ] build a shared-mutation abstraction that lets no guard escape;
+- [ ] memoize through `&self` without holding a guard across recursion; and
+- [ ] build a parent-child tree that drops cleanly and explain its order.
