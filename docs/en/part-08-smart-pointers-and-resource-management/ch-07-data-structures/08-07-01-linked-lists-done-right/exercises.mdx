@@ -1,0 +1,637 @@
+---
+title: "Exercises: Linked Lists Done Right"
+description: Seven exercises on list ownership, predicting push and pop, the three iterators, the Drop move-out rejection, a tail-losing bug, in-place reversal, and splicing two lists.
+page_id: 08.07.01 · exercises
+location: Part 8 · Smart Pointers and Resource Management → 7 · Data structures
+tier: Intermediate
+Prerequisites: 08.07.01 lesson — Linked Lists Done Right
+time: "~70 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Linked Lists Done Right
+
+Seven problems, rising difficulty: the contract → predicting push and pop → reading the
+three iterators → diagnosing the move-out rejection → debugging a `pop` that loses the
+tail → reversing a chain in place → splicing two lists.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Exercise 2 prints the list used by the later
+exercises; they add or replace methods on it rather than reprinting it. No `unsafe`, no
+threads, and no test harness here — the testing pages own that workflow.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Contract or choice (comprehension)
+
+For each statement, answer true or false and name the source (language rule, library
+contract, or implementation detail):
+
+| # | Statement |
+| --- | --- |
+| 1 | A singly-linked owned list needs `unsafe` |
+| 2 | `Option<Box<Node<T>>>` is one pointer wide in practice |
+| 3 | The default destructor for a boxed chain recurses once per node |
+| 4 | Once `List` implements `Drop`, `let h = list.head;` compiles |
+| 5 | A linked list is the better default sequence than `Vec` |
+
+:::details Hint
+
+One is about what safe Rust can express, one about layout, one about the destructor rule,
+one about a rejection you can trigger in three lines, one about engineering judgment.
+
+:::
+
+:::details Solution
+
+1. False. `Box` gives indirection, `Option` the empty tail, `take` the unlinking — all
+   safe. Doubly-linked lists are the hard case, and the answer there is a different
+   representation.
+2. True in practice — the box is never null, so a niche encodes `None`. Implementation
+   detail, not an ABI promise.
+3. True. A destructor runs its fields' destructors recursively — language rule. This is
+   why a long chain needs an iterative `Drop`.
+4. False. Moving a field out of a type implementing `Drop` is rejected (E0509); use
+   `self.head.take()`.
+5. False. Contiguity, indexing and one allocation make `Vec` the default; a list wins only
+   for stable addresses, O(1) prepend or pointer splicing.
+
+Why it matters: every exercise below is one of these rules applied.
+
+:::
+
+## Exercise 2 ★★ — Predict push and pop (prediction)
+
+This is the list the later exercises build on. Predict the full output:
+
+```rust
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+struct List<T> {
+    head: Link<T>,
+    len: usize,
+}
+
+impl<T> List<T> {
+    fn new() -> List<T> {
+        List { head: None, len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, elem: T) {
+        let old_head = self.head.take();
+        self.head = Some(Box::new(Node { elem, next: old_head }));
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let node = self.head.take()?;
+        self.head = node.next;
+        self.len -= 1;
+        Some(node.elem)
+    }
+
+    fn peek(&self) -> Option<&T> {
+        self.head.as_deref().map(|node| &node.elem)
+    }
+
+    fn iter(&self) -> Iter<'_, T> {
+        Iter { next: self.head.as_deref() }
+    }
+}
+
+impl<T> Drop for List<T> {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+        }
+    }
+}
+
+struct Iter<'a, T> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        let node = self.next?;
+        self.next = node.next.as_deref();
+        Some(&node.elem)
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    println!("{} {:?}", list.len(), list.pop());
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    println!("{:?}", list.peek());
+    println!("{:?}", list.pop());
+    println!("{}", list.len());
+    let rest: Vec<f64> = list.iter().copied().collect();
+    println!("{rest:?}");
+    println!("{:?}", list.pop());
+    println!("{:?}", list.pop());
+    println!("{}", list.len());
+}
+```
+
+Then answer: why does `peek` not change `len`, and why does the fourth `pop` return `None`
+rather than panicking?
+
+:::details Hint
+
+`push` prepends, so pushing `-3.0, 21.5, 7.0` leaves `7.0` at the front. Track the cached
+length beside the chain.
+
+:::
+
+:::details Solution
+
+Reasoning: the empty list pops `None`; three pushes make the chain `7.0, 21.5, -3.0`;
+`peek` borrows the front without removing it; each `pop` removes one node and decrements
+the cached length.
+
+Expected output:
+
+```text
+0 None
+Some(7.0)
+Some(7.0)
+2
+[21.5, -3.0]
+Some(21.5)
+Some(-3.0)
+0
+```
+
+Notes:
+
+1. `peek` takes `&self` and only borrows; nothing is removed, so the invariant is untouched.
+2. `pop` returns `Option`, the value-shaped door — `None` on an empty list, never a panic.
+   The `?` on `self.head.take()` is what returns early.
+3. When `main` ends the list is empty, so `Drop`'s loop runs zero times.
+
+:::
+
+## Exercise 3 ★★ — Three iterators (code reading)
+
+Add these items to Exercise 2's list, add `iter_mut` to its `impl` block, and replace
+`main`. Predict the output.
+
+```rust
+impl<T> List<T> {
+    fn iter_mut(&mut self) -> IterMut<'_, T> {
+        IterMut { next: self.head.as_deref_mut() }
+    }
+}
+
+struct IterMut<'a, T> {
+    next: Option<&'a mut Node<T>>,
+}
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = &'a mut T;
+
+    fn next(&mut self) -> Option<&'a mut T> {
+        let node = self.next.take()?;
+        self.next = node.next.as_deref_mut();
+        Some(&mut node.elem)
+    }
+}
+
+struct IntoIter<T>(List<T>);
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+}
+
+impl<T> IntoIterator for List<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter(self)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a List<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    let a: Vec<f64> = list.iter().copied().collect();
+    for value in list.iter_mut() {
+        *value += 1.0;
+    }
+    let b: Vec<f64> = (&list).into_iter().copied().collect();
+    let c: Vec<f64> = list.into_iter().collect();
+    println!("{a:?}");
+    println!("{b:?}");
+    println!("{c:?}");
+}
+```
+
+Then answer: which of the three collections could be built if the items borrowed from the
+iterator instead of from the list?
+
+:::details Hint
+
+`a` is taken before mutation, `b` after. The owning iterator consumes the list, so it must
+come last.
+
+:::
+
+:::details Solution
+
+Reasoning: `a` snapshots the chain; `iter_mut` adds one to every element in place; `b`
+snapshots the mutated chain through the `&List` impl; `c` consumes the list and frees each
+node as it yields.
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+[8.0, 22.5, -2.0]
+[8.0, 22.5, -2.0]
+```
+
+Notes:
+
+1. `(&list).into_iter()` selects the shared-reference impl, whose `Item` is `&T` — the
+   same iterator `iter()` returns. Writing `for value in &list` desugars to exactly this.
+2. None of the three could be collected if items borrowed from the iterator: each `next`
+   call would invalidate the previous item. That is the lending-iterator restriction, and
+   it is why `IterMut` stores a reference into the *list*.
+3. After `into_iter`, `list` is moved and unusable. Any nodes not yielded are freed when
+   the `IntoIter` drops, through `List::drop`.
+
+:::
+
+## Exercise 4 ★★★ — Name the rejection (error diagnosis)
+
+Add this method to Exercise 2's list. It does not compile.
+
+```rust
+impl<T> List<T> {
+    fn into_head(self) -> Link<T> {
+        self.head
+    }
+}
+```
+
+1. State the rule it breaks, in prose, and name the error code.
+2. Explain why removing the `Drop` impl would make it compile, and why that is a bad trade.
+3. Give the fix, keeping the signature's intent, and show a `main` that uses it with its
+   output.
+
+:::details Hint
+
+The destructor takes `&mut self` and may read every field. What must be true about the
+value when it runs? Which method leaves a valid empty link behind?
+
+:::
+
+:::details Solution
+
+1. Rule: you cannot move a field out of a type that implements `Drop`, because the
+   destructor receives a whole `&mut self` and may read every field. The code is E0509.
+   Trimmed diagnostic — code stable, wording paraphrased and flagged:
+
+```sh
+error[E0509]: cannot move out of type `List<T>`, which implements the `Drop` trait
+```
+
+2. Without `Drop` there is no destructor that needs a whole value, so partial moves are
+   allowed again. It is a bad trade: the default cleanup recurses once per node, and a
+   long chain can exhaust the stack — the failure the iterative `Drop` exists to prevent.
+3. Take the field instead, leaving `None`:
+
+```rust
+impl<T> List<T> {
+    fn into_head(&mut self) -> Link<T> {
+        self.head.take()
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    let head = list.into_head();
+    println!("{}", head.is_some());
+    println!("{}", list.is_empty());
+}
+```
+
+Expected output:
+
+```text
+true
+false
+```
+
+:::
+
+## Exercise 5 ★★★ — The pop that lost the tail (debugging)
+
+Someone replaced `pop` in Exercise 2's list with this version. The program compiles and
+prints the wrong thing.
+
+```rust
+impl<T> List<T> {
+    fn pop(&mut self) -> Option<T> {
+        let node = self.head.take()?;
+        self.len -= 1;
+        Some(node.elem)
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    println!("{:?}", list.pop());
+    println!("len {}", list.len());
+    let rest: Vec<f64> = list.iter().copied().collect();
+    println!("{rest:?}");
+}
+```
+
+1. What does it print, and what is the bug?
+2. Which invariant is broken, and what happened to the lost nodes?
+3. Give the corrected method and the fixed output.
+
+:::details Hint
+
+`node` is a local box. What does it own, and when does it drop? Compare the cached length
+with what the iterator can actually reach.
+
+:::
+
+:::details Solution
+
+1. Output as written:
+
+```text
+Some(7.0)
+len 2
+[]
+```
+
+   The bug: `node.next` is never moved into `self.head`. The head was taken, so the list is
+   empty, but the length was only decremented by one.
+
+2. The invariant "the cached length equals the number of reachable nodes" is broken:
+   `len` says 2 while the chain has 0. The tail nodes were not leaked — when `node` drops
+   at the end of `pop`, its box drops its `Node`, whose intact `next` chain is dropped
+   recursively. Two elements were silently destroyed.
+
+3. Restore the relink:
+
+```rust
+impl<T> List<T> {
+    fn pop(&mut self) -> Option<T> {
+        let node = self.head.take()?;
+        self.head = node.next;
+        self.len -= 1;
+        Some(node.elem)
+    }
+}
+```
+
+Fixed output:
+
+```text
+Some(7.0)
+len 2
+[21.5, -3.0]
+```
+
+Notes: this is why a cached length is a real cost — every mutating path must maintain it,
+and a forgotten line produces a silent logic bug rather than a compile error. An
+assertion comparing `len` with a traversed count in a test would catch it; the testing
+pages own that workflow. Note also that the buggy version's recursive drop of the tail is
+exactly §5's hazard, hidden inside a method.
+
+:::
+
+## Exercise 6 ★★★★ — Reverse in place (algorithmic)
+
+Implement `fn reverse(&mut self)` on Exercise 2's list by relinking nodes. Requirements:
+O(n) time, O(1) extra space, **no allocation** (reuse the existing boxes), iterative, and
+the cached length unchanged. Acceptance rows:
+
+| # | Chain before | Chain after |
+| --- | --- | --- |
+| 1 | `[7.0, 21.5, -3.0]` | `[-3.0, 21.5, 7.0]` |
+| 2 | `[]` | `[]` |
+| 3 | `[5.0]` | `[5.0]` |
+
+Print each result with `{:?}` from a collected `Vec<f64>`. Then answer: why is the
+`pop`-into-a-new-list approach not an acceptable answer here?
+
+:::details Hint
+
+Three links: the reversed part built so far, the current node, and the rest. Take the rest
+before you overwrite the current node's `next`.
+
+:::
+
+:::details Solution
+
+Reasoning: walk the chain once, turning each node's `next` around to point at the part
+already reversed. The boxes are moved, never reallocated. When the walk ends, the
+reversed part is the new head.
+
+Code — add this method and replace `main`:
+
+```rust
+impl<T> List<T> {
+    fn reverse(&mut self) {
+        let mut prev: Link<T> = None;
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+            node.next = prev;
+            prev = Some(node);
+        }
+        self.head = prev;
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    list.reverse();
+    let a: Vec<f64> = list.iter().copied().collect();
+    println!("{a:?}");
+
+    let mut empty: List<f64> = List::new();
+    empty.reverse();
+    let b: Vec<f64> = empty.iter().copied().collect();
+    println!("{b:?}");
+
+    let mut single = List::new();
+    single.push(5.0);
+    single.reverse();
+    let c: Vec<f64> = single.iter().copied().collect();
+    println!("{c:?}");
+}
+```
+
+Expected output:
+
+```text
+[-3.0, 21.5, 7.0]
+[]
+[5.0]
+```
+
+Notes:
+
+1. The order of the two assignments inside the loop is the whole algorithm: save the rest
+   first, then overwrite `next`. Reversing them loses the remainder of the chain.
+2. `pop`-and-`push` reversal is O(n) but allocates a fresh box per element and frees the
+   old ones — n allocations this version does not perform. It also moves elements rather
+   than links, which is worse for a non-`Copy` element type.
+3. The length is untouched because no node is added or removed, so the invariant holds
+   without a line of bookkeeping. Iterative, so no stack growth.
+
+:::
+
+## Exercise 7 ★★★★ — Splice two lists (integrated, open-ended)
+
+Implement `fn append(&mut self, other: &mut List<T>)` on Exercise 2's list: move every
+node of `other` onto the end of `self`, preserving both orders, leaving `other` empty.
+Requirements: no allocation, iterative, and both cached lengths correct afterwards.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let mut a = List::new();
+    for value in [-3.0, 21.5, 7.0] {
+        a.push(value);
+    }
+    let mut b = List::new();
+    for value in [0.5, 12.0] {
+        b.push(value);
+    }
+    a.append(&mut b);
+    let out: Vec<f64> = a.iter().copied().collect();
+    println!("{out:?}");
+    println!("len {} {}", a.len(), b.len());
+    println!("b empty {}", b.is_empty());
+}
+```
+
+prints exactly:
+
+```text
+[7.0, 21.5, -3.0, 12.0, 0.5]
+len 5 0
+b empty true
+```
+
+Name the cost of your design, one optimization that removes it, and what that optimization
+costs in return. Several designs are valid.
+
+:::details Hint
+
+Walk a mutable cursor to the last link — the one that is `None` — then assign the other
+list's taken head into it. `while let Some(node) = cursor` advances the cursor through
+`&mut node.next`.
+
+:::
+
+:::details Solution
+
+Reasoning: the splice point is the tail link. A cursor of type `&mut Link<T>` walks to it;
+assigning `other.head.take()` there attaches the whole second chain in one move. No node
+is allocated, copied or freed.
+
+Code — add this method and use the `main` above:
+
+```rust
+impl<T> List<T> {
+    fn append(&mut self, other: &mut List<T>) {
+        let mut cursor = &mut self.head;
+        while let Some(node) = cursor {
+            cursor = &mut node.next;
+        }
+        *cursor = other.head.take();
+        self.len += other.len;
+        other.len = 0;
+    }
+}
+```
+
+Notes:
+
+1. Cost: finding the tail is O(n) in the length of `self`. The splice itself is one
+   pointer write — that is the property a linked list exists for.
+2. Optimization: cache a tail pointer (or a `tail: *mut Node<T>`-free design using a
+   second `Link` handle is not expressible safely, so the usual safe form is a
+   `Vec`-backed arena or an intrusive design). With a tail handle, `append` becomes O(1).
+   What it costs: a second invariant to maintain on every `push`, `pop`, `clear` and
+   `reverse` — the same class of bug Exercise 5 debugged, now with two fields to keep in
+   agreement.
+3. Both lengths are updated together, and `other.head.take()` leaves `None`, so `other`
+   is a valid empty list whose `Drop` runs zero iterations. Forgetting `other.len = 0`
+   would reproduce Exercise 5's silent inconsistency.
+4. Valid alternatives: drain `other` with `pop` and `push` onto a temporary list, then
+   append (allocates, and reverses twice); implement `Extend<T>` instead, which is the
+   idiomatic trait surface. What is not valid: a recursive walk to the tail — it
+   reintroduces the stack hazard for a long list.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate what safe Rust expresses from what it does not in list design;
+- [ ] predict push, pop and peek against a cached length;
+- [ ] read the three iterators and say what each yields and borrows from;
+- [ ] name the E0509 move-out rejection and repair it with `take`;
+- [ ] debug a relinking bug that silently destroys nodes and breaks the length invariant;
+- [ ] reverse a chain in place with no allocation and constant stack; and
+- [ ] splice two lists iteratively while keeping both invariants.

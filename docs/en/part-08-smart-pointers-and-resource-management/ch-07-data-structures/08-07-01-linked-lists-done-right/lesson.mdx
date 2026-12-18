@@ -1,0 +1,665 @@
+---
+title: Linked Lists Done Right
+description: Ownership through indirection — Option<Box<Node>>, push and pop with take, the three iterators, and the iterative Drop that keeps a long chain off the stack.
+page_id: 08.07.01
+location: Part 8 · Smart Pointers and Resource Management → 7 · Data structures
+tier: Intermediate
+Prerequisites: 08.06.01 — Cow
+time: "~60 min lesson + ~70 min exercises"
+format: Code and traces — you predict relinking, then observe it
+---
+
+# Linked Lists Done Right
+
+A singly-linked list is the smallest structure that exercises every tool in this Part at
+once: `Box` for the indirection that makes a recursive type sized, `Option` for the empty
+tail, `take` for unlinking a node without leaving a hole, `Deref` for reaching through the
+box, and `Drop` for cleanup that must not recurse. It is also the structure where safe
+Rust's reputation is most often tested — and the honest answer is that a singly-linked
+owned list needs no `unsafe` at all, while a doubly-linked one fights you until you change
+representation. This page builds the one that works, walks its three iterators, and then
+shows the failure that a naive implementation hides: a long chain whose default cleanup
+recurses once per node and runs out of stack. The fix is four lines, and it is the reason
+this page exists.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why `Option<Box<Node<T>>>` is the shape that makes an owned chain expressible.
+2. Implement `push`, `pop` and `peek` with `take`, and say why a plain field move is rejected.
+3. Implement the borrowed, mutably borrowed and owning iterators, and explain why each is safe.
+4. Predict what the default drop glue does on a long chain, and why that is a stack hazard.
+5. Write an iterative `Drop` that reclaims a chain in constant stack space.
+6. State the costs — one allocation per node, pointer chasing, no indexing — and when a
+   linked list is nevertheless the right choice.
+7. Say what this page resolves about self-referential data, and what remains open.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder on this page. One program in §5 aborts on purpose:
+it is the failure §6 prevents, and it is labelled before you run it. Whether it aborts on
+your machine is an implementation detail, not a guarantee; the page says why. Tests are
+not run here — the unit-testing and integration-testing pages own that workflow, and the
+next page in this chapter uses it. Still closed: `unsafe` and raw pointers, threads, and
+the arena representation, which is the next page.
+
+:::
+
+## 1. Why a linked list at all
+
+Start with the honest answer: for most sequences, you should not build one. `Vec` stores
+elements contiguously, indexes in constant time, and walks memory in the order caches
+like. A linked list allocates once per element, scatters nodes across the heap, and reaches
+element *n* by following *n* pointers. The collections chapter's default stands.
+
+So why teach it? Three reasons, in increasing order of practical value:
+
+1. It is the cleanest exercise of ownership this book has. Every operation is a question
+   about who owns a node, who may unlink it, and what is left behind. Nothing else makes
+   `take` and `Drop` earn their keep so quickly.
+2. Some operations really are better. Prepending is O(1) with no reallocation and no
+   moving of existing elements. Splicing two chains is pointer surgery, not copying.
+   Node addresses are stable, so a reference to an element survives insertions elsewhere
+   — the exact property `Vec` cannot offer, as the growth chapter showed.
+3. The failure modes are instructive. Recursive cleanup, the move-out-of-a-`Drop`-type
+   rejection, and the difference between owning and borrowing a link all appear here in
+   their simplest form, before the arena page removes the pointers entirely.
+
+How other languages approach it: in C you write `struct Node { T val; Node *next; }` and
+hand-manage `malloc`/`free`, with no compiler help about who owns a node. In
+garbage-collected languages you write `class Node { val; next; }` and the collector handles
+reachability — cycles included, which counting cannot do. Rust's answer is that each node
+*owns* the next through a `Box`, so ownership forms a chain with exactly one owner per
+node, and cleanup is deterministic. The cost is that sharing a node between two lists
+needs a different owner (`Rc`, named in §7), and pointing backwards needs a different
+representation entirely.
+
+## 2. Mental model: ownership through indirection
+
+A node holds an element and the rest of the chain. Written directly, `Node { elem: T,
+next: Option<Node<T>> }` is rejected: the size computation never terminates, exactly as
+the Box page's cons list showed. Insert a box and the recursion breaks — a pointer has a
+known size whatever it points to.
+
+```mermaid
+flowchart LR
+    L["list: head and len 3"] --> N1["node: 7.0"]
+    N1 -->|"next: Box"| N2["node: 21.5"]
+    N2 -->|"next: Box"| N3["node: -3.0"]
+    N3 -->|"next: None"| E["end of chain"]
+```
+
+The list owns the first node; each node owns the next; the last owns nothing. That is a
+chain of single owners, which is why no reference counting and no lifetimes appear in the
+type. Compare the alternatives:
+
+| # | Link shape | Who owns the next node | Cost |
+| --- | --- | --- | --- |
+| 1 | `Option<Box<Node<T>>>` | this node | one allocation per node |
+| 2 | `Option<&'a Node<T>>` | nobody — a borrow | needs an owner elsewhere and a lifetime |
+| 3 | `Option<Rc<Node<T>>>` | shared, counted | counts, and cycles can leak |
+| 4 | `Option<usize>` | an arena owns all nodes | indices, not pointers — the next page |
+
+Row 2 is the self-referential trap in its list clothing: a node holding a reference to
+another node still needs *someone* to own that other node, and if the owner is the list
+itself you are back to a struct that borrows from its own data. The Box page's promise
+about self-referential workarounds is discharged partially here: **replace the reference
+with an owning pointer**, and the lifetime disappears. The general problem — a struct
+that genuinely must hold a reference into its own field — stays open until the pinning
+page in the async Part.
+
+Two facts to hold on to. `Option<Box<Node<T>>>` is one pointer wide in practice, because
+the box is never null and the compiler uses that niche for `None` — an implementation
+detail you may observe but not rely on as an ABI promise. And the chain's length is not
+in the type; it is runtime data, which is why this page caches it in a field.
+
+## 3. Mechanics: push, pop, peek
+
+Program A is the core. It is generic because a list that only holds one element type
+would be an artificial restriction after Part 07.
+
+```rust
+type Link<T> = Option<Box<Node<T>>>;
+
+struct Node<T> {
+    elem: T,
+    next: Link<T>,
+}
+
+struct List<T> {
+    head: Link<T>,
+    len: usize,
+}
+
+impl<T> List<T> {
+    fn new() -> List<T> {
+        List { head: None, len: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, elem: T) {
+        let old_head = self.head.take();
+        self.head = Some(Box::new(Node { elem, next: old_head }));
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let node = self.head.take()?;
+        self.head = node.next;
+        self.len -= 1;
+        Some(node.elem)
+    }
+
+    fn peek(&self) -> Option<&T> {
+        self.head.as_deref().map(|node| &node.elem)
+    }
+
+    fn peek_mut(&mut self) -> Option<&mut T> {
+        self.head.as_deref_mut().map(|node| &mut node.elem)
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    println!("{} {:?}", list.len(), list.pop());
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    println!("{}", list.len());
+    println!("{:?}", list.peek());
+    println!("{:?}", list.pop());
+    println!("{:?}", list.pop());
+    println!("{:?}", list.pop());
+    println!("{:?}", list.pop());
+    println!("{}", list.len());
+}
+```
+
+Expected output:
+
+```text
+0 None
+3
+Some(7.0)
+Some(7.0)
+Some(21.5)
+Some(-3.0)
+None
+0
+```
+
+`push` prepends, so the array is walked in reverse to make the chain read `7.0, 21.5,
+-3.0` front to back — the canonical readings datum again. Read the two lines that matter:
+
+1. `self.head.take()` empties the field and hands back the old head, leaving `None`
+   behind. That is the `Option::take` the Drop page opened, and it is what makes the next
+   line legal: the new node's `next` is the *old* chain, moved, not copied.
+2. In `pop`, `self.head = node.next` moves the tail out of the boxed node and into the
+   list. Moving a field out of a `Box` is the compiler special case from the Box page;
+   the allocation is freed as its contents leave. `node.elem` then moves out too, and
+   nothing is left to drop.
+
+`peek` uses `as_deref()` to turn `Option<Box<Node<T>>>` into `Option<&Node<T>>` without
+moving anything, then borrows the element. `peek_mut` is the same with `as_deref_mut()`.
+Neither can fail on an empty list: they return `None`, the value-shaped door.
+
+`len` is cached, so it is O(1) — at the price of an invariant: the field must equal the
+number of nodes, and every operation that adds or removes a node must maintain it.
+Exercise 5 debugs a `pop` that forgets the tail and breaks exactly that invariant.
+
+import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx'
+
+<AnimatedSvg
+  src="/img/part-08/list-001-push-pop.svg"
+  alt="A list header pointing at three boxed nodes; push takes the head link, allocates a new node whose next is the old chain, and rewrites the head; pop takes the head link, moves the taken node's next into the head, and frees the taken node."
+  duration={14}
+/>
+
+
+## 4. Three iterators, three ownership contracts
+
+The collections chapter's three forms — `for x in &v`, `for x in &mut v`, `for x in v` —
+are the contract to match. Each is a separate type with its own `Item`. Add these items
+to Program A's `List`, add the two methods to its `impl` block, and replace `main`:
+
+```rust
+impl<T> List<T> {
+    fn iter(&self) -> Iter<'_, T> {
+        Iter { next: self.head.as_deref() }
+    }
+
+    fn iter_mut(&mut self) -> IterMut<'_, T> {
+        IterMut { next: self.head.as_deref_mut() }
+    }
+}
+
+struct Iter<'a, T> {
+    next: Option<&'a Node<T>>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        let node = self.next?;
+        self.next = node.next.as_deref();
+        Some(&node.elem)
+    }
+}
+
+struct IterMut<'a, T> {
+    next: Option<&'a mut Node<T>>,
+}
+
+impl<'a, T> Iterator for IterMut<'a, T> {
+    type Item = &'a mut T;
+
+    fn next(&mut self) -> Option<&'a mut T> {
+        let node = self.next.take()?;
+        self.next = node.next.as_deref_mut();
+        Some(&mut node.elem)
+    }
+}
+
+struct IntoIter<T>(List<T>);
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+}
+
+impl<T> IntoIterator for List<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter(self)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a List<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut List<T> {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+
+    fn into_iter(self) -> IterMut<'a, T> {
+        self.iter_mut()
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    for value in [-3.0, 21.5, 7.0] {
+        list.push(value);
+    }
+    let total: f64 = list.iter().sum();
+    println!("{total}");
+    for value in list.iter_mut() {
+        *value *= 2.0;
+    }
+    let doubled: Vec<f64> = list.iter().copied().collect();
+    println!("{doubled:?}");
+    let owned: Vec<f64> = list.into_iter().collect();
+    println!("{owned:?}");
+}
+```
+
+Expected output:
+
+```text
+25.5
+[14.0, 43.0, -6.0]
+[14.0, 43.0, -6.0]
+```
+
+The canonical sum and the canonical doubled readings, produced by a structure that shares
+nothing with `Vec`. Three details worth reading twice:
+
+1. `Iter` holds `Option<&'a Node<T>>`. A shared reference is `Copy`, so `self.next?` copies
+   it out and the cursor advances by reading the next link. Every item borrows from the
+   list for `'a`, so any number of them coexist — and none may outlive the list.
+2. `IterMut` holds `Option<&'a mut Node<T>>`. A mutable reference is not `Copy`, so the
+   cursor must `take` it. Then the node is split: its `next` field is reborrowed for the
+   new cursor, and its `elem` field is handed to the caller. Two disjoint fields of one
+   node, borrowed separately — that is why this is safe without `unsafe`. Each node is
+   visited exactly once, so no two live items ever alias.
+3. `IntoIter` is a newtype over the list itself and delegates to `pop`. Ownership of the
+   whole chain moves into the iterator; each `next` hands back an owned element and frees
+   one node. When the iterator is dropped early, the remaining list drops with it.
+
+This is the lending-iterator distinction from the associated-items page in its other
+direction: `IterMut`'s items borrow from the *list*, not from the iterator, so they can be
+collected and held together. An iterator whose items borrowed from `self` could not.
+
+## 5. The drop that recurses
+
+Here is the failure a short test never shows. This program builds a long chain of plain
+nodes — no `List`, no custom cleanup — and then releases it.
+
+:::warning This program aborts on purpose
+
+Run it in a scratch project. On a typical desktop debug build it exhausts the thread's
+stack and the process aborts. Whether it aborts on *your* machine depends on the stack
+size, the frame layout and the optimization level — all implementation details. A smaller
+count may finish. That uncertainty is the point: you must not rely on the stack being big
+enough.
+
+:::
+
+```rust
+struct Node {
+    elem: f64,
+    next: Option<Box<Node>>,
+}
+
+fn main() {
+    let mut head: Option<Box<Node>> = None;
+    for i in 0..100_000 {
+        head = Some(Box::new(Node { elem: i as f64, next: head }));
+    }
+    println!("built");
+    drop(head);
+    println!("dropped");
+}
+```
+
+Typical transcript — trimmed, paraphrased and flagged; the wording is current runtime
+behavior, not a stability promise:
+
+```sh
+built
+
+thread 'main' (51114) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+```
+
+`dropped` never prints. The reason is the destructor rule from the Drop page: a value's
+destructor runs its fields' destructors recursively. Dropping the head box drops its
+`Node`, whose `next` field is another `Option<Box<Node>>`, whose destructor drops the next
+node, and so on — one stack frame per node, a hundred thousand deep. Nothing in the
+language turns that recursion into a loop; the guarantee is *what* is dropped, not how
+much stack the cleanup uses.
+
+Note what is *not* wrong: the program is memory-safe. If the stack were large enough it
+would free every node correctly. This is a resource limit, not a soundness bug — the same
+category as the recursive `sum` on the Box page, which the exercises there already
+flagged.
+
+## 6. The Drop that does not
+
+The fix is to unlink nodes iteratively before each box is dropped, so that when a box
+finally drops, its node's `next` is already `None` and there is nothing to recurse into.
+Add this impl to Program A's `List` and replace `main`:
+
+```rust
+impl<T> Drop for List<T> {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+        }
+    }
+}
+
+fn main() {
+    let mut list = List::new();
+    for i in 0..100_000 {
+        list.push(i as f64);
+    }
+    println!("built {}", list.len());
+    drop(list);
+    println!("dropped");
+}
+```
+
+Expected output — guaranteed, because the cleanup uses constant stack:
+
+```text
+built 100000
+dropped
+```
+
+Read the loop body as three moves. `cur` holds the current box. `node.next.take()` empties
+that node's link and becomes the next `cur`. Then `node` goes out of scope and its box is
+freed — but its `next` is `None`, so the recursive descent stops immediately. One
+iteration, one node, one frame reused. O(n) time, O(1) stack.
+
+Two consequences of adding `Drop` are worth naming, both from the Drop page:
+
+1. You may no longer move a field out of `List`. This is rejected:
+
+```sh
+error[E0509]: cannot move out of type `List<T>`, which implements the `Drop` trait
+```
+
+   The rule in prose: `drop` takes `&mut self` and may read every field, so the value must
+   be whole when it runs. `self.head.take()` is the sanctioned spelling — it leaves `None`
+   behind, which is a valid empty link. Every method on this page already uses it.
+2. `IntoIter` still works, because it moves the *whole* list, not a field. And when an
+   `IntoIter` is dropped part-way through, `List::drop` drains whatever remains — the
+   cleanup is not lost by abandoning iteration.
+
+The general lesson, worth carrying past lists: **any unbounded recursive structure needs
+an iterative destructor.** Trees are the same problem with more branches, and the next
+page's arena sidesteps it entirely by owning all nodes in one `Vec`.
+
+## 7. What this costs, and what it buys
+
+The costs, stated plainly:
+
+| # | Cost | Consequence |
+| --- | --- | --- |
+| 1 | one allocation per node | n allocations for n elements; allocator pressure |
+| 2 | nodes scattered on the heap | pointer chasing; poor locality compared with `Vec` |
+| 3 | no indexing | reaching element k is O(k); no `binary_search` |
+| 4 | one pointer per node of overhead | memory overhead beyond the elements themselves |
+| 5 | recursive default cleanup | must be replaced, as §6 did |
+
+What it buys: O(1) prepend with no reallocation, stable element addresses, and splicing by
+relinking rather than copying. `VecDeque` also gives O(1) at both ends and keeps
+contiguity, so it wins for queue-shaped work; the collections chapter's comparison stands.
+
+Two variants named but not built here:
+
+1. The **persistent list** with `Rc<Node<T>>` tails, where pushing onto a shared list
+   produces a new list that shares the old tail instead of copying it. That is the
+   counted-ownership tool from earlier in this Part applied to structure sharing. It is
+   deferred: it brings counting costs and the cycle question with it, and the ownership
+   lesson is clearer without them.
+2. The **doubly-linked list**, where each node is reachable from two directions. Safe
+   Rust's single-ownership chain does not express it: a back-edge would need `Weak` plus
+   interior mutability, and the borrow discipline becomes runtime-checked. The standard
+   advice is to change representation instead — which is exactly what the next page does
+   with an arena and indices.
+
+On self-reference, the honest summary: this page discharged the *workaround*, not the
+general problem. Where a struct wanted to borrow from data it also owns, an owning
+pointer or an index removes the borrow. Where the borrow is genuinely required — the
+self-referential futures of the async Part — a different tool is needed, and that page
+owns it.
+
+Finally, an API note that follows from the ownership-contracts page: expose `iter`,
+`iter_mut` and `into_iter`, not the node type. `Node` and `Link` are implementation
+details; keeping them private is what lets the representation change to an arena later
+without breaking a single caller.
+
+## 8. Common misconceptions
+
+:::warning A linked list is a reasonable default sequence
+
+It is not. One allocation per element, scattered nodes and no indexing make `Vec` the
+default and `VecDeque` the default for two-ended work. Build a list when you need stable
+addresses or pointer splicing, or to learn ownership — not because lists are familiar.
+
+:::
+
+:::warning You need unsafe to write a linked list in Rust
+
+A singly-linked owned list needs none: `Box` gives indirection, `Option` gives the empty
+tail, `take` gives unlinking. It is the *doubly-linked* list that fights single ownership,
+and the answer there is a different representation, not `unsafe`.
+
+:::
+
+:::warning Box makes the cleanup stack-safe
+
+`Box` makes the *type* sized. The default destructor still recurses once per node, and a
+long chain can exhaust the stack. An iterative `Drop` is what makes cleanup stack-safe.
+
+:::
+
+:::warning pop can move the head field out directly
+
+Once `List` implements `Drop`, moving a field out is rejected (E0509): the destructor
+needs a whole value. `self.head.take()` leaves `None` behind and is the sanctioned form.
+
+:::
+
+:::warning IterMut hands out aliasing mutable references
+
+Each node is visited exactly once, and each item borrows a different node's element. The
+cursor reborrows only the `next` field. Disjointness is structural, which is why the safe
+API is sound without `unsafe`.
+
+:::
+
+:::warning A node can hold a reference to the next node
+
+A reference does not own. Someone must own each node, and if that owner is the list you
+are back to self-referential data. `Box` owns, so the chain has one owner per node and no
+lifetime parameter.
+
+:::
+
+:::warning len is free
+
+Either you cache it — and then every mutating operation must maintain the invariant — or
+you traverse and pay O(n). This list caches it; Exercise 5 shows what a forgotten update
+costs.
+
+:::
+
+## 9. Summary
+
+- `Option<Box<Node<T>>>` is the shape that works: `Box` breaks the recursive size, `Option`
+  expresses the empty tail, and each node owns the next, so no lifetimes appear.
+- `push` takes the old head and makes it the new node's tail; `pop` takes the head, moves
+  its `next` into the list, and returns its element. `take` is what keeps the value whole.
+- Three iterators mirror the collection contract: `Iter` yields `&T`, `IterMut` yields
+  `&mut T` by splitting each node's fields, `IntoIter` wraps the list and delegates to `pop`.
+- The default destructor recurses once per node. A long chain can exhaust the stack — a
+  resource limit, not a soundness bug, and not guaranteed to reproduce on every machine.
+- An iterative `Drop` takes each node's tail before the box drops, so cleanup is O(n) time
+  and O(1) stack. Any unbounded recursive structure needs this.
+- Adding `Drop` forbids partial moves out of the list (E0509); `take` remains legal.
+- Costs: an allocation per node, pointer chasing, no indexing. Wins: O(1) prepend, stable
+  addresses, splicing by relinking. Persistent `Rc` lists and doubly-linked lists are
+  named; the arena is the next page.
+
+### Self-check
+
+1. Why is `next: Option<Node<T>>` rejected while `Option<Box<Node<T>>>` is accepted?
+
+:::details Solution
+
+The direct form makes the size computation recurse forever: a node would contain a whole
+node.
+A box is a pointer with a known size, so the recursion terminates.
+`Option` adds the empty-tail case and, in practice, fits in the same pointer via a niche.
+
+:::
+
+2. What does `self.head.take()` do, and why is it needed in `push` and `pop`?
+
+:::details Solution
+
+It replaces the field with `None` and returns the old value.
+That leaves the list whole while the old head is moved elsewhere — into a new node's tail
+in `push`, or into a local in `pop`.
+Once `Drop` exists, a plain field move is rejected; `take` is the legal spelling.
+
+:::
+
+3. Why can `IterMut` hand out `&mut T` items without `unsafe`?
+
+:::details Solution
+
+Each node is visited exactly once, so no two items refer to the same element.
+Inside `next`, the node's `next` field is reborrowed for the cursor and its `elem` field is
+handed out — two disjoint fields.
+The disjointness is structural, not a runtime check.
+
+:::
+
+4. What goes wrong when a hundred-thousand-node chain is dropped with the default
+   destructor?
+
+:::details Solution
+
+Cleanup recurses once per node, using one stack frame each, and can exhaust the thread's
+stack.
+The program is still memory-safe; this is a resource limit.
+Whether it aborts depends on stack size and frame layout — implementation details.
+
+:::
+
+5. How does the iterative `Drop` avoid the recursion?
+
+:::details Solution
+
+It takes each node's `next` into a cursor before the node's box is dropped.
+When the box drops, its node's link is already `None`, so the descent stops immediately.
+O(n) time, constant stack.
+
+:::
+
+6. What did this page resolve about self-referential data, and what is still open?
+
+:::details Solution
+
+The workaround: replace a reference with an owning pointer (or an index), and the lifetime
+disappears.
+Still open: a struct that genuinely must hold a reference into its own field, which needs
+pinning in the async Part.
+The arena on the next page is the index-based version of the same workaround.
+
+:::
+
+## 10. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+:::note Attribution
+
+One source below is adapted rather than merely referenced. The teaching progression on
+this page — an `Option<Box<Node>>` singly-linked list, `push`/`pop` through `take`, the
+`Iter`/`IterMut`/`IntoIter` trio, and the iterative `Drop` that avoids recursive cleanup —
+is informed by *Learn Rust With Entirely Too Many Linked Lists*, used with the author's
+permission. All code, data, exercises, wording and diagrams on this page are original; no
+text or exercise set is copied. The adaptation is recorded in the source register.
+
+:::
+
+- [Learn Rust With Entirely Too Many Linked Lists](https://rust-unofficial.github.io/too-many-lists/) — the adapted source for the progression described above; its later chapters go further into persistent and unsafe lists than this page does.
+- [std: Box](https://doc.rust-lang.org/std/boxed/struct.Box.html) — the owning pointer behind every link, including the move-out special case `pop` relies on.
+- [std: Option](https://doc.rust-lang.org/std/option/enum.Option.html) — `take`, `as_deref` and `as_deref_mut`, the three methods this page is built from.
+- [Reference: Destructors](https://doc.rust-lang.org/reference/destructors.html) — the recursive field-destructor rule that makes §5's failure inevitable.
+- [The Book, ch. 15.1: Using Box to Point to Data on the Heap](https://doc.rust-lang.org/book/ch15-01-box.html) — the cons-list framing this page turns into a usable collection.
