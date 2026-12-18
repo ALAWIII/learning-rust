@@ -1,0 +1,621 @@
+---
+title: Cow
+description: Borrowed-or-owned text without paying twice — ToOwned, the two variants, to_mut and into_owned, lossy conversion, and the P4 entry upgrade.
+page_id: 08.06.01
+location: Part 8 · Smart Pointers and Resource Management → 6 · Cow
+tier: Intermediate
+Prerequisites: 08.05.01 — Interior Mutability
+time: "~55 min lesson + ~70 min exercises"
+format: Code and traces — you predict which variant a value holds, then observe it
+---
+
+# Cow
+
+The ownership-contracts page named a shape it could not yet give you a type for: a
+function that returns a borrowed view when nothing changed and owned data when something
+did. Until now you had to pick one side. Return `&str` and every caller is bound to your
+input's lifetime, with no room for a transformed result. Return `String` and every call
+allocates, even the ninety-nine percent that changed nothing. `Cow<'a, B>` is the enum
+that holds either — borrowed or owned — and delays the copy until mutation or ownership
+is actually demanded. It is the last of the standard smart pointers in this Part, and
+the one that pays off two standing promises: the borrowed-or-owned API contract, and the
+lossy conversion the strings chapter named when it decoded bytes.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what `Cow` adds over `&str` and `String`, and what it costs.
+2. Name the two variants and the trait that supplies the owned form.
+3. Predict when `to_mut` and `into_owned` clone, and when they are free.
+4. Use `String::from_utf8_lossy` and say exactly when it allocates.
+5. Return `Cow` from a function and read its elided lifetime correctly.
+6. Upgrade a borrowed parsing struct to borrowed-or-owned fields without changing its
+   printed output, and escape the buffer's lifetime when you must keep the data.
+7. Decide when `Cow` is the wrong tool and `String` or `&str` is right.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder on this page. Where a size would be an
+implementation detail, the page prints a guarantee-shaped comparison instead of a byte
+count. Still closed: threads and the concurrency primitives, `unsafe` and raw pointers,
+file I/O. The P4 upgrade below is a standalone demo stripped to two fields so it fits on
+one page; in P4 itself the level enum, the error type and every printed message stay as
+they were.
+
+:::
+
+## 1. Why borrowed-or-owned needed a type
+
+Three walls, each one a signature you have already had to write:
+
+1. The transform that usually does nothing. A normalizer uppercases a label, unescapes a
+   message, or trims a field. Most inputs need no change. Returning `String` allocates
+   every time; returning `&str` cannot express the changed case at all.
+2. The decoder that usually succeeds. Bytes arriving from outside are almost always
+   valid UTF-8. Decoding to `String` copies every line; decoding to `&str` fails on the
+   one bad byte instead of repairing it.
+3. The parsed record that sometimes must be kept. P4's entries borrow from the line, so
+   parsing allocates nothing — the zero-copy win. But a streaming analyzer reuses one
+   buffer, and an entry that must outlive the buffer cannot borrow from it. The strings
+   chapter said the streaming case "requires owned keys"; that was the honest answer
+   with the tools available, and it forced an all-or-nothing choice.
+
+Other languages solve this by making the choice invisible: in Java or Python a string
+is always a heap object behind a reference, so "borrowed" is not expressible and every
+substring or transform is an allocation the runtime hides. In C you would return a
+pointer plus a flag saying whether the caller must free it — a convention the type
+system does not check. Rust's answer is to put the choice in the type: an enum with two
+variants, one holding a reference and one holding an owner, with methods that move
+between them and a lifetime that keeps the borrowed case honest.
+
+The name says the mechanism: clone on write. The copy is not avoided; it is *deferred*
+to the moment someone demands mutable or owned access. If nobody does, it never happens.
+
+## 2. Mental model: an enum that delays the copy
+
+`Cow<'a, B>` has exactly two variants:
+
+| # | Variant | Holds | Lifetime |
+| --- | --- | --- | --- |
+| 1 | `Cow::Borrowed(&'a B)` | a shared reference to borrowed data | bounded by `'a` |
+| 2 | `Cow::Owned(B::Owned)` | an owned value of the associated owned type | independent of `'a` |
+
+`B` is the borrowed type — `str`, `[T]`, `Path` — and it is unsized, which is why the
+owned form cannot be `B` itself. The trait `ToOwned` supplies it: `str::Owned` is
+`String`, `[T]::Owned` is `Vec<T>`. That is §3.
+
+Reads go through `Deref`, exactly as with the other pointers in this Part: a
+`Cow<'_, str>` derefs to `str`, so `len`, `chars`, indexing and printing all reach the
+text without caring which variant is live. There is no `DerefMut` — you cannot mutate
+borrowed data in place — so mutation goes through `to_mut`, which converts to `Owned`
+first if needed.
+
+The contract, separated from the choices:
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `to_mut` clones when the value is `Borrowed`, and returns `&mut B::Owned` | Documented behavior |
+| 2 | `into_owned` clones when `Borrowed`, moves the value out when `Owned` | Documented behavior |
+| 3 | Cloning a `Borrowed` cow copies the reference and stays `Borrowed` | Documented behavior |
+| 4 | The `Borrowed` variant cannot outlive `'a` | Language rule (lifetimes) |
+| 5 | `String::from_utf8_lossy` borrows when the input is valid UTF-8 | Documented behavior |
+| 6 | The enum's exact size, tag placement and branch cost | Implementation detail |
+
+Row 6 is why this page prints comparisons rather than byte counts: a `Cow` must be at
+least as large as its larger variant, and that is a guarantee; the exact number is not.
+
+## 3. ToOwned: the trait behind the owned form
+
+`Clone` copies a sized value into another value of the same type. `ToOwned` generalizes
+that to unsized types: it produces an *owned* value of an associated type, and promises
+that the owned value borrows back as the original.
+
+```rust
+use std::borrow::Borrow;
+
+fn main() {
+    let text: &str = "A-1";
+    let owned: String = text.to_owned();
+    println!("{owned}");
+    let back: &str = owned.borrow();
+    println!("{back}");
+
+    let numbers: &[f64] = &[7.0, 21.5, -3.0];
+    let copied: Vec<f64> = numbers.to_owned();
+    println!("{copied:?}");
+    let total: f64 = copied.iter().sum();
+    println!("{total}");
+}
+```
+
+Expected output:
+
+```text
+A-1
+A-1
+[7.0, 21.5, -3.0]
+25.5
+```
+
+The round trip is the point: `str` to `String` to `&str`, and `[f64]` to `Vec<f64>`. The
+associated type is declared as `type Owned: Borrow<Self>`, so the `Borrow` contract you
+already know applies — the owned form must hash and compare equal to the borrowed form.
+That is what lets a `Cow` be used as a lookup key against either representation.
+
+There is a blanket impl for every `Clone` type, where `Owned` is the type itself, plus
+specialized impls for the unsized built-ins. So `to_owned()` on an `i32` is just `clone`,
+while `to_owned()` on a `str` allocates a `String`.
+
+Two spellings worth separating: `to_string()` goes through `Display`, the formatting
+machinery; `to_owned()` goes through `ToOwned`, a direct copy. For `str` they produce the
+same bytes, but `to_owned()` is the honest spelling when you mean "give me the owner",
+and it is the one that works for slices and paths too.
+
+## 4. Mechanics: Borrowed, Owned, to_mut, into_owned
+
+```rust
+use std::borrow::Cow;
+
+fn main() {
+    let borrowed: Cow<'_, str> = Cow::Borrowed("A-1");
+    println!("{borrowed}");
+    println!("borrowed {}", matches!(borrowed, Cow::Borrowed(_)));
+
+    let mut text: Cow<'_, str> = Cow::Borrowed("A-1");
+    text.to_mut().push_str(" restock");
+    println!("{text}");
+    println!("borrowed {}", matches!(text, Cow::Borrowed(_)));
+
+    let owned: Cow<'_, str> = Cow::Owned(String::from("B-2"));
+    let taken: String = owned.into_owned();
+    println!("{taken}");
+}
+```
+
+Expected output:
+
+```text
+A-1
+borrowed true
+A-1 restock
+borrowed false
+B-2
+```
+
+`to_mut()` is the write door. On a `Borrowed` value it clones the text into a `String`,
+swaps the variant to `Owned`, and hands back `&mut String` — not `&mut str`, because the
+borrowed text belongs to someone else and cannot be edited in place. On an already
+`Owned` value it hands back the `String`'s mutable reference with no copy at all.
+
+`into_owned()` is the exit door. It consumes the cow and returns `B::Owned`: a clone if
+borrowed, a move if owned. That asymmetry is the whole cost model — the copy happens at
+most once, and only on the path that needs it.
+
+Cloning a cow is cheap in the borrowed case: `Clone` for `Cow` copies the reference and
+stays `Borrowed`. Two cows borrowing the same text are independent values, not shared
+owners; mutating one through `to_mut` clones privately and leaves the other untouched.
+Exercise 3 makes you predict exactly that.
+
+## 5. Lossy conversion: from_utf8_lossy
+
+The strings chapter named lossy conversion and promised the mechanism here. It is a
+`Cow` return:
+
+```rust
+use std::borrow::Cow;
+
+fn main() {
+    let clean: &[u8] = b"A-1";
+    let text: Cow<'_, str> = String::from_utf8_lossy(clean);
+    println!("{text} borrowed {}", matches!(text, Cow::Borrowed(_)));
+
+    let accented: &[u8] = "héllo".as_bytes();
+    let view: Cow<'_, str> = String::from_utf8_lossy(accented);
+    println!("{view} borrowed {}", matches!(view, Cow::Borrowed(_)));
+
+    let broken: &[u8] = &[b'A', b'-', 0xFF, b'1'];
+    let repaired: Cow<'_, str> = String::from_utf8_lossy(broken);
+    println!("{repaired} borrowed {}", matches!(repaired, Cow::Borrowed(_)));
+    println!("len {}", repaired.len());
+}
+```
+
+Expected output:
+
+```text
+A-1 borrowed true
+héllo borrowed true
+A-1 borrowed false
+len 6
+```
+
+Three cases, one signature. Valid ASCII borrows the input slice — no allocation, no
+copy. Valid multibyte text also borrows: the canonical six-byte, five-character datum
+passes straight through. Only the invalid byte forces ownership: `0xFF` is not valid
+UTF-8 anywhere, so it is replaced by U+FFFD REPLACEMENT CHARACTER, which is three bytes
+in UTF-8. The repaired text is `"A-"` plus three bytes plus `"1"` — six bytes, and a fresh
+`String` because the repaired bytes exist nowhere in the input.
+
+This is the shape to remember: **the fast path borrows, the repair path owns, and the
+caller does not have to care which happened.** The same pattern appears in
+`OsStr::to_string_lossy` and `Path::to_string_lossy`, where platform text may not be
+UTF-8 at all.
+
+Lossy is a policy, not a repair of the original data: information is destroyed. When the
+bytes must survive intact, keep them as bytes or use the checked conversion that returns
+an error instead.
+
+## 6. Cow at API boundaries
+
+Returning `Cow` is how you discharge the borrowed-or-owned contract:
+
+```rust
+use std::borrow::Cow;
+
+fn upper(text: &str) -> Cow<'_, str> {
+    if text.chars().all(|c| !c.is_lowercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_uppercase())
+    }
+}
+
+fn main() {
+    let already = upper("A-1");
+    println!("{already} borrowed {}", matches!(already, Cow::Borrowed(_)));
+    let changed = upper("b-2");
+    println!("{changed} borrowed {}", matches!(changed, Cow::Borrowed(_)));
+    println!("len {}", already.len() + changed.len());
+}
+```
+
+Expected output:
+
+```text
+A-1 borrowed true
+B-2 borrowed false
+len 6
+```
+
+The signature `fn upper(text: &str) -> Cow<'_, str>` elides exactly as the lifetimes
+chapter taught: one input reference, so the output lifetime is the input's. Read it as
+"the result may borrow from `text`". A caller who only reads pays nothing on the fast
+path; a caller who needs to keep the result past `text` calls `into_owned()` and pays
+one copy, once, by their own choice.
+
+That is the design win: **the callee stops guessing what the caller needs.** The
+allocation decision moves to the site that has the information.
+
+Two boundary habits follow from the ownership-contracts page:
+
+1. A function that only reads should still take `&str`, not `Cow<'_, str>`. Taking a cow
+   by value makes every caller construct one and makes the callee carry a tag it never
+   uses. `Cow` belongs in return position and in stored fields, not in read-only
+   parameters.
+2. A function that always transforms should return `String`. Wrapping an unconditional
+   allocation in `Cow::Owned` adds a tag and a branch for nothing.
+
+## 7. Upgrading P4's entry
+
+P4's entries borrow every text field from the line, which is why parsing allocates
+nothing. That was the right shape while `Cow` was closed. The upgrade keeps the fast
+path and adds two capabilities: a field that had to be transformed can own its text, and
+an entry that must outlive the buffer can own everything.
+
+| # | P4 element | After the upgrade | Effect |
+| --- | --- | --- | --- |
+| 1 | `service: &'a str` | `service: Cow<'a, str>` | may own a transformed name |
+| 2 | `message: &'a str` | `message: Cow<'a, str>` | an unescaped message owns its text |
+| 3 | `parse_entry` returning `Entry<'a>` | same signature, fields wrapped | still zero-copy on the clean path |
+| 4 | entries dropped at the end of each line | `into_owned` gives `Entry<'static>` | a streaming analyzer can keep them |
+| 5 | fixture counts and every message | unchanged | the report contract survives |
+
+Method-level before/after:
+
+```rust
+// Before: every field borrows from the line; nothing can be transformed or kept.
+struct Entry<'a> {
+    service: &'a str,
+    message: &'a str,
+}
+
+// After: the same fields, either borrowed or owned.
+struct Entry<'a> {
+    service: Cow<'a, str>,
+    message: Cow<'a, str>,
+}
+```
+
+Here is the idea standalone, stripped to those two fields — P4's timestamp, level enum
+and error type are omitted so the demo fits on one page; in P4 itself they remain:
+
+```rust
+use std::borrow::Cow;
+
+struct Entry<'a> {
+    service: Cow<'a, str>,
+    message: Cow<'a, str>,
+}
+
+fn parse_entry(line: &str) -> Option<Entry<'_>> {
+    let (service, message) = line.split_once(' ')?;
+    if service.is_empty() || message.is_empty() {
+        return None;
+    }
+    Some(Entry {
+        service: Cow::Borrowed(service),
+        message: Cow::Borrowed(message),
+    })
+}
+
+impl<'a> Entry<'a> {
+    fn normalize(&mut self) {
+        if self.message.contains("\\t") {
+            let replaced = self.message.replace("\\t", "\t");
+            self.message = Cow::Owned(replaced);
+        }
+    }
+
+    fn into_owned(self) -> Entry<'static> {
+        Entry {
+            service: Cow::Owned(self.service.into_owned()),
+            message: Cow::Owned(self.message.into_owned()),
+        }
+    }
+}
+
+fn main() {
+    let line = String::from("auth user signed in");
+    let mut entry = parse_entry(&line).expect("fixture line is well formed");
+    println!("{} {:?}", entry.service, entry.message);
+    println!("borrowed {}", matches!(entry.message, Cow::Borrowed(_)));
+    entry.normalize();
+    println!("borrowed {}", matches!(entry.message, Cow::Borrowed(_)));
+
+    let escaped = String::from("cache evicted\\tentry");
+    let mut second = parse_entry(&escaped).expect("fixture line is well formed");
+    second.normalize();
+    println!("{} {:?}", second.service, second.message);
+    println!("borrowed {}", matches!(second.message, Cow::Borrowed(_)));
+
+    let owned: Entry<'static> = second.into_owned();
+    drop(escaped);
+    println!("{} {:?}", owned.service, owned.message);
+}
+```
+
+Expected output — the messages are printed with `{:?}` so the tab is visible as an
+escape rather than as whitespace:
+
+```text
+auth "user signed in"
+borrowed true
+borrowed true
+cache "evicted\tentry"
+borrowed false
+cache "evicted\tentry"
+```
+
+Four things to notice:
+
+1. Parsing still allocates nothing. Both fields are `Borrowed`, pointing into the line.
+2. The clean message stays borrowed after `normalize` — the branch that changes nothing
+   allocates nothing. That is the whole point of the upgrade.
+3. The escaped message becomes `Owned`, because the unescaped bytes exist nowhere in the
+   input. Same type, same field, different variant.
+4. `into_owned` returns `Entry<'static>`, so `drop(escaped)` compiles: nothing borrows
+   the buffer any more. That is the streaming case the strings chapter could only solve
+   by making every field owned from the start.
+
+One borrow-checker detail in `normalize`, because it is the bug you will hit: the
+replacement is computed into a local `String` *before* the assignment. Writing
+`self.message = unescape(&self.message)` directly is rejected — the right-hand side
+borrows the very field you are assigning to. Exercise 6 debugs exactly that.
+
+## 8. Engineering notes
+
+Choosing a text type:
+
+| # | Need | Reach for |
+| --- | --- | --- |
+| 1 | read-only access, caller keeps ownership | `&str` |
+| 2 | always own, may mutate | `String` |
+| 3 | usually borrow, sometimes transform or keep | `Cow<'a, str>` |
+| 4 | one immutable text, several owners | `Rc<str>` |
+| 5 | one mutable text, several owners, one thread | `Rc<RefCell<String>>` |
+
+The cost model, honestly:
+
+```rust
+use std::borrow::Cow;
+use std::mem::size_of;
+
+fn main() {
+    println!("{}", size_of::<Cow<'static, str>>() >= size_of::<String>());
+    println!("{}", size_of::<Cow<'static, str>>() >= size_of::<&'static str>());
+}
+```
+
+Expected output — both lines are guarantees, because an enum must be able to hold each
+of its variants:
+
+```text
+true
+true
+```
+
+A `Cow` is at least as large as `String`, which is larger than a `&str`. Returning one by
+value moves more bytes than returning a reference; storing one in a struct makes every
+instance pay for the widest case. Exact sizes and the tag's placement are implementation
+details — measure on your target if it matters. Every read through `Deref` may branch on
+the variant; the optimizer often hoists that, but it is not promised.
+
+So `Cow` wins when the borrowed path dominates *and* the owned path is genuinely needed.
+It loses when you always transform (return `String`), when you never transform (return
+`&str`), or when a hot loop stores millions of small values and the tag dominates the
+payload.
+
+Two clone-on-write stories, different triggers:
+
+| # | Tool | Clones when | Shares ownership |
+| --- | --- | --- | --- |
+| 1 | `Rc::make_mut` | other owners exist | yes, counted |
+| 2 | `Cow::to_mut` | the value is borrowed | no |
+
+`Rc`'s version protects other *owners* of one allocation; `Cow`'s version protects
+someone else's *data*. Neither is a sharing mechanism for the other's job.
+
+Finally, `Cow` does not erase a lifetime — it carries one. A `Cow<'a, str>` holding
+`Borrowed` is bound by `'a` exactly as a `&'a str` is. The only escape is `into_owned`,
+which is a real copy. Reach for `Cow` to give callers a choice, not to silence a lifetime
+error.
+
+## 9. Common misconceptions
+
+:::warning Cow avoids the copy
+
+It defers the copy. `to_mut` and `into_owned` clone when the value is borrowed. If every
+call ends up owning, you paid a tag and a branch to delay an allocation you always
+needed — return `String` instead.
+
+:::
+
+:::warning Cow is always the flexible, therefore better, choice
+
+It is larger than either alternative and every read may branch. Flexibility has a price
+paid by every instance, including the ones that never use it. Choose it when the
+borrowed path dominates.
+
+:::
+
+:::warning Cow frees you from the lifetime
+
+The `Borrowed` variant holds `&'a B` and is bound by `'a` like any reference. Only
+`into_owned` severs the tie, and it does so by copying. A `Cow<'a, str>` is not a way to
+return a reference to a local.
+
+:::
+
+:::warning to_mut gives you a mutable str
+
+It gives `&mut B::Owned` — `&mut String` for text. Borrowed data belongs to someone else
+and cannot be edited in place, so the cow becomes `Owned` first. That conversion is the
+copy.
+
+:::
+
+:::warning from_utf8_lossy always allocates
+
+It borrows when the input is already valid UTF-8, including multibyte text, and allocates
+only when it inserts a replacement character. That is precisely why it returns a `Cow`.
+
+:::
+
+:::warning Two cows from the same text share ownership
+
+There are no counts. Cloning a borrowed cow copies the reference; both values borrow
+independently. Mutating one through `to_mut` clones privately and leaves the other
+alone. Shared ownership is `Rc`'s job.
+
+:::
+
+:::warning to_owned is just another spelling of to_string
+
+For `str` they produce the same bytes, but by different routes: `to_string` goes through
+`Display`, `to_owned` through `ToOwned`. Only `ToOwned` generalizes to unsized types like
+slices and paths, and it is what `Cow` is built on.
+
+:::
+
+## 10. Summary
+
+- `Cow<'a, B>` is an enum: `Borrowed(&'a B)` or `Owned(B::Owned)`. Reads go through
+  `Deref`; there is no `DerefMut`.
+- `ToOwned` supplies the owned form for an unsized borrowed type — `str` to `String`,
+  `[T]` to `Vec<T>` — and promises the owned value borrows back equally.
+- `to_mut` clones if borrowed and returns `&mut B::Owned`; `into_owned` clones if
+  borrowed and moves if owned. Cloning a borrowed cow copies only the reference.
+- `String::from_utf8_lossy` borrows valid UTF-8 with no allocation and owns the repaired
+  text when it inserts U+FFFD. Lossy destroys information; it is a policy choice.
+- Returning `Cow` discharges the borrowed-or-owned contract: the callee stops guessing,
+  and the caller decides whether to pay for ownership.
+- P4's entry upgrades field by field: parsing stays zero-copy, transformed fields own
+  their text, and `into_owned` yields `Entry<'static>` that outlives the line buffer.
+- `Cow` is larger than either alternative and carries a lifetime. Use it when borrowing
+  dominates and owning is genuinely sometimes needed — not by default.
+
+### Self-check
+
+1. What are `Cow`'s two variants, and what does each hold?
+
+:::details Solution
+
+`Borrowed(&'a B)` holds a shared reference bounded by `'a`.
+`Owned(B::Owned)` holds the associated owned type — `String` for `str`, `Vec<T>` for
+`[T]`.
+Reads reach either through `Deref`.
+
+:::
+
+2. What does `to_mut` do on each variant, and what type does it return?
+
+:::details Solution
+
+On `Borrowed` it clones the data into the owned form and switches the variant; on
+`Owned` it does nothing.
+It returns `&mut B::Owned` — `&mut String` for text — never `&mut str`.
+Borrowed data cannot be mutated in place, which is why the conversion exists.
+
+:::
+
+3. When does `String::from_utf8_lossy` allocate?
+
+:::details Solution
+
+Only when the input contains invalid UTF-8 and a replacement character must be inserted.
+Valid input — ASCII or multibyte — is returned as `Borrowed` with no allocation.
+That asymmetry is exactly why the return type is a `Cow`.
+
+:::
+
+4. Why does returning `Cow<'_, str>` not let you return a reference to a local `String`?
+
+:::details Solution
+
+The `Borrowed` variant holds a reference bounded by the elided output lifetime, which is
+the input's.
+A local `String` dies at the end of the function, so borrowing from it dangles.
+Return `Cow::Owned(local)` to move the value out instead.
+
+:::
+
+5. When is `Cow` the wrong choice?
+
+:::details Solution
+
+When you always transform: return `String`, since the cow adds a tag and a branch to an
+unavoidable allocation.
+When you never transform: return `&str`.
+When a hot structure stores many small values and the tag dominates the payload.
+
+:::
+
+6. How does `Cow::to_mut` differ from `Rc::make_mut`?
+
+:::details Solution
+
+`Cow::to_mut` clones when the value is borrowed, to avoid mutating someone else's data.
+`Rc::make_mut` clones when other owners exist, to avoid mutating a shared allocation.
+`Cow` has no counts and shares no ownership; `Rc` does.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: Cow](https://doc.rust-lang.org/std/borrow/enum.Cow.html) — the primary source: the two variants, `to_mut`, `into_owned`, and the clone-on-write contract.
+- [std: ToOwned](https://doc.rust-lang.org/std/borrow/trait.ToOwned.html) — the associated owned type and the `Borrow<Self>` round-trip requirement.
+- [std: Borrow](https://doc.rust-lang.org/std/borrow/trait.Borrow.html) — the equality and hashing agreement that makes the round trip usable for lookups.
+- [std: String::from_utf8_lossy](https://doc.rust-lang.org/std/string/struct.String.html#method.from_utf8_lossy) — the borrowed-versus-owned rule and the replacement character.
+- [std: borrow module](https://doc.rust-lang.org/std/borrow/index.html) — the module-level story of borrowing, owning and clone-on-write.
