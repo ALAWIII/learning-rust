@@ -1,0 +1,634 @@
+---
+title: "Exercises: Box"
+description: Eight exercises on box guarantees, construction and deref, cheap moves, recursive lists, infinite-size diagnosis, a dangling-return bug, the large-variant refactor, and an owned registry.
+page_id: 08.01.01 · exercises
+location: Part 8 · Smart Pointers and Resource Management → 1 · Box
+tier: Core
+Prerequisites: 08.01.01 lesson — Box
+time: "~70 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Box
+
+Eight problems, rising difficulty: guarantees → construction → predicting moves →
+recursive-list prediction and a walk → diagnosing infinite size → debugging a dangling
+return → refactoring a large variant → an owned registry with a one-pass algorithm.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Where a size or address is an implementation
+detail, the exercise says so — check the guaranteed parts exactly. No `Drop` impls
+anywhere: the Drop page later in this Part owns them.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented
+behavior, ownership semantics, or implementation detail):
+
+| # | Statement |
+| --- | --- |
+| 1 | `Box::new(x)` allocates immediately |
+| 2 | Moving a `Box<String>` copies the string's heap buffer |
+| 3 | The box frees its allocation when it drops |
+| 4 | `Box<T>` is one pointer wide for every `T`, including `dyn Trait` |
+| 5 | `Box` lets two bindings own the same value |
+
+:::details Hint
+
+Two statements are about ownership semantics; one is about layout; one is about what
+`Box` deliberately does not offer. Re-read the contract table in §2 of the lesson.
+
+:::
+
+:::details Solution
+
+1. True. `Box::new` allocates and moves the value in — documented behavior. Contrast
+   `Vec::new`, which does not allocate until the first push.
+2. False. A move copies the pointer only; the allocation stays put — ownership
+   semantics, demonstrated by the address check in §5.
+3. True. Dropping the box drops the contents and frees the allocation, exactly once —
+   the language-plus-library contract.
+4. False. For sized `T` the box is one pointer wide in practice (an implementation
+   detail, not an ABI promise); for unsized `T` such as `dyn Trait` or `[T]` it is a
+   fat pointer — address plus metadata.
+5. False. `Box` is single ownership. Many owners need `Rc`, later in this Part.
+
+Why it matters: every prediction below rests on sorting promises from choices.
+
+:::
+
+## Exercise 2 ★ — Build, mutate, unbox (syntax)
+
+Write a complete program that: boxes a `String` holding `A-1`; appends `" restock"`
+through the box; prints the label and its length; then moves the `String` out of the
+box into a new binding and prints it. Acceptance — exact output:
+
+```text
+A-1 restock
+len 11
+A-1 restock
+```
+
+:::details Hint
+
+`push_str` and `len` reach through the box by auto-deref. The binding needs `mut` for
+`push_str`. Moving the contents out is `*label`.
+
+:::
+
+:::details Solution
+
+Reasoning: the box forwards `String` methods; the final move takes the value out and
+consumes the box, freeing its allocation while the string lives on.
+
+Code:
+
+```rust
+fn main() {
+    let mut label = Box::new(String::from("A-1"));
+    label.push_str(" restock");
+    println!("{label}");
+    println!("len {}", label.len());
+    let owned: String = *label;
+    println!("{owned}");
+}
+```
+
+Notes: `"A-1 restock"` is nine bytes. After the move, `label` is unusable — any further
+use is a compile error. The type annotation on `owned` is optional; it is here to make
+the move visible.
+
+:::
+
+## Exercise 3 ★★ — Predict the round trip (prediction)
+
+Predict the full output:
+
+```rust
+use std::ptr::addr_of;
+
+fn sum_readings(readings: Box<Vec<f64>>) -> Box<Vec<f64>> {
+    let mut total = 0.0;
+    for value in readings.iter() {
+        total += *value;
+    }
+    println!("{total}");
+    readings
+}
+
+fn main() {
+    let readings = Box::new(vec![7.0, 21.5, -3.0]);
+    let before = addr_of!(*readings);
+    let readings = sum_readings(readings);
+    println!("{total}", total = 25.5);
+    let after = addr_of!(*readings);
+    println!("{}", before == after);
+}
+```
+
+Then answer:
+
+1. Does the vector's buffer get copied during the two moves?
+2. When is the buffer finally freed?
+
+:::details Hint
+
+A move of a box copies the pointer. The function takes ownership, reads, and hands the
+same box back. `addr_of!` only observes the address; it never dereferences.
+
+:::
+
+:::details Solution
+
+Reasoning: the box moves into the function and back out; the allocation never moves.
+The function prints the sum once; `main` prints the canonical sum again; the addresses
+compare equal.
+
+Expected output:
+
+```text
+25.5
+25.5
+true
+```
+
+Notes:
+
+1. No. Both moves copy the pointer only; the buffer stays at one address for the whole
+   program. The `true` is the semantic point; the addresses themselves are
+   implementation details and vary per run.
+2. At the end of `main`, when the returned box drops: the `Vec` drops its buffer first,
+   then the box's allocation is freed. The intermediate binding inside the function
+   does not free anything — it returned the box rather than dropping it.
+
+:::
+
+## Exercise 4 ★★ — A chain of readings (code reading, algorithmic)
+
+The lesson's recursive list, reprinted complete:
+
+```rust
+enum ReadingList {
+    Cons(f64, Box<ReadingList>),
+    Nil,
+}
+
+impl ReadingList {
+    fn sum(&self) -> f64 {
+        match self {
+            ReadingList::Cons(head, tail) => head + tail.sum(),
+            ReadingList::Nil => 0.0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            ReadingList::Cons(_, tail) => 1 + tail.len(),
+            ReadingList::Nil => 0,
+        }
+    }
+}
+
+fn main() {
+    let mut list = ReadingList::Nil;
+    for value in [7.0, 21.5, -3.0].iter().rev() {
+        list = ReadingList::Cons(*value, Box::new(list));
+    }
+    println!("{}", list.sum());
+    println!("{}", list.len());
+    let ReadingList::Cons(head, tail) = list else {
+        unreachable!()
+    };
+    println!("{head}");
+    println!("{}", tail.sum());
+}
+```
+
+1. Predict the output.
+2. Implement `fn last(&self) -> Option<f64>` returning the value at the end of the
+   chain, or `None` for `Nil`. Walk with a reference cursor — no recursion, no
+   allocation. Acceptance: the canonical chain returns `Some(-3.0)`; `Nil` returns
+   `None`.
+
+:::details Hint
+
+For part 2: keep a `&ReadingList` cursor; on `Cons(_, tail)` move the cursor to
+`tail.as_ref()`; on `Nil` return the last head you saw. Track the head in a local
+`Option<f64>`.
+
+:::
+
+:::details Solution
+
+Reasoning for part 1: building prepends in reverse, so the chain reads
+`7.0, 21.5, -3.0`. The sum is the canonical 25.5; the length is 3; destructuring moves
+the tail box out, leaving head 7 and a tail summing to 18.5.
+
+Expected output:
+
+```text
+25.5
+3
+7
+18.5
+```
+
+Code for part 2:
+
+```rust
+impl ReadingList {
+    fn last(&self) -> Option<f64> {
+        let mut cursor = self;
+        let mut found = None;
+        loop {
+            match cursor {
+                ReadingList::Cons(head, tail) => {
+                    found = Some(*head);
+                    cursor = tail.as_ref();
+                }
+                ReadingList::Nil => return found,
+            }
+        }
+    }
+}
+```
+
+Notes: the cursor is a shared reference into the original allocation; each step
+reborrows deeper through the box, so no allocation and no recursion. `found` holds the
+most recent head; `Nil` ends the walk. On `Nil` from the start, `found` is still `None`.
+The recursive version is shorter but pays a stack frame per node — the linked-list page
+later in this Part shows why that matters for long chains.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This definition does not compile:
+
+```rust
+enum Chain {
+    Link(i32, Chain),
+    End,
+}
+
+fn main() {}
+```
+
+1. State the rule it breaks, in prose, and name the error code.
+2. Give the minimal fix.
+3. With the fix in place, write `fn sum(chain: &Chain) -> i32` and show that
+   `Link(7, Link(21, Link(-3, End)))` sums to 25.
+
+:::details Hint
+
+The compiler computes a type's size from its fields. What happens when a field's type
+is the type being computed? The fix inserts something whose size is known regardless
+of what it points to.
+
+:::
+
+:::details Solution
+
+1. Rule: a type cannot contain itself by value — the size computation never terminates
+   (`Link` needs an `i32` plus a whole `Chain`, which needs an `i32` plus a whole
+   `Chain`, and so on). The compiler reports E0072, recursive type has infinite size.
+   Trimmed diagnostic — the code is stable; the wording is paraphrased and flagged:
+
+```sh
+error[E0072]: recursive type `Chain` has infinite size
+help: insert some indirection (e.g., a `Box`, `Rc`, or `&`) to break the cycle
+```
+
+2. Minimal fix: box the recursive field.
+
+```rust
+enum Chain {
+    Link(i32, Box<Chain>),
+    End,
+}
+```
+
+3. The walk:
+
+```rust
+fn sum(chain: &Chain) -> i32 {
+    match chain {
+        Chain::Link(value, rest) => value + sum(rest),
+        Chain::End => 0,
+    }
+}
+
+fn main() {
+    let chain = Chain::Link(7, Box::new(Chain::Link(21, Box::new(Chain::Link(-3, Box::new(Chain::End))))));
+    println!("{}", sum(&chain));
+}
+```
+
+Expected output:
+
+```text
+25
+```
+
+Notes: `sum(rest)` reaches the next node through the box by auto-deref. The recursion
+depth is the chain length; the integers here are `i32`, so the sum prints as `25`, not
+`25.0`. A reference field (`&Chain`) would also break the cycle but demands a lifetime
+and an owner elsewhere — the box owns, which is what a standalone chain needs.
+
+:::
+
+## Exercise 6 ★★★ — The dangling return (debugging)
+
+This function does not compile:
+
+```rust
+fn make_label() -> &String {
+    let label = Box::new(String::from("A-1"));
+    &label
+}
+
+fn main() {
+    println!("{}", make_label());
+}
+```
+
+1. Explain the rejection in prose: who owns the allocation, and when does it die?
+2. Fix the signature so the caller receives an owned label, and give the program's
+   output.
+3. Name one alternative fix that also compiles, and its cost.
+
+:::details Hint
+
+The box is a local variable. Returning a reference into it does not extend its life.
+What could the function return instead of a borrow?
+
+:::
+
+:::details Solution
+
+1. Reasoning: `label` is a local box owning the heap allocation. Returning `&label`
+   (which reborrows as `&String` through the box) would hand out a reference to a
+   value owned by a local that drops at the end of the function — the allocation is
+   freed there, so the reference would dangle. The compiler rejects returning a
+   reference to a local variable; the heap location does not change who owns it.
+2. Return the box itself — ownership moves out:
+
+```rust
+fn make_label() -> Box<String> {
+    Box::new(String::from("A-1"))
+}
+
+fn main() {
+    let label = make_label();
+    println!("{label}");
+}
+```
+
+Expected output:
+
+```text
+A-1
+```
+
+3. Alternative: leak deliberately — `Box::leak(Box::new(String::from("A-1")))` returns
+   a `&'static mut str`-shaped reference that coerces to `&'static String`'s text; more
+   precisely, leak the `Box<String>` to get `&'static String`. It compiles because the
+   allocation is never freed. The cost is a permanent leak — acceptable only for
+   program-lifetime data, not as a general fix. Returning `String` directly (no box)
+   is the third valid answer: the value is already owned and movable.
+
+:::
+
+## Exercise 7 ★★★ — Shrink the enum (refactoring)
+
+A message type carries a rare large variant inline:
+
+```rust
+enum Message {
+    Text(String),
+    Inline([u8; 8192]),
+}
+
+impl Message {
+    fn len(&self) -> usize {
+        match self {
+            Message::Text(s) => s.len(),
+            Message::Inline(buf) => buf.len(),
+        }
+    }
+}
+```
+
+1. Measure `size_of::<Message>()` and report the number as an observation.
+2. Refactor so the large variant lives behind a box, keeping `len` working for both
+   variants. Acceptance: a program constructing `Text(String::from("A-1"))` and
+   `Inline(Box::new([0u8; 8192]))` prints `3`, then `8192`, then `smaller true`, where
+   the boolean compares the two enum sizes.
+3. State the trade-off and when the refactor wins.
+
+:::details Hint
+
+An enum is as large as its largest variant plus a tag. Replace the array field with
+`Box<[u8; 8192]>`; the match arm barely changes.
+
+:::
+
+:::details Solution
+
+Reasoning: every `Message` pays for the 8192-byte variant even when it holds a short
+string. Boxing the variant moves those bytes to the heap; the enum shrinks to
+pointer-plus-tag.
+
+Code:
+
+```rust
+use std::mem::size_of;
+
+enum Message {
+    Text(String),
+    Inline(Box<[u8; 8192]>),
+}
+
+impl Message {
+    fn len(&self) -> usize {
+        match self {
+            Message::Text(s) => s.len(),
+            Message::Inline(buf) => buf.len(),
+        }
+    }
+}
+
+fn main() {
+    let text = Message::Text(String::from("A-1"));
+    let inline = Message::Inline(Box::new([0u8; 8192]));
+    println!("{}", text.len());
+    println!("{}", inline.len());
+    println!("smaller {}", size_of::<Message>() < 8200);
+}
+```
+
+Expected output:
+
+```text
+3
+8192
+smaller true
+```
+
+Notes:
+
+1. The unboxed enum measures 8200 bytes on a typical 64-bit target (8192 plus tag and
+   padding); the boxed one measures 16. Both are implementation observations, not
+   guarantees — the boolean is the portable check.
+2. The `Inline` arm's `buf` is now `&Box<[u8; 8192]>`; `buf.len()` reaches the array by
+   auto-deref, so the body is unchanged.
+3. Trade-off: the boxed variant adds one allocation and one indirection when used. The
+   refactor wins when most values are the small variants and the large one is rare;
+   it loses when every value is large. Valid variants: `Box<[u8]>` with
+   `into_boxed_slice` for a runtime length, or a separate side table for the rare
+   payloads.
+
+:::
+
+## Exercise 8 ★★★★ — An owned pipeline (integrated, open-ended)
+
+Build an owned stage registry. The trait and two stages, reprinted complete:
+
+```rust
+trait Stage {
+    fn name(&self) -> &str;
+    fn apply(&self, data: &[f64]) -> Vec<f64>;
+}
+
+struct Scale(f64);
+struct DropNegatives;
+
+impl Stage for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+    fn apply(&self, data: &[f64]) -> Vec<f64> {
+        data.iter().map(|x| x * self.0).collect()
+    }
+}
+
+impl Stage for DropNegatives {
+    fn name(&self) -> &str {
+        "drop-negatives"
+    }
+    fn apply(&self, data: &[f64]) -> Vec<f64> {
+        data.iter().copied().filter(|x| *x >= 0.0).collect()
+    }
+}
+```
+
+Requirements:
+
+1. `fn registry() -> Vec<Box<dyn Stage>>` returning `Scale(2.0)` then `DropNegatives`,
+   in that order.
+2. `fn run(stages: &[Box<dyn Stage>], data: &[f64]) -> Vec<f64>` threading the data
+   through each stage and printing `[name] before -> after` per stage.
+3. `fn peak_len(stages: &[Box<dyn Stage>], data: &[f64]) -> usize` returning the
+   largest length seen at any point, including the input — one pass, no extra `Vec`
+   of lengths.
+4. No lifetime parameter anywhere. Explain why none is needed.
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let stages = registry();
+    println!("stages {}", stages.len());
+    let out = run(&stages, &[7.0, 21.5, -3.0]);
+    println!("{out:?}");
+    println!("peak {}", peak_len(&stages, &[7.0, 21.5, -3.0]));
+}
+```
+
+prints exactly:
+
+```text
+stages 2
+[scale] 3 -> 3
+[drop-negatives] 3 -> 2
+[14.0, 43.0]
+peak 3
+```
+
+:::details Hint
+
+The vector literal coerces each `Box<Concrete>` to `Box<dyn Stage>` because the return
+type asks for it. `peak_len` keeps a running maximum while re-applying the stages —
+the same walk as `run`, without the printing.
+
+:::
+
+:::details Solution
+
+Reasoning: the registry owns heterogeneous stages through uniform fat pointers; no
+borrows means no lifetimes. `run` and `peak_len` borrow the registry as a slice of
+boxes — the borrow-based boundary habit — so the owner stays with the caller.
+
+Code:
+
+```rust
+fn registry() -> Vec<Box<dyn Stage>> {
+    vec![Box::new(Scale(2.0)), Box::new(DropNegatives)]
+}
+
+fn run(stages: &[Box<dyn Stage>], data: &[f64]) -> Vec<f64> {
+    let mut data = data.to_vec();
+    for stage in stages {
+        let before = data.len();
+        data = stage.apply(&data);
+        println!("[{}] {} -> {}", stage.name(), before, data.len());
+    }
+    data
+}
+
+fn peak_len(stages: &[Box<dyn Stage>], data: &[f64]) -> usize {
+    let mut data = data.to_vec();
+    let mut peak = data.len();
+    for stage in stages {
+        data = stage.apply(&data);
+        if data.len() > peak {
+            peak = data.len();
+        }
+    }
+    peak
+}
+```
+
+Notes:
+
+1. The coercion happens at the `vec!` elements because the return type fixes
+   `Box<dyn Stage>`; an explicit `as Box<dyn Stage>` on the first element also works.
+2. No lifetime parameter is needed because nothing borrows: the vector owns the boxes,
+   the boxes own the stages, and the functions borrow the vector only for the call.
+3. `peak_len` re-applies the stages rather than storing lengths — one pass, O(1) extra
+   space beyond the working buffer. For the canonical data the peak is the input
+   length 3. Valid variants: folding over the registry with an accumulator pair;
+   collecting lengths into a `Vec` and taking the max (simpler, but an extra
+   allocation the task forbids). The owned design costs one allocation per stage plus
+   dynamic dispatch; it buys runtime registration with no borrow bookkeeping.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate `Box`'s documented behavior from its layout choices;
+- [ ] construct, mutate and unbox a boxed value with the right deref forms;
+- [ ] predict cheap moves and name when the allocation is freed;
+- [ ] predict recursive-list output and implement a cursor walk;
+- [ ] diagnose E0072 and insert the indirection that fixes it;
+- [ ] debug a dangling-return bug and return ownership instead;
+- [ ] refactor a large enum variant behind a box and state the trade-off; and
+- [ ] build an owned heterogeneous registry with a one-pass algorithm over it.

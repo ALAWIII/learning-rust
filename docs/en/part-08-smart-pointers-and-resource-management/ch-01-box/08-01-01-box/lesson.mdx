@@ -1,0 +1,819 @@
+---
+title: Box
+description: The owning smart pointer — heap allocation and single ownership, cheap moves with stable addresses, recursive types, owned trait objects, Box<dyn Error>, and deliberate leaks.
+page_id: 08.01.01
+location: Part 8 · Smart Pointers and Resource Management → 1 · Box
+tier: Core
+Prerequisites: 07.11.01 — Mini-project P5:Plugin Engine
+time: "~60 min lesson + ~70 min exercises"
+format: Code and traces — you predict ownership and sizes, then observe them
+---
+
+# Box
+
+A reference borrows; it never owns. Until now every owner in this book has been a stack
+binding or a collection that owns its elements. `Box<T>` adds the missing piece: an
+owning pointer to a single heap allocation. It is the simplest smart pointer in the
+standard library — no counts, no runtime borrow flags, no tricks — and it discharges
+three promises this book has been carrying: the owned plugin registry named at the end
+of the plugin-engine project, the `Box<dyn Error>` seam listed back in the error-types
+chapter, and the `'static`-from-deliberate-leaks note in the lifetimes chapter. Nothing
+about ownership changes: a box has exactly one owner, moves like every owned value, and
+frees its allocation when it drops.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what `Box<T>` adds over `&T` and over plain stack ownership, and what it costs.
+2. Describe the box layout and why moving a box is cheap and leaves the heap address unchanged.
+3. Build a recursive type with `Box` indirection and explain why the unboxed form is rejected.
+4. Own trait objects in a heterogeneous collection, and upgrade P5's borrowed registry to `Vec<Box<dyn Plugin>>` without changing a printed message.
+5. Use `Box<dyn Error>` as the application error seam and say when a typed enum is still the right choice.
+6. Choose between early release with `drop` and deliberate leaking with `Box::leak`.
+7. Decide when `Box` is the right owner — and when `&T`, `T` or `Vec<T>` already is.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. Where a program prints
+sizes or addresses, the page flags which parts are guarantees and which are observations
+of your toolchain; check the guarantees exactly and treat the rest as numbers to verify.
+Two deliberate restrictions: no `Drop` impls are written here — the Drop page later in
+this Part owns them — and deref coercion stays the reading shape you already know; the
+next page opens the mechanism. Shared ownership with `Rc` comes later in this Part.
+
+:::
+
+## 1. Why references were not enough
+
+Three walls, each one a program the compiler rejects:
+
+1. Returning a reference to a freshly built value. The owner dies at the end of the
+   function, so the reference would dangle. You have returned owned values instead —
+   but sometimes the value is unsized, or huge, or must outlive every local scope.
+2. A type that contains itself. A chain of readings where each node holds the rest of
+   the chain: `enum Chain { Link(f64, Chain), End }`. The size computation never
+   terminates, and the compiler rejects the definition before you can even write `main`.
+3. A collection of trait objects. `Vec<dyn Plugin>` does not compile: `Vec` needs
+   `Sized` elements, and a trait object is a dynamically sized type. The plugin engine
+   solved this with borrowed trait objects — `&dyn Plugin` — which are sized pointers.
+   But the registry borrowed; the engine could not own its plugins.
+
+Each wall has the same shape: you need ownership of a value whose size is unknown,
+awkward, or recursive — through a pointer whose size is known. That is `Box<T>`.
+
+How other languages approach this: in C you would reach for `malloc` and `free` and
+hand-maintain the discipline — who frees, when, exactly once. In garbage-collected
+languages essentially every object is heap-allocated behind a reference and the runtime
+reclaims it later, at the cost of a runtime layer. Rust makes the heap explicit and
+opt-in: values are stack values by default, `Box::new` moves one to the heap, and the
+compiler — not a collector, not your discipline — frees it when the owner dies.
+
+`Box` is not a language feature with special syntax. It is a library type with two
+compiler-supported hooks: dereferencing and cleanup. The allocation happens in `new`;
+the deallocation happens at drop; everything else is ordinary ownership.
+
+## 2. Mental model: one pointer, one allocation
+
+A `Box<T>` value is a single pointer that owns one heap allocation holding a `T`. The
+stack holds the pointer; the heap holds the value:
+
+```mermaid
+flowchart LR
+    S["readings: Box of Vec of f64 (stack pointer)"] -->|"owns"| H["heap allocation: the Vec header"]
+    H --> B["the Vec's own heap buffer"]
+    B --> E0["7.0"]
+    B --> E1["21.5"]
+    B --> E2["-3.0"]
+```
+
+The box owns the `Vec` header; the `Vec` owns its buffer — two allocations, two owners,
+each with exactly one owner. When the box drops, the `Vec` drops first, then the box's
+allocation is freed.
+
+Four facts to hold on to:
+
+1. The box is the pointer. The value lives on the heap.
+2. Moving the box moves the pointer. The heap allocation does not move.
+3. Dropping the box drops the contents, then frees the allocation. Exactly once.
+4. Borrowing through the box — `&*b`, `&mut *b` — follows the usual aliasing XOR
+   mutability rules. The box changes where the value lives, not who may access it.
+
+The contract, separated from the choices:
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `Box::new(x)` allocates and places `x` on the heap | Documented behavior |
+| 2 | Moving a box transfers ownership; the allocation is untouched | Ownership semantics |
+| 3 | Dropping the box drops the contents and frees the allocation, exactly once | Language + library contract |
+| 4 | For sized `T`, `Box<T>` is the size of one pointer; `Option<Box<T>>` fits in the same space | Implementation detail — reliable in practice, not an ABI promise |
+| 5 | The allocation's address, the allocator's behavior | Implementation detail |
+
+For unsized `T` — `dyn Trait`, `[T]`, `str` — the box is a fat pointer, exactly like the
+references you met in the trait-objects page: an address plus metadata. `Box<dyn Stage>`
+carries a vtable pointer; `Box<[f64]>` carries a length. The `Sized` problem is solved
+because the pointer is sized even when the pointee is not.
+
+## 3. Mechanics: new, deref, mutate
+
+Program A boxes a scalar, reads it, writes it:
+
+```rust
+fn main() {
+    let mut b = Box::new(7.0);
+    println!("{b}");
+    println!("{}", *b);
+    *b = 21.5;
+    println!("{}", *b + 1.0);
+}
+```
+
+Expected output:
+
+```text
+7
+7
+22.5
+```
+
+`Box::new(7.0)` allocates and moves the value in. `*b` is the place on the heap: read it,
+assign through it (the binding needs `mut`), use it in arithmetic. The first line prints
+`7`, not `7.0`, because `Display` for the box forwards to the `f64` — the same omission
+of the trailing `.0` you saw with `Vec` elements. Boxing a lone scalar is a teaching
+toy, not a habit; the real uses start in §7.
+
+For a non-`Copy` value, `*b` can also move the contents out:
+
+```rust
+fn main() {
+    let b = Box::new(String::from("A-1"));
+    let s: String = *b;
+    println!("{s}");
+}
+```
+
+This prints `A-1`. The `String` moves out of the box; the box is consumed and its
+allocation freed; the string's own buffer survives in `s`. Moving out of a box is a
+special case the compiler supports for `Box` alone — it knows how to free the allocation
+after the contents leave. You cannot do this with `&T` or `&mut T`.
+
+Method calls reach through the box automatically: `b.len()` on a `Box<String>` calls
+`String::len`. That is the auto-deref reading shape you have used since `Vec`; the next
+page explains the mechanism.
+
+## 4. A boxed String: methods reach through
+
+Program B builds a label, mutates it through the box, then takes the value out:
+
+```rust
+fn main() {
+    let mut label = Box::new(String::from("A-1"));
+    label.push_str(" restock");
+    println!("{label}");
+    println!("len {}", label.len());
+    let owned: String = *label;
+    println!("{owned}");
+}
+```
+
+Expected output:
+
+```text
+A-1 restock
+len 11
+A-1 restock
+```
+
+`push_str` and `len` are `String` methods; the box forwards them. `"A-1 restock"` is
+nine bytes — count them. The last move takes the `String` out; `label` is unusable
+afterwards, and the box's allocation is already freed while the string lives on in
+`owned`. Two allocations existed for a moment (the box's and the string's buffer);
+after the move, one remains.
+
+## 5. Moves, addresses, and release
+
+Program C tracks the heap address across a round trip through a function:
+
+```rust
+use std::ptr::addr_of;
+
+fn sum_readings(readings: Box<Vec<f64>>) -> Box<Vec<f64>> {
+    let mut total = 0.0;
+    for value in readings.iter() {
+        total += *value;
+    }
+    println!("{total}");
+    readings
+}
+
+fn main() {
+    let readings = Box::new(vec![7.0, 21.5, -3.0]);
+    let before = addr_of!(*readings);
+    let readings = sum_readings(readings);
+    let after = addr_of!(*readings);
+    println!("{}", before == after);
+}
+```
+
+Expected output:
+
+```text
+25.5
+true
+```
+
+The box moves into the function and back out — two moves — and the allocation never
+moves: `true` is the point. `addr_of!(*readings)` takes the address of the boxed place
+as a raw pointer; we only print and compare it. Raw pointers themselves are Part 13
+material; nothing here dereferences one. The addresses themselves vary per run and are
+implementation details; their equality across the moves is the semantic guarantee.
+
+This is the cheap-move property: moving a `Box<Vec<f64>>` copies one pointer, no matter
+how large the buffer is. Moving the `Vec` itself copies its three-word header — also
+cheap, and its buffer also stays put. The box's distinctive wins are ownership of unsized
+values and a stable address for the value itself, not just its buffer.
+
+Program D releases early, and scopes a value:
+
+```rust
+fn main() {
+    let buffer = Box::new(vec![0u8; 1_000_000]);
+    println!("allocated {}", buffer.len());
+    drop(buffer);
+    println!("released");
+    {
+        let scoped = Box::new(String::from("A-1"));
+        println!("{scoped}");
+    }
+    println!("scoped gone");
+}
+```
+
+Expected output:
+
+```text
+allocated 1000000
+released
+A-1
+scoped gone
+```
+
+`drop` is `std::mem::drop`, a safe function in the prelude that takes its argument by
+value. The value moves in and drops at the end of `drop`'s body — immediately. No magic
+syntax, no `Drop` impl written here; the cleanup is the value's normal cleanup, run
+early because you moved the value into a function that ends now. The block does the
+same thing at scope end: `scoped` drops at the closing brace, before `scoped gone`
+prints. The Drop page makes this ordering observable with printing guards; here you
+take the ordering on contract.
+
+## 6. Deliberate leaks: `Box::leak` and `'static`
+
+The lifetimes chapter promised that `'static` references can come from deliberate
+leaks. Here is the mechanism:
+
+```rust
+fn banner(text: &'static str) {
+    println!("banner: {text}");
+}
+
+fn main() {
+    let leaked: &'static mut str = Box::leak(String::from("A-1").into_boxed_str());
+    banner(leaked);
+    println!("{leaked}");
+}
+```
+
+Expected output:
+
+```text
+banner: A-1
+A-1
+```
+
+`Box::leak` consumes the box and returns a mutable reference with an unbounded lifetime
+— you may choose `'static`, because nothing will ever free the allocation. The reference
+is valid for the rest of the program run. `into_boxed_str` converts the `String` into a
+`Box<str>` — an exact-fit, fat-pointer box over the text — and the leak hands back a
+`&'static mut str`, which reborrows as the `&'static str` that `banner` wants.
+
+:::warning A leak is a one-way trade
+
+The memory is never reclaimed. That is safe — a memory leak is wasteful, not undefined
+behavior, exactly as the bug-class taxonomy said — but it is a deliberate spend of
+memory for a `'static` lifetime. Use it for a bounded set of program-lifetime values
+(configuration, registries), never as a way to silence the borrow checker on a path
+that runs repeatedly.
+
+:::
+
+## 7. Recursive types
+
+A recursive type has values that contain values of the same type. A chain of readings:
+each node holds one reading and the rest of the chain. Without indirection:
+
+```rust
+enum ReadingList {
+    Cons(f64, ReadingList),
+    Nil,
+}
+
+fn main() {}
+```
+
+The compiler rejects the definition. Trimmed diagnostic — the error code is stable; the
+wording is paraphrased and flagged, cross-checked against the Book's cons-list transcript:
+
+```sh
+error[E0072]: recursive type `ReadingList` has infinite size
+help: insert some indirection (e.g., a `Box`, `Rc`, or `&`) to break the cycle
+```
+
+The size computation never terminates: a `Cons` needs an `f64` plus a whole
+`ReadingList`, which needs an `f64` plus a whole `ReadingList`, and so on. Insert a box
+and the cycle breaks: a `Box<ReadingList>` is one pointer, whatever it points to.
+
+Program E builds the readings datum as a chain and walks it:
+
+```rust
+enum ReadingList {
+    Cons(f64, Box<ReadingList>),
+    Nil,
+}
+
+impl ReadingList {
+    fn sum(&self) -> f64 {
+        match self {
+            ReadingList::Cons(head, tail) => head + tail.sum(),
+            ReadingList::Nil => 0.0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            ReadingList::Cons(_, tail) => 1 + tail.len(),
+            ReadingList::Nil => 0,
+        }
+    }
+}
+
+fn main() {
+    let mut list = ReadingList::Nil;
+    for value in [7.0, 21.5, -3.0].iter().rev() {
+        list = ReadingList::Cons(*value, Box::new(list));
+    }
+    println!("{}", list.sum());
+    println!("{}", list.len());
+    let ReadingList::Cons(head, tail) = list else {
+        unreachable!()
+    };
+    println!("{head}");
+    println!("{}", tail.sum());
+}
+```
+
+Expected output:
+
+```text
+25.5
+3
+7
+18.5
+```
+
+Three things to notice:
+
+1. Building prepends: each step moves the old chain into a new box. The array is walked
+   in reverse so the chain reads `7.0, 21.5, -3.0` front to back.
+2. `sum` and `len` recurse through the box; `tail.sum()` reaches the next node by
+   auto-deref. The recursion depth is the chain length — a very long chain can overflow
+   the stack. The linked-list page later in this Part shows that failure and the fix.
+3. The `let else` destructures `list`, moving the tail box out — the move-out-of-box
+   special case from §3, applied to an enum field. `head` is `Copy`; `tail` is the rest
+   of the chain, now owned on its own. `list` itself is consumed.
+
+`Vec` is still the default sequence. Reach for a recursive shape when the structure
+itself is recursive — the trees and lists later in this Part — not for flat data.
+
+## 8. Owning trait objects: the registry upgrade
+
+The plugin engine's registry was an ordered slice of borrowed trait objects:
+`&'a [&'a dyn Plugin]`, with the caller owning the plugins. That was the right shape
+while `Box` was closed. The owned upgrade was named there; this is it.
+
+| # | P5 element | After the upgrade | Effect |
+| --- | --- | --- | --- |
+| 1 | `registry: &'a [&'a dyn Plugin]` | `registry: Vec<Box<dyn Plugin>>` | the engine owns its plugins |
+| 2 | `Engine<'a>` | `Engine` | no borrows, no lifetime parameter |
+| 3 | `Engine::new(registry: &'a [&'a dyn Plugin])` | `Engine::new() -> Engine` plus `register` | stages can arrive at runtime |
+| 4 | the run loop over `&dyn Plugin` | the same loop over `&Box<dyn Plugin>` | auto-deref; body unchanged |
+| 5 | report text and every message | unchanged | the contract survives |
+
+Method-level before/after:
+
+```rust
+// Before: the caller owns the plugins; the engine borrows them.
+impl<'a> Engine<'a> {
+    fn new(registry: &'a [&'a dyn Plugin]) -> Engine<'a> { /* ... */ }
+}
+
+// After: the engine owns the plugins; no lifetime parameter remains.
+impl Engine {
+    fn new() -> Engine { /* ... */ }
+    fn register(&mut self, plugin: Box<dyn Plugin>) { /* ... */ }
+}
+```
+
+Program F is the idea standalone, stripped to the registry mechanics — plain stages
+stand in for P5's full plugin surface so the demo fits on one page; in P5 itself the
+`Plugin` trait, the `Batch` validation and the error layering remain as they were:
+
+```rust
+trait Stage {
+    fn name(&self) -> &str;
+    fn apply(&self, data: &[f64]) -> Vec<f64>;
+}
+
+struct Scale(f64);
+struct DropNegatives;
+
+impl Stage for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+    fn apply(&self, data: &[f64]) -> Vec<f64> {
+        data.iter().map(|x| x * self.0).collect()
+    }
+}
+
+impl Stage for DropNegatives {
+    fn name(&self) -> &str {
+        "drop-negatives"
+    }
+    fn apply(&self, data: &[f64]) -> Vec<f64> {
+        data.iter().copied().filter(|x| *x >= 0.0).collect()
+    }
+}
+
+struct Engine {
+    registry: Vec<Box<dyn Stage>>,
+}
+
+impl Engine {
+    fn new() -> Engine {
+        Engine { registry: Vec::new() }
+    }
+
+    fn register(&mut self, stage: Box<dyn Stage>) {
+        self.registry.push(stage);
+    }
+
+    fn run(&self, data: &[f64]) -> Vec<f64> {
+        let mut data = data.to_vec();
+        for stage in &self.registry {
+            let before = data.len();
+            data = stage.apply(&data);
+            println!("[{}] {} -> {}", stage.name(), before, data.len());
+        }
+        data
+    }
+}
+
+fn main() {
+    let mut engine = Engine::new();
+    engine.register(Box::new(Scale(2.0)));
+    engine.register(Box::new(DropNegatives));
+    let out = engine.run(&[7.0, 21.5, -3.0]);
+    println!("{out:?}");
+    let total: f64 = out.iter().sum();
+    println!("count {}", out.len());
+    println!("total {total}");
+}
+```
+
+Expected output:
+
+```text
+[scale] 3 -> 3
+[drop-negatives] 3 -> 2
+[14.0, 43.0]
+count 2
+total 57
+```
+
+Same stages, same order, same totals as P5's canonical pipeline. What changed is
+ownership: `register` takes a `Box<dyn Stage>` — the coercion from `Box<Scale>` happens
+at the call, because the parameter type asks for it — and the vector owns heterogeneous
+values through uniform fat pointers. `for stage in &self.registry` yields
+`&Box<dyn Stage>`; `stage.apply` reaches the trait object by auto-deref and dispatches
+through the vtable, exactly as the borrowed registry did.
+
+The trade-off: one allocation per plugin, plus the dynamic dispatch you already priced
+in the trait-objects page. What you buy is an engine that can accept stages at runtime
+— from a configuration loop, say — without borrowing anything from anyone. Shared
+ownership of one plugin by several engines is a different tool (`Rc`, later in this
+Part); `Box` is single ownership.
+
+## 9. `Box<dyn Error>`: the application seam
+
+The error-types chapter listed `Box<dyn Error>` and deferred it while owning pointers
+were closed. It is a trait object like any other: `dyn Error` erases the concrete error
+type behind the `Error` interface — `Display`, `Debug`, `source()` — and the box owns it.
+
+The piece that makes it ergonomic is a blanket conversion in std: every error type
+implementing `Error` (plus the `Send + Sync` auto traits and `'static`) converts into
+`Box<dyn Error>` through `From`. So `?` in a function returning
+`Result<T, Box<dyn Error>>` accepts any such error, converting on the way out.
+
+Program G unifies three error types — two from std, one ours — in one signature:
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber(std::num::ParseFloatError),
+}
+
+impl fmt::Display for ReadingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadingError::Empty => write!(f, "empty input"),
+            ReadingError::NotANumber(_) => write!(f, "not a number"),
+        }
+    }
+}
+
+impl Error for ReadingError {}
+
+fn parse_reading(text: &str) -> Result<f64, ReadingError> {
+    if text.is_empty() {
+        return Err(ReadingError::Empty);
+    }
+    text.parse::<f64>().map_err(ReadingError::NotANumber)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let value = parse_reading("21.5")?;
+    let count: u32 = "3".parse()?;
+    println!("{value} x {count} = {}", value * count as f64);
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+21.5 x 3 = 64.5
+```
+
+`parse_reading` keeps its typed enum — callers can still match `Empty` versus
+`NotANumber`. In `main`, the first `?` converts `ReadingError` into `Box<dyn Error>`;
+the second converts `ParseIntError`. One signature, three error types, no `From` impls
+written by hand. `main` returning `Result<(), Box<dyn Error>>` is the same
+`Termination` contract you already know: `Ok(())` exits zero; an `Err` is reported via
+`Debug` and exits nonzero.
+
+The cost is the erasure: once boxed, the concrete type is gone from the signature.
+Callers cannot match variants; downcasting back to a concrete type exists, but needing
+it is a sign the seam was drawn in the wrong place. The library-versus-application
+strategy from the error-strategy pages stands:
+
+1. Libraries return typed enums. Callers match variants; the variants are the API.
+2. Applications may erase at the seam, where the only consumer is a report.
+   `Box<dyn Error>` is the std-only seam: zero dependencies, no context attachment.
+3. `anyhow::Error` is the same erasure plus context chains and reporting ergonomics.
+   Choose it when you want `.context()` at each layer; choose `Box<dyn Error>` when you
+   want nothing but std.
+
+| # | Property | `Box<dyn Error>` | `anyhow::Error` |
+| --- | --- | --- | --- |
+| 1 | Dependency | none (std) | anyhow crate |
+| 2 | Context attachment | none built in | `.context()` / `.with_context()` |
+| 3 | Conversion | blanket `From` for `Error` types; also from `&str` / `String` | `From` for `Error` types; macros |
+| 4 | Matching variants | erased | erased |
+
+One more std convenience, and a caution: `Box<dyn Error>` also converts from `&str` and
+`String`, so `Err("bad input".into())` compiles in such a function. It is a shortcut
+back to stringly-typed errors — the text-comparison anti-pattern — and this book does
+not use it.
+
+## 10. Engineering notes
+
+Choosing an owner:
+
+| # | Need | Reach for |
+| --- | --- | --- |
+| 1 | read-only access | `&T` |
+| 2 | mutate in place | `&mut T` |
+| 3 | own a sized value | `T` — moves are already cheap for header types |
+| 4 | own an unsized value (`dyn Trait`, `[T]`, `str`) | `Box<T>` |
+| 5 | break a recursive type | `Box<T>` in the recursive field |
+| 6 | many owners, one thread | `Rc<T>` — later in this Part |
+| 7 | many owners across threads | `Arc<T>` — Part 10 |
+
+Program H measures the pointer-width claims and the large-variant lever:
+
+```rust
+use std::mem::size_of;
+
+enum Message {
+    Text(String),
+    Inline([u8; 8192]),
+}
+
+enum SmallMessage {
+    Text(String),
+    Inline(Box<[u8; 8192]>),
+}
+
+fn main() {
+    println!("{}", size_of::<Box<f64>>() == size_of::<usize>());
+    println!("{}", size_of::<Box<[f64; 1024]>>() == size_of::<usize>());
+    println!("{}", size_of::<Option<Box<f64>>>() == size_of::<usize>());
+    println!("{} {}", size_of::<Message>(), size_of::<SmallMessage>());
+}
+```
+
+Representative output — hand-derived, not compiled. The three booleans are the
+pointer-width and niche claims; they hold on current toolchains but are implementation
+details, not ABI promises. The size pair is a typical 64-bit observation: the enum is
+as large as its largest variant plus a tag, and boxing the big variant moves those
+bytes to the heap. Your numbers may differ; the shrink is the point.
+
+```text
+true
+true
+true
+8200 24
+```
+
+Boxing the large variant is a real lever: every `SmallMessage` is pointer-plus-tag
+sized, and only the rare `Inline` pays an allocation. It is a trade, not a free win —
+the boxed variant adds an allocation and an indirection when it is used. Measure your
+own types before reaching for it.
+
+Two more shapes worth knowing:
+
+1. `Box<str>` and `Box<[T]>` are exact-fit owned slices: `String::into_boxed_str` and
+   `Vec::into_boxed_slice` drop the spare capacity and the growth machinery. They are
+   fat pointers (address plus length), immutable in length, and smaller on the stack
+   than their growable cousins. Use them for long-lived frozen data; the conversion
+   may shrink the allocation.
+2. `Box<T>` carries an allocator parameter, defaulting to `Global` — the same reading
+   shape you saw on `Vec`. Choosing a built-in allocator (`Box::new_in(value, System)`)
+   is safe on the current toolchain; writing a custom allocator requires `unsafe` and
+   belongs to Part 13. This page uses the default everywhere.
+
+And the boundary habit from the ownership-contracts page still holds: a function that
+only reads should take `&T` or `&[T]`, not `Box<T>` — taking a box demands ownership and
+an allocation the caller may not have. Return `Box<T>` when the callee builds an owned,
+unsized or recursive value; otherwise return the value.
+
+## 11. Common misconceptions
+
+:::warning Box is just a reference with extra steps
+
+A reference borrows and never frees. A box owns: it allocates in `new` and frees at
+drop. `&T` and `Box<T>` differ in ownership, not in syntax sugar.
+
+:::
+
+:::warning Box bypasses the borrow checker
+
+It does not. A box has one owner; borrows into it follow aliasing XOR mutability; you
+cannot hold a borrow into the box and then move the box. The box changes where the
+value lives, not the rules.
+
+:::
+
+:::warning Moving a boxed value copies the heap data
+
+Moving a box copies the pointer. The allocation stays put — Program C's `true`. The
+source binding becomes unusable, exactly like any move.
+
+:::
+
+:::warning Box every large value for speed
+
+Moves of header types like `Vec` and `String` are already cheap. Boxing adds an
+allocation and an indirection on every access. Box for ownership of unsized values,
+recursive types, or a measured size win — not by default.
+
+:::
+
+:::warning `Box<dyn Error>` keeps matching possible
+
+The concrete type is erased. Callers cannot match variants; downcasting is an escape
+hatch, not a design. Libraries keep typed enums; box at the application seam.
+
+:::
+
+:::warning Box::leak is undefined behavior
+
+Leaking is safe. The memory stays allocated and valid forever; the reference is truly
+`'static`. It is wasteful, not unsound — the memory-leak row of the bug taxonomy.
+
+:::
+
+:::warning drop(x) is special cleanup syntax
+
+`drop` is an ordinary safe function taking its argument by value. The value drops when
+`drop`'s parameter goes out of scope — immediately. No compiler magic beyond the
+usual move and scope-end rules.
+
+:::
+
+## 12. Summary
+
+- `Box<T>` is single ownership on the heap: one pointer, one allocation, freed exactly
+  once when the box drops. No runtime layer.
+- Moving a box moves the pointer; the heap address is stable. `*b` reads, writes, and
+  — for non-`Copy` values — moves the contents out, consuming the box.
+- Recursive types need indirection: the unboxed form is E0072, infinite size; a boxed
+  field breaks the cycle because a pointer has a known size.
+- `Box<dyn Trait>` owns trait objects, enabling heterogeneous owned collections —
+  P5's registry upgrades to `Vec<Box<dyn Plugin>>` with no lifetime parameter and no
+  message changes.
+- `Box<dyn Error>` is the std application error seam: a blanket `From` makes `?`
+  unify any error type. Libraries keep typed enums; the erasure costs matching.
+- Release early with `drop`; leak deliberately with `Box::leak` when a `'static`
+  reference is worth the memory.
+- For sized `T` the box is one pointer wide in practice; boxing a large enum variant
+  shrinks the enum. Both are observations to measure, not ABI promises.
+
+### Self-check
+
+1. What does `Box::new` do that `Vec::new` does not?
+
+:::details Solution
+
+`Box::new` allocates immediately and moves the value onto the heap.
+`Vec::new` performs no allocation until the first push — its capacity starts at 0.
+Both are owned values; the difference is when the allocation happens.
+
+:::
+
+2. Why is `enum Chain { Link(i32, Chain), End }` rejected, and what is the minimal fix?
+
+:::details Solution
+
+The size computation recurses forever: a `Link` needs an `i32` plus a whole `Chain`.
+The compiler reports infinite size (E0072).
+Box the recursive field: `Link(i32, Box<Chain>)`. The box is one pointer, so the
+size computation terminates.
+
+:::
+
+3. After `let b = Box::new(String::from("A-1")); let c = b;`, what moved, and what can you still use?
+
+:::details Solution
+
+Only the pointer moved; the heap allocation is untouched.
+`b` is unusable — a move invalidates the source binding.
+`c` owns the box and will free the allocation when it drops.
+
+:::
+
+4. Why does `Vec<Box<dyn Stage>>` compile when `Vec<dyn Stage>` does not?
+
+:::details Solution
+
+`dyn Stage` is unsized; `Vec` requires `Sized` elements.
+`Box<dyn Stage>` is a sized fat pointer (address plus vtable pointer), so the vector
+stores uniform pointers while the heap holds heterogeneous values.
+
+:::
+
+5. When is `Box<dyn Error>` the right error type, and what does it cost?
+
+:::details Solution
+
+At an application seam where the only consumer is a report: the blanket `From` lets
+`?` unify any error type with no hand-written conversions.
+The cost is erasure — callers cannot match variants — plus an allocation per boxed
+error. Libraries should keep typed enums.
+
+:::
+
+6. What does `drop(buffer)` actually do?
+
+:::details Solution
+
+It calls `std::mem::drop`, a safe function taking its argument by value.
+The value moves into the parameter and drops at the end of `drop`'s body — immediately.
+The cleanup is the value's normal cleanup; no special syntax is involved.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: Box](https://doc.rust-lang.org/std/boxed/struct.Box.html) — the primary source: unique ownership, dereferencing, `leak`, the allocator parameter, and the layout notes this page flags as implementation details.
+- [The Book, ch. 15.1: Using Box to Point to Data on the Heap](https://doc.rust-lang.org/book/ch15-01-box.html) — tutorial framing of the cons list and the E0072 transcript cross-checked here.
+- [Reference: Destructors](https://doc.rust-lang.org/reference/destructors.html) — the scope-end and exactly-once rules behind §5.
+- [Reference: Trait objects](https://doc.rust-lang.org/reference/types/trait-object.html) — why trait objects are unsized and live behind pointers, with vtables.
+- [Reference: Type layout](https://doc.rust-lang.org/reference/type-layout.html) — what the default representation does and does not promise about sizes.
+- [std: Error](https://doc.rust-lang.org/std/error/trait.Error.html) — the trait behind `Box<dyn Error>`, including `source()` and downcasting.
+- [The Book, ch. 9.2: Recoverable Errors with Result](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) — `main` returning `Result<(), Box<dyn Error>>` and the exit-code contract.
