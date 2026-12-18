@@ -1,0 +1,798 @@
+---
+title: Drop and RAII
+description: Deterministic cleanup — writing Drop impls, the order rules, why Copy and partial moves are rejected, drop flags, take and replace and swap, and RAII guards.
+page_id: 08.03.01
+location: Part 8 · Smart Pointers and Resource Management → 3 · Drop
+tier: Core
+Prerequisites: 08.02.01 — Deref
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you predict cleanup order, then observe it
+---
+
+# Drop and RAII
+
+Since the ownership rules you have read one promise repeatedly: a value is cleaned up
+when its owner goes out of scope. Until now that cleanup was invisible — `String` and
+`Vec` freed their buffers through library code you never wrote. This page opens the
+mechanism. `Drop` is the trait you implement to run code at that moment, and the
+compiler's order rules decide when. With it comes RAII: the design where holding a value
+*is* holding a resource, and releasing the value releases the resource — no `close`, no
+`finally`, no discipline. Three restrictions lift here: you may write `Drop` impls, and
+you may use `Option::take`/`replace` and `mem::take`/`replace`/`swap`. `mem::drop` you
+have already used on the Box page; here you see exactly what it does.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Write a `Drop` impl and say when it runs relative to its fields' cleanup.
+2. Predict cleanup order for locals, struct fields, tuples and nested combinations.
+3. Explain why `Copy` and `Drop` are mutually exclusive, and why moving a field out of a
+   `Drop` type is rejected.
+4. Separate the exactly-once guarantee from the drop-flag machinery that implements it.
+5. Release early with `drop`, and recognize the two spellings that silently do nothing.
+6. Move a value out from behind `&mut` with `take`, `replace` and `swap`.
+7. Build an RAII guard that restores state on every exit path, and bind it correctly.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder on this page. The printing guards below make
+cleanup order observable; the order itself is a language rule, not an artifact of
+printing. Still closed here: `Rc` and `RefCell` (the next pages in this Part),
+`ManuallyDrop` and raw pointers (Part 13), threads (Part 10), and file I/O — so the
+guards here restore in-memory state, and real file guards arrive with the I/O page.
+
+:::
+
+## 1. Why cleanup needs a rule
+
+Every program that acquires something must give it back: memory, a file handle, a lock,
+a temporary change to shared state. Three traditions:
+
+1. Manual pairing. In C you write `malloc` and `free`, `fopen` and `fclose`, and every
+   early return, every error branch and every panic-like escape is a chance to forget
+   one. The discipline is real and it is fallible.
+2. Garbage collection. The runtime reclaims memory eventually. Finalizers, where they
+   exist, run at a time you do not control and possibly never — so they are the wrong
+   tool for anything scarce, like a file descriptor.
+3. RAII — resource acquisition is initialization. The resource is tied to a value's
+   lifetime; leaving the scope releases it, on every path, including unwinding. C++
+   destructors work this way, and so does Rust.
+
+Rust's version differs from C++ in one decisive respect: the compiler also enforces who
+may *use* the value while it is alive. A C++ destructor can run while a dangling
+reference to the object survives elsewhere; in Rust the borrow checker has already
+proved no such reference exists. Cleanup and access control are the same system.
+
+That is why this page belongs in the smart-pointer Part rather than back in the
+ownership chapters: `Box` frees its allocation through this mechanism, and the `Rc`,
+`RefCell` and lock guards ahead are all types whose `Drop` does the interesting work.
+
+## 2. Mental model: two phases, one scope
+
+A destructor is not one action. The Reference defines it as two phases, in order:
+
+1. If the type implements `Drop`, call its `drop` method — your code, taking `&mut self`.
+2. Then run the destructor of each field, recursively.
+
+So your `drop` body sees the value still whole: every field is alive and readable while
+it runs. Only afterwards do the fields clean themselves up.
+
+Each variable belongs to a *drop scope*. Leaving the scope drops its variables in
+reverse order of declaration. The rules, all from the Reference:
+
+| # | Rule | Status |
+| --- | --- | --- |
+| 1 | Locals drop in reverse declaration order at scope exit | Language rule |
+| 2 | Struct fields drop in declaration order, after the owner's `drop` | Language rule |
+| 3 | The active enum variant's fields drop in declaration order | Language rule |
+| 4 | Tuple elements drop in order, first to last | Language rule |
+| 5 | Array and owned-slice elements drop first to last | Language rule |
+| 6 | Function parameters drop after the body's locals, in reverse parameter order | Language rule |
+| 7 | A trait object runs the underlying concrete type's destructor | Language rule |
+| 8 | Closure captures drop in an unspecified order | Unspecified — do not rely on it |
+| 9 | `Vec` element drop order | Unspecified — std declines to promise it |
+| 10 | How the compiler tracks whether a value still needs dropping | Implementation detail |
+
+Rows 5 and 9 are not a contradiction: an owned slice's elements are dropped by language
+rule, while `Vec` is a library type whose own documentation declines to promise an
+order. Program against the promise you actually have.
+
+Row 7 is worth naming after the Box page: dropping a `Box<dyn Stage>` runs the concrete
+stage's destructor, even though the code that drops it does not know the concrete type.
+
+## 3. Writing a Drop impl
+
+Program A is the smallest observable destructor:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let _a = Tag("A-1");
+    println!("work");
+    let _b = Tag("B-2");
+    println!("more work");
+}
+```
+
+Expected output:
+
+```text
+work
+more work
+drop B-2
+drop A-1
+```
+
+Three details in nine lines. The receiver is `&mut self` — you get exclusive access to
+a still-whole value, not ownership of it, which is why you cannot move fields out of it
+(§5). The names begin with an underscore to silence the unused-variable lint while still
+being real bindings; §9 shows why that underscore matters enormously. And the order is
+reverse declaration: `_b` first, then `_a`.
+
+You may not call the method yourself. `value.drop()` is rejected — the compiler reserves
+explicit destructor calls, because calling it directly would run your code and then let
+the fields drop a second time at scope end. Trimmed diagnostic — the error code is
+stable; the wording is paraphrased and flagged:
+
+```sh
+error[E0040]: explicit use of destructor method
+```
+
+The sanctioned spelling is the free function `drop(value)`, which moves the value into
+a parameter and lets the ordinary scope-end rule do the work (§7).
+
+## 4. Drop order: the trace
+
+Program B combines every ordering rule that matters in one scope:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Session {
+    first: Tag,
+    second: Tag,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        println!("session end");
+    }
+}
+
+fn main() {
+    let _outer = Tag("outer");
+    let _pair = (Tag("tuple-1"), Tag("tuple-2"));
+    let _session = Session {
+        first: Tag("field-1"),
+        second: Tag("field-2"),
+    };
+    println!("body");
+}
+```
+
+Expected output:
+
+```text
+body
+session end
+drop field-1
+drop field-2
+drop tuple-1
+drop tuple-2
+drop outer
+```
+
+The trace, step by step:
+
+| # | What runs | Why |
+| --- | --- | --- |
+| 1 | `session end` | `_session` is the last local declared, so it drops first; your `drop` runs before its fields |
+| 2 | `drop field-1`, then `drop field-2` | struct fields in declaration order |
+| 3 | `drop tuple-1`, then `drop tuple-2` | tuple elements first to last |
+| 4 | `drop outer` | the first local declared drops last |
+
+Two directions, and they are easy to confuse: **locals reverse, fields forward**. The
+mnemonic that holds: a scope unwinds like a stack, last-in first-out; a struct is a
+single value whose parts are dismantled in the order you wrote them.
+
+This is a contract you may design against. If one field must still be alive while
+another is being dropped, declare the dependent one *later* — it drops earlier. Field
+order is also load-bearing for the guard types in §9.
+
+## 5. What Drop forbids: Copy and partial moves
+
+Two compile-time rejections follow directly from the model.
+
+First, a type cannot be both `Copy` and `Drop`:
+
+```rust
+#[derive(Clone, Copy)]
+struct Marker(u32);
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        println!("marker gone");
+    }
+}
+
+fn main() {}
+```
+
+Trimmed diagnostic — code stable, wording paraphrased and flagged:
+
+```sh
+error[E0184]: cannot implement `Copy` for type with `Drop` impl
+```
+
+The reason is arithmetic. `Copy` means assignment duplicates the bytes and both values
+stay usable — so both would be dropped, and your cleanup would run twice on what is
+logically one resource. That is the double-free class from the bug taxonomy, so the
+language refuses the combination outright. `Clone` alone is fine: an explicit `clone()`
+that produces a second resource is a decision you made visibly.
+
+Second, you cannot move a field out of a type that implements `Drop`:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Holder {
+    label: String,
+    tag: Tag,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        println!("holder end");
+    }
+}
+
+fn main() {
+    let holder = Holder {
+        label: String::from("A-1"),
+        tag: Tag("inner"),
+    };
+    let label = holder.label;
+    println!("{label}");
+}
+```
+
+Trimmed diagnostic — code stable, wording paraphrased and flagged:
+
+```sh
+error[E0509]: cannot move out of type `Holder`, which implements the `Drop` trait
+```
+
+Without the `Drop` impl this partial move is legal — you have done it since the move
+semantics page. With it, the value must still be whole when `drop` runs, because `drop`
+takes `&mut self` and may read every field. A hole would make that a lie.
+
+The workaround is not a trick but a design: put the field in an `Option` and `take` it,
+or use `mem::take` when the type has a sensible empty value. Both leave a valid value
+behind, so the destructor still sees a whole object. §8 shows both.
+
+## 6. Exactly once: conditional initialization and drop flags
+
+The guarantee is precise: every initialized value that was not moved away is dropped
+exactly once. Not "every declared binding" — a binding that never received a value has
+nothing to drop.
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn consume(t: Tag) {
+    println!("consumed {}", t.0);
+}
+
+fn main() {
+    for enabled in [false, true] {
+        let _guard;
+        if enabled {
+            _guard = Tag("conditional");
+        }
+        println!("enabled {enabled}");
+    }
+    let a = Tag("moved");
+    consume(a);
+    println!("after call");
+}
+```
+
+Expected output:
+
+```text
+enabled false
+enabled true
+drop conditional
+consumed moved
+drop moved
+after call
+```
+
+Two lessons. The first iteration never initializes `_guard`, so nothing drops; the
+second does, and it drops at the end of that iteration — before the next one begins.
+And `a` is moved into `consume`, so it is *not* dropped at the end of `main`: the
+destructor follows the owner, and `t` drops at the end of `consume`, which is why
+`drop moved` prints before `after call`.
+
+How does the compiler know? For values whose initialization depends on runtime control
+flow, it tracks a runtime bit — a *drop flag* — and consults it before running cleanup.
+That mechanism is an implementation detail: the compiler elides flags wherever it can
+prove the answer statically, and the strategy may change. What you may rely on is the
+guarantee, not the bit. This is also why moving out of a value is a compile-time event,
+not a runtime one: after a move the source is statically known to be empty.
+
+## 7. Releasing early: mem::drop and scope end
+
+Two ordinary ways to release before the enclosing scope ends:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let _keep = Tag("keep");
+    {
+        let _scoped = Tag("scoped");
+        println!("inside");
+    }
+    println!("after block");
+    let early = Tag("early");
+    drop(early);
+    println!("after drop");
+}
+```
+
+Expected output:
+
+```text
+inside
+drop scoped
+after block
+drop early
+after drop
+drop keep
+```
+
+A block is a scope, so `_scoped` drops at its closing brace. `drop(early)` is
+`std::mem::drop`, a safe function in the prelude whose entire body is empty: it takes
+its argument by value, and the parameter drops at the end of that empty body —
+immediately. No compiler magic, no special syntax; just a move into a very short scope.
+After either form the binding is unusable, exactly as after any move.
+
+Now the spelling that silently does nothing:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let mut t = Tag("borrowed");
+    drop(&mut t);
+    println!("still here {}", t.0);
+}
+```
+
+Expected output:
+
+```text
+still here borrowed
+drop borrowed
+```
+
+`drop(&mut t)` drops *the reference*, not the tag. References have no destructor, so the
+call is a no-op; `t` is still owned by `main` and drops at the end. Clippy flags this
+shape — dropping a value whose type has no destructor. The same reasoning explains
+`drop(7)`: an `i32` has no cleanup, so nothing observable happens. `drop` releases
+ownership; it does not reach through pointers.
+
+## 8. Taking values out: take, replace, swap
+
+The recurring problem: you have `&mut T` and you need the `T` by value. You cannot move
+out of a mutable reference — that would leave the owner holding a hole. The family below
+solves it by *leaving something valid behind*.
+
+| # | Call | Leaves behind | Bound |
+| --- | --- | --- | --- |
+| 1 | `slot.take()` on `Option<T>` | `None` | — |
+| 2 | `slot.replace(v)` on `Option<T>` | `Some(v)` | — |
+| 3 | `mem::take(&mut x)` | `T::default()` | `T: Default` |
+| 4 | `mem::replace(&mut x, v)` | `v` | — |
+| 5 | `mem::swap(&mut x, &mut y)` | the exchanged values | — |
+| 6 | `mem::drop(x)` | nothing — consumed | — |
+
+```rust
+use std::mem;
+
+fn main() {
+    let mut slot = Some(String::from("A-1"));
+    let taken = slot.take();
+    println!("{taken:?} {slot:?}");
+
+    let old = slot.replace(String::from("B-2"));
+    println!("{old:?} {slot:?}");
+
+    let mut a = String::from("first");
+    let mut b = String::from("second");
+    mem::swap(&mut a, &mut b);
+    println!("{a} {b}");
+
+    let replaced = mem::replace(&mut a, String::from("third"));
+    println!("{replaced} {a}");
+
+    let cleared = mem::take(&mut b);
+    println!("{cleared} {b:?}");
+}
+```
+
+Expected output:
+
+```text
+Some("A-1") None
+None Some("B-2")
+second first
+second third
+first ""
+```
+
+`mem::take` is `mem::replace` with the default value, which is why it needs `Default` —
+the trait you met among the standard traits. `String`'s default is the empty string,
+which allocates nothing; `Vec`'s default is likewise an empty vector with no buffer.
+That makes `take` the cheap way to empty a container you only have `&mut` access to.
+
+Now the §5 workaround, in its idiomatic form:
+
+```rust
+struct Holder {
+    label: Option<String>,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        println!("holder end");
+    }
+}
+
+impl Holder {
+    fn take_label(&mut self) -> Option<String> {
+        self.label.take()
+    }
+}
+
+fn main() {
+    let mut holder = Holder { label: Some(String::from("A-1")) };
+    let label = holder.take_label();
+    println!("{label:?}");
+    println!("{:?}", holder.label);
+}
+```
+
+Expected output:
+
+```text
+Some("A-1")
+None
+holder end
+```
+
+The field is an `Option`, so taking leaves `None` — a valid, whole value. The destructor
+runs normally at the end of `main` and sees an intact object. This is the pattern the
+linked-list page later in this Part is built on: a node's tail lives in an `Option`, and
+`take` is how you unlink it without fighting the compiler.
+
+One reading shape to name: the current standard library also provides a boxed
+counterpart, `Box::take`, which takes the value out of a box and leaves a default in its
+place. It is the same idea with a `Default` bound; this page uses `Option` and `mem`
+because their semantics are the ones you will meet everywhere.
+
+## 9. RAII guards in practice
+
+A guard is a value whose whole job is its destructor: it holds a temporary change and
+undoes it when the scope ends — on *every* path, including an early return.
+
+```rust
+struct Restore<'a> {
+    slot: &'a mut u32,
+    saved: u32,
+}
+
+impl<'a> Restore<'a> {
+    fn new(slot: &'a mut u32, value: u32) -> Restore<'a> {
+        let saved = *slot;
+        *slot = value;
+        Restore { slot, saved }
+    }
+
+    fn value(&self) -> u32 {
+        *self.slot
+    }
+}
+
+impl<'a> Drop for Restore<'a> {
+    fn drop(&mut self) {
+        *self.slot = self.saved;
+    }
+}
+
+fn attempt(level: &mut u32, fail: bool) -> Result<(), String> {
+    let guard = Restore::new(level, 3);
+    println!("inside {}", guard.value());
+    if fail {
+        return Err(String::from("early return"));
+    }
+    Ok(())
+}
+
+fn main() {
+    let mut level = 0;
+    println!("level {level}");
+    println!("{:?}", attempt(&mut level, true));
+    println!("level {level}");
+    println!("{:?}", attempt(&mut level, false));
+    println!("level {level}");
+}
+```
+
+Expected output:
+
+```text
+level 0
+inside 3
+Err("early return")
+level 0
+inside 3
+Ok(())
+level 0
+```
+
+Both exits restore the level, because both leave the scope. Notice the accessor: while
+the guard lives it holds an exclusive borrow of `level`, so reads go *through the
+guard*. That is not an inconvenience — it is the same shape as the borrow guards later
+in this Part and the lock guards in the concurrency Part, where the guard is the only
+door to the protected data.
+
+Unwinding runs guards too, which is why RAII survives panics. It does not survive every
+exit: the Reference is explicit that terminating without unwinding skips destructors —
+`std::process::exit`, `std::process::abort`, and a panic configured to abort. Design
+accordingly, and never make soundness depend on a destructor running.
+
+Now the binding trap, which is the single most common RAII bug in Rust:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let _ = Tag("session");
+    println!("work");
+}
+```
+
+Expected output:
+
+```text
+drop session
+work
+```
+
+`_` is a pattern that binds nothing. The value is a temporary, and temporaries drop at
+the end of the statement — so the guard is released before `work` even runs. `let _guard`
+is a real binding with a name that merely silences the lint, and it lives to the end of
+the scope. One character of difference; entirely different lifetimes.
+
+## 10. Engineering notes
+
+Design rules that follow from the model:
+
+1. Bind guards to names. `_guard`, not `_`. If a guard is returned from a function,
+   the caller must bind it too, or it drops at the end of that statement.
+2. Keep `drop` bodies small and infallible. A panic inside a destructor while already
+   unwinding aborts the process. Do the fallible work in an explicit method that returns
+   `Result`, and let `Drop` be the fallback.
+3. Order fields deliberately. Fields drop in declaration order, so a field that another
+   field depends on should be declared *later*.
+4. Do not rely on `Drop` for soundness. `mem::forget` is safe, leaking is safe, and
+   non-unwinding exits skip destructors entirely. The Reference states this explicitly:
+   types may not depend on a destructor running to stay sound. Cleanup is a service to
+   correct programs, not a safety net under incorrect ones.
+5. Cleanup is real runtime work. "Zero-cost abstraction" means no runtime *layer*, not
+   no instructions: a type with a destructor gets cleanup code at every exit path.
+   Types without one are cheaper to move and to drop.
+
+Boundary habits, unchanged from the ownership-contracts page: a function that only reads
+takes `&T`; one that empties a container takes `&mut T` and uses `take`; one that consumes
+the resource takes `self` and may hand the contents over with a consuming method. Name
+them accordingly — `take_readings` for the `&mut` form, `into_readings` for the consuming
+form. The prefix is a promise about ownership.
+
+Finally, a naming caution about the two spellings of "replace". `mem::replace` returns
+the *old* value and installs the new one; `Option::replace` does the same through the
+`Option`. Neither is `clone`, neither is free of a move, and both leave the destination
+valid — which is exactly why they are allowed where a plain move-out is not.
+
+## 11. Common misconceptions
+
+:::warning Drop::drop is a destructor you can call
+
+Explicit calls are rejected (E0040). Your code would run and then the fields would drop
+again at scope end. Use `drop(value)`, which moves the value into a short-lived
+parameter and lets the ordinary rule run once.
+
+:::
+
+:::warning drop(&mut x) releases x
+
+It drops the reference, which has no destructor — a no-op. `x` is still owned by its
+binding and drops at scope end. `drop` consumes what you give it; it does not reach
+through pointers.
+
+:::
+
+:::warning let _ = guard holds the guard for the scope
+
+`_` binds nothing, so the value is a temporary and drops at the end of that statement.
+Use `let _guard = ...` — a real binding whose name only silences the unused lint.
+
+:::
+
+:::warning Fields drop in reverse order like locals
+
+Locals reverse; fields do not. Struct fields and the active enum variant's fields drop
+in declaration order, tuple elements first to last, after the owner's own `drop` body.
+
+:::
+
+:::warning A Copy type can have cleanup
+
+`Copy` plus `Drop` is rejected (E0184): bitwise duplication would run your cleanup twice
+on one resource. `Clone` alone is fine — an explicit duplicate is a visible decision.
+
+:::
+
+:::warning You can move a field out of a Drop type
+
+Rejected (E0509): the destructor takes `&mut self` and may read every field, so the value
+must be whole. Use `Option::take` or `mem::take` to leave a valid value behind.
+
+:::
+
+:::warning Drop always runs
+
+It does not. `mem::forget` and deliberate leaks skip it safely, and terminating without
+unwinding — `process::exit`, `process::abort`, an aborting panic — skips destructors.
+Never make soundness depend on it.
+
+:::
+
+## 12. Summary
+
+- A destructor is two phases: your `Drop::drop` on a still-whole `&mut self`, then each
+  field's destructor, recursively.
+- Order is a language rule: locals reverse declaration; struct and active-variant fields
+  in declaration order; tuples, arrays and owned slices first to last; parameters last.
+  Closure captures and `Vec` elements are unspecified.
+- `Copy` plus `Drop` is rejected (E0184); moving a field out of a `Drop` type is rejected
+  (E0509). Both protect the exactly-once, whole-value contract.
+- Exactly once applies to initialized, non-moved values. Drop flags are the
+  implementation, not the promise.
+- `drop(x)` is an ordinary safe function taking by value; a block is a scope. Neither
+  `drop(&mut x)` nor `let _ = guard` does what it looks like.
+- `take`, `replace` and `swap` move a value out from behind `&mut` by leaving something
+  valid: `None`, a default, or the exchanged value. `mem::take` needs `Default`.
+- RAII guards restore state on every scope exit including unwinding, but not on
+  non-unwinding termination. Bind them to a name.
+
+### Self-check
+
+1. In what order do locals and struct fields drop?
+
+:::details Solution
+
+Locals in reverse declaration order at scope exit.
+Struct fields in declaration order, after the owner's own `drop` body runs.
+Two directions: a scope unwinds last-in first-out; a value's parts dismantle in written
+order.
+
+:::
+
+2. Why is `Copy` plus `Drop` rejected?
+
+:::details Solution
+
+`Copy` duplicates bytes and leaves both values usable, so both would be dropped and the
+cleanup would run twice on one resource — the double-free class.
+The compiler rejects the combination (E0184). `Clone` alone is allowed.
+
+:::
+
+3. Why can you not move a field out of a type implementing `Drop`, and what is the fix?
+
+:::details Solution
+
+`drop` takes `&mut self` and may read every field, so the value must still be whole when
+it runs; a partial move would leave a hole (E0509).
+Store the field in an `Option` and use `take`, or use `mem::take` when the type has a
+sensible default. Both leave a valid value behind.
+
+:::
+
+4. What does `drop(&mut x)` do?
+
+:::details Solution
+
+It drops the mutable reference, which has no destructor — effectively nothing.
+`x` remains owned by its binding and drops at scope end.
+To release early, pass the value itself: `drop(x)`.
+
+:::
+
+5. How do `mem::take` and `Option::take` differ?
+
+:::details Solution
+
+`Option::take` needs no bound and leaves `None`.
+`mem::take` works on any `T: Default` and leaves `T::default()` — the empty string for
+`String`, an empty vector for `Vec`.
+Both return the old value and both leave the destination valid.
+
+:::
+
+6. Name two ways a destructor does not run.
+
+:::details Solution
+
+`mem::forget` (or a deliberate leak) suppresses it, and that is safe.
+Terminating without unwinding — `process::exit`, `process::abort`, or a panic set to
+abort — skips destructors.
+This is why soundness must never depend on `Drop` running.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [Reference: Destructors](https://doc.rust-lang.org/reference/destructors.html) — the primary source for every ordering rule here, drop scopes, temporary scopes, and the statement that types may not rely on destructors for soundness.
+- [std: Drop](https://doc.rust-lang.org/std/ops/trait.Drop.html) — the trait contract, the `&mut self` receiver, and why explicit calls are reserved.
+- [std: mem](https://doc.rust-lang.org/std/mem/index.html) — `drop`, `take`, `replace`, `swap` and their bounds.
+- [std: Option](https://doc.rust-lang.org/std/option/enum.Option.html) — `take` and `replace`, the `Option`-shaped half of the family.
+- [The Book, ch. 15.3: Drop](https://doc.rust-lang.org/book/ch15-03-drop.html) — tutorial framing of cleanup at scope end and the explicit-call rejection.

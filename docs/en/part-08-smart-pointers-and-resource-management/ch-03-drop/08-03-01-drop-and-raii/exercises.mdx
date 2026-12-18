@@ -1,0 +1,784 @@
+---
+title: "Exercises: Drop and RAII"
+description: Ten exercises on cleanup order, writing Drop impls, take and replace and swap, the Copy and partial-move rejections, guard-binding bugs, a take-based refactor, a lease abstraction, an in-place reversal, and a session type.
+page_id: 08.03.01 · exercises
+location: Part 8 · Smart Pointers and Resource Management → 3 · Drop
+tier: Core
+Prerequisites: 08.03.01 lesson — Drop and RAII
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Drop and RAII
+
+Ten problems, rising difficulty: the order rules → writing a guard → predicting a mixed
+trace → reading a take/replace/swap sequence → diagnosing the `Copy` rejection →
+debugging two guard-binding bugs → refactoring a blocked partial move → a lease
+abstraction → an in-place reversal → a session type that combines all of it.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Cleanup order is a language rule, so these
+traces must match exactly — they are not implementation observations.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Rule or choice (comprehension)
+
+For each statement, answer true or false and name the source (language rule, library
+contract, or implementation detail):
+
+| # | Statement |
+| --- | --- |
+| 1 | Locals drop in reverse declaration order |
+| 2 | Struct fields drop in reverse declaration order |
+| 3 | A value moved into a function is dropped at the caller's scope end |
+| 4 | A type may implement both `Copy` and `Drop` |
+| 5 | Drop flags are a documented guarantee |
+
+:::details Hint
+
+Two statements are about direction of order; one is about who owns the value after a
+move; one is about a rejection you can trigger in three lines. Re-read §2 and §5.
+
+:::
+
+:::details Solution
+
+1. True. Reverse declaration order at scope exit — language rule (the Reference).
+2. False. Struct fields drop in *declaration* order, after the owner's `drop` body —
+   language rule. Locals reverse; fields do not.
+3. False. The destructor follows the owner: the parameter drops at the end of the
+   callee, not the caller — ownership semantics.
+4. False. `Copy` plus `Drop` is rejected (E0184): duplication would run cleanup twice.
+5. False. The guarantee is exactly-once for initialized, non-moved values; the flag
+   machinery is an implementation detail the compiler elides where it can.
+
+Why it matters: every trace below is these five rules applied.
+
+:::
+
+## Exercise 2 ★ — Write a guard (syntax)
+
+Write a complete program defining `Stage(&'static str)` whose destructor prints
+`leaving {name}`. In `main`, bind one named `A-1`, print `work`, then bind one named
+`B-2`. Acceptance — exact output:
+
+```text
+work
+leaving B-2
+leaving A-1
+```
+
+:::details Hint
+
+`impl Drop for Stage` with `fn drop(&mut self)`. Bind with underscore-prefixed names so
+the values are kept but the unused lint stays quiet — and so they are real bindings.
+
+:::
+
+:::details Solution
+
+Reasoning: both bindings live to the end of `main`; the scope drops them last-in
+first-out, so `B-2` leaves before `A-1`.
+
+Code:
+
+```rust
+struct Stage(&'static str);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        println!("leaving {}", self.0);
+    }
+}
+
+fn main() {
+    let _first = Stage("A-1");
+    println!("work");
+    let _second = Stage("B-2");
+}
+```
+
+Notes: `_first` and `_second` are ordinary bindings; the underscore prefix only silences
+the lint. Writing `let _ = Stage("A-1");` instead would drop it immediately — Exercise 6
+is exactly that bug.
+
+:::
+
+## Exercise 3 ★★ — Predict the mixed trace (prediction)
+
+Predict the full output:
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Pair {
+    a: Tag,
+    b: Tag,
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        println!("pair end");
+    }
+}
+
+fn main() {
+    let _first = Tag("first");
+    let _pair = Pair { a: Tag("a"), b: Tag("b") };
+    let _tuple = (Tag("t0"), Tag("t1"));
+    let early = Tag("early");
+    drop(early);
+    println!("body end");
+}
+```
+
+Then answer: which line would move if `Pair`'s fields were declared `b` then `a`?
+
+:::details Hint
+
+Handle the explicit `drop` first — it happens where it is written. Then unwind the
+remaining locals last-in first-out, expanding each value's fields in declaration order.
+
+:::
+
+:::details Solution
+
+Reasoning: `drop(early)` runs immediately. At scope end the remaining locals unwind in
+reverse declaration order: `_tuple`, then `_pair`, then `_first`. `Pair`'s own destructor
+runs before its fields, which then drop in declaration order.
+
+Expected output:
+
+```text
+drop early
+body end
+drop t0
+drop t1
+pair end
+drop a
+drop b
+drop first
+```
+
+Notes: swapping the field declaration order swaps only `drop a` and `drop b`; the
+`pair end` line stays where it is, because the owner's destructor always precedes its
+fields. That is the design lever from §4: declare a depended-on field later so it drops
+earlier.
+
+:::
+
+## Exercise 4 ★★ — Read the family (code reading)
+
+Predict the full output, then state what `mem::take` requires and what `String`'s default
+value costs:
+
+```rust
+use std::mem;
+
+fn main() {
+    let mut a = String::from("A-1");
+    let mut b = String::from("B-2");
+    let old = mem::replace(&mut a, String::from("C-3"));
+    println!("{old} {a}");
+    mem::swap(&mut a, &mut b);
+    println!("{a} {b}");
+    let taken = mem::take(&mut b);
+    println!("{taken} {b:?}");
+    let mut slot = Some(String::from("D-4"));
+    let prev = slot.replace(String::from("E-5"));
+    println!("{prev:?} {slot:?}");
+    let out = slot.take();
+    println!("{out:?} {slot:?}");
+}
+```
+
+:::details Hint
+
+Track two columns per line: what came back, and what the destination holds afterwards.
+`replace` returns the old value; `take` returns the old value and installs a default.
+
+:::
+
+:::details Solution
+
+Reasoning: each call hands back the previous contents and leaves the destination valid.
+After the swap, `a` holds `B-2` and `b` holds `C-3`, so the later `take` empties `C-3`.
+
+Expected output:
+
+```text
+A-1 C-3
+B-2 C-3
+C-3 ""
+Some("D-4") Some("E-5")
+Some("E-5") None
+```
+
+Notes: `mem::take` requires `T: Default`; it is `mem::replace` with `T::default()`.
+`String::default()` is the empty string and allocates nothing, so emptying a string this
+way is free. `Option::take` needs no bound at all because `None` is always available —
+which is why the `Option` form is the one to reach for when there is no meaningful empty
+value.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This does not compile:
+
+```rust
+#[derive(Clone, Copy)]
+struct Marker(u32);
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        println!("marker gone");
+    }
+}
+
+fn main() {}
+```
+
+1. State the rule it breaks, in prose, and name the error code.
+2. Explain the bug the rule prevents, using the bug taxonomy's name for it.
+3. Give two different fixes. Show the one that keeps the destructor as a complete
+   program with its output.
+
+:::details Hint
+
+What does `Copy` mean happens on assignment? Now count how many times the destructor
+would run for one logical resource.
+
+:::
+
+:::details Solution
+
+1. Rule: a type that implements `Drop` may not implement `Copy`. The code is E0184.
+   Trimmed diagnostic — code stable, wording paraphrased and flagged:
+
+```sh
+error[E0184]: cannot implement `Copy` for type with `Drop` impl
+```
+
+2. `Copy` duplicates the bytes and leaves both values usable, so both would be dropped
+   and the cleanup would run twice on one resource — the double-free class.
+3. Fixes: remove `Copy` and keep `Clone` (duplication becomes an explicit, visible act);
+   or remove the `Drop` impl if the type needs no cleanup and keep `Copy`.
+
+```rust
+#[derive(Clone)]
+struct Marker(u32);
+
+impl Drop for Marker {
+    fn drop(&mut self) {
+        println!("marker gone {}", self.0);
+    }
+}
+
+fn main() {
+    let a = Marker(7);
+    let b = a.clone();
+    println!("{} {}", a.0, b.0);
+}
+```
+
+Expected output:
+
+```text
+7 7
+marker gone 7
+marker gone 7
+```
+
+Notes: two drops now correspond to two genuinely constructed values, which is correct.
+`clone()` on a resource-holding type should duplicate the resource or share it
+deliberately — the `Rc` page later in this Part is the sharing answer.
+
+:::
+
+## Exercise 6 ★★★ — Two guards that do not guard (debugging)
+
+Both of these programs compile and both misbehave. For each: say what the author
+intended, what actually happens, and give the fix.
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let _ = Tag("session");
+    println!("step 1");
+    println!("step 2");
+}
+```
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let mut session = Tag("session");
+    println!("step 1");
+    drop(&mut session);
+    println!("step 2");
+}
+```
+
+Acceptance: the fixed first program prints exactly:
+
+```text
+step 1
+step 2
+drop session
+```
+
+:::details Hint
+
+The first bug is about what `_` binds. The second is about what `drop` consumes. Neither
+is a compiler bug — both are ordinary ownership rules.
+
+:::
+
+:::details Solution
+
+Reasoning for the first: `_` is a pattern that binds nothing, so the `Tag` is a
+temporary and drops at the end of that `let` statement — before any work happens. The
+guard guards nothing.
+
+Reasoning for the second: `drop(&mut session)` passes a mutable reference by value.
+References have no destructor, so the call does nothing; `session` still belongs to
+`main` and drops at the end. Clippy flags dropping a value whose type has no destructor.
+
+Fixes:
+
+```rust
+fn main() {
+    let _session = Tag("session");
+    println!("step 1");
+    println!("step 2");
+}
+```
+
+```rust
+fn main() {
+    let session = Tag("session");
+    println!("step 1");
+    drop(session);
+    println!("step 2");
+}
+```
+
+Notes: the first fix keeps the guard for the whole scope; the second releases it exactly
+where the author meant to, and `session` is unusable afterwards. The second program's
+output is `step 1`, `drop session`, `step 2`. The general rule: a guard must be bound to
+a name, and `drop` must be given the value, not a pointer to it.
+
+:::
+
+## Exercise 7 ★★★ — Unblock the hand-over (refactoring)
+
+A buffer type wants to hand its readings to a caller, but the partial move is rejected
+because the type has a destructor:
+
+```rust
+struct Buffer {
+    readings: Vec<f64>,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        println!("buffer closed");
+    }
+}
+
+fn main() {
+    let mut buffer = Buffer { readings: vec![7.0, 21.5, -3.0] };
+    let out = buffer.readings;
+    println!("{out:?}");
+}
+```
+
+1. Name the rule and the error code.
+2. Refactor so the hand-over works through `&mut self`, leaving the buffer valid and its
+   destructor intact. Acceptance — exact output:
+
+```text
+[7.0, 21.5, -3.0]
+[]
+buffer closed
+```
+
+3. Name the method honestly, and say what the `into_` prefix would promise instead.
+
+:::details Hint
+
+You need to leave something valid behind, not a hole. `Vec` has a cheap empty value —
+which family member installs it?
+
+:::
+
+:::details Solution
+
+1. Rule: you cannot move a field out of a type that implements `Drop`, because the
+   destructor takes `&mut self` and may read every field. E0509.
+2. Code:
+
+```rust
+use std::mem;
+
+struct Buffer {
+    readings: Vec<f64>,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        println!("buffer closed");
+    }
+}
+
+impl Buffer {
+    fn take_readings(&mut self) -> Vec<f64> {
+        mem::take(&mut self.readings)
+    }
+}
+
+fn main() {
+    let mut buffer = Buffer { readings: vec![7.0, 21.5, -3.0] };
+    let out = buffer.take_readings();
+    println!("{out:?}");
+    println!("{:?}", buffer.readings);
+}
+```
+
+3. `take_readings` is honest: it borrows mutably and leaves an empty vector.
+   `into_readings` would promise a consuming receiver (`self`), after which the caller's
+   binding is unusable.
+
+Notes: `mem::take` needs `Default`; `Vec::default()` allocates nothing, so the emptied
+buffer costs no allocation and the returned vector keeps the original buffer — no copy
+of the elements. An `Option<Vec<f64>>` field with `take()` is the other valid design;
+choose it when "no buffer at all" is a meaningful state rather than "an empty buffer".
+
+:::
+
+## Exercise 8 ★★★ — A lease with a fallback (abstraction)
+
+Design `Lease`, which holds a name and gives it back exactly once. Requirements:
+
+1. `Lease::new(name: &str) -> Lease` acquires the name.
+2. `release(self) -> String` consumes the lease and returns the name; nothing is printed
+   by the destructor on this path.
+3. If a lease is dropped without being released, its destructor prints `reclaim {name}`.
+4. No path may print the name twice, and no path may panic for a correctly used lease.
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let a = Lease::new("A-1");
+    println!("{}", a.release());
+    let _b = Lease::new("B-2");
+}
+```
+
+prints exactly:
+
+```text
+A-1
+reclaim B-2
+```
+
+Name one alternative design and its trade-off. Several designs are valid.
+
+:::details Hint
+
+The destructor must be able to tell "already released" from "still held". An `Option`
+field plus `take` gives you exactly that, and `release` can consume `self` while taking
+through a `mut` binding.
+
+:::
+
+:::details Solution
+
+Reasoning: the state "held versus released" belongs in the value, not in a side flag.
+`Option<String>` encodes it; `take` empties it; the destructor prints only when something
+is still held. Because `release` consumes the lease, the emptied value drops at the end
+of `release` and prints nothing.
+
+Code:
+
+```rust
+struct Lease {
+    item: Option<String>,
+}
+
+impl Lease {
+    fn new(name: &str) -> Lease {
+        Lease { item: Some(String::from(name)) }
+    }
+
+    fn release(mut self) -> String {
+        self.item.take().expect("a lease is full until released")
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(name) = &self.item {
+            println!("reclaim {name}");
+        }
+    }
+}
+
+fn main() {
+    let a = Lease::new("A-1");
+    println!("{}", a.release());
+    let _b = Lease::new("B-2");
+}
+```
+
+Notes:
+
+1. `mut self` is a binding modifier, not a different receiver: `release` still consumes
+   the lease, and the `mut` lets `take` borrow the field mutably inside.
+2. The `expect` is a justified claim, not a hope: only `release` empties the option and
+   it consumes the lease, so no second call can exist.
+3. Alternatives: a `String` field plus `mem::take` and a separate `bool` flag — works,
+   but two fields can disagree, which is the illegal-state problem from the modeling
+   page; or no `Drop` at all and an explicit `reclaim` method — simpler, but forgetting
+   it silently loses the resource, which is exactly what RAII is for.
+
+:::
+
+## Exercise 9 ★★★★ — Reverse in place (algorithmic)
+
+Implement `fn reverse_in_place(values: &mut [f64])` reversing a slice with two cursors
+and O(1) extra space. Acceptance rows:
+
+| # | Input | Output |
+| --- | --- | --- |
+| 1 | `[7.0, 21.5, -3.0]` | `[-3.0, 21.5, 7.0]` |
+| 2 | `[1.0, 2.0, 3.0, 4.0]` | `[4.0, 3.0, 2.0, 1.0]` |
+| 3 | `[]` | `[]` |
+| 4 | `[5.0]` | `[5.0]` |
+
+Then answer: why is `mem::swap(&mut values[left], &mut values[right])` rejected, and what
+do you use instead?
+
+:::details Hint
+
+Two cursors moving inward, swapping while `left < right`. Guard the empty case before
+computing `len() - 1`. For the second part: the compiler cannot prove two indices differ.
+
+:::
+
+:::details Solution
+
+Reasoning: swap the outermost pair, move both cursors inward, stop when they meet or
+cross. Odd lengths leave the middle element untouched, which is correct. The empty case
+must be handled before any `len() - 1`, which would underflow.
+
+Code:
+
+```rust
+fn reverse_in_place(values: &mut [f64]) {
+    if values.is_empty() {
+        return;
+    }
+    let mut left = 0;
+    let mut right = values.len() - 1;
+    while left < right {
+        values.swap(left, right);
+        left += 1;
+        right -= 1;
+    }
+}
+
+fn main() {
+    let mut a = [7.0, 21.5, -3.0];
+    reverse_in_place(&mut a);
+    println!("{a:?}");
+    let mut b = [1.0, 2.0, 3.0, 4.0];
+    reverse_in_place(&mut b);
+    println!("{b:?}");
+    let mut c: [f64; 0] = [];
+    reverse_in_place(&mut c);
+    println!("{c:?}");
+    let mut d = [5.0];
+    reverse_in_place(&mut d);
+    println!("{d:?}");
+}
+```
+
+Expected output:
+
+```text
+[-3.0, 21.5, 7.0]
+[4.0, 3.0, 2.0, 1.0]
+[]
+[5.0]
+```
+
+Notes:
+
+1. `mem::swap(&mut values[left], &mut values[right])` creates two mutable borrows of the
+   same slice. The compiler cannot prove the indices differ, so aliasing XOR mutability
+   rejects it — the same conservative analysis you met at growth points. The slice
+   method `values.swap(i, j)` takes one `&mut self` and performs the exchange internally,
+   which is why it exists.
+2. `mem::swap` is still the right tool when the two places are *different bindings*, as
+   in the lesson's `mem::swap(&mut a, &mut b)`.
+3. O(n) time, O(1) extra space, no allocation. The idiomatic one-liner is
+   `values.reverse()`; this is the loop it replaces, written to make the cursor
+   invariant explicit.
+
+:::
+
+## Exercise 10 ★★★★ — A session that reports what it still holds (integrated, open-ended)
+
+Build `Session`, combining a destructor, a hand-over and the order rules. Requirements:
+
+1. `Session::new(label: &'static str) -> Session` starts with an empty readings buffer.
+2. `push(&mut self, value: f64)` appends.
+3. `finish(&mut self) -> Vec<f64>` hands the readings over and leaves the session valid
+   and empty.
+4. `Drop for Session` prints `{label}: {n}`, where `n` is the count *still held* at that
+   moment.
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let _a = Session::new("A-1");
+    let mut b = Session::new("B-2");
+    b.push(7.0);
+    b.push(21.5);
+    b.push(-3.0);
+    let mut c = Session::new("C-3");
+    c.push(12.0);
+    let out = b.finish();
+    println!("{out:?}");
+}
+```
+
+prints exactly:
+
+```text
+[7.0, 21.5, -3.0]
+C-3: 1
+B-2: 0
+A-1: 0
+```
+
+Then answer: what changes in the output if `finish` takes `self` instead of `&mut self`?
+Name the cost of your design and one valid alternative.
+
+:::details Hint
+
+The destructor reads the field, so the hand-over must leave a valid empty buffer rather
+than a hole. Then unwind the three locals last-in first-out and read each count at that
+moment.
+
+:::
+
+:::details Solution
+
+Reasoning: `finish` empties the buffer with `mem::take`, so `b` is still a whole value
+when its destructor runs and reports 0. `c` was never finished, so it reports 1. The
+locals unwind in reverse declaration order: `c`, then `b`, then `_a`.
+
+Code:
+
+```rust
+use std::mem;
+
+struct Session {
+    label: &'static str,
+    readings: Vec<f64>,
+}
+
+impl Session {
+    fn new(label: &'static str) -> Session {
+        Session { label, readings: Vec::new() }
+    }
+
+    fn push(&mut self, value: f64) {
+        self.readings.push(value);
+    }
+
+    fn finish(&mut self) -> Vec<f64> {
+        mem::take(&mut self.readings)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        println!("{}: {}", self.label, self.readings.len());
+    }
+}
+
+fn main() {
+    let _a = Session::new("A-1");
+    let mut b = Session::new("B-2");
+    b.push(7.0);
+    b.push(21.5);
+    b.push(-3.0);
+    let mut c = Session::new("C-3");
+    c.push(12.0);
+    let out = b.finish();
+    println!("{out:?}");
+}
+```
+
+Notes:
+
+1. With a consuming `finish(self)`, `b` moves into the method and drops at the end of
+   that method — so `B-2: 0` prints *before* the vector line, `b` is unusable afterwards,
+   and the remaining locals unwind as `c` then `_a`. The output becomes `B-2: 0`,
+   `[7.0, 21.5, -3.0]`, `C-3: 1`, `A-1: 0`. Where the destructor runs is an ownership
+   decision, not a detail.
+2. Cost: the type now has cleanup code at every exit path, and the buffer is emptied
+   rather than freed — the returned vector keeps the allocation, so nothing is copied.
+3. Valid alternatives: an `Option<Vec<f64>>` field with `take`, if "finished" should be
+   distinguishable from "empty"; or no `Drop` and an explicit report method, which loses
+   the guarantee that unfinished sessions are reported at all. What is not valid:
+   moving the field out directly — E0509 — or reporting a count captured at construction
+   rather than read in `drop`.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the order rules and separate them from unspecified cases;
+- [ ] write a `Drop` impl and bind it so it actually guards;
+- [ ] predict a mixed trace across locals, fields, tuples and an early `drop`;
+- [ ] read a `take`/`replace`/`swap` sequence and say what each leaves behind;
+- [ ] diagnose the `Copy` plus `Drop` rejection and name the bug it prevents;
+- [ ] debug both guard-binding traps and fix them;
+- [ ] refactor a blocked partial move into a valid hand-over;
+- [ ] build an abstraction whose destructor is the fallback path;
+- [ ] implement an in-place reversal and explain the two-mutable-borrows rejection; and
+- [ ] combine a destructor with a hand-over and predict where it runs.
