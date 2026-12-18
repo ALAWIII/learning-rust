@@ -1,0 +1,753 @@
+---
+title: "Exercises: Rc and Weak"
+description: Ten exercises on counted ownership, clone versus count bump, predicting counts, mutation doors, weak observers, a held-upgrade bug, sharing refactors, a shared-buffer abstraction, interning, and a weak back-edge tree.
+page_id: 08.04.01 · exercises
+location: Part 8 · Smart Pointers and Resource Management → 4 · Rc/Weak
+tier: Intermediate
+Prerequisites: 08.04.01 lesson — Rc and Weak
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Rc and Weak
+
+Ten problems, rising difficulty: the contract → building shares → predicting counts →
+reading the mutation doors → diagnosing shared mutation → debugging a held upgrade →
+refactoring clones into shares → a shared-buffer abstraction → an interning algorithm →
+a weak back-edge tree.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Strong counts printed here are the documented
+contract; where a weak-count inclusion rule is subtle, the exercise uses a boolean or
+says so. No threads, no `RefCell`: shared mutation opens on the next page.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Contract or choice (comprehension)
+
+For each statement, answer true or false and name the source (documented behavior,
+library contract, or implementation detail):
+
+| # | Statement |
+| --- | --- |
+| 1 | `Rc::clone(&x)` duplicates the value |
+| 2 | The value drops when the last strong handle drops |
+| 3 | A live `Weak` keeps the value alive |
+| 4 | `Rc<T>` is `Send` when `T` is `Send` |
+| 5 | `strong_count` is a safe test for whether mutation is allowed |
+
+:::details Hint
+
+Two statements are about what counting owns; one is about threads; one is about using
+an inspection aid as a control-flow condition. Re-read the contract table in §2.
+
+:::
+
+:::details Solution
+
+1. False. It copies the handle and bumps the strong count; the value is shared —
+   documented behavior.
+2. True. Strong zero drops the value; weak zero frees the allocation — documented
+   behavior.
+3. False. A `Weak` keeps the allocation reserved, not the value; `upgrade` can fail —
+   documented behavior.
+4. False. `Rc` is neither `Send` nor `Sync` regardless of `T`, because its counts are
+   non-atomic — library contract, compiler-enforced.
+5. False. Counts are inspection aids with documented caveats; use `get_mut`/`make_mut`,
+   which check the condition as part of the access.
+
+Why it matters: every prediction below is one of these rules applied.
+
+:::
+
+## Exercise 2 ★ — Build the shares (syntax)
+
+Write a complete program that: builds the canonical readings as `Rc<Vec<f64>>`; makes
+two more handles with the explicit clone form; prints the strong count, the canonical
+sum through one handle, and whether all handles share one allocation; then drops one
+handle and prints the count again. Acceptance — exact output:
+
+```text
+strong 3
+25.5
+shared true
+strong 2
+```
+
+:::details Hint
+
+`Rc::clone(&x)` for each share. `Rc::ptr_eq` compares two handles; chain it or compare
+each against the original. The sum comes through `Deref`.
+
+:::
+
+:::details Solution
+
+Reasoning: three handles own one allocation; dropping one decrements to two; the value
+survives.
+
+Code:
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    let second = Rc::clone(&readings);
+    let third = Rc::clone(&readings);
+    println!("strong {}", Rc::strong_count(&readings));
+    let total: f64 = second.iter().sum();
+    println!("{total}");
+    println!(
+        "shared {}",
+        Rc::ptr_eq(&readings, &second) && Rc::ptr_eq(&second, &third)
+    );
+    drop(third);
+    println!("strong {}", Rc::strong_count(&readings));
+}
+```
+
+Notes: `readings.clone()` would behave identically; the explicit form is house style so
+the count bump is visible. `ptr_eq` is identity — two different allocations with equal
+contents would compare false.
+
+:::
+
+## Exercise 3 ★★ — Predict the counts (prediction)
+
+Predict the full output:
+
+```rust
+use std::rc::Rc;
+
+fn inspect(handle: Rc<Vec<f64>>) {
+    println!("inside {}", Rc::strong_count(&handle));
+}
+
+fn main() {
+    let data = Rc::new(vec![7.0, 21.5, -3.0]);
+    let sibling = Rc::clone(&data);
+    println!("before {}", Rc::strong_count(&data));
+    inspect(Rc::clone(&data));
+    println!("after {}", Rc::strong_count(&data));
+    drop(sibling);
+    println!("end {}", Rc::strong_count(&data));
+}
+```
+
+Then answer: when does the vector itself drop?
+
+:::details Hint
+
+The function takes its parameter by value: the clone moves in, and the parameter drops
+at the end of the function. Count handles at each print.
+
+:::
+
+:::details Solution
+
+Reasoning: `data` plus `sibling` is two. The clone passed to `inspect` makes three
+inside; the parameter drops at the end of `inspect`, back to two. Dropping `sibling`
+leaves one.
+
+Expected output:
+
+```text
+before 2
+inside 3
+after 2
+end 1
+```
+
+Notes: the vector drops at the end of `main`, when `data` — the last strong handle —
+drops. The temporary clone inside `inspect` never owned the value alone, so it freed
+nothing. Passing `Rc` by value is a real ownership transfer of a handle, not of the data.
+
+:::
+
+## Exercise 4 ★★ — Read the mutation doors (code reading)
+
+Predict the full output, then state each door's condition:
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let mut data = Rc::new(String::from("A-1"));
+    let sibling = Rc::clone(&data);
+    println!("get_mut {}", Rc::get_mut(&mut data).is_some());
+    Rc::make_mut(&mut data).push_str(" restock");
+    println!("{data} {sibling}");
+    println!("same {}", Rc::ptr_eq(&data, &sibling));
+    drop(sibling);
+    println!("get_mut {}", Rc::get_mut(&mut data).is_some());
+    let owned = Rc::try_unwrap(data);
+    println!("{owned:?}");
+}
+```
+
+:::details Hint
+
+`make_mut` with two owners clones; after the clone the two handles point at different
+allocations. `try_unwrap` needs exactly one strong handle.
+
+:::
+
+:::details Solution
+
+Reasoning: with a sibling alive, `get_mut` fails; `make_mut` clones the string, mutates
+the fresh copy, and leaves the sibling at `A-1`. After dropping the sibling, `data` is
+unique, so `get_mut` succeeds and `try_unwrap` returns the value.
+
+Expected output:
+
+```text
+get_mut false
+A-1 restock A-1
+same false
+get_mut true
+Ok("A-1 restock")
+```
+
+Notes: `get_mut` requires no other strong handle and no weak handle; `make_mut` requires
+`T: Clone` and ensures uniqueness by cloning when needed; `try_unwrap` requires exactly
+one strong handle and returns the handle back in `Err` otherwise. The `Debug` rendering
+of `Ok("A-1 restock")` is the standard `Result` form.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile:
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    readings.push(12.0);
+    println!("{readings:?}");
+}
+```
+
+1. State the rule it breaks, in prose.
+2. Explain why declaring `let mut readings` would not fix it.
+3. Give two fixes that compile; show one as a complete program with its output.
+
+:::details Hint
+
+`push` needs `&mut Vec`. What does `Rc`'s `Deref` give you, and what does it deliberately
+not give you? The mutation doors in §5 are the answers.
+
+:::
+
+:::details Solution
+
+1. Rule: `Rc` implements `Deref` but not `DerefMut`, so a shared handle cannot yield a
+   mutable borrow of its contents. `push` takes `&mut self`; the compiler reports a
+   mutability-borrow error (wording paraphrased and flagged; no code asserted here).
+   Aliasing XOR mutability is not suspended by counting.
+2. `mut` on the binding lets you reassign the handle or call `&mut self` methods on the
+   `Rc` itself; it cannot create a `DerefMut` impl that does not exist. The contents are
+   shared, so exclusivity is unavailable.
+3. Fixes: use `make_mut` (clones if shared, needs `T: Clone`), or `get_mut` when unique,
+   or `try_unwrap` to take the value back; for shared mutation without uniqueness, the
+   next page's `Rc<RefCell<T>>`.
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let mut readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    Rc::make_mut(&mut readings).push(12.0);
+    println!("{:?}", *readings);
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0, 12.0]
+```
+
+Notes: here the handle is unique, so `make_mut` mutates in place with no clone. Add a
+sibling and the same call would clone first — clone-on-write.
+
+:::
+
+## Exercise 6 ★★★ — The upgrade that held on (debugging)
+
+The author expects `false` and gets `true`. Find the bug, explain it, and fix it so the
+program prints `false`.
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let data = Rc::new(String::from("A-1"));
+    let observer = Rc::downgrade(&data);
+    let handle = observer.upgrade();
+    drop(data);
+    println!("{}", observer.upgrade().is_some());
+}
+```
+
+Also answer: what is `Rc::strong_count` of the allocation just before the final print,
+and why?
+
+:::details Hint
+
+`upgrade` returns an owning handle. How long does `handle` live? What does `drop(data)`
+actually decrement?
+
+:::
+
+:::details Solution
+
+Reasoning: `handle` is an `Option<Rc<String>>` bound for the whole scope. It holds a
+strong reference, so `drop(data)` decrements from two to one, not to zero; the value is
+still alive, and the final upgrade succeeds. The bug is holding the upgraded handle
+longer than intended.
+
+Fix — drop the handle, or never bind it:
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let data = Rc::new(String::from("A-1"));
+    let observer = Rc::downgrade(&data);
+    let handle = observer.upgrade();
+    drop(data);
+    drop(handle);
+    println!("{}", observer.upgrade().is_some());
+}
+```
+
+Expected output:
+
+```text
+false
+```
+
+Notes: just before the final print in the original program the strong count is 1 — the
+upgraded `handle` is the sole owner. Upgrading is temporary ownership, not a free peek;
+bind the result only as long as you need it, or call `.is_some()` on the temporary so it
+drops at the end of the statement.
+
+:::
+
+## Exercise 7 ★★★ — Share instead of clone (refactoring)
+
+Two reports each clone the roster:
+
+```rust
+struct Report {
+    name: &'static str,
+    readings: Vec<f64>,
+}
+
+impl Report {
+    fn total(&self) -> f64 {
+        self.readings.iter().sum()
+    }
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let morning = Report { name: "A-1", readings: readings.clone() };
+    let evening = Report { name: "B-2", readings: readings.clone() };
+    println!("{} {}", morning.name, morning.total());
+    println!("{} {}", evening.name, evening.total());
+}
+```
+
+1. Refactor so both reports share one allocation via `Rc`, keeping the totals and names
+   unchanged. Acceptance — the program also prints:
+
+```text
+strong 3
+shared true
+```
+
+2. State the cost you removed and the cost you added.
+
+:::details Hint
+
+Change the field to `Rc<Vec<f64>>` and build each report with `Rc::clone`. The local
+handle plus two reports is three. `total` reads through `Deref` unchanged.
+
+:::
+
+:::details Solution
+
+Reasoning: the reports only read, so sharing is the right ownership; cloning duplicated
+a buffer nobody mutates.
+
+Code:
+
+```rust
+use std::rc::Rc;
+
+struct Report {
+    name: &'static str,
+    readings: Rc<Vec<f64>>,
+}
+
+impl Report {
+    fn total(&self) -> f64 {
+        self.readings.iter().sum()
+    }
+}
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    let morning = Report { name: "A-1", readings: Rc::clone(&readings) };
+    let evening = Report { name: "B-2", readings: Rc::clone(&readings) };
+    println!("{} {}", morning.name, morning.total());
+    println!("{} {}", evening.name, evening.total());
+    println!("strong {}", Rc::strong_count(&readings));
+    println!("shared {}", Rc::ptr_eq(&morning.readings, &evening.readings));
+}
+```
+
+Expected output:
+
+```text
+A-1 25.5
+B-2 25.5
+strong 3
+shared true
+```
+
+Notes: removed — two buffer clones (two allocations, element copies). Added — one
+shared allocation with counted handles, a count bump per clone, and the single-thread
+restriction. If a report later needs to mutate, `make_mut` clones only that report's
+copy; the other stays shared. A free function that only reads should still take
+`&[f64]`, not the `Rc`.
+
+:::
+
+## Exercise 8 ★★★ — A shared buffer (abstraction)
+
+Design `SharedReadings` wrapping `Rc<Vec<f64>>`. Requirements:
+
+1. `new(values: Vec<f64>) -> SharedReadings` and `share(&self) -> SharedReadings` (a
+   count bump, not a copy).
+2. `total(&self) -> f64` reads through the share.
+3. `push(&mut self, value: f64)` uses clone-on-write so other shareholders are untouched.
+4. `owners(&self) -> usize` reports the strong count.
+
+Acceptance — this program:
+
+```rust
+fn main() {
+    let mut base = SharedReadings::new(vec![7.0, 21.5, -3.0]);
+    println!("owners {}", base.owners());
+    println!("total {}", base.total());
+    let sibling = base.share();
+    println!("owners {}", base.owners());
+    base.push(12.0);
+    println!("{:?}", base.as_slice());
+    println!("total {}", sibling.total());
+}
+```
+
+prints exactly:
+
+```text
+owners 1
+total 25.5
+owners 2
+[7.0, 21.5, -3.0, 12.0]
+total 25.5
+```
+
+Name one alternative design and its trade-off. Several designs are valid.
+
+:::details Hint
+
+`push` is `Rc::make_mut(&mut self.0).push(value)`. `as_slice` returns `&[f64]` through
+`Deref`. `owners` is `Rc::strong_count`.
+
+:::
+
+:::details Solution
+
+Reasoning: the wrapper owns a handle; sharing bumps the count; mutation goes through
+`make_mut`, which clones only when another owner exists, so the sibling keeps the
+original buffer.
+
+Code:
+
+```rust
+use std::rc::Rc;
+
+struct SharedReadings(Rc<Vec<f64>>);
+
+impl SharedReadings {
+    fn new(values: Vec<f64>) -> SharedReadings {
+        SharedReadings(Rc::new(values))
+    }
+
+    fn share(&self) -> SharedReadings {
+        SharedReadings(Rc::clone(&self.0))
+    }
+
+    fn total(&self) -> f64 {
+        self.0.iter().sum()
+    }
+
+    fn push(&mut self, value: f64) {
+        Rc::make_mut(&mut self.0).push(value);
+    }
+
+    fn owners(&self) -> usize {
+        Rc::strong_count(&self.0)
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        &self.0
+    }
+}
+
+fn main() {
+    let mut base = SharedReadings::new(vec![7.0, 21.5, -3.0]);
+    println!("owners {}", base.owners());
+    println!("total {}", base.total());
+    let sibling = base.share();
+    println!("owners {}", base.owners());
+    base.push(12.0);
+    println!("{:?}", base.as_slice());
+    println!("total {}", sibling.total());
+}
+```
+
+Notes: after `push`, `base` and `sibling` point at different allocations; the sibling's
+total is still the canonical 25.5. Alternatives: `Rc<RefCell<Vec<f64>>>` for shared
+mutation visible to all shareholders (next page — different semantics, runtime borrow
+checks); plain `Vec` with explicit clones (simpler, but every share copies); an arena
+index when identity matters more than ownership. What is not valid: mutating through
+`&self.0` directly — `Rc` has no `DerefMut`.
+
+:::
+
+## Exercise 9 ★★★★ — Intern the labels (algorithmic)
+
+Implement `fn intern(labels: &[&str]) -> Vec<Rc<str>>` so that equal labels share one
+allocation: scan the handles already produced, and if one's contents equal the new
+label, clone that handle; otherwise allocate a new `Rc<str>`. Then implement
+`fn distinct(handles: &[Rc<str>]) -> usize` counting distinct allocations using
+`Rc::ptr_eq`. Acceptance — this program:
+
+```rust
+fn main() {
+    let handles = intern(&["A-1", "B-2", "A-1"]);
+    println!("handles {}", handles.len());
+    println!("distinct {}", distinct(&handles));
+    println!(
+        "{} {} {}",
+        Rc::strong_count(&handles[0]),
+        Rc::strong_count(&handles[1]),
+        Rc::strong_count(&handles[2])
+    );
+}
+```
+
+prints exactly:
+
+```text
+handles 3
+distinct 2
+2 1 2
+```
+
+State the time complexity and one way to improve it.
+
+:::details Hint
+
+`Rc::from(label)` builds an `Rc<str>` from a `&str`. Compare contents with `&**handle ==
+label`. `distinct` compares each handle against the earlier ones by identity.
+
+:::
+
+:::details Solution
+
+Reasoning: interning turns equal values into shared identity. The first `A-1` allocates;
+`B-2` allocates; the second `A-1` finds the first handle and clones it, so its strong
+count is two.
+
+Code:
+
+```rust
+use std::rc::Rc;
+
+fn intern(labels: &[&str]) -> Vec<Rc<str>> {
+    let mut handles: Vec<Rc<str>> = Vec::new();
+    for label in labels {
+        let mut found = None;
+        for handle in &handles {
+            if &**handle == *label {
+                found = Some(Rc::clone(handle));
+                break;
+            }
+        }
+        match found {
+            Some(handle) => handles.push(handle),
+            None => handles.push(Rc::from(*label)),
+        }
+    }
+    handles
+}
+
+fn distinct(handles: &[Rc<str>]) -> usize {
+    let mut count = 0;
+    for (i, handle) in handles.iter().enumerate() {
+        let mut seen = false;
+        for earlier in &handles[..i] {
+            if Rc::ptr_eq(handle, earlier) {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn main() {
+    let handles = intern(&["A-1", "B-2", "A-1"]);
+    println!("handles {}", handles.len());
+    println!("distinct {}", distinct(&handles));
+    println!(
+        "{} {} {}",
+        Rc::strong_count(&handles[0]),
+        Rc::strong_count(&handles[1]),
+        Rc::strong_count(&handles[2])
+    );
+}
+```
+
+Notes: the scan is O(n²) in the number of labels; a `HashMap<String, Rc<str>>` index
+makes lookup average O(1) and the whole pass O(n) — the collections you already know.
+`Rc::from(&str)` allocates the string bytes once inside the shared allocation; clones
+after that are count bumps. `ptr_eq` is the right identity test; comparing contents
+would merge distinct allocations that happen to be equal.
+
+:::
+
+## Exercise 10 ★★★★ — A weak back-edge tree (integrated, open-ended)
+
+Build a small tree where the root owns nothing by strong back-edge and every child
+points upward weakly. Requirements:
+
+1. `Node { name: &'static str, parent: Option<Weak<Node>> }`.
+2. An arena `Vec<Rc<Node>>` owns the root and two children; each child's parent is
+   `Rc::downgrade` of the root.
+3. Print each child's parent name by upgrading; print the root's strong count.
+4. Drop the root handle and remove the root from the arena; then print whether each
+   child can still upgrade its parent.
+
+Acceptance — exact output:
+
+```text
+B-2 -> A-1
+C-3 -> A-1
+root strong 2
+B-2 sees root false
+C-3 sees root false
+```
+
+Name one alternative design for the back-edge and its trade-off. Several designs are
+valid.
+
+:::details Hint
+
+The root's strong count is the local handle plus the arena's clone. Upgraded parents in
+the first loop are temporaries — let them drop at the end of each iteration. After the
+arena's root clone is removed, the root's strong count reaches zero.
+
+:::
+
+:::details Solution
+
+Reasoning: children hold weak back-edges, so they never keep the root alive. The root is
+owned by two strong handles (local plus arena); dropping both takes the count to zero
+and drops the root, after which every child's upgrade fails honestly.
+
+Code:
+
+```rust
+use std::rc::{Rc, Weak};
+
+struct Node {
+    name: &'static str,
+    parent: Option<Weak<Node>>,
+}
+
+fn main() {
+    let root = Rc::new(Node { name: "A-1", parent: None });
+    let mut nodes = vec![Rc::clone(&root)];
+    for name in ["B-2", "C-3"] {
+        nodes.push(Rc::new(Node {
+            name,
+            parent: Some(Rc::downgrade(&root)),
+        }));
+    }
+    for node in &nodes[1..] {
+        let parent = node
+            .parent
+            .as_ref()
+            .expect("children were built with a parent")
+            .upgrade();
+        println!("{} -> {}", node.name, parent.expect("root is alive").name);
+    }
+    println!("root strong {}", Rc::strong_count(&root));
+    drop(root);
+    nodes.remove(0);
+    for node in &nodes {
+        println!(
+            "{} sees root {}",
+            node.name,
+            node.parent.as_ref().expect("children were built with a parent").upgrade().is_some()
+        );
+    }
+}
+```
+
+Notes:
+
+1. The upgraded parent in the first loop is a temporary owner; it drops at the end of
+   each iteration, so it does not inflate the root's count at the print. Holding it
+   longer is Exercise 6's bug.
+2. `nodes.remove(0)` drops the arena's root clone — the last strong handle — so the root
+   drops and the children's upgrades return `None`. No leak, no dangling access.
+3. Alternatives: store the parent as an index into the arena (the arena page later in
+   this Part — no counts, no knots, but stale-index risk); use `Rc::new_cyclic` to build
+   a parent that strongly owns its children with weak back-edges in one construction
+   (a reading shape here); or make the back-edge strong and accept the cycle leak —
+   never the right default. What is not valid: a strong child-to-parent edge while the
+   parent strongly owns the child — that is the cycle from §7.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate `Rc`'s documented contract from its implementation choices;
+- [ ] build shares with the explicit clone form and test identity with `ptr_eq`;
+- [ ] predict strong counts across clones, calls and drops;
+- [ ] read the three mutation doors and state each condition;
+- [ ] diagnose shared-mutation rejection and repair it with a mutation door;
+- [ ] debug a held upgrade and bound its lifetime;
+- [ ] refactor duplicated buffers into counted shares;
+- [ ] build a clone-on-write abstraction over a shared buffer;
+- [ ] implement interning with shared identity and state its complexity; and
+- [ ] design weak back-edges so a tree drops without leaking.

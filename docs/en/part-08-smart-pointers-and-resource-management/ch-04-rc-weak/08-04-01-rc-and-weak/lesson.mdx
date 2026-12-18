@@ -1,0 +1,568 @@
+---
+title: Rc and Weak
+description: Shared ownership on one thread — reference counts, clone versus count bump, weak observers, the allocation-versus-value lifetime, and why cycles leak safely.
+page_id: 08.04.01
+location: Part 8 · Smart Pointers and Resource Management → 4 · Rc/Weak
+tier: Intermediate
+Prerequisites: 08.03.01 — Drop and RAII
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you predict counts and lifetimes, then observe them
+---
+
+# Rc and Weak
+
+`Box` gave you one owner on the heap. Real programs sometimes need several: a roster read
+by two reports, a configuration shared by every stage, a subtree reachable from two
+parents. Cloning duplicates the data; borrowing forces someone to outlive everyone.
+`Rc<T>` is the third answer: shared ownership, counted, deterministic, single-threaded.
+Several handles own one allocation; the last one to leave turns off the lights. `Weak<T>`
+is its companion — a handle that can observe the allocation without keeping its value
+alive, which is how you break the cycles that counted ownership would otherwise leak.
+Nothing about the borrow checker changes: shared ownership still means shared access,
+and mutation still needs exclusivity — a tension this page names and the next page
+resolves.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what `Rc<T>` adds over `Box<T>` and borrowing, and what it costs.
+2. Distinguish `Rc::clone` (a count bump) from `T::clone` (a deep copy), and prefer the explicit form.
+3. Predict strong counts across clones, moves, drops and scope exits.
+4. Use `Weak` to observe without owning, and say when the value dies versus when the allocation is freed.
+5. Recover mutation with `get_mut`, `make_mut` or `try_unwrap`, and state each one's condition.
+6. Explain why an `Rc` cycle leaks — safely — and design back-edges as `Weak`.
+7. Say why `Rc` is neither `Send` nor `Sync`, and name `Arc` as the thread-safe sibling.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder on this page. Counts printed here are the
+documented contract; where an accessor has a documented caveat, the page says so rather
+than asserting an exact number. Still closed: `RefCell` and `Cell` (the next page),
+threads and `Arc`'s full treatment (the concurrency Part), raw pointers and `unsafe`
+(Part 13). No `Drop` impls are written here beyond what the previous page taught.
+
+:::
+
+## 1. Why one owner was not enough
+
+Three situations the tools so far handle awkwardly:
+
+1. Two components need the same roster. P3's store owns its items; a second report that
+   reads them must borrow — and then the store must outlive the report, a lifetime
+   constraint that spreads through every signature between them.
+2. Cloning is the wrong cost. `clone()` on a `Vec` duplicates the buffer. If twenty
+   consumers only read, twenty copies is twenty allocations for one logical datum.
+3. A value has several legitimate owners. A shared configuration, a cached parse result,
+   a subtree reachable from two parents — no single scope is the natural owner.
+
+In C you would pass a pointer and a hand-maintained count, or a `shared_ptr` in C++; in
+garbage-collected languages every object is shared by default and the runtime traces
+reachability. Rust's answer is opt-in and counted: `Rc::new` creates one allocation with
+a strong count of 1; `Rc::clone` bumps the count; the drop glue from the previous page
+decrements it, and at zero the value drops. No tracing, no runtime layer, no pause — and
+one honest limitation: counting cannot see cycles, so cycles leak. That limitation is
+not hidden; it is the reason `Weak` exists.
+
+`Rc` is single-threaded by construction. Its counts are ordinary integers, not atomics,
+which is exactly what makes them cheap and exactly what makes them unsafe to share
+across threads. The compiler enforces this through the auto traits you met in Part 07:
+`Rc<T>` is neither `Send` nor `Sync`, whatever `T` is. `Arc` is the atomic sibling for
+the concurrency Part; this page never spawns a thread.
+
+## 2. Mental model: one allocation, two counts
+
+An `Rc<T>` handle is a pointer to a shared heap allocation holding the value plus two
+counts. The strong count is the number of owning handles; the weak count tracks
+observers. The value drops when the strong count reaches zero; the allocation itself is
+freed when the weak count also reaches zero — a live `Weak` keeps the storage, not the
+value, alive.
+
+```mermaid
+flowchart LR
+    H1["handle one: Rc of Vec of f64"] -->|"strong"| A["shared allocation: the readings vector"]
+    H2["handle two: Rc of Vec of f64"] -->|"strong"| A
+    W["observer: Weak of Vec of f64"] -.->|"weak"| A
+```
+
+Two strong handles own the vector; the weak handle may look but does not keep it alive.
+The contract, separated from the choices:
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `Rc::clone` shares the allocation and bumps the strong count; it never clones `T` | Documented behavior |
+| 2 | The value drops when the last strong handle drops | Documented behavior |
+| 3 | The allocation is freed only when the weak count also reaches zero | Documented behavior |
+| 4 | `Weak::upgrade` yields `Some` only while the value is alive | Documented behavior |
+| 5 | `Rc<T>` is neither `Send` nor `Sync` | Library contract, compiler-enforced |
+| 6 | Count layout, control-block placement, temporary internal count changes | Implementation detail |
+
+Row 6 matters for the accessors: `strong_count` and `weak_count` are inspection aids.
+The docs note that internal operations can momentarily affect counts, and that the
+strong handles collectively hold one shared weak reference while any of them exists.
+Read the accessors' documented caveats before comparing exact weak counts across drops;
+this page prints strong counts and boolean observations, and flags the weak-count
+inclusion rules for verification.
+
+## 3. Mechanics: new, clone, counts
+
+Program A builds the readings datum and shares it:
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    println!("strong {}", Rc::strong_count(&readings));
+    let second = Rc::clone(&readings);
+    println!("strong {}", Rc::strong_count(&readings));
+    println!("same allocation {}", Rc::ptr_eq(&readings, &second));
+    let total: f64 = second.iter().sum();
+    println!("{total}");
+    drop(second);
+    println!("strong {}", Rc::strong_count(&readings));
+}
+```
+
+Expected output:
+
+```text
+strong 1
+strong 2
+same allocation true
+25.5
+strong 1
+```
+
+`Rc::clone(&readings)` copies a pointer and increments a count — O(1), no element copied.
+`Rc::ptr_eq` asks whether two handles point at the same allocation, which is identity,
+not equality of contents. `second.iter()` reaches the vector through `Rc`'s `Deref` —
+the ladder from the Deref page — and the canonical sum comes back. `drop(second)`
+decrements; the value survives because `readings` still owns it.
+
+Write `Rc::clone(&x)`, not `x.clone()`. Both compile and do the same thing, but the
+explicit form makes the count bump visible at the call site and distinguishes it from a
+deep clone of `T`. Clippy's restriction lint `clone_on_ref_ptr` flags the method form;
+it is off by default, and this book treats the explicit form as house style.
+
+import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx';
+
+<AnimatedSvg
+  src="/img/part-08/rc-001-refcounts.svg"
+  alt="A shared allocation with strong and weak counters; strong handles clone and drop until the value is dropped at strong zero, and the allocation is freed only after the last weak handle drops."
+  duration={12}
+/>
+
+## 4. Sharing in practice: fields, not parameters
+
+Program B shares one roster between two reports:
+
+```rust
+use std::rc::Rc;
+
+struct Report {
+    name: &'static str,
+    readings: Rc<Vec<f64>>,
+}
+
+impl Report {
+    fn total(&self) -> f64 {
+        self.readings.iter().sum()
+    }
+}
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    let morning = Report { name: "A-1", readings: Rc::clone(&readings) };
+    let evening = Report { name: "B-2", readings: Rc::clone(&readings) };
+    println!("strong {}", Rc::strong_count(&readings));
+    println!("{} {}", morning.name, morning.total());
+    println!("{} {}", evening.name, evening.total());
+    println!("shared {}", Rc::ptr_eq(&morning.readings, &evening.readings));
+}
+```
+
+Expected output:
+
+```text
+strong 3
+A-1 25.5
+B-2 25.5
+shared true
+```
+
+Three handles: the local plus one per report. Both reports read the same buffer; no
+clone of the vector happened. When `main` ends, the reports drop first (reverse
+declaration), each decrementing, and the local's drop takes the count to zero and drops
+the vector — the previous page's order rules applied to counted handles.
+
+The boundary habit survives: a free function that only reads should still take `&[f64]`,
+not `Rc<Vec<f64>>`. `Rc` belongs where ownership is shared — struct fields, caches,
+long-lived handles — not at every parameter. Callers pass `&report.readings` or
+`report.readings.as_slice()`; the shared owner stays with whoever holds it.
+
+## 5. Getting mutation back: get_mut, make_mut, try_unwrap
+
+`Rc` implements `Deref` but not `DerefMut`: shared ownership gives shared access, and
+aliasing XOR mutability still forbids a mutable borrow while other owners exist. Three
+doors recover mutation, each with a condition:
+
+| # | Call | Condition | Result |
+| --- | --- | --- | --- |
+| 1 | `Rc::get_mut(&mut rc)` | no other strong handle and no weak handle | `Option<&mut T>` |
+| 2 | `Rc::make_mut(&mut rc)` | `T: Clone`; clones if needed | `&mut T`, unique after |
+| 3 | `Rc::try_unwrap(rc)` | exactly one strong handle | `Result<T, Rc<T>>` |
+
+```rust
+use std::rc::Rc;
+
+fn main() {
+    let mut data = Rc::new(vec![7.0, 21.5, -3.0]);
+    let other = Rc::clone(&data);
+    println!("get_mut {}", Rc::get_mut(&mut data).is_some());
+    drop(other);
+    println!("get_mut {}", Rc::get_mut(&mut data).is_some());
+    if let Some(values) = Rc::get_mut(&mut data) {
+        values.push(12.0);
+    }
+    println!("{:?}", *data);
+
+    let mut shared = Rc::new(String::from("A-1"));
+    let sibling = Rc::clone(&shared);
+    Rc::make_mut(&mut shared).push_str(" restock");
+    println!("{shared} {sibling}");
+    println!("same allocation {}", Rc::ptr_eq(&shared, &sibling));
+
+    let back = Rc::try_unwrap(shared);
+    println!("{back:?}");
+}
+```
+
+Expected output:
+
+```text
+get_mut false
+get_mut true
+[7.0, 21.5, -3.0, 12.0]
+A-1 restock A-1
+same allocation false
+Ok("A-1 restock")
+```
+
+`get_mut` is the asking door: it returns `None` while anyone else owns or observes, and
+`Some` once the handle is unique. `make_mut` is the ensuring door: with two owners it
+clones the `String` into a fresh allocation, mutates that, and leaves the sibling
+untouched — clone-on-write, the same idea `Cow` will formalize later in this Part. With
+one owner it mutates in place, no clone. `try_unwrap` hands the value back when the
+strong count is 1, and returns the handle unchanged otherwise.
+
+One caveat, stated rather than asserted: `make_mut` also consults the weak count, and
+its documented interaction with live `Weak` handles is subtle. This page demonstrates
+`make_mut` with strong handles only; read the method's documentation before combining it
+with observers, and treat that interaction as a verification item.
+
+## 6. Weak: observing without owning
+
+A `Weak<T>` handle is created by `Rc::downgrade`. It does not keep the value alive;
+`upgrade` is the only way back to an owning handle, and it returns `Option<Rc<T>>` —
+`Some` while the value lives, `None` after the last strong handle drops.
+
+```rust
+use std::rc::Rc;
+use std::rc::Weak;
+
+fn main() {
+    let data = Rc::new(String::from("A-1"));
+    let observer: Weak<String> = Rc::downgrade(&data);
+    println!("strong {}", Rc::strong_count(&data));
+    println!("weak present {}", Rc::weak_count(&data) >= 1);
+    println!("alive {}", observer.upgrade().is_some());
+    if let Some(handle) = observer.upgrade() {
+        println!("{handle}");
+    }
+    drop(data);
+    println!("alive {}", observer.upgrade().is_some());
+    let dangling: Weak<String> = Weak::new();
+    println!("alive {}", dangling.upgrade().is_some());
+}
+```
+
+Expected output:
+
+```text
+strong 1
+weak present true
+alive true
+A-1
+alive false
+alive false
+```
+
+The `if let` handle is a temporary owner: it bumps the strong count for as long as it
+lives, which is why upgrading is a real ownership decision, not a free peek. Bind it
+only as long as you need it — Exercise 6 debugs the bug of holding it too long.
+`Weak::new()` builds a weak handle with no allocation at all; it upgrades to `None`
+forever, a typed "nothing to observe".
+
+Two lifetimes, not one: the value drops at strong zero, but the allocation — the storage
+holding the counts and the value's bytes — is freed only at weak zero. A live observer
+therefore keeps memory reserved without keeping the value alive. That is the documented
+trade: observers are cheap and non-owning, but they are not free of memory consequences.
+The exact inclusion rules of `weak_count` (the shared weak reference held on behalf of
+all strong handles) are documented on the accessor and flagged here for verification;
+the boolean above is true under either reading.
+
+## 7. Cycles: the leak that is safe
+
+Counting has a blind spot. If two allocations each hold a strong handle to the other,
+their counts can never reach zero, even when no outside code can reach them. Here is
+the arithmetic, hand-derived and flagged — the next page's `RefCell` is what makes such
+a cycle constructible in ordinary code, because closing the loop needs mutation through
+a shared handle:
+
+| # | Step | A strong | B strong |
+| --- | --- | --- | --- |
+| 1 | Build A and B holding `Rc` to each other, plus external handles | 2 | 2 |
+| 2 | Drop the external handle to A | 1 | 2 |
+| 3 | Drop the external handle to B | 1 | 1 |
+| 4 | Scope ends | 1 | 1 |
+
+Neither destructor runs. The memory is unreachable but alive — the memory-leak class
+from the bug taxonomy: wasteful, not undefined behavior. Rust's safety guarantee was
+never "no leaks"; it was "no use-after-free, no double free, no data races". A cycle
+honors all three and still wastes memory.
+
+The design fix is directional ownership: own downward with `Rc`, point upward with
+`Weak`. A parent owns its children; a child's back-edge to its parent is weak, so the
+back-edge cannot keep the parent alive. Program E builds the constructible half of that
+shape today — a child observing its parent weakly:
+
+```rust
+use std::rc::{Rc, Weak};
+
+struct Node {
+    name: &'static str,
+    parent: Option<Weak<Node>>,
+}
+
+fn main() {
+    let parent = Rc::new(Node { name: "A-1", parent: None });
+    let child = Rc::new(Node { name: "B-2", parent: Some(Rc::downgrade(&parent)) });
+    println!("parent strong {}", Rc::strong_count(&parent));
+    println!(
+        "child sees parent {}",
+        child.parent.as_ref().expect("child was built with a parent").upgrade().is_some()
+    );
+    drop(parent);
+    println!(
+        "child sees parent {}",
+        child.parent.as_ref().expect("child was built with a parent").upgrade().is_some()
+    );
+    println!("child alive {}", child.name);
+}
+```
+
+Expected output:
+
+```text
+parent strong 1
+child sees parent true
+child sees parent false
+child alive B-2
+```
+
+The parent's strong count is 1, not 2: the child holds only a weak handle. When the
+parent drops, the child survives and its upgrade fails — no leak, no dangling access,
+just an honest `None`. The full parent-owns-children shape, where the parent holds
+`Rc<Node>` children and each child holds a `Weak<Node>` back-edge, needs a way to tie
+the knot during construction; the standard library provides `Rc::new_cyclic` for exactly
+that, handing your closure a `Weak` to the allocation being built. This page leaves it
+as a reading shape — the pattern returns when interior mutability opens, and the
+arena page later in this Part shows the index-based alternative that avoids the knot
+entirely.
+
+## 8. Engineering notes
+
+Choosing an ownership tool:
+
+| # | Need | Reach for |
+| --- | --- | --- |
+| 1 | one owner, heap or unsized | `Box<T>` |
+| 2 | several owners, one thread, read-mostly | `Rc<T>` |
+| 3 | several owners across threads | `Arc<T>` — concurrency Part |
+| 4 | temporary access, no ownership | `&T` / `&mut T` |
+| 5 | shared mutation, one thread | `Rc<RefCell<T>>` — next page |
+| 6 | many nodes, stable identity, no knots | arena + indices — later in this Part |
+
+Cost model. `Rc::clone` is a pointer copy plus a non-atomic increment; drop is a
+decrement and, at zero, the value's destructor plus eventual deallocation. There is no
+tracing and no pause, but there is also no cycle collection: leaks are your design
+responsibility. Compared with cloning `T`, sharing wins when reads dominate and the data
+is large; compared with borrowing, sharing wins when no single scope naturally outlives
+the consumers. Compared with an arena, sharing wins when nodes genuinely have multiple
+owners and lifetimes are irregular; arenas win when identity can be an index.
+
+Counts are for inspection, not control flow. Do not branch on `strong_count == 1` to
+decide whether mutation is safe — use `get_mut` or `make_mut`, which check the real
+condition atomically with the access. The accessors' caveats (temporary internal
+changes, the shared weak reference) are exactly why.
+
+`Send` and `Sync`, named and closed. `Rc`'s counts are plain integers; two threads
+bumping them would be a data race, so the library marks `Rc` as neither `Send` nor
+`Sync`, and the compiler refuses to move or share it across threads. You will see that
+rejection in the concurrency Part, where `Arc` — atomic counts, same API shape — is the
+tool. No thread examples here.
+
+Two reading shapes to recognize but not use yet: `Rc::new_cyclic` for self-referential
+shared structures, and the persistent/cons list built from `Rc` so that tails are shared
+between versions. The linked-list page later in this Part names the persistent variant;
+this page's `Box`-based chains remain the default.
+
+## 9. Common misconceptions
+
+:::warning Rc::clone clones the data
+
+It clones the handle: a pointer copy and a count bump. The value is shared, not
+duplicated. `T::clone` is the deep copy; write `Rc::clone(&x)` to keep the distinction
+visible.
+
+:::
+
+:::warning Weak keeps the value alive
+
+It does not. The value drops at strong zero. A live `Weak` keeps the allocation reserved
+until weak zero, which is a memory consequence, not ownership. `upgrade` is the only
+way back, and it can fail.
+
+:::
+
+:::warning Rc is a garbage collector
+
+It is deterministic counting with no tracing and no runtime layer. It cannot collect
+cycles; that is a design limitation you handle with `Weak` or an arena, not a collector
+pause you wait for.
+
+:::
+
+:::warning Sharing an Rc lets me mutate through it
+
+`Rc` has no `DerefMut`. Mutation needs uniqueness (`get_mut`, `make_mut`, `try_unwrap`)
+or interior mutability (the next page). Aliasing XOR mutability is not suspended by
+counting.
+
+:::
+
+:::warning strong_count is a safe mutation test
+
+Counts are inspection aids with documented caveats. Branch on `get_mut`/`make_mut`,
+which check the condition as part of the access, not on a count you read a moment
+earlier.
+
+:::
+
+:::warning A cycle is undefined behavior
+
+A cycle leaks: unreachable memory that stays allocated. That is safe and wasteful, the
+memory-leak class. Safety forbids use-after-free, double free and data races — not
+leaks.
+
+:::
+
+:::warning Rc can be sent to another thread if T is Send
+
+`Rc<T>` is neither `Send` nor `Sync` regardless of `T`, because the counts themselves
+are non-atomic. `Arc` is the thread-safe sibling; the concurrency Part owns it.
+
+:::
+
+## 10. Summary
+
+- `Rc<T>` is counted shared ownership on one thread: one allocation, a strong count of
+  owners, a weak count of observers. The value drops at strong zero; the allocation is
+  freed at weak zero.
+- `Rc::clone` bumps the count; it never clones `T`. Prefer the explicit form; `ptr_eq`
+  tests identity, not equality.
+- `Weak` observes without owning: `downgrade` creates it, `upgrade` returns
+  `Option<Rc<T>>`, `Weak::new` is a dangling observer. Upgrading is temporary ownership.
+- Mutation needs uniqueness: `get_mut` asks, `make_mut` ensures via clone-on-write
+  (`T: Clone`), `try_unwrap` hands the value back at strong count 1.
+- Cycles leak safely; counting cannot see them. Own downward with `Rc`, point upward
+  with `Weak`; `new_cyclic` and arenas are the construction tools, named here.
+- `Rc` is neither `Send` nor `Sync` because its counts are non-atomic; `Arc` is the
+  thread-safe sibling, closed until the concurrency Part.
+- Counts are inspection aids with documented caveats; branch on the mutation doors, not
+  on a count.
+
+### Self-check
+
+1. What does `Rc::clone(&x)` copy, and what does it leave untouched?
+
+:::details Solution
+
+It copies the handle (a pointer) and increments the strong count.
+The allocation and the value are untouched — no element is cloned.
+`x.clone()` would do the same thing; the explicit form makes the count bump visible.
+
+:::
+
+2. When does the value drop, and when is the allocation freed?
+
+:::details Solution
+
+The value drops when the strong count reaches zero.
+The allocation is freed only when the weak count also reaches zero.
+A live `Weak` keeps storage reserved without keeping the value alive.
+
+:::
+
+3. Why is `Rc<T>` neither `Send` nor `Sync`, even when `T` is both?
+
+:::details Solution
+
+The counts are ordinary non-atomic integers; concurrent bumps would be a data race.
+The library marks `Rc` accordingly and the compiler enforces it.
+`Arc` uses atomic counts and is the thread-safe sibling.
+
+:::
+
+4. How do `get_mut` and `make_mut` differ?
+
+:::details Solution
+
+`get_mut` returns `Option<&mut T>` and succeeds only with no other strong or weak
+handle.
+`make_mut` returns `&mut T` unconditionally, cloning the value when other owners exist
+(`T: Clone`).
+One asks; the other ensures.
+
+:::
+
+5. Why does an `Rc` cycle leak, and what is the design fix?
+
+:::details Solution
+
+Each allocation holds a strong handle to the other, so neither count reaches zero even
+when unreachable.
+The memory stays allocated — safe, wasteful.
+Make one direction weak (own downward, point upward), or use an arena with indices.
+
+:::
+
+6. What does `Weak::new().upgrade()` return, and why?
+
+:::details Solution
+
+`None`, always.
+`Weak::new` builds a weak handle with no allocation and no value to observe.
+It is a typed "nothing here", useful as a default back-edge before a parent exists.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: Rc](https://doc.rust-lang.org/std/rc/struct.Rc.html) — the primary source: counts, `clone`, `downgrade`, `get_mut`, `make_mut`, `try_unwrap`, and the accessor caveats flagged here.
+- [std: Weak](https://doc.rust-lang.org/std/rc/struct.Weak.html) — `upgrade`, `new`, and the allocation-versus-value lifetime.
+- [std: rc module](https://doc.rust-lang.org/std/rc/index.html) — the module-level story of shared ownership, cycles, and `Weak`.
+- [The Book, ch. 15.4: Rc](https://doc.rust-lang.org/book/ch15-04-reference-counting.html) — tutorial framing of counted shared ownership.
+- [The Book, ch. 15.6: Reference Cycles](https://doc.rust-lang.org/book/ch15-06-reference-cycles.html) — the cycle leak and the `Weak` fix, built with `RefCell`, which opens on the next page.
