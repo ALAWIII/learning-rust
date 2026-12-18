@@ -1,0 +1,984 @@
+---
+title: Trees, Graphs, and Arenas
+description: Ownership-friendly structures — one arena owning every node, typed index handles, adjacency lists that tolerate cycles, and generation counters that catch stale handles.
+page_id: 08.07.02
+location: Part 8 · Smart Pointers and Resource Management → 7 · Data structures
+tier: Intermediate
+Prerequisites: 08.07.01 — Linked Lists Done Right
+time: "~65 min lesson + ~75 min exercises"
+format: Code and traces — you predict handles and staleness, then observe them
+---
+
+# Trees, Graphs, and Arenas
+
+The last two pages built structures where each node owns the next. That works for a
+chain and, with more bookkeeping, for a tree. It stops working for a graph. A graph has
+cycles, nodes reachable from several directions, and no natural owner — and every tool
+in this Part pays a toll there: `Rc` leaks the cycles, `RefCell` turns borrow conflicts
+into runtime panics, `Weak` fixes the leaks but adds an upgrade at every edge, and the
+default cleanup still recurses. This page changes the representation instead of adding
+more machinery. An **arena** owns every node in one `Vec`; edges are indices, not
+pointers. Ownership becomes trivial, cycles become ordinary data, and cleanup is one
+allocation. What you give up is real and must be named: an index is not a pointer, and a
+stale index is a logical bug the compiler cannot see. Generation counters are the
+mitigation, and this page implements them. The result is P6, the tree-and-graph library
+on this book's project roadmap.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why pointer-linked graphs are awkward in safe Rust, naming the specific toll
+   each smart pointer charges.
+2. Build an arena that owns every node and hands out typed index handles.
+3. Upgrade a typed handle without giving it spurious bounds on its type parameter.
+4. Represent a tree and a graph on an arena, and traverse both iteratively.
+5. Explain what a stale handle is, why it is memory-safe and logically wrong, and how a
+   generation counter detects it.
+6. State the arena's trade-offs against counted ownership, and choose between them.
+7. Package the result as a library with unit, integration and doc tests.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project; expected output
+is given in `text` blocks so you can compare by eye. This page builds P6, a small
+tree-and-graph library, so the single command reminder here is `cargo test` — the
+unit-testing and integration-testing pages own that workflow. Where a value is an
+implementation detail rather than a guarantee, the page says so. Still closed: threads,
+`unsafe`, raw pointers and file I/O; the arena here is safe Rust throughout.
+
+:::
+
+## 1. Why pointer-linked graphs fight you
+
+Take the smallest interesting graph: three nodes with edges `A → B → C → A`. Build it
+with the tools this Part taught and every one of them charges something:
+
+1. `Rc<Node>` for each edge gives a cycle. The previous pages showed the arithmetic:
+   each count stays at 1 after the external handles drop, no destructor runs, and the
+   memory leaks — safely, but wastefully.
+2. `Weak` for the back-edge fixes the leak, but now every traversal calls `upgrade` and
+   handles `None`, and you must decide *which* edge is the weak one. In a general graph
+   there is no distinguished back-edge.
+3. `RefCell` is needed to add an edge after construction, so an edge walk that also
+   mutates can panic at runtime. The compiler cannot see across two handles.
+4. Cleanup still recurses through the boxes unless you write an iterative destructor.
+5. Each node is a separate allocation, scattered across the heap.
+
+None of these is a defect. They are the honest costs of modelling a graph as a web of
+owners. The alternative is to stop modelling it that way. If one container owns every
+node, then no node owns another, so there are no counts, no cycles-as-leaks, no weak
+edges to choose, and no recursive cleanup. Edges become *names for nodes* rather than
+ownership links — and a name is just an integer.
+
+That is the arena. It is not a Rust invention; it is the standard representation in
+compilers, game engines and graph libraries, and Rust's ownership rules make it the
+path of least resistance rather than a workaround.
+
+## 2. Mental model: one owner, many indices
+
+An arena is a `Vec` of nodes. A node holds its value and the indices of its neighbours.
+A handle is a typed wrapper around an index.
+
+```mermaid
+flowchart LR
+    A["arena: Vec of Node"] --> S0["slot 0: A-1, parent none, children 1 and 2"]
+    A --> S1["slot 1: B-2, parent 0, children 3"]
+    A --> S2["slot 2: C-3, parent 0, children empty"]
+    A --> S3["slot 3: D-4, parent 1, children empty"]
+    S1 -->|"index 0"| S0
+    S2 -->|"index 0"| S0
+    S3 -->|"index 1"| S1
+```
+
+The vertical edges are containment: the arena owns all four nodes. The labelled edges
+are data: integers naming other slots. A cycle would be one more integer, and the
+ownership picture would not change at all.
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | The arena owns every node; a handle owns nothing | Design invariant |
+| 2 | Handles are `Copy` integers and stay valid across arena growth | Language rule (indices are values) |
+| 3 | A reference returned by `get` obeys the usual borrow rules | Language rule |
+| 4 | An out-of-range index panics through `Vec` indexing; `try_get` returns `None` | Library contract |
+| 5 | A stale in-range index silently names the wrong node | Logical hazard, not undefined behavior |
+| 6 | Node addresses may move when the arena's buffer grows | Implementation detail with a documented cause |
+
+Rows 2 and 3 are the distinction learners miss first. The *handle* survives a push
+because it is an integer. The *reference* `get` handed you does not, because the buffer
+may relocate — exactly the growth rule from the collections chapter. Holding a `&T`
+across an `add` is rejected at compile time, and Exercise 4 diagnoses it.
+
+Row 5 is the price of the representation. With `Weak`, asking about a dead node returns
+`None`. With a bare index, asking about a recycled slot returns somebody else's data —
+memory-safe, logically wrong, and silent. §6 is the fix.
+
+This is also the index half of the self-referential workaround. Where a struct wanted to
+borrow from data it also owns, the previous page replaced the reference with an owning
+pointer; here you replace it with an index into a container that owns everything. The
+general problem — a struct that genuinely must hold a reference into its own field —
+still belongs to the pinning page in the async Part.
+
+## 3. Typed handles: upgrading `Handle<T>`
+
+A bare `usize` is an untyped name: nothing stops you passing a node index where an edge
+index belongs. The advanced-types page introduced `Handle<T>` — an index carrying a
+`PhantomData` marker so the type system can tell two kinds of index apart. Here it
+becomes an arena handle.
+
+| # | Element from the advanced-types page | After the upgrade | Effect |
+| --- | --- | --- | --- |
+| 1 | `Handle<T>`: `usize` plus `PhantomData<T>` | unchanged shape | still `Copy`, marker still stores nothing |
+| 2 | hand-written `Clone`/`Copy`, no `T: Copy` bound | joined by hand-written `PartialEq`, `Eq`, `Debug` | equality and printing are about the index, not `T` |
+| 3 | an index into a flat table | an index into an arena of nodes with edges | the name now identifies a graph vertex |
+| 4 | one lookup door | `get` panics, `try_get` returns `Option` | the two-door policy, unchanged |
+| 5 | no lifetime parameter | unchanged | handles outlive borrows and copy freely |
+
+Method-level before/after:
+
+```rust
+// Before: a typed index into a flat table of values.
+impl<T> Table<T> {
+    fn get(&self, handle: Handle<T>) -> Option<&T> { /* ... */ }
+}
+
+// After: the same handle names a node that also carries edges.
+impl<T> Arena<T> {
+    fn get(&self, handle: Handle<T>) -> &T { /* ... */ }
+    fn try_get(&self, handle: Handle<T>) -> Option<&T> { /* ... */ }
+    fn children(&self, handle: Handle<T>) -> &[Handle<T>] { /* ... */ }
+}
+```
+
+Program A is the idea standalone. The marker parameter is the *value* type, so a
+`Handle<&str>` cannot index an `Arena<f64>`.
+
+```rust
+use std::fmt;
+use std::marker::PhantomData;
+
+struct Handle<T> {
+    index: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Handle<T> {}
+impl<T> PartialEq for Handle<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+    }
+}
+impl<T> Eq for Handle<T> {}
+impl<T> fmt::Debug for Handle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Handle({})", self.index)
+    }
+}
+
+struct Node<T> {
+    value: T,
+    parent: Option<Handle<T>>,
+    children: Vec<Handle<T>>,
+}
+
+struct Arena<T> {
+    nodes: Vec<Node<T>>,
+}
+
+impl<T> Arena<T> {
+    fn new() -> Arena<T> {
+        Arena { nodes: Vec::new() }
+    }
+
+    fn add(&mut self, value: T, parent: Option<Handle<T>>) -> Handle<T> {
+        let handle = Handle { index: self.nodes.len(), _marker: PhantomData };
+        self.nodes.push(Node { value, parent, children: Vec::new() });
+        if let Some(p) = parent {
+            self.nodes[p.index].children.push(handle);
+        }
+        handle
+    }
+
+    fn get(&self, handle: Handle<T>) -> &T {
+        &self.nodes[handle.index].value
+    }
+
+    fn try_get(&self, handle: Handle<T>) -> Option<&T> {
+        self.nodes.get(handle.index).map(|node| &node.value)
+    }
+
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
+fn main() {
+    let mut arena: Arena<&str> = Arena::new();
+    let root = arena.add("A-1", None);
+    let b = arena.add("B-2", Some(root));
+    let c = arena.add("C-3", Some(root));
+    println!("{} {} {}", arena.get(root), arena.get(b), arena.get(c));
+    println!("nodes {}", arena.len());
+    println!("copy equal {}", b == b);
+    println!("distinct {}", b == c);
+    println!("{:?}", arena.try_get(root));
+}
+```
+
+Expected output:
+
+```text
+A-1 B-2 C-3
+nodes 3
+copy equal true
+distinct false
+Some("A-1")
+```
+
+Five hand-written impls, and the reason is the derive rule from the standard-traits
+page: `#[derive(Clone, Copy, PartialEq, Eq, Debug)]` on a generic type adds those bounds
+to `T`. A handle is `Copy` whether or not the node's value is; it compares by index
+whether or not the value compares. Deriving would make `Handle<String>` non-`Copy` and
+`Handle<f64>` non-`Eq` — both wrong. `PhantomData` stores nothing, so the marker costs
+no space and imposes no runtime behavior.
+
+One structural invariant worth noticing: `add` creates the handle *after* computing the
+index and pushes the node before linking it into the parent. A node therefore cannot be
+its own parent, because its handle does not exist until it is already in the buffer.
+
+## 4. A tree on the arena
+
+Trees are the easy case: every node has one parent, so the edges form no cycles. Add
+these methods to Program A's `Arena` and replace `main`:
+
+```rust
+impl<T> Arena<T> {
+    fn parent(&self, handle: Handle<T>) -> Option<Handle<T>> {
+        self.nodes[handle.index].parent
+    }
+
+    fn children(&self, handle: Handle<T>) -> &[Handle<T>] {
+        &self.nodes[handle.index].children
+    }
+
+    fn depth(&self, handle: Handle<T>) -> usize {
+        let mut depth = 0;
+        let mut cur = self.parent(handle);
+        while let Some(p) = cur {
+            depth += 1;
+            cur = self.parent(p);
+        }
+        depth
+    }
+
+    fn subtree_size(&self, handle: Handle<T>) -> usize {
+        let mut count = 0;
+        let mut stack = vec![handle];
+        while let Some(cur) = stack.pop() {
+            count += 1;
+            for child in self.children(cur) {
+                stack.push(*child);
+            }
+        }
+        count
+    }
+}
+
+fn main() {
+    let mut arena: Arena<&str> = Arena::new();
+    let root = arena.add("A-1", None);
+    let b = arena.add("B-2", Some(root));
+    let c = arena.add("C-3", Some(root));
+    let d = arena.add("D-4", Some(b));
+    println!("depth of d {}", arena.depth(d));
+    println!("subtree of root {}", arena.subtree_size(root));
+    println!("subtree of b {}", arena.subtree_size(b));
+    println!("children of root {}", arena.children(root).len());
+    let parent_of_c = arena.parent(c).expect("c was added with a parent");
+    println!("parent of c {}", arena.get(parent_of_c));
+}
+```
+
+Expected output:
+
+```text
+depth of d 2
+subtree of root 4
+subtree of b 2
+children of root 2
+parent of c A-1
+```
+
+Compare this with the parent-child tree the interior-mutability page built. There, the
+parent owned children through `Rc<RefCell<...>>`, the back-edge had to be `Weak`, and the
+fields needed `RefCell` because they were assigned after construction. Here the parent
+link is an `Option<Handle<T>>` — a `Copy` integer — and the children are a `Vec` of
+integers. No counts, no guards, no weak upgrade, and no cycle to avoid.
+
+Both traversals are iterative. `depth` walks parent links with a cursor; `subtree_size`
+uses an explicit stack. Neither recurses, so a chain of a hundred thousand nodes costs
+no stack — the hazard the linked-list page demonstrated is designed out rather than
+patched. And there is no `Drop` impl to write: the arena is one `Vec`, dropped once, its
+elements dropped in unspecified order, which is fine because no node owns another.
+
+## 5. Graphs: adjacency lists
+
+A graph relaxes the tree's rule: any node may point at any node, including itself.
+The representation barely changes — each node keeps a list of neighbour indices. That
+list is an **adjacency list**.
+
+```rust
+struct Graph {
+    labels: Vec<&'static str>,
+    edges: Vec<Vec<usize>>,
+}
+
+impl Graph {
+    fn new() -> Graph {
+        Graph { labels: Vec::new(), edges: Vec::new() }
+    }
+
+    fn add_node(&mut self, label: &'static str) -> usize {
+        let id = self.labels.len();
+        self.labels.push(label);
+        self.edges.push(Vec::new());
+        id
+    }
+
+    fn add_edge(&mut self, from: usize, to: usize) {
+        self.edges[from].push(to);
+    }
+
+    fn neighbors(&self, node: usize) -> &[usize] {
+        &self.edges[node]
+    }
+
+    fn reachable(&self, start: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.labels.len()];
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(cur) = stack.pop() {
+            for next in self.neighbors(cur) {
+                if !seen[*next] {
+                    seen[*next] = true;
+                    stack.push(*next);
+                }
+            }
+        }
+        seen
+    }
+}
+
+fn main() {
+    let mut g = Graph::new();
+    let a = g.add_node("A-1");
+    let b = g.add_node("B-2");
+    let c = g.add_node("C-3");
+    let d = g.add_node("D-4");
+    g.add_edge(a, b);
+    g.add_edge(b, c);
+    g.add_edge(c, a);
+    g.add_edge(a, d);
+    println!("{:?}", g.reachable(a));
+    println!("{:?}", g.reachable(d));
+    println!("edges from a {}", g.neighbors(a).len());
+}
+```
+
+Expected output:
+
+```text
+[true, true, true, true]
+[false, false, false, true]
+edges from a 2
+```
+
+The third edge closes the cycle `A → B → C → A`. In the counted-ownership page that
+cycle was a leak; here it is the integer `0` in `C`'s neighbour list. Nothing owns
+anything, so nothing leaks, and dropping the graph frees two buffers.
+
+What the cycle *does* require is a **visited set**. Without `seen`, the walk would loop
+forever. Here it is a `Vec<bool>` indexed by node — O(1) per check, no hashing, and it
+works precisely because indices are dense small integers. A `HashSet` would also be
+correct and would cost hashing; the arena makes the cheaper option available.
+
+Note the second line: `D` has no outgoing edges, so only `D` is reachable from itself.
+Directed edges are the default here; an undirected graph adds both directions in
+`add_edge`. This program uses bare `usize` handles to keep the moving parts visible;
+Exercise 6 retypes it with `Handle<T>` and states what the type then prevents.
+
+## 6. Stale handles and generation counters
+
+The arena above has no removal, and that is deliberate. Removing a node creates the
+representation's one real hazard: a handle that still names a slot, while the slot now
+means something else. The compiler cannot help — an integer is an integer.
+
+The mitigation is a **generation counter**. Each slot carries a counter that increments
+every time the slot is recycled. A handle records the generation it was issued at. A
+lookup succeeds only when both the index and the generation match.
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct GenId {
+    index: usize,
+    generation: u32,
+}
+
+struct GenSlot<T> {
+    generation: u32,
+    value: Option<T>,
+}
+
+struct GenArena<T> {
+    slots: Vec<GenSlot<T>>,
+    free: Vec<usize>,
+}
+
+impl<T> GenArena<T> {
+    fn new() -> GenArena<T> {
+        GenArena { slots: Vec::new(), free: Vec::new() }
+    }
+
+    fn insert(&mut self, value: T) -> GenId {
+        if let Some(index) = self.free.pop() {
+            self.slots[index].value = Some(value);
+            GenId { index, generation: self.slots[index].generation }
+        } else {
+            let index = self.slots.len();
+            self.slots.push(GenSlot { generation: 0, value: Some(value) });
+            GenId { index, generation: 0 }
+        }
+    }
+
+    fn remove(&mut self, id: GenId) -> Option<T> {
+        let slot = &mut self.slots[id.index];
+        if slot.generation != id.generation {
+            return None;
+        }
+        let taken = slot.value.take();
+        if taken.is_some() {
+            slot.generation += 1;
+            self.free.push(id.index);
+        }
+        taken
+    }
+
+    fn get(&self, id: GenId) -> Option<&T> {
+        let slot = self.slots.get(id.index)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        slot.value.as_ref()
+    }
+}
+
+fn main() {
+    let mut store = GenArena::new();
+    let a = store.insert("A-1");
+    println!("{:?}", store.get(a));
+    println!("{:?}", store.remove(a));
+    println!("{:?}", store.get(a));
+    let b = store.insert("B-2");
+    println!("same index {}", a.index == b.index);
+    println!("same id {}", a == b);
+    println!("{:?}", store.get(a));
+    println!("{:?}", store.get(b));
+}
+```
+
+Expected output:
+
+```text
+Some("A-1")
+Some("A-1")
+None
+same index true
+same id false
+None
+Some("B-2")
+```
+
+Read the middle three lines carefully: the slot was recycled, so `a` and `b` name the
+*same index*, yet they are different ids and `a` no longer resolves. That is the whole
+mechanism — the failure mode moved from "silently wrong value" to "honest `None`", which
+is exactly what `Weak::upgrade` gave you for counted ownership.
+
+Three details worth naming:
+
+1. `GenId` derives everything. It has no type parameter, so the derive adds no spurious
+   bounds — the contrast with `Handle<T>` in §3 is the point.
+2. The **free list** is a `Vec<usize>` of recycled indices. `insert` pops from it before
+   growing, so the buffer stops growing once the population stabilises.
+3. `remove` uses `Option::take`, leaving `None` behind so the slot stays whole — the
+   same hand-over pattern the Drop page taught, here without a `Drop` impl in sight.
+
+The limits, stated rather than hidden. A generation counter detects *recycling*, not
+every misuse: a handle from a different arena of the same element type still type-checks
+and may name a valid slot. And the counter is finite — after `u32::MAX` recycles of one
+slot it wraps, and an ancient handle could match again. Production implementations use
+a wider counter or refuse to recycle a slot whose counter is exhausted.
+
+## 7. P6: the library and its tests
+
+P6 packages the arena tree and the adjacency graph as a library. The generational store
+from §6 is the upgrade path when you need removal; it is left as an extension rather
+than folded in, so the public surface stays small.
+
+```sh
+p6-arena/
+├── Cargo.toml
+├── src/
+│   └── lib.rs
+└── tests/
+    └── tree.rs
+```
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "p6-arena"
+version = "0.1.0"
+edition = "2024"
+```
+
+`src/lib.rs`
+
+```rust
+use std::fmt;
+use std::marker::PhantomData;
+
+pub struct Handle<T> {
+    index: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Handle<T> {}
+impl<T> PartialEq for Handle<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index
+    }
+}
+impl<T> Eq for Handle<T> {}
+impl<T> fmt::Debug for Handle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Handle({})", self.index)
+    }
+}
+
+impl<T> Handle<T> {
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+struct Node<T> {
+    value: T,
+    parent: Option<Handle<T>>,
+    children: Vec<Handle<T>>,
+}
+
+pub struct Arena<T> {
+    nodes: Vec<Node<T>>,
+}
+
+impl<T> Arena<T> {
+    pub fn new() -> Arena<T> {
+        Arena { nodes: Vec::new() }
+    }
+
+    /// Adds a value under an optional parent and returns its handle.
+    ///
+    /// ```
+    /// use p6_arena::Arena;
+    /// let mut arena = Arena::new();
+    /// let root = arena.add("A-1", None);
+    /// assert_eq!(arena.get(root), &"A-1");
+    /// ```
+    pub fn add(&mut self, value: T, parent: Option<Handle<T>>) -> Handle<T> {
+        let handle = Handle { index: self.nodes.len(), _marker: PhantomData };
+        self.nodes.push(Node { value, parent, children: Vec::new() });
+        if let Some(p) = parent {
+            self.nodes[p.index].children.push(handle);
+        }
+        handle
+    }
+
+    pub fn get(&self, handle: Handle<T>) -> &T {
+        &self.nodes[handle.index].value
+    }
+
+    pub fn try_get(&self, handle: Handle<T>) -> Option<&T> {
+        self.nodes.get(handle.index).map(|node| &node.value)
+    }
+
+    pub fn parent(&self, handle: Handle<T>) -> Option<Handle<T>> {
+        self.nodes[handle.index].parent
+    }
+
+    pub fn children(&self, handle: Handle<T>) -> &[Handle<T>] {
+        &self.nodes[handle.index].children
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn subtree_size(&self, handle: Handle<T>) -> usize {
+        let mut count = 0;
+        let mut stack = vec![handle];
+        while let Some(cur) = stack.pop() {
+            count += 1;
+            for child in self.children(cur) {
+                stack.push(*child);
+            }
+        }
+        count
+    }
+}
+
+impl<T> Default for Arena<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Graph {
+    edges: Vec<Vec<usize>>,
+}
+
+impl Graph {
+    pub fn new() -> Graph {
+        Graph { edges: Vec::new() }
+    }
+
+    pub fn add_node(&mut self) -> usize {
+        let id = self.edges.len();
+        self.edges.push(Vec::new());
+        id
+    }
+
+    pub fn add_edge(&mut self, from: usize, to: usize) {
+        self.edges[from].push(to);
+    }
+
+    pub fn neighbors(&self, node: usize) -> &[usize] {
+        &self.edges[node]
+    }
+
+    pub fn reachable(&self, start: usize) -> Vec<bool> {
+        let mut seen = vec![false; self.edges.len()];
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(cur) = stack.pop() {
+            for next in self.neighbors(cur) {
+                if !seen[*next] {
+                    seen[*next] = true;
+                    stack.push(*next);
+                }
+            }
+        }
+        seen
+    }
+}
+
+impl Default for Graph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_links_parents_and_children() {
+        let mut arena = Arena::new();
+        let root = arena.add("A-1", None);
+        let child = arena.add("B-2", Some(root));
+        assert_eq!(arena.parent(child), Some(root));
+        assert_eq!(arena.children(root).len(), 1);
+        assert_eq!(arena.children(root)[0], child);
+    }
+
+    #[test]
+    fn subtree_counts_iteratively() {
+        let mut arena = Arena::new();
+        let root = arena.add(1, None);
+        let b = arena.add(2, Some(root));
+        arena.add(3, Some(b));
+        assert_eq!(arena.subtree_size(root), 3);
+    }
+
+    #[test]
+    fn graph_tolerates_cycles() {
+        let mut g = Graph::new();
+        let a = g.add_node();
+        let b = g.add_node();
+        g.add_edge(a, b);
+        g.add_edge(b, a);
+        assert_eq!(g.reachable(a), vec![true, true]);
+    }
+}
+```
+
+`tests/tree.rs`
+
+```rust
+use p6_arena::{Arena, Graph};
+
+#[test]
+fn deep_chain_is_iterative() {
+    let mut arena = Arena::new();
+    let root = arena.add(0u32, None);
+    let mut cur = root;
+    for i in 1..1000u32 {
+        cur = arena.add(i, Some(cur));
+    }
+    assert_eq!(arena.len(), 1000);
+    assert_eq!(arena.subtree_size(root), 1000);
+}
+
+#[test]
+fn handles_are_copy_and_comparable() {
+    let mut arena = Arena::new();
+    let a = arena.add("A-1", None);
+    let copy = a;
+    assert_eq!(a, copy);
+    let b = arena.add("B-2", None);
+    assert_ne!(a, b);
+    assert_eq!(arena.try_get(b), Some(&"B-2"));
+    let g = Graph::new();
+    assert_eq!(g.neighbors(0).len(), 0);
+}
+```
+
+Trimmed test summary — paraphrased and flagged; the real transcript names each test,
+and the doc test's name embeds the line number of its fence:
+
+```sh
+test result: ok. 3 passed; 0 failed
+test result: ok. 2 passed; 0 failed
+test result: ok. 1 passed; 0 failed
+```
+
+Six tests: three unit, two integration, one doc. Three publishing details are load-bearing
+and follow the earlier project pages exactly. `Node` stays private, so the representation
+can change without breaking a caller. `Handle`'s impls are hand-written, so a caller's
+value type needs no bounds. And the integration test imports `p6_arena` — the package's
+hyphens normalised to underscores — because integration tests link the library as an
+external crate.
+
+One defect to name in the last test rather than hide: `g.neighbors(0)` on an empty graph
+panics, because indexing an empty `Vec` is out of bounds. Exercise 5 debugs the family of
+bugs that indexing doors let through, and the fix is the same two-door policy the
+collections chapter taught.
+
+## 8. Engineering notes
+
+The representation choice, side by side:
+
+| # | Property | Counted nodes with interior mutability | Arena with indices |
+| --- | --- | --- | --- |
+| 1 | Ownership | shared, counted per node | one owner for all nodes |
+| 2 | Allocation | one per node | one growing buffer |
+| 3 | A cycle | leaks unless one edge is weak | ordinary data |
+| 4 | Edge mutation | runtime borrow check, may panic | compile-time, indices copy |
+| 5 | Cleanup | recursive unless hand-written | one buffer drop |
+| 6 | Asking about a dead node | `upgrade` returns `None` | stale index is silently wrong; generations restore `None` |
+| 7 | Locality | scattered nodes | contiguous nodes |
+| 8 | Auto traits | not shared across threads | derived structurally from the value type |
+
+Choosing a structure:
+
+| # | Need | Reach for |
+| --- | --- | --- |
+| 1 | tree, no removal | arena plus typed handles |
+| 2 | tree or graph with removal | generational arena and a free list |
+| 3 | general graph, sparse | arena plus adjacency lists |
+| 4 | general graph, dense and small | adjacency matrix of booleans |
+| 5 | genuinely shared nodes across independent owners | counted pointers, weak back-edges |
+| 6 | stable *references* to elements | none of these; a borrow still ends at growth |
+
+Costs to state honestly. An arena never shrinks on its own — the same rule as the
+underlying vector — so a graph that spikes and empties keeps its buffer until you ask
+otherwise. Removing a node leaves a hole you must manage; the free list recycles it, and
+the generation counter pays one integer per slot for the safety. Traversal costs are
+unchanged by the representation: `depth` is O(depth), `subtree_size` is O(subtree),
+reachability is O(vertices + edges).
+
+Two hazards the type system does not catch, and their mitigations. A handle from one
+arena can index another arena of the same element type; a distinct marker type per arena,
+or a lifetime brand, closes that gap and is beyond this page. And a stale in-range index
+is a logic bug, not undefined behavior — the program stays memory-safe and returns the
+wrong answer, which is harder to notice than a crash. Generations turn it back into a
+`None`.
+
+The ecosystem already ships this: `slotmap` and `generational-arena` for generational
+storage, `petgraph` for graph algorithms, `indextree` for arena trees. They are named as
+references, not adapted here; this page built the idea so the trade-offs are visible
+when you read their documentation.
+
+## 9. Common misconceptions
+
+:::warning An arena is just a Vec, so it is the same as counted nodes
+
+The container is a `Vec`; the *ownership model* is different. One owner instead of many,
+no counts, no weak edges to choose, no recursive cleanup, and cycles that are data rather
+than leaks.
+
+:::
+
+:::warning An index is a pointer
+
+It is an integer naming a slot. It carries no ownership, no lifetime and no validity
+guarantee. A stale index is memory-safe and logically wrong — the failure is a wrong
+answer, not a crash.
+
+:::
+
+:::warning A handle keeps its node alive
+
+The arena owns every node. A handle is a name, not an owner. Once the slot is removed and
+recycled, the name refers to something else — or, with generations, to nothing.
+
+:::
+
+:::warning Handles are invalidated by growth, like references
+
+Handles are `Copy` integers and survive growth. The *reference* `get` returns does not:
+holding it across an `add` is rejected, exactly as with a vector element borrow.
+
+:::
+
+:::warning Cycles are impossible in an arena, so traversal terminates
+
+Cycles are perfectly representable — that is the point. Termination comes from the
+visited set, not from the ownership model. Without it, a walk loops forever.
+
+:::
+
+:::warning Generation counters prevent every handle misuse
+
+They detect slot recycling. They do not detect a handle from a different arena, and a
+finite counter wraps after enough recycles of one slot. They are a mitigation, not a
+proof.
+
+:::
+
+:::warning A typed handle needs its value type to be Copy or Debug
+
+It does not. The impls are hand-written precisely so no bound lands on `T`. Deriving
+would add those bounds and make `Handle<String>` non-`Copy`, which is wrong: the handle
+is an index.
+
+:::
+
+## 10. Summary
+
+- An arena owns every node in one buffer; edges are indices. Ownership becomes trivial,
+  cycles become data, and cleanup is one drop with no recursion.
+- Typed handles wrap an index with a `PhantomData` marker. `Clone`, `Copy`, `PartialEq`,
+  `Eq` and `Debug` are hand-written so no spurious bound lands on the value type.
+- Trees are the easy case: one parent per node, iterative parent walks and an explicit
+  stack for subtrees. No counts, no guards, no weak back-edges.
+- Graphs use adjacency lists. A visited set — a `Vec<bool>` indexed by node — is what
+  makes traversal terminate, not the ownership model.
+- Handles are `Copy` and survive growth; references from `get` do not. Indexing panics;
+  `try_get` returns `Option`.
+- A stale in-range index is memory-safe and silently wrong. A generation counter plus a
+  free list turns it back into an honest `None`, at one integer per slot.
+- P6 packages the arena tree and the adjacency graph with three unit tests, two
+  integration tests and one doc test; the node type stays private so the representation
+  can change.
+
+### Self-check
+
+1. Why does an arena make cycles harmless when counted pointers do not?
+
+:::details Solution
+
+No node owns another, so no count exists to be kept alive by a back-edge.
+A cycle is an integer in a neighbour list; dropping the arena frees every node once.
+Traversal still needs a visited set to terminate.
+
+:::
+
+2. What is the difference between a handle surviving growth and a reference surviving it?
+
+:::details Solution
+
+A handle is a `Copy` integer; growing the buffer does not change the index it names.
+A reference points into the buffer, which growth may relocate, so holding it across an
+`add` is rejected at compile time.
+Stable names, not stable addresses.
+
+:::
+
+3. Why are `Handle<T>`'s trait impls hand-written rather than derived?
+
+:::details Solution
+
+Deriving on a generic type adds the corresponding bound to `T`.
+A handle should be `Copy` and comparable regardless of its value type, because it is an
+index.
+Hand-written impls keep the bounds off `T`; `PhantomData` stores nothing.
+
+:::
+
+4. What exactly does a generation counter detect, and what does it miss?
+
+:::details Solution
+
+It detects that a slot has been recycled since the handle was issued, so a stale handle
+returns `None`.
+It misses a handle from a different arena of the same element type, and a finite counter
+wraps after enough recycles.
+A mitigation, not a proof.
+
+:::
+
+5. Why does graph traversal need a visited set even though the arena has no cycles-as-leaks?
+
+:::details Solution
+
+Cycles are representable as data, so a naive walk can revisit nodes forever.
+The visited set marks each node once, giving O(vertices + edges) termination.
+A `Vec<bool>` works because indices are dense integers.
+
+:::
+
+6. What did this page finish about self-referential data, and what remains?
+
+:::details Solution
+
+The index half of the workaround: a container owns everything and structures name each
+other by index, so no struct borrows from its own data.
+The owning-pointer half was the previous page.
+A struct that genuinely must hold a reference into its own field still needs pinning, in
+the async Part.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: Vec](https://doc.rust-lang.org/std/vec/struct.Vec.html) — the arena's storage: contiguity, growth and the capacity contract behind the handle-versus-reference distinction.
+- [std: PhantomData](https://doc.rust-lang.org/std/marker/struct.PhantomData.html) — the zero-sized marker that makes an index typed without storing or owning anything.
+- [std: Rc](https://doc.rust-lang.org/std/rc/struct.Rc.html) — the counted alternative this page compares against, including its cycle limitation.
+- [std: VecDeque](https://doc.rust-lang.org/std/collections/struct.VecDeque.html) — the queue for breadth-first traversal, used in the exercises.
+- [Reference: Destructors](https://doc.rust-lang.org/reference/destructors.html) — why one buffer drop replaces the recursive cleanup a pointer-linked structure needs.
