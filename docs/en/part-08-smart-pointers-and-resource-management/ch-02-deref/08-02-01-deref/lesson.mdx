@@ -1,0 +1,812 @@
+---
+title: Deref
+description: The pointer protocol behind the star operator — Deref and DerefMut, coercion chains, the method-resolution ladder, a checked pointer, and why Deref is not inheritance.
+page_id: 08.02.01
+location: Part 8 · Smart Pointers and Resource Management → 2 · Deref
+tier: Core
+Prerequisites: 08.01.01 — Box
+time: "~55 min lesson + ~70 min exercises"
+format: Code and traces — you predict coercions and method resolution, then observe them
+---
+
+# Deref
+
+Since the `Vec` page you have been reading a fixed shape: `total(&owned)` passes a
+`&Vec<f64>` where `&[f64]` is expected, and it compiles. On the Box page, `b.len()`
+reached a `String` method through the box, and the mechanism was promised here. This is
+that page. `Deref` is the trait that says "this type points at a `T`", and three separate
+mechanisms are built on it: the `*` operator, deref coercion, and the method-resolution
+ladder. `DerefMut` is its mutable counterpart. All three were reading shapes until now;
+all three open here, and you write your first impls. The page also draws the boundary
+that keeps the mechanism honest: `Deref` is for smart pointers, not for reusing a
+field's methods — the standard library's own documentation says so, and §9 shows what
+breaks when you ignore it.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State what `Deref` promises (`Target`, `deref(&self) -> &Target`) and what `DerefMut` adds.
+2. Write both impls for a pointer-like type and explain what each mechanism does with them.
+3. Trace a coercion chain step by step and name the impl behind each step.
+4. Predict which method a call resolves to, using the candidate ladder and the shadowing rule.
+5. Explain why `*b` can move out of a `Box` but not out of your own `Deref` type.
+6. Build a checked pointer whose invariant lives in its constructor.
+7. Recognize Deref polymorphism and refactor it to explicit methods or `AsRef`.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder on this page. Two deliberate restrictions stand:
+no `Drop` impls are written here (the next page owns them), and `Rc`, `RefCell` and their
+guards are still ahead in this Part — they are named as future `Deref` implementors, not
+used. Where a number is an implementation observation rather than a guarantee, the page
+says so.
+
+:::
+
+## 1. Why the reading shape needs a mechanism
+
+Three things you have already written demand an explanation:
+
+1. `*b` on a `Box<String>` reads the string; `*b = ...` writes it; `*b` even moved the
+   string out on the Box page. What makes a library type behave like a pointer?
+2. `fn total(readings: &[f64])` accepted `&owned` where `owned: Vec<f64>`. No cast, no
+   `as_slice()`. Who inserted the conversion, and where is it allowed to?
+3. `b.len()` on a `Box<String>` called `String::len`, although `Box` has no `len`. How
+   did the compiler find it — and what happens when two types on the path both have a
+   `len`?
+
+In C++ you would answer with operator overloading and implicit conversions on
+constructors; in Java, with inheritance and subtyping. Rust's answer is narrower and
+explicit: one trait, `Deref`, with an associated `Target` type, and three compiler rules
+that consult it. Nothing else about your type changes — no subtyping, no inherited
+interface, no runtime search. The narrowness is the point: the mechanisms are
+predictable, and the trait's documentation tells you to implement it only for smart
+pointers, so the predictability is not abused.
+
+## 2. Mental model: one protocol, three mechanisms
+
+`Deref` is the pointer protocol:
+
+```rust
+use std::ops::Deref;
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+fn main() {}
+```
+
+`Target` is an associated type — an output fixed once per impl, exactly as
+`Iterator::Item` was. `deref` hands back a shared reference to the pointee. That is the
+whole contract. Three mechanisms consult it:
+
+1. The `*` operator. For a type that is neither a reference nor a raw pointer, `*x` in
+   an immutable context means `*Deref::deref(&x)`: call `deref`, then dereference the
+   reference it returned.
+2. Deref coercion. At a coercion site, `&T` converts to `&U` when
+   `T: Deref<Target = U>` — and the rule chains, following `Deref` impls step by step.
+3. Method resolution. To find `x.method()`, the compiler builds a candidate list by
+   repeatedly dereferencing the receiver's type, trying each level before going deeper.
+
+The chain you have been reading since `Vec` is mechanism 2:
+
+```mermaid
+flowchart LR
+    H["reference to Heap of String"] -->|"Deref for Heap"| S["reference to String"]
+    B["reference to Box of String"] -->|"Deref for Box"| S
+    S -->|"Deref for String"| T["reference to str"]
+```
+
+Two entry points converge: `&Heap<String>` and `&Box<String>` both reach `&String` in
+one step, because both impls target `String`'s owner chain differently — `Heap` targets
+`T` directly, `Box` targets its contents. From `&String`, one more step reaches `&str`,
+because `String: Deref<Target = str>`. Every arrow is one trait impl, resolved at
+compile time. The mutable picture mirrors this when `DerefMut` is present.
+
+The contract, separated from the choices:
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | `*x` desugars through `deref` (or `deref_mut`) for non-pointer types | Language rule |
+| 2 | Coercion follows `Deref`/`DerefMut` chains at coercion sites only | Language rule |
+| 3 | Method candidates: nearer deref levels win; inherent before trait | Language rule |
+| 4 | `deref` is an ordinary function call; inlining is the optimizer's choice | Implementation detail |
+| 5 | `Box`'s move-out through `*` | Compiler special case, not a `Deref` power |
+
+## 3. The Deref trait: writing a smart pointer
+
+Program A puts the §2 impl to work. `Heap<T>` is a teaching pointer — a newtype over
+`Box<T>` — but it is a genuine smart pointer: its whole purpose is to point at a `T`.
+
+```rust
+use std::ops::Deref;
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+fn main() {
+    let h = Heap { value: Box::new(vec![7.0, 21.5, -3.0]) };
+    println!("{}", h.len());
+    println!("{:?}", *h);
+    let total: f64 = h.iter().sum();
+    println!("{total}");
+}
+```
+
+Expected output:
+
+```text
+3
+[7.0, 21.5, -3.0]
+25.5
+```
+
+Read the impl body first: `&*self.value` derefs the box (the compiler's built-in `Box`
+behavior) and borrows the place — explicit, no magic. The return type is `&T`, and
+`&self.value` would also compile, because `&Box<T>` coerces to `&T` at the return site.
+We write the explicit form; the coercion is §6's topic.
+
+Now the three calls. `h.len()`: `Heap` has no `len`, so resolution derefs once to
+`Vec<f64>` and finds `Vec::len` — 3. `*h`: desugars to `*h.deref()`, a `Vec` place;
+`{:?}` borrows it. `h.iter().sum()`: `iter` is a `Vec` method reached the same way, and
+the canonical sum comes back. One impl, and the whole `Vec` surface is reachable
+through the pointer — which is exactly the power §9 warns about giving to non-pointers.
+
+## 4. DerefMut: mutation through the pointer
+
+`DerefMut` is a subtrait of `Deref` — you cannot implement it alone — and adds one
+method: `deref_mut(&mut self) -> &mut Self::Target`. It powers the mutable half of all
+three mechanisms: `*x` in an assignable context, `&mut T` to `&mut U` coercion, and
+mutable method candidates.
+
+```rust
+use std::ops::{Deref, DerefMut};
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+impl<T> DerefMut for Heap<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut *self.value
+    }
+}
+
+fn double_all(readings: &mut [f64]) {
+    for value in readings {
+        *value *= 2.0;
+    }
+}
+
+fn main() {
+    let mut h = Heap { value: Box::new(vec![7.0, 21.5, -3.0]) };
+    h.push(12.0);
+    println!("{:?}", *h);
+    double_all(&mut h);
+    println!("{:?}", *h);
+    *h = vec![0.5];
+    println!("{:?}", *h);
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0, 12.0]
+[14.0, 43.0, -6.0, 24.0]
+[0.5]
+```
+
+Three mutations, three uses of `DerefMut`. `h.push(12.0)` resolves through
+`deref_mut` to `Vec::push` — the binding needs `mut`. `double_all(&mut h)` coerces in
+two steps: `&mut Heap<Vec<f64>>` to `&mut Vec<f64>` (our impl), then to `&mut [f64]`
+(`Vec`'s impl) — every step of a mutable chain needs `DerefMut`. `*h = vec![0.5]`
+assigns through the deref place; the old vector is dropped at the assignment, the same
+reassignment rule you know from bindings, and the Drop page owns the ordering details.
+
+One asymmetry worth memorizing: `&mut T` also coerces to `&U` when only `Deref` is
+available — mutable-to-shared is always allowed. The reverse is not: a shared chain
+never gains mutation.
+
+## 5. The star operator: places, copies, and the move-out boundary
+
+`*x` names a place. What you may do with that place depends on who produced it:
+
+```rust
+use std::ops::Deref;
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+fn main() {
+    let h = Heap { value: Box::new(7.0) };
+    let value: f64 = *h;
+    println!("{value}");
+    let r: &f64 = &*h;
+    println!("{r}");
+}
+```
+
+Expected output:
+
+```text
+7
+7
+```
+
+`*h` desugars to `*h.deref()` — a place behind a shared reference. `f64` is `Copy`, so
+`let value: f64 = *h` copies out of it, exactly as `*r` copies out of `&f64`. `&*h` is
+the explicit reborrow idiom: deref, then borrow the pointee — the spelling to use when
+you want to name the pointee's reference without relying on coercion.
+
+For a non-`Copy` pointee, the boundary appears:
+
+```rust
+use std::ops::Deref;
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+fn main() {
+    let h = Heap { value: Box::new(vec![7.0, 21.5, -3.0]) };
+    let v: Vec<f64> = *h;
+    println!("{v:?}");
+}
+```
+
+The compiler rejects the move. Trimmed diagnostic — the error code is stable; the
+wording is paraphrased and flagged:
+
+```sh
+error[E0507]: cannot move out of dereference of `Heap<Vec<f64>>`
+```
+
+The rule in prose: `deref` returned a shared reference, and you cannot move out of a
+shared reference — the owner would be left holding a hollow value. This is the precise
+boundary between the library trait and the compiler: `Box`'s move-out on the previous
+page works because the compiler knows `Box` specially and frees the allocation after
+the contents leave. `Deref` grants no such power to your types. If a pointer type
+should hand its contents over, give it a consuming method — `fn into_inner(self) -> T`
+— which owns the value and may move it out legitimately; Exercise 5 writes one.
+
+## 6. Deref coercion: chains and sites
+
+Coercion is mechanism 2: an implicit reference conversion at a typed position. The
+Reference lists the forms this page uses:
+
+| # | From | To | Requires |
+| --- | --- | --- | --- |
+| 1 | `&T` | `&U` | `T: Deref<Target = U>` |
+| 2 | `&mut T` | `&mut U` | `T: DerefMut<Target = U>` |
+| 3 | `&mut T` | `&U` | `T: Deref<Target = U>` |
+
+Each form chains: the compiler applies it repeatedly until the type fits. Program D
+sends four different references into one `&str` parameter:
+
+```rust
+use std::ops::Deref;
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+fn shout(text: &str) {
+    println!("{}", text.to_uppercase());
+}
+
+fn main() {
+    let s = String::from("A-1");
+    let b = Box::new(String::from("B-2"));
+    let h = Heap { value: Box::new(String::from("C-3")) };
+    shout(&s);
+    shout(&b);
+    shout(&h);
+    let mut owned = String::from("D-4");
+    shout(&mut owned);
+}
+```
+
+Expected output:
+
+```text
+A-1
+B-2
+C-3
+D-4
+```
+
+The chains, step by step:
+
+| # | Argument | Chain | Steps |
+| --- | --- | --- | --- |
+| 1 | `&String` | `&String` to `&str` | 1 |
+| 2 | `&Box<String>` | `&Box<String>` to `&String` to `&str` | 2 |
+| 3 | `&Heap<String>` | `&Heap<String>` to `&String` to `&str` | 2 |
+| 4 | `&mut String` | `&mut String` to `&str` | 1 (form 3) |
+
+References themselves implement `Deref`, so extra layers peel off too: `&&String`
+reaches `&str` as well. Coercion is not everywhere, though — it happens at coercion
+sites:
+
+| # | Site | Example |
+| --- | --- | --- |
+| 1 | `let` with an explicit type | `let s: &str = &owned;` |
+| 2 | function call arguments | `shout(&b)` |
+| 3 | struct and enum field values | `Holder { text: &owned }` |
+| 4 | function results | `fn f() -> &str { &owned }` shape |
+| 5 | `static` and `const` items | typed constant initializers |
+
+Outside those sites — in generic inference, in trait-bound matching — no coercion is
+inserted. A bound is proved by impls, not by conversions.
+
+:::important Array-to-slice is not deref coercion
+
+`&[T; N]` to `&[T]` is an unsizing coercion — the array unsizes to the slice DST, and
+the reference gains a length. Arrays implement no `Deref`. The two coercions often
+appear in the same call chain, but they are different rules; the trait-object unsize
+you met in Part 07 is the same family.
+
+:::
+
+## 7. Method resolution: the candidate ladder
+
+Mechanism 3 answers `x.method()`. The Reference's algorithm, in the form you need:
+
+1. Build a candidate list from the receiver's type: the type itself, then each type
+   reached by one more deref, and finally an unsizing attempt at the end.
+2. For each candidate `T`, try `T`, then `&T`, then `&mut T` — the compiler inserts the
+   borrow or move the declared receiver needs.
+3. At each level, inherent methods are considered before trait methods, and trait
+   methods only where the trait is in scope.
+4. The first level with a match wins. Nearer levels beat deeper ones.
+
+Program E spells the same call four ways:
+
+```rust
+use std::ops::Deref;
+
+struct Heap<T> {
+    value: Box<T>,
+}
+
+impl<T> Deref for Heap<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &*self.value
+    }
+}
+
+fn main() {
+    let h = Heap { value: Box::new(vec![7.0, 21.5, -3.0]) };
+    println!("{}", h.len());
+    println!("{}", (*h).len());
+    println!("{}", Vec::len(&*h));
+    let r = &h;
+    println!("{}", r.len());
+}
+```
+
+Expected output:
+
+```text
+3
+3
+3
+3
+```
+
+The ladder for the receiver `&Heap<Vec<f64>>` (the fourth call):
+
+| # | Level tried | `len` found? |
+| --- | --- | --- |
+| 1 | `&Heap<Vec<f64>>`, `Heap` and its borrows | no |
+| 2 | `Vec<f64>` and its borrows | yes — `Vec::len`, inherent |
+| 3 | `[f64]` and its borrows | never reached |
+
+Both `Vec` and `[f64]` have a `len`; the nearer level wins, so `Vec::len` runs. The
+explicit spellings — `(*h).len()` and `Vec::len(&*h)` — skip the ladder and say exactly
+what they mean. And the shadowing rule falls out of step 4: if `Heap` itself declared
+an inherent `len`, it would win over `Vec::len`, silently, for every caller. That is a
+feature for smart pointers that mean to intercept — and the core of §9's anti-pattern.
+Exercise 4 makes you predict exactly that collision.
+
+## 8. A checked pointer: earning Deref
+
+`Heap` was a toy. Here is a pointer-like type with a reason to exist: `Head`, a checked
+pointer to the first reading of a non-empty slice. Its invariant — "the slice is not
+empty" — lives in the constructor, the boundary-validation habit from the newtype page.
+
+```rust
+use std::ops::Deref;
+
+struct Head<'a> {
+    readings: &'a [f64],
+}
+
+impl<'a> Head<'a> {
+    fn new(readings: &'a [f64]) -> Option<Head<'a>> {
+        if readings.is_empty() {
+            None
+        } else {
+            Some(Head { readings })
+        }
+    }
+}
+
+impl<'a> Deref for Head<'a> {
+    type Target = f64;
+    fn deref(&self) -> &f64 {
+        &self.readings[0]
+    }
+}
+
+fn twice(value: &f64) -> f64 {
+    value * 2.0
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let head = Head::new(&readings).expect("canonical readings are non-empty");
+    println!("{}", *head);
+    println!("{}", twice(&head));
+    println!("{}", Head::new(&[]).is_some());
+}
+```
+
+Expected output:
+
+```text
+7
+14
+false
+```
+
+Why `Deref` is right here: `Head`'s entire purpose is to point at one `f64`. The `*`
+operator should work (`*head` is the reading); coercion should work (`twice(&head)`
+converts `&Head` to `&f64` in one step); method reach should work (`head.abs()` would
+find `f64::abs`). The indexing inside `deref` cannot panic for a constructed `Head`,
+because the constructor rejected the empty case — the invariant is the license. The
+`expect` at the call site follows the panic policy: a justified claim, not a hope.
+
+This is the shape of the smart pointers ahead in this Part and the next: `Rc` derefs to
+its contents; `RefCell`'s borrow guards deref to the borrowed value; a lock guard in
+Part 10 derefs to the protected data. Each is a pointer with a job, and `Deref` is how
+the job is spelled.
+
+## 9. Anti-patterns: Deref polymorphism
+
+The std documentation is blunt: implement `Deref` only for smart pointers. The
+temptation is to use it as inheritance — a struct derefs to one of its fields so the
+field's methods become the struct's methods. It compiles. That is the problem.
+
+```rust
+use std::ops::Deref;
+
+struct Report {
+    title: String,
+    lines: Vec<String>,
+}
+
+impl Deref for Report {
+    type Target = Vec<String>;
+    fn deref(&self) -> &Vec<String> {
+        &self.lines
+    }
+}
+
+impl Report {
+    fn len(&self) -> usize {
+        self.title.len()
+    }
+}
+
+fn main() {
+    let report = Report {
+        title: String::from("A-1"),
+        lines: vec![String::from("ok"), String::from("warn")],
+    };
+    println!("{}", report.len());
+    println!("{}", (*report).len());
+    println!("{}", report.capacity() >= 2);
+}
+```
+
+Expected output:
+
+```text
+3
+2
+true
+```
+
+Three failures in nine lines of output:
+
+1. The API leaked. `report.capacity()` compiles — a `Vec` method `Report` never chose
+   to expose, now part of its de-facto public surface. Every future `Vec` method joins
+   it silently. That is a semver hazard you cannot audit.
+2. The collision is silent. `report.len()` is the title's byte count (3);
+   `(*report).len()` is the line count (2). The inherent method shadows the deref
+   target's, exactly as §7's ladder predicts, and no diagnostic marks the confusion.
+3. It is not inheritance anyway. `Report` implements no `Vec` traits; a generic bound
+   never sees through the deref; there is no overriding, no subtyping. You bought the
+   ambiguity without the feature.
+
+The idiomatic shape is explicit methods, plus `AsRef` when a cheap view is genuinely
+part of the contract:
+
+```rust
+struct Report {
+    title: String,
+    lines: Vec<String>,
+}
+
+impl Report {
+    fn title(&self) -> &str {
+        &self.title
+    }
+    fn len(&self) -> usize {
+        self.lines.len()
+    }
+    fn lines(&self) -> &[String] {
+        &self.lines
+    }
+}
+
+impl AsRef<[String]> for Report {
+    fn as_ref(&self) -> &[String] {
+        &self.lines
+    }
+}
+
+fn main() {
+    let report = Report {
+        title: String::from("A-1"),
+        lines: vec![String::from("ok"), String::from("warn")],
+    };
+    println!("{}", report.len());
+    println!("{}", report.title());
+    println!("{}", report.as_ref().len());
+}
+```
+
+Expected output:
+
+```text
+2
+A-1
+2
+```
+
+`len` now means one thing, the surface is exactly what was written, and `AsRef` is
+explicit at the call site — the conversion trait you already know, with no operator
+and no ladder attached. The house policy, restated now that the mechanism is open:
+smart pointers coerce; domain newtypes keep explicit accessors; our examples continue
+to prefer `as_slice()` and `as_str()` over silent coercion, and use `&*x` when the
+pointee's reference must be named.
+
+## 10. Engineering notes
+
+Choosing among the three conversion tools:
+
+| # | Tool | Implicit? | Powers `*`? | Contract |
+| --- | --- | --- | --- | --- |
+| 1 | `Deref` / `DerefMut` | yes, at sites and calls | yes | pointer-like types only |
+| 2 | `AsRef` | no — explicit call | no | cheap borrowed view |
+| 3 | `Borrow` | no — explicit call | no | view plus `Hash`/`Eq`/`Ord` agreement |
+
+Cost model. Coercion insertion and ladder walking are compile-time work; the emitted
+code is a direct call to `deref`, which the optimizer usually inlines — an
+implementation detail, not a promise. There is no runtime search, in contrast with the
+vtable dispatch of trait objects. But `deref` is an ordinary function: it may run
+arbitrary code, and nothing in the trait promises purity or cheapness. Write deref
+bodies that do one boring thing — return a reference — and keep surprises out of the
+one method every mechanism funnels through.
+
+Generics. Coercion converts references at typed positions; it does not implement
+traits for your type. If a generic function needs a capability, bound it explicitly —
+`T: AsRef<[f64]>` or `T: Deref<Target = [f64]>` — and callers pass a type that proves
+the bound. A `Deref` impl on a wrapper satisfies `Deref` bounds, nothing more.
+
+Two reading habits for the rest of this Part: when you see `Rc<RefCell<T>>`, read the
+method calls as ladder walks through two `Deref` impls; when a guard type like `Ref`
+appears, read its `Deref` as the license for `*guard` and for passing `&*guard` to
+borrow-based functions. The mechanism you learned here is the whole story of their
+ergonomics.
+
+## 11. Common misconceptions
+
+:::warning Deref is inheritance
+
+There is no subtyping and no overriding. Bounds do not see through it, the wrapper's
+methods shadow the target's silently, and the target's whole surface leaks into your
+API. Use explicit methods or `AsRef` for reuse; reserve `Deref` for pointers.
+
+:::
+
+:::warning Every newtype deserves Deref for convenience
+
+A domain newtype is not a pointer. Giving it `Deref` buys ambiguous names and an
+unauditable surface. Keep `as_str()`-style accessors; the smart constructor and the
+invariant are the value it adds.
+
+:::
+
+:::warning The star operator always moves the value out
+
+`*x` names a place. Behind a shared reference you may copy (`Copy` types) or borrow,
+not move. `Box`'s move-out is a compiler special case; your `Deref` types get E0507.
+A consuming `into_inner` is the legitimate hand-over.
+
+:::
+
+:::warning Coercion happens wherever types differ
+
+Only at coercion sites: typed `let`s, arguments, field values, results, constant
+items. Generic inference and trait-bound matching insert nothing. A bound is proved by
+impls, not by conversions.
+
+:::
+
+:::warning Array-to-slice is deref coercion
+
+It is an unsizing coercion — the array becomes the slice DST and the reference gains a
+length. Arrays implement no `Deref`. The two rules often share a call chain; they are
+not the same rule.
+
+:::
+
+:::warning DerefMut is independent of Deref
+
+`DerefMut: Deref` — a subtrait. Every step of a mutable coercion chain needs
+`DerefMut`; a shared chain needs only `Deref`, and `&mut T` may always coerce to `&U`.
+Missing `DerefMut` is why a wrapper with only `Deref` rejects `push` and assignment.
+
+:::
+
+:::warning deref is guaranteed cheap and pure
+
+It is a trait method that may run any code. Optimizers usually inline it, but that is
+an implementation detail. Write boring deref bodies; never hide work in the method
+every mechanism calls.
+
+:::
+
+## 12. Summary
+
+- `Deref` is the pointer protocol: `Target` plus `deref(&self) -> &Target`. `DerefMut`
+  is its mutable subtrait, adding `deref_mut`.
+- Three mechanisms consult it: `*x` desugars through `deref`/`deref_mut`; coercion
+  follows chains at coercion sites; method resolution walks a candidate ladder,
+  nearer levels and inherent methods first.
+- Coercion forms: `&T` to `&U` via `Deref`, `&mut T` to `&mut U` via `DerefMut`,
+  `&mut T` to `&U` via `Deref`. Chains are compile-time; array-to-slice is unsizing,
+  not deref.
+- `*x` names a place: copy for `Copy`, borrow otherwise, never move out of a `Deref`
+  type — `Box`'s move-out is a compiler special case. `&*x` is the explicit reborrow.
+- Implement `Deref` only for pointer-like types. A checked pointer earns it with an
+  invariant in its constructor; a domain struct does not.
+- Deref polymorphism leaks the target's API, shadows names silently, and still is not
+  inheritance. Explicit methods and `AsRef` are the refactor.
+- House policy stands: smart pointers coerce; our examples prefer explicit
+  `as_slice()` / `as_str()` and `&*x` where the pointee must be named.
+
+### Self-check
+
+1. Name the three mechanisms built on `Deref`.
+
+:::details Solution
+
+The `*` operator (desugaring through `deref` or `deref_mut`), deref coercion at
+coercion sites, and the method-resolution candidate ladder.
+All three are compile-time rules consulting the same trait.
+
+:::
+
+2. Write the desugaring of `*x` for a non-reference type in an immutable context.
+
+:::details Solution
+
+`*Deref::deref(&x)` — call `deref`, then dereference the returned shared reference.
+In an assignable context with `DerefMut`, the mutable counterpart uses `deref_mut`.
+References and raw pointers use the built-in behavior instead.
+
+:::
+
+3. Why can `*b` move a `String` out of a `Box<String>` but not out of your `Heap<String>`?
+
+:::details Solution
+
+`Box` is compiler-special: the compiler frees the allocation after the contents move
+out. `Heap`'s `deref` returns a shared reference, and moving out of a shared reference
+is rejected (E0507).
+`Deref` grants no move-out power; a consuming `into_inner(self)` is the legitimate
+hand-over.
+
+:::
+
+4. Trace `&Box<String>` to `&str`: name each step's impl.
+
+:::details Solution
+
+Step 1: `Box<String>: Deref<Target = String>` gives `&String`.
+Step 2: `String: Deref<Target = str>` gives `&str`.
+Two impls, resolved at compile time, at a coercion site such as a function argument.
+
+:::
+
+5. Is `&[i32; 3]` to `&[i32]` a deref coercion?
+
+:::details Solution
+
+No. It is an unsizing coercion: the array unsizes to the slice DST and the reference
+gains a length metadata word.
+Arrays implement no `Deref`; the trait-object unsize is the same family of rule.
+
+:::
+
+6. Why should a domain struct not implement `Deref` to one of its fields?
+
+:::details Solution
+
+The field's whole method surface leaks into the struct's de-facto API; inherent
+methods shadow the field's silently; and none of it is inheritance — bounds do not see
+through it.
+Explicit methods, or `AsRef` for a genuine view contract, keep the surface auditable.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: Deref](https://doc.rust-lang.org/std/ops/trait.Deref.html) — the primary source: the trait contract, the `*` desugaring, coercion, and the smart-pointer-only guidance quoted in §9.
+- [std: DerefMut](https://doc.rust-lang.org/std/ops/trait.DerefMut.html) — the mutable counterpart and its coercion rules.
+- [Reference: Type coercions](https://doc.rust-lang.org/reference/type-coercions.html) — the coercion-site list and the deref-coercion forms behind §6.
+- [Reference: Method-call expressions](https://doc.rust-lang.org/reference/expressions/method-call-expr.html) — the candidate-list algorithm §7 summarizes.
+- [The Book, ch. 15.2: Deref](https://doc.rust-lang.org/book/ch15-02-deref.html) — tutorial framing with a custom box and the same coercion chain.
