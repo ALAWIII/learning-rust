@@ -1,0 +1,451 @@
+---
+title: "Exercises: Documentation"
+description: Eight exercises on rustdoc — doc-comment syntax, doc tests, hidden lines, fence attributes, private-item and question-mark compile errors, and documenting a carried type end to end.
+page_id: 09.02.01 · exercises
+location: Part 9 · Professional Rust Practice → 2 · Docs
+tier: Core
+Prerequisites: 09.02.01 lesson — Documentation
+time: "~70 min"
+format: Doc comments and doc tests — every program is a complete library file
+---
+
+# Exercises: Documentation
+
+Eight problems, rising difficulty: doc-comment recall, writing a first doc test, reading
+hidden lines, predicting fence-attribute outcomes, diagnosing a private-item error,
+fixing a `?` doc test, documenting a validated type, and documenting a whole module.
+
+:::note How to work
+
+These are doc-test exercises. Create a library crate named `docdemo` (the lesson's command
+table shows how), replace `src/lib.rs` with each solution, and run them with `cargo test`.
+Expected doc-test counts are given so you can self-check; where an exercise is about
+rendering, use the `cargo doc` row from the lesson's command table.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which marker, which job? (comprehension)
+
+For each item, name the tool or marker and give a one-line reason.
+
+| # | Task |
+| --- | --- |
+| 1 | Document the crate as a whole at the top of `src/lib.rs` |
+| 2 | Document the function that follows a comment |
+| 3 | Run the examples inside doc comments |
+| 4 | Render the documentation as a website |
+| 5 | Hide a setup line from the rendered example but still run it |
+
+:::details Hint
+
+Two markers (`///`, `//!`), two commands (`cargo test`, `cargo doc`), and one prefix (`#`).
+Match each task to the one that does it.
+
+:::
+
+:::details Solution
+
+1. `//!` — an inner doc comment documents the enclosing item, which at the top of the crate root is the crate.
+2. `///` — an outer doc comment documents the item immediately after it.
+3. `cargo test` — it compiles and runs each doc-comment code block as a doc test.
+4. `cargo doc` — it renders the comments as HTML under `target/doc`.
+5. A leading `#` on the line — hidden lines are executed but not rendered.
+
+Why it matters: the rendering and testing jobs are separate, and the two markers document
+different things; confusing them is the most common early rustdoc mistake.
+
+:::
+
+## Exercise 2 ★ — Your first doc test (syntax)
+
+Write a complete `src/lib.rs` with a public `square` function that returns the square of an
+`i32`, documented with a `# Examples` doc test. Acceptance: `cargo test` reports exactly
+one passing doc test.
+
+:::details Hint
+
+The example is an external crate, so call `docdemo::square`. Use `assert_eq!` to check the
+result. No `main` is needed in the example; rustdoc supplies the wrapper.
+
+:::
+
+:::details Solution
+
+Reasoning: the doc test calls the public function by path and asserts the result; rustdoc
+wraps it in `main` and runs it.
+
+Code:
+
+```rust
+/// Returns the square of an integer.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(docdemo::square(4), 16);
+/// ```
+pub fn square(x: i32) -> i32 {
+    x * x
+}
+```
+
+Notes:
+1. Running `cargo test` compiles and runs the one example; it passes because `4 * 4` is `16`.
+2. The example uses `docdemo::square` because a doc test is a separate crate.
+3. Changing the assertion to a wrong value would make `cargo test` fail — the example is checked, not decorative.
+
+:::
+
+## Exercise 3 ★★ — Read the hidden lines (code reading)
+
+Predict the doc-test outcome, and state which lines appear in the rendered documentation.
+
+```rust
+/// Returns the first element, or `None` when empty.
+///
+/// # Examples
+///
+/// ```
+/// # let values = [7, 21, -3];
+/// let first = docdemo::first(&values);
+/// assert_eq!(first, Some(7));
+/// ```
+pub fn first(values: &[i32]) -> Option<i32> {
+    values.first().copied()
+}
+```
+
+:::details Hint
+
+A `#`-prefixed line runs but is not rendered. What does `first` return for the hidden
+fixture, and does the assertion hold?
+
+:::
+
+:::details Solution
+
+Reasoning: the hidden line supplies `[7, 21, -3]`; `first` returns `Some(7)`, so the
+assertion holds and the doc test passes.
+
+Expected: one passing doc test.
+
+Notes:
+1. The rendered example shows only the `let first` and `assert_eq!` lines; the `# let values` line is hidden but executed.
+2. `.first()` returns `Option<&i32>`; `.copied()` turns it into `Option<i32>`, matching the assertion's `Some(7)`.
+3. If the hidden fixture were empty, `first` would return `None` and the assertion would fail — hidden lines are real setup, not comments.
+
+:::
+
+## Exercise 4 ★★ — Predict the fence outcomes (prediction)
+
+For each example, state whether it is compiled, whether it is run, and whether it passes.
+
+| # | Example fence and body |
+| --- | --- |
+| 1 | ` ```compile_fail ` with `let x: i32 = "text";` |
+| 2 | ` ```should_panic ` with `panic!("boom");` |
+| 3 | ` ```no_run ` with `let v = docdemo::square(3);` |
+| 4 | ` ```ignore ` with `assert_eq!(1, 2);` |
+| 5 | ` ``` ` (no attribute) with `assert_eq!(docdemo::square(3), 9);` |
+
+:::details Hint
+
+Recall the passing-condition table: `compile_fail` wants a compile error, `should_panic`
+wants a runtime panic, `no_run` only compiles, `ignore` does nothing.
+
+:::
+
+:::details Solution
+
+1. Compiled, not run, passes — assigning `&str` to `i32` is a compile error, which is what `compile_fail` wants.
+2. Compiled and run, passes — it panics, which is what `should_panic` wants.
+3. Compiled, not run, passes — `no_run` passes on a successful compile; the call is never executed.
+4. Neither compiled nor run, skipped — `ignore` does not check the (deliberately false) assertion.
+5. Compiled and run, passes — the default contract, and `3 * 3` is `9`.
+
+Notes: the attribute changes what "passing" means, not whether the code is valid Rust.
+An `ignore`d example with a false assertion still reports no failure because it is never checked.
+
+:::
+
+## Exercise 5 ★★ — The private-item doc test (error diagnosis)
+
+This doc test fails to compile. Diagnose the rule, then give a fix and the resulting
+doc-test count.
+
+```rust
+fn helper() -> i32 {
+    42
+}
+
+/// # Examples
+///
+/// ```
+/// assert_eq!(docdemo::helper(), 42);
+/// ```
+pub fn public() -> i32 {
+    helper()
+}
+```
+
+:::details Hint
+
+A doc test is a separate crate. What can it see? Is `helper` part of the public API?
+
+:::
+
+:::details Solution
+
+Reasoning: `helper` is private, and a doc test links the library as an external crate, so
+it can only use public items. Calling `docdemo::helper` fails to compile (a private-item
+error; wording paraphrased and flagged). The public surface is `public`, not `helper`.
+
+Fix — test through the public function:
+
+```rust
+fn helper() -> i32 {
+    42
+}
+
+/// # Examples
+///
+/// ```
+/// assert_eq!(docdemo::public(), 42);
+/// ```
+pub fn public() -> i32 {
+    helper()
+}
+```
+
+Expected: one passing doc test.
+
+Notes:
+1. Making `helper` `pub` would also compile, but it widens the public API just to satisfy a test — the wrong trade.
+2. Private behavior belongs in a unit test inside the crate, where it is visible.
+3. The rule is the same one downstream users face: only the public API is reachable.
+
+:::
+
+## Exercise 6 ★★★ — The question-mark doc test (debugging)
+
+This doc test fails to compile. Explain why, fix it with a hidden line, and give the
+resulting doc-test count.
+
+```rust
+/// Parses an integer from text.
+///
+/// # Examples
+///
+/// ```
+/// let v = docdemo::parse("42")?;
+/// assert_eq!(v, 42);
+/// ```
+pub fn parse(s: &str) -> Result<i32, std::num::ParseIntError> {
+    s.trim().parse()
+}
+```
+
+:::details Hint
+
+The doc test's wrapper returns `()` by default. What does `?` need in order to return
+early? Add a hidden tail that supplies it.
+
+:::
+
+:::details Solution
+
+Reasoning: `?` returns early from a function whose return type is `Result`, but the
+example's wrapper returns `()`, so the compiler rejects `?` (a "`?` in a function returning
+`()`" error; wording paraphrased and flagged). A hidden `Ok::<(), E>(())` tail lets rustdoc
+arrange a `Result`-returning wrapper.
+
+Fix:
+
+```rust
+/// Parses an integer from text.
+///
+/// # Examples
+///
+/// ```
+/// let v = docdemo::parse("42")?;
+/// assert_eq!(v, 42);
+/// # Ok::<(), std::num::ParseIntError>(())
+/// ```
+pub fn parse(s: &str) -> Result<i32, std::num::ParseIntError> {
+    s.trim().parse()
+}
+```
+
+Expected: one passing doc test.
+
+Notes:
+1. The hidden `Ok` tail is not rendered, so the shown example stays focused on the parse.
+2. The error type in the tail must match the function's error type, here `std::num::ParseIntError`.
+3. This is the convention that lets examples use `?` instead of `unwrap` (`C-QUESTION-MARK`).
+
+:::
+
+## Exercise 7 ★★★ — Document a validated type (abstraction)
+
+Document the carried `parse_reading` shape with a `# Examples` happy-path doc test using
+`?`, a `# Errors` section naming both canonical messages, an error-path doc test, and an
+intra-doc link. Acceptance: two passing doc tests, and the messages `empty input` and
+`not a number` preserved exactly.
+
+:::details Hint
+
+Use the hidden `Ok::<(), &'static str>(())` tail for the `?` example. For the error path,
+compare the failure as a value with `.err()` so no `unwrap` or `Debug` bound is needed.
+
+:::
+
+:::details Solution
+
+Reasoning: the happy path proves a valid parse; the error path proves a rejection; the
+`# Errors` section states both messages; an intra-doc link connects the function to its
+error contract.
+
+Code:
+
+```rust
+/// Parses one reading from text. See also [`mean`] for summarizing readings.
+///
+/// # Examples
+///
+/// ```
+/// let value = docdemo::parse_reading("21.5")?;
+/// assert_eq!(value, 21.5);
+/// # Ok::<(), &'static str>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns `"empty input"` for blank text and `"not a number"` for text
+/// that does not parse as a float.
+///
+/// ```
+/// assert_eq!(docdemo::parse_reading("abc").err(), Some("not a number"));
+/// ```
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+/// Returns the mean of a non-empty slice, or `None` when empty.
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let sum: f64 = readings.iter().sum();
+    Some(sum / readings.len() as f64)
+}
+```
+
+Expected: two passing doc tests.
+
+Notes:
+1. The happy path uses `?` with the hidden `Ok` tail; the error path uses `.err()` to compare `Some("not a number")`.
+2. Both canonical messages are preserved byte-for-byte; the `# Errors` section documents them for readers.
+3. The intra-doc link [`mean`] resolves because `mean` is a public item in the same crate; a rename would produce a broken-link warning.
+
+:::
+
+## Exercise 8 ★★★★ — Document a module end to end (integrated, open-ended)
+
+Produce a complete `src/lib.rs` that documents a small readings module: a `//!` crate
+front page, `parse_reading` and `mean` with `# Examples` and `# Errors` where applicable,
+a hidden fixture line, an intra-doc link, and one `compile_fail` example showing a type
+mismatch. State the expected doc-test count. Several layouts are valid.
+
+:::details Hint
+
+Count the examples you mark as tests: a happy path, an error path, a `mean` example, and
+a `compile_fail` example. The `compile_fail` example passes by failing to compile.
+
+:::
+
+:::details Solution
+
+Reasoning: each documented behavior gets a runnable example; the crate front page
+orients the reader; the `compile_fail` example proves a misuse does not compile.
+
+Code (one valid layout):
+
+```rust
+//! A small readings toolkit: parse text into numbers and summarize them.
+//!
+//! Start with [`parse_reading`], then [`mean`].
+
+/// Parses one reading from text.
+///
+/// # Examples
+///
+/// ```
+/// let value = docdemo::parse_reading("21.5")?;
+/// assert_eq!(value, 21.5);
+/// # Ok::<(), &'static str>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns `"empty input"` for blank text and `"not a number"` otherwise.
+///
+/// ```
+/// assert_eq!(docdemo::parse_reading("").err(), Some("empty input"));
+/// ```
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+/// Returns the mean of a non-empty slice, or `None` when empty.
+///
+/// # Examples
+///
+/// ```
+/// # let readings = [7.0, 21.5, -3.0];
+/// assert_eq!(docdemo::mean(&readings), Some(8.5));
+/// ```
+///
+/// ```compile_fail
+/// let x: i32 = docdemo::mean(&[1.0]);
+/// ```
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let sum: f64 = readings.iter().sum();
+    Some(sum / readings.len() as f64)
+}
+```
+
+Expected: four passing doc tests (happy path, error path, `mean`, and the `compile_fail`
+misuse).
+
+Notes:
+1. The `compile_fail` example passes because `Option<f64>` cannot be assigned to an `i32`.
+2. The hidden fixture keeps the `mean` example readable while supplying the canonical datum.
+3. Valid variants: split the error cases into separate examples, add a `# Panics`-free contract note, or link with custom text. What is not valid: leaving an example that does not compile without `compile_fail`, or an `ignore`d example counted as a test.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose `///` or `//!` for the item being documented;
+- [ ] write a doc test that compiles and runs against the public API;
+- [ ] read hidden lines and say what is rendered versus executed;
+- [ ] predict pass/fail for each fence attribute;
+- [ ] diagnose a doc test that calls a private item;
+- [ ] fix a `?` doc test with the hidden `Ok` tail;
+- [ ] document a validated type with `# Examples`, `# Errors`, and an intra-doc link; and
+- [ ] document a whole module and state its doc-test count.

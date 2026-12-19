@@ -1,0 +1,551 @@
+---
+title: Documentation
+description: rustdoc turns doc comments into a website and runs their examples as tests — outer and inner comments, the standard sections, doc tests, hidden lines, fence attributes, and intra-doc links.
+page_id: 09.02.01
+location: Part 9 · Professional Rust Practice → 2 · Docs
+tier: Core
+Prerequisites: 09.01.01 — API Design
+time: "~60 min lesson + ~70 min exercises"
+format: Doc comments and doc tests — you write documentation that compiles and runs
+---
+
+# Documentation
+
+The API-design page split an API's promises into the ones the compiler checks and the ones
+only documentation checks. This page is about the second half, and about the tool that
+makes it trustworthy. `rustdoc` reads your doc comments, renders them as a browsable
+website, and — the part most languages do not give you — compiles and runs the examples
+inside them as tests. Documentation in Rust is not prose you hope stays true; it is code
+that fails the build when it rots. We discharge the doc-comment and doc-test pointers from
+earlier in the book and turn them into a working habit.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Write outer (`///`) and inner (`//!`) doc comments using Markdown and the standard sections.
+2. Explain what `rustdoc` does with a doc comment: render it and run its examples as tests.
+3. Write doc tests that compile and run against the public API, using hidden lines and the `?` convention.
+4. Choose a fence attribute (`compile_fail`, `should_panic`, `no_run`, `ignore`) to state what passing means.
+5. Use intra-doc links that resolve, and hide implementation details with `#[doc(hidden)]`.
+6. Document a carried type with `# Examples`, `# Errors`, and `# Panics` sections and verifiable doc tests.
+
+:::note What you will run
+
+Most programs on this page are doc tests. Create a library crate named `docdemo` (the
+command table in the doc-tests section shows how), replace `src/lib.rs` with each program,
+and run them with `cargo test` — that is the only command reminder here. Two programs are
+about rendering rather than testing; for those, use the `cargo doc` row from the same
+table. Doc tests run for library targets, which is why this page uses a library crate.
+
+:::
+
+## 1. Why documentation is part of the API
+
+A signature tells a caller the types; it does not tell them when a function panics, what
+its error variants mean, or how to hold it correctly. Those are the documentation-checked
+promises, and the API Guidelines spend a whole group on them: crate-level docs with
+examples (`C-CRATE-DOC`), an example on every item (`C-EXAMPLE`), error/panic/safety
+sections (`C-FAILURE`), and links to related items (`C-LINK`).
+
+The problem with prose documentation in any language is drift: the code changes, the
+comment does not, and a reader follows an example that no longer compiles. Rust's answer
+is to make the examples executable. A code block inside a doc comment is a *doc test*:
+`cargo test` compiles it against your crate's public API and runs it. If the example is
+wrong, the test fails. That turns "keep the docs up to date" from a discipline into a
+build gate, and it is why this page sits right after API design: the docs are the half of
+the contract the compiler cannot check on its own, made checkable.
+
+## 2. Mental model: comments that compile
+
+A doc comment is Markdown attached to an item. `rustdoc` does two separate jobs with it:
+
+| # | Job | What it produces | When it runs |
+| --- | --- | --- | --- |
+| 1 | Render | HTML pages under `target/doc` | `cargo doc` |
+| 2 | Test | one runnable test per example code block | `cargo test` |
+
+The rendering job turns `///` and `//!` comments into the item's documentation page,
+interpreting Markdown: headings, lists, emphasis, links, and fenced code blocks. The
+testing job extracts each Rust code block from those comments and runs it as a separate
+crate that links your library. The two jobs are independent: `cargo doc` does not run the
+examples, and `cargo test` does not build the website. Keeping them straight explains most
+of the behavior below.
+
+Two consequences follow from "a doc test is a separate crate." First, it can only see your
+*public* API — private helpers are invisible to it, exactly as they are to any downstream
+user. Second, it runs only for a library target; a binary-only package has no library to
+link, so its doc examples are not run as doc tests. Both facts matter when an example
+unexpectedly fails to compile.
+
+## 3. Doc-comment syntax: outer and inner
+
+There are two doc-comment markers, and they document different things:
+
+| # | Marker | Name | Documents |
+| --- | --- | --- | --- |
+| 1 | `///` | outer doc comment | the item that follows it |
+| 2 | `//!` | inner doc comment | the item it is inside |
+
+Use `///` on functions, structs, enums, modules, and fields. Use `//!` at the top of a
+file to document the crate or module that file defines — it has nothing "after" it, so it
+documents the enclosing item. Program A shows both:
+
+```rust
+//! A tiny arithmetic library used to demonstrate rustdoc.
+
+/// Adds two integers and returns the sum.
+///
+/// # Examples
+///
+/// ```
+/// let sum = docdemo::add(2, 3);
+/// assert_eq!(sum, 5);
+/// ```
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+```
+
+Replace `src/lib.rs` with this and run `cargo test`: one doc test compiles and passes. The
+`//!` line becomes the crate's front page; the `///` block becomes `add`'s page, with the
+example rendered as a code block. The example calls `docdemo::add` by path — a doc test is
+an external crate, so it names your crate explicitly (or adds a `use`). Doc comments are
+Markdown, so you can add headings, lists, and links around the example; the next sections
+use that structure.
+
+## 4. The standard sections
+
+Rust documentation follows a convention the API Guidelines codify (`C-FAILURE`): certain
+`#` headings carry specific promises. The four you will write most:
+
+| # | Section | States |
+| --- | --- | --- |
+| 1 | `# Examples` | how to call the item, as a runnable doc test |
+| 2 | `# Errors` | when a `Result`-returning function returns `Err`, and what the error means |
+| 3 | `# Panics` | the inputs or conditions that make the function panic |
+| 4 | `# Safety` | the invariants a caller must uphold for an `unsafe` function |
+
+`# Safety` is named here for completeness; its rules belong to safe abstractions over
+`unsafe`, later in the book, and we do not write `unsafe` code on this page. The other
+three are everyday tools. Program B documents the carried `parse_reading` shape, preserving
+its canonical messages:
+
+```rust
+/// Parses one reading from a line of text.
+///
+/// # Examples
+///
+/// ```
+/// let value = docdemo::parse_reading("21.5")?;
+/// assert_eq!(value, 21.5);
+/// # Ok::<(), &'static str>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns `"empty input"` when the line is blank, and `"not a number"`
+/// when it does not parse as a float.
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+```
+
+The `# Errors` section is prose a caller reads; the `# Examples` block is a test that
+proves the happy path. The example uses `?` rather than `unwrap`, following `C-QUESTION-MARK`
+(examples should model real error handling), and ends with a hidden `Ok` line explained in
+the hidden-lines section. A function that can panic documents it under `# Panics` the same
+way — the indexing and division examples later in this page do.
+
+## 5. Doc tests: examples that run
+
+A doc test is a Rust code block in a doc comment. `cargo test` compiles each one as its own
+crate linking your library, wraps it in a `main` function if it has none, and runs it. By
+default an example passes when it compiles and runs without panicking. The commands this
+page uses:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo new docdemo --lib` | create a library crate named `docdemo` |
+| 2 | `cargo test` | run unit, integration, and doc tests |
+| 3 | `cargo test --doc` | run only the doc tests |
+| 4 | `cargo doc` | render HTML into `target/doc` |
+| 5 | `cargo doc --open` | render and open the docs in a browser |
+
+Three rules explain most surprises. A doc test sees only the public API, so calling a
+private item fails to compile. A doc test is a separate crate, so it refers to your items
+by path (`docdemo::add`) or with a `use`. And doc tests run for the library target, so the
+crate must have a `src/lib.rs`. When an example fails, read the error as you would any
+test failure — the doc test is telling you the example and the code disagree.
+
+## 6. Hidden lines and the question-mark convention
+
+Sometimes an example needs setup that would clutter the rendered docs: a `use`, a fixture
+binding, or a return value for `?`. A line beginning with `#` inside the example is
+*hidden*: it is compiled and run, but not shown in the rendered documentation. Program C
+hides the fixture so the rendered example reads cleanly:
+
+```rust
+/// Returns the mean of a non-empty slice, or `None` when empty.
+///
+/// # Examples
+///
+/// ```
+/// # let readings = [7.0, 21.5, -3.0];
+/// let avg = docdemo::mean(&readings);
+/// assert_eq!(avg, Some(8.5));
+/// ```
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let sum: f64 = readings.iter().sum();
+    Some(sum / readings.len() as f64)
+}
+```
+
+The rendered example shows only the `mean` call and the assertion; the `# let readings`
+line still runs, supplying the canonical datum whose mean is `8.5`. Hidden lines are also
+how the `?` convention works. A doc test's wrapper returns `()` by default, so a bare `?`
+has no `Result` to return from. Ending the example with a hidden `# Ok::<(), E>(())` lets
+`rustdoc` arrange a `Result`-returning wrapper, so `?` works while the rendered example
+stays focused. Program B used exactly this with `E` as `&'static str`.
+
+## 7. Fence attributes: what passing means
+
+The opening fence of an example can carry an attribute that changes what counts as a pass.
+This is how you document failure and panic behavior as tests, not just prose:
+
+| # | Attribute | Compiled | Run | Passes when |
+| --- | --- | --- | --- | --- |
+| 1 | none | yes | yes | it compiles and runs without panicking |
+| 2 | `compile_fail` | yes | no | it fails to compile |
+| 3 | `should_panic` | yes | yes | it panics at runtime |
+| 4 | `no_run` | yes | no | it compiles |
+| 5 | `ignore` | no | no | it is skipped entirely |
+
+Program D uses three of them on a function that panics on a zero divisor:
+
+```rust
+/// Divides `a` by `b`.
+///
+/// # Panics
+///
+/// Panics when `b` is zero.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(docdemo::divide(10.0, 2.0), 5.0);
+/// ```
+///
+/// ```should_panic
+/// docdemo::divide(1.0, 0.0);
+/// ```
+///
+/// ```compile_fail
+/// let x: i32 = docdemo::divide(1.0, 2.0);
+/// ```
+pub fn divide(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        panic!("division by zero");
+    }
+    a / b
+}
+```
+
+Three doc tests, three different contracts: the normal example passes by running cleanly;
+the `should_panic` example passes *because* it panics; the `compile_fail` example passes
+because assigning an `f64` to an `i32` does not compile. Use `no_run` for examples that
+must compile but should not execute (for instance, ones that would block on input), and
+`ignore` only for examples you deliberately do not check — an `ignore`d example is not a
+test at all.
+
+## 8. Intra-doc links: links that resolve
+
+Plain Markdown links to a URL can rot silently. An *intra-doc link* is written as a Rust
+path in brackets, and `rustdoc` resolves it to the item's page — and warns when it cannot.
+Program E links between items:
+
+```rust
+//! Demonstrates intra-doc links.
+//!
+//! See [`add`] for addition and [`math::multiply`] for multiplication.
+
+/// Adds two integers. See also [`math::multiply`].
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(docdemo::add(2, 3), 5);
+/// ```
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+/// Arithmetic helpers.
+pub mod math {
+    /// Multiplies two integers. See also [`super::add`].
+    pub fn multiply(a: i32, b: i32) -> i32 {
+        a * b
+    }
+}
+```
+
+Render this with the `cargo doc` row from the command table: the bracketed paths become
+clickable links. The forms you will use:
+
+| # | Form | Resolves to |
+| --- | --- | --- |
+| 1 | [`add`] | the item named `add` in scope |
+| 2 | [`math::multiply`] | an item by path |
+| 3 | [`super::add`] | an item in the parent module |
+| 4 | `[display text][path]` | a link with custom text |
+
+When a name is ambiguous (a function and a module both called `parse`), a disambiguator
+prefix selects the kind: `fn@`, `struct@`, `enum@`, `mod@`. Because `rustdoc` checks these
+links, a renamed item surfaces as a broken-link warning instead of a dead hyperlink — the
+same drift-protection doc tests give examples, applied to cross-references (`C-LINK`).
+
+## 9. Hiding implementation details
+
+Some items must stay public — other crates call them — but are not part of the story you
+want to tell. `#[doc(hidden)]` keeps an item out of the rendered docs while leaving it
+public and callable:
+
+```rust
+/// The public entry point.
+pub fn visible() {}
+
+/// An internal helper, hidden from the rendered docs.
+#[doc(hidden)]
+pub fn hidden_helper() {}
+```
+
+Render with `cargo doc`: `visible` appears, `hidden_helper` does not. This is `C-HIDDEN`
+(rustdoc should not show unhelpful implementation details). It is different from making the
+item private with `pub(crate)`: a hidden item is still part of the public, callable API;
+only its documentation is suppressed. Reach for it sparingly — the better fix is usually a
+smaller public surface — but it is the right tool for macro-generated plumbing and
+sealed-trait internals that callers must name but never read about.
+
+## 10. Case study: documenting the carried shapes
+
+The running projects already have the behavior; what they gain here is the documented
+contract. The upgrade is additive — no message or signature changes:
+
+| # | Carried shape | Documentation added |
+| --- | --- | --- |
+| 1 | `Sku` newtype | `# Examples` happy path, `# Errors` for the blank case, an intra-doc link to `new` |
+| 2 | `parse_reading` | `# Examples` with `?`, `# Errors` listing the two canonical messages |
+| 3 | `mean` | `# Examples` with a hidden fixture, the `None` case stated |
+| 4 | report ordering | a `# Panics`-free contract note: ordering is guaranteed, asserted elsewhere |
+
+Program G is the `Sku` shape with its contract written down and two doc tests proving both
+paths:
+
+```rust
+/// A validated stock-keeping unit identifier.
+///
+/// A `Sku` is guaranteed to be non-blank: the only way to build one is
+/// [`Sku::new`], which trims the input and rejects blank text.
+///
+/// # Examples
+///
+/// ```
+/// let sku = docdemo::Sku::new("A-1")?;
+/// assert_eq!(sku.as_str(), "A-1");
+/// # Ok::<(), &'static str>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns `"sku is blank"` when the input is empty or only whitespace.
+///
+/// ```
+/// assert_eq!(docdemo::Sku::new("   ").err(), Some("sku is blank"));
+/// ```
+pub struct Sku(String);
+
+impl Sku {
+    /// Builds a `Sku` from text, trimming whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"sku is blank"` when the trimmed text is empty.
+    pub fn new(text: &str) -> Result<Sku, &'static str> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("sku is blank");
+        }
+        Ok(Sku(trimmed.to_string()))
+    }
+
+    /// Returns the identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+```
+
+Two doc tests pass: the happy path uses `?` with the hidden `Ok` tail, and the error path
+uses `.err()` to compare the failure as a value — no `unwrap`, and no `Debug` bound needed
+on `Sku`. The canonical message `sku is blank` is preserved byte-for-byte, and the
+intra-doc link points a reader from the type to its constructor.
+
+## 11. Engineering notes
+
+Write the `# Errors` and `# Panics` sections as you write the function, not afterward;
+they are the documentation-checked half of the contract, and a doc test can pin the happy
+path while the prose covers the rest. Prefer `?` over `unwrap` in examples
+(`C-QUESTION-MARK`) so readers copy real error handling, and use the hidden `Ok` tail to
+make it compile. Give the crate a `//!` front page with a small example (`C-CRATE-DOC`),
+and link related items with intra-doc links (`C-LINK`) so renames become warnings.
+
+Treat the docs as a CI gate: `cargo test` runs the doc tests, and `cargo doc` with broken
+intra-doc links denied turns dead links into failures. The exact lint name and flag for
+denying broken links is a writing-time check listed in the review note; the principle is
+that both examples and links should fail the build when they rot. Keep examples small and
+focused — hide setup with `#`, show the one call that matters. The deeper release
+engineering (MSRV policy, publishing, cross-compilation) stays later in the book; this
+page is the documentation habit that feeds it.
+
+## 12. Common misconceptions
+
+:::warning Doc comments are just comments, so they cannot break the build
+
+The code blocks inside them are doc tests: `cargo test` compiles and runs them. A stale
+example that no longer compiles, or an assertion that no longer holds, fails the test
+suite. That is the point — documentation that is checked, not hoped for.
+
+:::
+
+:::warning A doc test can call any function in the crate
+
+A doc test is compiled as a separate crate linking your library, so it sees only the
+public API. Calling a private helper fails to compile, exactly as it would for a
+downstream user. Test private behavior through the public surface, or with a unit test
+inside the crate.
+
+:::
+
+:::warning Triple-slash and bang-slash are interchangeable
+
+`///` documents the item that follows it; `//!` documents the item it is inside. Put
+`//!` at the top of a file for the crate or module; put `///` before a function or type.
+Using `///` at the very top of the crate root, with nothing after it, documents nothing.
+
+:::
+
+:::warning An example marked ignore is still checked
+
+`ignore` skips both compilation and execution — it is not a test. Use it only for
+examples you deliberately do not check. If you want an example that must compile but not
+run, use `no_run`; if it must fail to compile, use `compile_fail`.
+
+:::
+
+:::warning Intra-doc links are just Markdown links
+
+An intra-doc link is a Rust path that `rustdoc` resolves to an item's page, and it warns
+when the path does not resolve. A plain URL link gets no such check. The resolution is
+what makes intra-doc links safe against renames.
+
+:::
+
+:::warning doc-hidden makes an item private
+
+`#[doc(hidden)]` only suppresses the rendered documentation; the item stays public and
+callable. To remove it from the public API, change its visibility with `pub(crate)` or
+private. Hiding is a documentation decision, not a visibility one.
+
+:::
+
+## 13. Summary
+
+`rustdoc` does two jobs with doc comments: it renders them as HTML (`cargo doc`) and runs
+their Rust examples as tests (`cargo test`). Outer `///` comments document the following
+item; inner `//!` comments document the enclosing crate or module. The standard sections —
+`# Examples`, `# Errors`, `# Panics`, and `# Safety` — carry the promises the compiler
+cannot check, with `# Safety` deferred to the unsafe-abstractions material.
+
+A doc test is a separate crate that sees only the public API and runs for library targets.
+Hidden `#` lines supply setup without cluttering the rendered example, and a hidden
+`# Ok::<(), E>(())` tail lets examples use `?`. Fence attributes state what passing means:
+`compile_fail` passes on a compile error, `should_panic` on a runtime panic, `no_run` on a
+successful compile, `ignore` skips entirely. Intra-doc links resolve Rust paths to item
+pages and warn when broken; `#[doc(hidden)]` keeps a public item out of the rendered docs.
+Together these make the documentation-checked half of an API contract checkable.
+
+### Self-check
+
+What does `///` document, and what does `//!` document?
+
+:::details Solution
+
+1. `///` is an outer doc comment: it documents the item immediately after it.
+2. `//!` is an inner doc comment: it documents the item it is inside, such as the crate or module at the top of a file.
+3. Use `//!` for crate-level docs and `///` for functions, types, and fields.
+
+:::
+
+What does `cargo test` do with a Rust code block inside a doc comment?
+
+:::details Solution
+
+1. It compiles the block as a separate crate that links the library, wrapping it in `main` if needed.
+2. It runs the block; by default the test passes if it compiles and runs without panicking.
+3. Fence attributes can change that contract, and the block can only use the crate's public API.
+
+:::
+
+Why does a doc test that calls a private function fail to compile?
+
+:::details Solution
+
+1. A doc test is an external crate linking the library, so it sees only the public API.
+2. A private function is invisible to it, just as to any downstream user.
+3. Test private behavior through the public surface, or with a unit test inside the crate.
+
+:::
+
+What does a hidden `#` line in a doc test do?
+
+:::details Solution
+
+1. It is compiled and run with the rest of the example.
+2. It is omitted from the rendered documentation, so setup does not clutter the shown code.
+3. It is how fixtures, `use` statements, and the `Ok::<(), E>(())` tail are supplied invisibly.
+
+:::
+
+How do `compile_fail`, `should_panic`, and `no_run` differ in their passing condition?
+
+:::details Solution
+
+1. `compile_fail` passes when the example fails to compile; it is not run.
+2. `should_panic` passes when the example compiles and then panics at runtime.
+3. `no_run` passes when the example compiles; it is not executed.
+
+:::
+
+Why prefer intra-doc links over plain URL links between items?
+
+:::details Solution
+
+1. An intra-doc link is a Rust path that `rustdoc` resolves to the item's page.
+2. If the item is renamed or removed, `rustdoc` emits a broken-link warning instead of leaving a dead link.
+3. That gives cross-references the same drift protection doc tests give examples.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The rustdoc Book](https://doc.rust-lang.org/rustdoc/) — the primary source; its chapters on writing documentation, documentation tests, and intra-doc links back every claim on this page.
+- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the entry point for the documentation group cited here.
+- [The API Guidelines checklist](https://rust-lang.github.io/api-guidelines/checklist.html) — `C-CRATE-DOC`, `C-EXAMPLE`, `C-QUESTION-MARK`, `C-FAILURE`, `C-LINK`, and `C-HIDDEN` with their one-line requirements.
+- [std::error::Error](https://doc.rust-lang.org/std/error/trait.Error.html) — the trait an `# Errors` section's types implement, and the `source` chain behind error documentation.
