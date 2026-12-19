@@ -1,0 +1,607 @@
+---
+title: Dependency Management
+description: Features, workspaces, lockfiles, and supply-chain checks — how Cargo turns a manifest into a resolved graph and how to keep that graph auditable.
+page_id: 09.06.01
+location: Part 9 · Professional Rust Practice → 6 · Dependencies
+tier: Intermediate
+Prerequisites: 09.05.01 — Files and I/O
+time: "~60 min lesson + ~70 min exercises"
+format: Manifests and programs — you gate features, inherit workspace fields, and read supply-chain output
+---
+
+# Dependency Management
+
+A dependency is not just a line in `Cargo.toml`. It is a promise about what code enters your
+build, which features are enabled, which versions are locked, and which advisories apply.
+Cargo gives you the machinery — features, workspaces, lockfiles, resolvers — but the policy
+is yours. This page discharges the features pointer from the packages chapter and turns
+dependency management into an engineering discipline: additive features, inherited
+workspace fields, committed lockfiles for applications, and supply-chain checks that read
+the resolved graph rather than guessing from source.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain the three artifacts — manifest, lockfile, feature graph — and what each decides.
+2. Write additive features, optional dependencies, and `dep:` syntax correctly.
+3. Predict feature unification across a workspace and explain why one member cannot disable a feature another enables.
+4. Use workspace inheritance for package fields and dependencies, and state what a workspace shares.
+5. Choose a lockfile policy and explain how `rust-version` and the resolver interact.
+6. Read `cargo audit` and `cargo deny` output shapes and state what each tool checks.
+
+:::note What you will run
+
+Every program on this page is complete. Type the files into your own project and run with
+`cargo run` — that is the only command reminder here. Multi-file topics print every file
+inline with a file tree. Other commands and flags appear in reference tables, never as
+steps. Manifests are shown as snippets; never use `cargo add` as a step. Supply-chain tools
+are named with output shapes only; they need network access and an advisory database, so
+this page does not pretend to run them.
+
+:::
+
+## 1. Why dependencies are a supply chain
+
+Every dependency you add is code you did not write, compiled into your artifact, with its
+own dependencies, features, license, and advisory history. The compiler checks types, not
+provenance. A supply-chain discipline answers questions the type system cannot:
+
+| # | Question | Artifact or tool |
+| --- | --- | --- |
+| 1 | Which exact versions are in the build? | `Cargo.lock` |
+| 2 | Which optional capabilities are enabled? | feature graph |
+| 3 | Which known advisories apply? | `cargo audit` |
+| 4 | Which licenses, sources, or duplicates are allowed? | `cargo deny` |
+| 5 | Which oldest compiler is promised? | `rust-version` |
+
+The API-design page's semver rules apply to dependencies too: a version requirement is a
+range, not a pin; a pre-1.0 minor bump is breaking; adding a dependency is usually minor,
+removing a public one is major. Dependency management is where those promises become
+operational.
+
+## 2. Mental model: manifest, lockfile, feature graph
+
+Three artifacts decide what is built:
+
+| # | Artifact | Decides | Stability |
+| --- | --- | --- | --- |
+| 1 | `Cargo.toml` | allowed version ranges, features, targets | edited by humans |
+| 2 | `Cargo.lock` | exact resolved versions and sources | generated, committed for apps |
+| 3 | feature graph | which optional code is compiled | unified across the build |
+
+The manifest says what is acceptable. The lockfile says what was chosen. The feature graph
+says what is enabled. Changing any one can change the binary without changing your source.
+That is why dependency review reads all three, not just the manifest.
+
+Cargo's resolver selects versions satisfying the manifest. The book pin uses edition 2024
+and resolver 3, which is MSRV-aware: when possible it prefers versions compatible with the
+declared `rust-version`. Feature unification then enables the union of requested features
+for each package in the relevant build graph. The guarantee is the union, not a per-member
+override.
+
+## 3. Features: additive compile-time options
+
+A feature is a named, additive compile-time option. Enabling a feature may add code,
+dependencies, or capabilities; it must never remove capability. That is why a feature named
+`no-abc` is almost always wrong, and why the API Guidelines ask for feature names free of
+placeholder words (`C-FEATURE`): name the capability, not the absence of one.
+
+Program A is a single package with an optional serde capability. The feature is named
+`serde`, as the API Guidelines recommend for serde support (`C-SERDE`).
+
+File tree:
+
+```sh
+feature-demo/
+├── Cargo.toml
+└── src/main.rs
+```
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "feature-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+default = []
+serde = ["dep:serde", "dep:serde_json"]
+```
+
+`src/main.rs`:
+
+```rust
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+struct Report {
+    entries: u32,
+}
+
+#[cfg(feature = "serde")]
+fn print_json(report: &Report) {
+    match serde_json::to_string(report) {
+        Ok(json) => println!("{json}"),
+        Err(e) => println!("json error: {e}"),
+    }
+}
+
+fn main() {
+    let report = Report { entries: 7 };
+    println!("entries {}", report.entries);
+
+    #[cfg(feature = "serde")]
+    print_json(&report);
+}
+```
+
+Expected output with default features:
+
+```text
+entries 7
+```
+
+Expected output with the `serde` feature enabled:
+
+```text
+entries 7
+{"entries":7}
+```
+
+The `cfg_attr` applies the derive only when the feature is on; the `cfg` function exists
+only then. With the feature off, neither optional dependency is compiled. Commands for
+feature selection belong in a reference table:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo run` | default features |
+| 2 | `cargo run --features serde` | enable `serde` |
+| 3 | `cargo run --no-default-features` | disable default features |
+| 4 | `cargo run --no-default-features --features serde` | only `serde` |
+
+`default` is just a feature enabled unless you opt out. Disabling defaults is a build-wide
+choice, not a per-module one.
+
+## 4. Optional dependencies and dep: syntax
+
+An optional dependency is built only when a feature enables it. By default, an optional
+dependency named `serde` also creates an implicit feature named `serde`. The `dep:` syntax
+suppresses that implicit feature and lets you name the capability yourself:
+
+| # | Manifest form | Effect |
+| --- | --- | --- |
+| 1 | `serde = { version = "1", optional = true }` | dependency plus implicit feature `serde` |
+| 2 | `serde = ["dep:serde"]` in `[features]` | explicit feature `serde`, no implicit one |
+| 3 | `json = ["dep:serde"]` | capability named `json` enables the dependency |
+| 4 | `serde = ["dep:serde", "dep:serde_json"]` | one capability enables several dependencies |
+
+Program A used form 4: the public capability is `serde`, and it enables both `serde` and
+`serde_json`. The dependency names are implementation details; the feature name is the
+promise. This is the same separation the serialization page made between Rust field names
+and wire keys.
+
+Conditional compilation reads the feature, not the dependency:
+
+```rust
+#[cfg(feature = "serde")]
+fn only_with_serde() {}
+```
+
+The code is removed when the feature is off. That is different from a runtime `if`: the
+compiler does not type-check the removed branch against unavailable dependencies. Use
+`cfg` for capability gates, not for runtime policy.
+
+## 5. Feature unification and the resolver
+
+Feature unification means that if any package in the relevant build graph enables a
+feature, that feature is enabled for every use of that package in that graph. One member
+cannot disable a feature another member enables.
+
+Consider a workspace with two members depending on a hypothetical crate `widget` whose
+default features include `std`:
+
+| # | Member | Manifest request |
+| --- | --- | --- |
+| 1 | `a` | `widget = { version = "1", features = ["derive"] }` |
+| 2 | `b` | `widget = { version = "1", default-features = false }` |
+
+The resolved `widget` has `std` and `derive` enabled. Member `a` did not disable defaults,
+so `std` is on; member `b`'s `default-features = false` cannot turn it off globally. This
+is the most common feature surprise, and it is a build-graph property, not a bug.
+
+The resolver also matters. Resolver 3 is MSRV-aware: when possible it selects dependency
+versions compatible with the workspace's `rust-version`. That does not override feature
+unification; it affects version selection. The packages chapter introduced resolver 3;
+this page is where you see why a workspace declares it explicitly.
+
+To inspect the graph, use reference commands:
+
+| # | Command | Shows |
+| --- | --- | --- |
+| 1 | `cargo tree` | resolved dependency tree |
+| 2 | `cargo tree -e features` | feature edges |
+| 3 | `cargo tree -d` | duplicate versions |
+| 4 | `cargo update` | refresh lockfile within manifest ranges |
+| 5 | `cargo update -p serde` | update one package |
+
+`cargo tree -e features` is the diagnostic for "why is this feature on?" The answer is
+usually another member or dependency enabling it.
+
+## 6. Workspaces and inheritance
+
+A workspace coordinates several packages with one lockfile and one target directory. A
+virtual manifest has no `[package]`; it only coordinates members. Workspace inheritance
+lets members share package fields and dependency declarations instead of duplicating them.
+
+Program B is a two-crate workspace. The core library computes a total; the CLI prints it.
+
+File tree:
+
+```sh
+dep-workspace/
+├── Cargo.toml
+├── core/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── cli/
+    ├── Cargo.toml
+    └── src/main.rs
+```
+
+Root `Cargo.toml`:
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+dep-core = { path = "core" }
+```
+
+`core/Cargo.toml`:
+
+```toml
+[package]
+name = "dep-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+```
+
+`core/src/lib.rs`:
+
+```rust
+pub fn total(readings: &[f64]) -> f64 {
+    readings.iter().sum()
+}
+```
+
+`cli/Cargo.toml`:
+
+```toml
+[package]
+name = "dep-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dep-core.workspace = true
+```
+
+`cli/src/main.rs`:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", dep_core::total(&readings));
+}
+```
+
+Expected output when running the `dep-cli` member:
+
+```text
+25.5
+```
+
+The workspace shares one `Cargo.lock` and one `target/` directory. It does not share code:
+each member is still its own crate. The path dependency is how members use each other;
+the workspace dependency declaration is the single source of truth for that path. Package
+hyphens become underscores in imports, as the testing chapter established: `dep-core` is
+`dep_core` in Rust.
+
+Running a specific member is a reference command, not a step:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo run -p dep-cli` | run the CLI member |
+| 2 | `cargo build --workspace` | build all members |
+| 3 | `cargo tree -p dep-cli` | inspect the CLI's graph |
+
+Workspace inheritance is a manifest convenience, not a runtime mechanism. It reduces drift
+in version, edition, MSRV, and dependency requirements.
+
+## 7. Lockfiles and version requirements
+
+A version requirement is a range. A lockfile is a choice. The packages chapter established
+caret semantics: `"1"` accepts compatible `1.x`; for pre-1.0 crates, the leftmost non-zero
+component is the boundary, so `"0.1"` accepts only `0.1.x`. The semver page classified which
+changes are breaking; the lockfile is how an application pins the exact result of those
+ranges.
+
+| # | Project kind | Lockfile policy |
+| --- | --- | --- |
+| 1 | Application | commit `Cargo.lock`; reproducible builds |
+| 2 | Library | dependents resolve their own; keep a lockfile for CI if useful |
+| 3 | Workspace | one shared lockfile at the root |
+| 4 | CI | use `--locked` to reject accidental lockfile changes |
+
+`Cargo.lock` records exact versions and sources. It does not replace the manifest; it
+records one resolution of it. Updating is a deliberate act: `cargo update` moves within the
+manifest's ranges, while changing the manifest changes the ranges themselves.
+
+The `rust-version` field declares the oldest compiler the package promises to build with.
+Resolver 3 uses it during version selection when possible. Raising the MSRV is a
+possibly-breaking change, as the semver page said, because it can strand callers on older
+compilers. Treat it as a policy decision, not a cleanup.
+
+## 8. Supply-chain tools: audit and deny
+
+Two tools read the resolved graph rather than guessing from source. They are named here
+with output shapes only; they need network access and an advisory database, so this page
+does not run them.
+
+`cargo audit` reads `Cargo.lock` and checks it against the RustSec advisory database. A
+representative shape, paraphrased and flagged from the RustSec site, looks like this:
+
+```text
+    Scanning Cargo.lock for vulnerabilities (4 crate dependencies)
+Crate:     lz4-sys
+Version:   1.9.3
+Title:     Memory corruption in liblz4
+ID:        RUSTSEC-2022-0051
+Solution:  Upgrade to >=1.9.4
+error: 1 vulnerability found!
+```
+
+The advisory database includes more than memory-corruption vulnerabilities. It also
+records unmaintained and deprecation advisories. A verified example from this book's
+research: `chrono`'s own documentation states it is deprecated and no longer maintained,
+recommends migrating to `jiff` or `time`, and references advisory `RUSTSEC-2026-0543`. That
+is a supply-chain fact, not a type error, and it is exactly the kind of thing an audit
+surface should make visible.
+
+`cargo deny` checks policy over the dependency graph:
+
+| # | Check class | Question |
+| --- | --- | --- |
+| 1 | advisories | known vulnerable or unmaintained crates |
+| 2 | licenses | allowed license expressions |
+| 3 | bans | duplicate versions or forbidden crates |
+| 4 | sources | allowed registries or git sources |
+
+The tools are complementary: audit answers "what advisories apply to this lockfile?" deny
+answers "does this graph satisfy our policy?" Both belong in CI for an application. The
+capstone will list them as gates; the advanced-engineering part gives the full release
+treatment.
+
+## 9. MSRV, vendoring, and policy
+
+A dependency policy is a small set of written decisions. The table below is the shape this
+book uses for the capstone:
+
+| # | Decision | Policy |
+| --- | --- | --- |
+| 1 | MSRV | the book pin, declared with `rust-version` |
+| 2 | resolver | 3, MSRV-aware |
+| 3 | lockfile | committed for the application workspace |
+| 4 | features | additive; serde support named `serde` |
+| 5 | audit | `cargo audit` in CI |
+| 6 | deny | `cargo deny check` in CI |
+| 7 | vendoring | named for offline or reproducible builds |
+
+Vendoring copies dependencies into a local directory so a build can run without the
+registry. It is a reference command, not a step here:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo vendor` | copy dependencies into a vendor directory |
+| 2 | `cargo build --offline` | build without network access |
+| 3 | `cargo build --locked` | require the existing lockfile |
+
+Vendoring is useful for offline builds, audited snapshots, and reproducible artifacts. It
+is not a substitute for auditing; a vendored vulnerable crate is still vulnerable. The
+security page later in the book gives the deeper treatment; the habit starts with the
+policy table.
+
+## 10. Case study: the capstone's dependency policy
+
+The capstone upgrades the log analyzer into a documented, serialized, file-reading,
+clap-driven tool. Its dependency policy is decided here, before the code is assembled:
+
+| # | Capstone element | Dependency decision |
+| --- | --- | --- |
+| 1 | Core library | optional serde support behind a feature named `serde` |
+| 2 | CLI | enables the core's `serde` feature; owns clap and tracing-subscriber |
+| 3 | Workspace | inheritance for version, edition, MSRV, and shared dependencies |
+| 4 | Lockfile | committed at the workspace root |
+| 5 | CI | fmt, clippy, test, doc, audit, deny |
+| 6 | MSRV | the book pin, declared once and inherited |
+| 7 | Features | additive; no negative features |
+
+The core library does not install a tracing subscriber, as the tracing page required; the
+CLI does. The core's serde support is optional so downstream users who only want parsing
+do not pay for serialization. The CLI enables it because the capstone emits JSON. This is
+the same library-versus-application split, now expressed in the feature graph.
+
+The mapping is deliberately a policy table, not a replacement of the running project. The
+capstone page will print the files; this page decides the rules they follow.
+
+## 11. Engineering notes
+
+Minimize dependencies. Every crate is code, compile time, and advisory surface. Prefer a
+small, well-maintained dependency over a large one with overlapping features; prefer
+std when it is enough. Review the feature graph, not just the manifest: `cargo tree -e
+features` is the diagnostic for unexpected capability.
+
+Keep features additive. A feature should enable a capability, not remove one. Name the
+capability directly (`serde`, `json`, `std`), not `use-serde` or `no-std`. Gate optional
+serde support behind a feature named `serde`, as the API Guidelines ask, so downstream
+users pay for it only when they want it.
+
+Commit the lockfile for applications. Use `--locked` in CI so a dependency update is a
+deliberate change, not a side effect. For libraries, remember that dependents resolve their
+own graph; your lockfile is a CI convenience, not a promise to them.
+
+Treat MSRV as a public promise. Declare it with `rust-version`, let resolver 3 respect it,
+and raise it only as a compatibility decision. Audit and deny are CI gates, not optional
+reading. The advanced-engineering part will turn this policy into a release process; this
+page is the dependency discipline that feeds it.
+
+## 12. Common misconceptions
+
+:::warning A feature can remove capability
+
+Features are additive. Enabling one may add code or dependencies; it must never remove
+capability. A feature named `no-abc` is almost always wrong. Use `--no-default-features`
+to opt out of defaults, not a negative feature.
+
+:::
+
+:::warning An optional dependency always creates a feature of the same name
+
+By default it does, but `dep:name` suppresses the implicit feature. That lets you expose a
+capability name you choose, while keeping the dependency name an implementation detail.
+
+:::
+
+:::warning One member can disable a feature another enables
+
+Feature unification enables the union across the relevant build graph. If any member
+enables a feature, it is on for that package in that graph. `default-features = false` in
+one member cannot override another member's request.
+
+:::
+
+:::warning Cargo.lock is a version range
+
+The manifest holds ranges; the lockfile records exact resolved versions and sources.
+Applications commit the lockfile for reproducibility; libraries' dependents resolve their
+own graph.
+
+:::
+
+:::warning cargo audit scans source code for bugs
+
+It reads `Cargo.lock` and checks the resolved versions against an advisory database. It
+does not analyze your source for logic errors. `cargo deny` checks policy over the graph:
+advisories, licenses, bans, and sources.
+
+:::
+
+:::warning Workspace inheritance shares code
+
+It shares manifest fields and dependency declarations, plus one lockfile and one target
+directory. Each member is still its own crate. Inheritance reduces drift; it does not merge
+packages.
+
+:::
+
+## 13. Summary
+
+Dependency management has three artifacts: the manifest declares acceptable ranges and
+features, the lockfile records exact resolved versions, and the feature graph decides which
+optional code is compiled. Features are additive; optional dependencies are enabled through
+features, and `dep:` syntax separates the capability name from the dependency name.
+
+Feature unification enables the union across the build graph, so one member cannot disable
+what another enables. Resolver 3 is MSRV-aware and uses `rust-version` during version
+selection. Workspaces share one lockfile and target directory; inheritance shares package
+fields and dependency declarations, not code.
+
+Applications commit lockfiles and use `--locked` in CI. `cargo audit` checks the lockfile
+against advisories; `cargo deny` checks policy over the graph. Vendoring supports offline
+and reproducible builds but does not replace auditing. The capstone's policy is decided
+here: optional serde in the core, CLI-owned subscriber and clap, inherited MSRV, committed
+lockfile, and audit/deny gates.
+
+### Self-check
+
+What does `dep:serde` do that an optional dependency alone does not?
+
+:::details Solution
+
+1. It enables the optional dependency without creating an implicit feature of the same name.
+2. That lets you define a capability feature with a name you choose.
+3. The dependency name stays an implementation detail; the feature name is the public promise.
+
+:::
+
+Why must features be additive?
+
+:::details Solution
+
+1. Enabling a feature may add capability, never remove it.
+2. Negative features like `no-abc` break the additive contract and confuse unification.
+3. Opting out of defaults is a build-wide choice via `--no-default-features`, not a feature.
+
+:::
+
+Member `a` enables `derive`; member `b` uses `default-features = false`. Is `std` on if it is a default feature?
+
+:::details Solution
+
+1. Yes, if `a` did not disable defaults.
+2. Feature unification enables the union across the relevant graph.
+3. `b` cannot disable a feature `a` enables; coordinate the manifest requests.
+
+:::
+
+What does a workspace share, and what does inheritance share?
+
+:::details Solution
+
+1. A workspace shares one `Cargo.lock` and one `target/` directory.
+2. Inheritance shares package fields and dependency declarations.
+3. Each member remains its own crate; code is not merged.
+
+:::
+
+What is the difference between `Cargo.toml` and `Cargo.lock`?
+
+:::details Solution
+
+1. `Cargo.toml` declares acceptable version ranges, features, and targets.
+2. `Cargo.lock` records the exact resolved versions and sources.
+3. Applications commit the lockfile; the manifest remains the range contract.
+
+:::
+
+How do `cargo audit` and `cargo deny` differ?
+
+:::details Solution
+
+1. `cargo audit` checks `Cargo.lock` against the RustSec advisory database.
+2. `cargo deny` checks policy over the graph: advisories, licenses, bans, and sources.
+3. Both read the resolved graph; neither analyzes your source for logic errors.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Cargo Book](https://doc.rust-lang.org/cargo/) — manifests, features, workspaces, resolvers, and lockfiles.
+- [Cargo: SemVer Compatibility](https://doc.rust-lang.org/cargo/reference/semver.html) — the compatibility rules behind version requirements and MSRV changes.
+- [The API Guidelines checklist](https://rust-lang.github.io/api-guidelines/checklist.html) — `C-FEATURE`, `C-SERDE`, `C-STABLE`, and `C-PERMISSIVE`.
+- [RustSec](https://rustsec.org/) — the advisory database and `cargo audit` / `cargo deny` tooling.
+- [cargo-deny](https://embarkstudios.github.io/cargo-deny/) — the policy checks for advisories, licenses, bans, and sources.

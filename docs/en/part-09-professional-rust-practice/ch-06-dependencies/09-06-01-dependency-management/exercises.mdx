@@ -1,0 +1,501 @@
+---
+title: "Exercises: Dependency Management"
+description: Eight exercises on features, optional dependencies, dep syntax, unification, workspace inheritance, lockfile policy, and a capstone dependency policy.
+page_id: 09.06.01 · exercises
+location: Part 9 · Professional Rust Practice → 6 · Dependencies
+tier: Intermediate
+Prerequisites: 09.06.01 lesson — Dependency Management
+time: "~70 min"
+format: Manifests and programs — every program is complete and runnable
+---
+
+# Exercises: Dependency Management
+
+Eight problems, rising difficulty: artifact recall, feature-gated syntax, reading optional
+dependency manifests, predicting unification, diagnosing a missing `dep:` enable, debugging
+a default-feature surprise, refactoring to workspace inheritance, and designing a capstone
+dependency policy.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Feature-selection
+commands are in the lesson's reference tables; use them to check the acceptance rows.
+Manifest exercises are reasoned, not run. Expected output is given in `text` blocks where
+a program is involved.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which artifact or tool? (comprehension)
+
+For each task, name the artifact or tool and give a one-line reason.
+
+| # | Task |
+| --- | --- |
+| 1 | Record the exact resolved versions of dependencies |
+| 2 | Declare an additive compile-time capability |
+| 3 | Enable an optional dependency without creating an implicit feature |
+| 4 | Check the resolved graph against known advisories |
+| 5 | Share version, edition, and dependency declarations across members |
+
+:::details Hint
+
+The lesson's three-artifact table and the supply-chain section map each task to one name.
+`dep:` is a manifest syntax, not a tool.
+
+:::
+
+:::details Solution
+
+1. `Cargo.lock` — exact resolved versions and sources.
+2. A Cargo feature — named, additive, compile-time.
+3. `dep:name` syntax — enables the dependency while suppressing the implicit feature.
+4. `cargo audit` — reads the lockfile against the advisory database.
+5. Workspace inheritance — `[workspace.package]` and `[workspace.dependencies]` plus `field.workspace = true`.
+
+Why it matters: each artifact answers a different question; confusing them leads to
+"why is this feature on?" or "why did the version change?" with no diagnostic path.
+
+:::
+
+## Exercise 2 ★ — A feature-gated greeting (syntax)
+
+Write a complete package with a feature `loud` enabled by default. The program prints
+`LOUD` when the feature is on and `quiet` when it is off. Acceptance:
+
+| # | Build | Output |
+| --- | --- | --- |
+| 1 | default features | `LOUD` |
+| 2 | no default features | `quiet` |
+
+:::details Hint
+
+Use `[features] default = ["loud"]` and `loud = []`. Gate the two prints with `cfg` and
+`cfg(not(...))`. No optional dependency is needed.
+
+:::
+
+:::details Solution
+
+Reasoning: the feature is a compile-time switch; `cfg` removes the inactive branch. The
+default feature list controls the default build.
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "feature-ex2"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["loud"]
+loud = []
+```
+
+`src/main.rs`:
+
+```rust
+fn main() {
+    #[cfg(feature = "loud")]
+    println!("LOUD");
+
+    #[cfg(not(feature = "loud"))]
+    println!("quiet");
+}
+```
+
+Notes:
+1. Default build prints `LOUD`; disabling defaults prints `quiet`.
+2. The feature is additive: enabling it adds the loud branch; it does not remove a capability.
+3. A runtime `if` would not remove code; `cfg` does.
+
+:::
+
+## Exercise 3 ★★ — Read the optional dependency (code reading)
+
+Given this manifest:
+
+```toml
+[dependencies]
+serde = { version = "1", optional = true }
+
+[features]
+json = ["dep:serde"]
+```
+
+Answer:
+
+| # | Question |
+| --- | --- |
+| 1 | Does an implicit feature named `serde` exist? |
+| 2 | What enables the `serde` dependency? |
+| 3 | Can code gated on `feature = "json"` use `serde`? |
+| 4 | Is `serde` compiled when `json` is off? |
+
+:::details Hint
+
+`dep:serde` suppresses the implicit feature. The explicit feature `json` is the only
+enable path shown.
+
+:::
+
+:::details Solution
+
+1. No. `dep:serde` suppresses the implicit feature that the optional dependency would otherwise create.
+2. The `json` feature, because it lists `dep:serde`.
+3. Yes. When `json` is on, `serde` is enabled, so gated code can use it.
+4. No. Nothing else enables the optional dependency.
+
+Notes: the capability name is `json`; the dependency name is an implementation detail.
+This is the separation `dep:` syntax exists to provide.
+
+:::
+
+## Exercise 4 ★★ — Predict unification (prediction)
+
+A workspace has two members depending on a hypothetical crate `widget` whose default
+features include `std`.
+
+| # | Member | Request |
+| --- | --- | --- |
+| 1 | `a` | `widget = { version = "1", features = ["derive"] }` |
+| 2 | `b` | `widget = { version = "1", default-features = false }` |
+
+Predict the resolved features of `widget` in the shared build graph. Then answer: can `b`
+turn `std` off by itself?
+
+:::details Hint
+
+Unification enables the union. `a` did not disable defaults; `b` cannot override `a`.
+
+:::
+
+:::details Solution
+
+Reasoning: `a` enables `derive` and leaves defaults on, so `std` is enabled. `b` requests
+no defaults, but unification with `a` enables `std` anyway. The union is `std` and
+`derive`.
+
+Answer: `std` and `derive` are both enabled. `b` cannot turn `std` off by itself; feature
+unification is a build-graph property.
+
+Notes:
+1. To make `std` optional for the whole graph, every member that enables defaults must opt out, or the dependency must be split.
+2. `cargo tree -e features` is the diagnostic for this surprise.
+3. This is not a resolver bug; it is the additive feature contract.
+
+:::
+
+## Exercise 5 ★★ — The missing dep enable (error diagnosis)
+
+This package fails to compile when the `json` feature is enabled. Diagnose the rule and
+fix the manifest.
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "broken-feature"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+json = []
+```
+
+`src/main.rs`:
+
+```rust
+#[cfg(feature = "json")]
+#[derive(serde::Serialize)]
+struct Report {
+    entries: u32,
+}
+
+fn main() {
+    #[cfg(feature = "json")]
+    println!("{}", serde_json::to_string(&Report { entries: 7 }).unwrap());
+}
+```
+
+:::details Hint
+
+The feature `json` does not enable any dependency. Also check whether `serde_json` is
+declared at all.
+
+:::
+
+:::details Solution
+
+Reasoning: `json = []` enables no dependencies, so `serde` is not compiled when `json` is
+on. The gated code then cannot resolve `serde`. The snippet also uses `serde_json` without
+declaring it. Both are manifest defects.
+
+Fix:
+
+```toml
+[package]
+name = "broken-feature"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+json = ["dep:serde", "dep:serde_json"]
+```
+
+Notes:
+1. The feature must enable every optional dependency the gated code uses.
+2. `dep:` suppresses implicit features; the capability name is `json`.
+3. What is not a fix: removing `optional = true` just to make the error go away — that forces the dependency on every user.
+
+:::
+
+## Exercise 6 ★★★ — The default-feature surprise (debugging)
+
+A workspace member `a` wants `widget` without default features, but the build still has
+`std` enabled. The manifests are:
+
+```toml
+# a/Cargo.toml
+[dependencies]
+widget = { version = "1", default-features = false }
+
+# b/Cargo.toml
+[dependencies]
+widget = { version = "1", features = ["std"] }
+```
+
+Explain why `std` is on, and give two policy fixes.
+
+:::details Hint
+
+Unification is the union. `b` explicitly enables `std`. Changing `a` alone cannot override
+`b`.
+
+:::
+
+:::details Solution
+
+Reasoning: `b` explicitly enables `std`, so the unified graph has `std` on. `a`'s
+`default-features = false` only controls `a`'s request; it cannot disable what `b` enables.
+
+Fixes:
+1. Coordinate the graph: remove `std` from `b` if it is not needed, or make `std` a feature of the workspace that members opt into consistently.
+2. Split the build: if `a` truly needs a different feature set, build it separately or move the conflicting capability into a different crate.
+
+Notes:
+1. There is no per-member override of a unified feature.
+2. `cargo tree -e features` shows which member enabled the feature.
+3. The additive contract means the fix is policy, not a compiler flag.
+
+:::
+
+## Exercise 7 ★★★ — Refactor to workspace inheritance (refactoring)
+
+Two members duplicate version, edition, and a serde dependency:
+
+```toml
+# core/Cargo.toml
+[package]
+name = "core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+# cli/Cargo.toml
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+core = { path = "../core" }
+```
+
+Refactor to a virtual workspace root with inheritance. Acceptance: one source of truth for
+version, edition, and the serde requirement; members inherit them.
+
+:::details Hint
+
+Root gets `[workspace]`, `[workspace.package]`, and `[workspace.dependencies]`. Members use
+`field.workspace = true` and `dep.workspace = true`.
+
+:::
+
+:::details Solution
+
+Reasoning: inheritance moves shared fields to the root. Members reference them instead of
+duplicating values. The path dependency is also declared once at the root.
+
+Root `Cargo.toml`:
+
+```toml
+[workspace]
+members = ["core", "cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+core = { path = "core" }
+```
+
+`core/Cargo.toml`:
+
+```toml
+[package]
+name = "core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+```
+
+`cli/Cargo.toml`:
+
+```toml
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+core.workspace = true
+```
+
+Notes:
+1. The root is virtual: no `[package]`, so it publishes nothing.
+2. The workspace shares one lockfile and target directory.
+3. Valid variant: add `rust-version` to `[workspace.package]` and inherit it too. What is not valid: duplicating the version in members after inheritance — that reintroduces drift.
+
+:::
+
+## Exercise 8 ★★★★ — Design the capstone dependency policy (integrated, open-ended)
+
+Design a workspace dependency policy for the capstone. Requirements:
+
+1. a virtual root with members `c1-core` and `c1-cli`;
+2. inherited version, edition, and `rust-version`;
+3. `c1-core` has optional serde support behind a feature named `serde`;
+4. `c1-cli` enables `c1-core/serde` and owns clap and tracing-subscriber;
+5. a policy table covering lockfile, resolver, audit, deny, and MSRV.
+
+Produce the root and member manifests and the policy table. Several layouts are valid.
+
+:::details Hint
+
+Use `dep:` for the core's optional serde dependencies. The CLI enables the core's feature
+with `c1-core/serde`. Workspace dependencies hold the shared external requirements.
+
+:::
+
+:::details Solution
+
+Reasoning: the core exposes a capability, not a dependency name. The CLI chooses the
+capabilities it needs. Inheritance keeps MSRV and version drift out of the members. The
+policy table makes the supply-chain decisions explicit.
+
+Root `Cargo.toml` (one valid layout):
+
+```toml
+[workspace]
+members = ["c1-core", "c1-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+c1-core = { path = "c1-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+```
+
+`c1-core/Cargo.toml`:
+
+```toml
+[package]
+name = "c1-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tracing.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "dep:serde_json"]
+```
+
+`c1-cli/Cargo.toml`:
+
+```toml
+[package]
+name = "c1-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+c1-core = { workspace = true, features = ["serde"] }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+```
+
+Policy table:
+
+| # | Decision | Policy |
+| --- | --- | --- |
+| 1 | Lockfile | committed at the workspace root |
+| 2 | Resolver | 3, MSRV-aware |
+| 3 | MSRV | inherited from `workspace.package` |
+| 4 | Features | additive; core serde support named `serde` |
+| 5 | Audit | `cargo audit` in CI |
+| 6 | Deny | `cargo deny check` in CI |
+| 7 | Subscriber | installed by the CLI, never by the core |
+
+Notes:
+1. The core's `serde` feature enables both optional dependencies; downstream users who only parse do not enable it.
+2. The CLI enables the core's feature with `c1-core/serde`; feature unification then makes serde support available wherever the core is used in that graph.
+3. Valid variants: put `tracing-subscriber` behind a CLI feature; add a `json` alias feature; vendor for offline CI. What is not valid: a negative feature, a library installing the subscriber, or an uncommitted application lockfile.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the manifest, lockfile, feature graph, and supply-chain tools;
+- [ ] write a feature-gated program and predict default versus no-default output;
+- [ ] read optional dependency manifests and `dep:` syntax;
+- [ ] predict feature unification across workspace members;
+- [ ] diagnose a feature that fails to enable its optional dependencies;
+- [ ] debug a default-feature surprise and give policy fixes;
+- [ ] refactor duplicated manifests to workspace inheritance; and
+- [ ] design a capstone dependency policy with features, MSRV, lockfile, and audit gates.
