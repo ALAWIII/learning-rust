@@ -1,0 +1,471 @@
+---
+title: "Exercises: Threads"
+description: Seven exercises on thread guarantees, spawn and join syntax, interleaving prediction, the E0373 rejection, a lost-worker bug, a parallel-sum abstraction, and panic isolation across a worker crew.
+page_id: 10.01.01 · exercises
+location: Part 10 · Concurrency → 1 · Threads
+tier: Intermediate
+Prerequisites: 10.01.01 lesson — Threads
+time: "~60 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Threads
+
+Seven problems, rising difficulty: guarantees → spawn/join syntax → interleaving prediction → the borrow rejection → a lost-worker bug → a parallel-sum abstraction → panic isolation across a crew.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly; a block marked one possible interleaving is an observation — check its stated invariants instead. No program here may hang, and none does: every spawned thread is joined.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or scheduling (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented guarantee, or scheduler/implementation behavior):
+
+| # | Statement |
+| --- | --- |
+| 1 | `spawn` guarantees the closure starts running before `spawn` returns |
+| 2 | `join` returns immediately if the thread has already finished |
+| 3 | Dropping a `JoinHandle` stops its thread |
+| 4 | When the main thread returns, the process exits even if other threads are still running |
+| 5 | Two threads calling `println!` can produce half-lines mixed together mid-line |
+
+:::details Hint
+
+Two statements are about what the OS decides; three are about what the std docs promise. Re-read sections 2, 3 and 8 of the lesson.
+
+:::
+
+:::details Solution
+
+1. False. When the closure starts is the OS scheduler's decision — no such guarantee exists. `spawn` creates the thread and returns.
+2. True. Documented on `JoinHandle::join`: it returns immediately if the associated thread has already finished.
+3. False. Documented: dropping the handle detaches the thread — it keeps running, unjoinable. Stopping it is exactly what drop does not do.
+4. True. Documented in the module docs: when the main thread terminates, the entire program shuts down, and destructors on other threads' stacks may not run.
+5. False. The stdout buffer is synchronized by a mutex and each `println!` writes under that lock, so whole lines stay intact. What is unspecified is the order of lines across threads — a different claim.
+
+Why it matters: every prediction below rests on sorting promises from scheduling.
+
+:::
+
+## Exercise 2 ★ — Sum on another stack (syntax)
+
+Write a complete program that creates the canonical readings `vec![7.0, 21.5, -3.0]`, moves them into a spawned thread that computes their sum, joins, and prints the sum. Acceptance — exact output:
+
+```text
+25.5
+```
+
+:::details Hint
+
+The closure needs `move` to take the vector. Its last expression is the sum — that value travels back through `join`.
+
+:::
+
+:::details Solution
+
+Reasoning: the worker must own the data (`'static`), so capture by value; the closure's return value is the channel back, so no shared state is needed.
+
+Code:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &readings {
+            sum += *v;
+        }
+        sum
+    });
+    let total = handle.join().expect("worker panicked");
+    println!("{total}");
+}
+```
+
+Notes:
+
+1. After the `move`, the main thread cannot use `readings` — E0382 if it tries.
+2. `expect` on `join`'s `Result` is acceptable in a demo where a worker panic is a bug; the message prints only on that failure path.
+3. The output is guaranteed: the only print happens on the main thread after `join`.
+
+:::
+
+## Exercise 3 ★★ — Count the interleavings (prediction)
+
+Predict the behavior of this program:
+
+```rust
+use std::thread;
+
+fn main() {
+    let a = thread::spawn(|| {
+        for i in 1..=2 {
+            println!("A{i}");
+        }
+    });
+    let b = thread::spawn(|| {
+        for i in 1..=2 {
+            println!("B{i}");
+        }
+    });
+    a.join().expect("A panicked");
+    b.join().expect("B panicked");
+    println!("joined");
+}
+```
+
+Answer:
+
+1. Which lines are guaranteed to appear, and which line is guaranteed to be last?
+2. Which orderings are guaranteed, and which are not?
+3. How many distinct orders of the four worker lines are possible?
+
+:::details Hint
+
+Each thread is a fixed two-line sequence. An interleaving is a choice of which two of the four positions belong to `A`.
+
+:::
+
+:::details Solution
+
+Reasoning: joins guarantee completion, not order; per-thread order never shuffles; the final print runs after both joins.
+
+1. All five lines always appear; `joined` is always last.
+2. Guaranteed: `A1` before `A2`, `B1` before `B2`, and `joined` after everything. Not guaranteed: any relative order between the `A` lines and the `B` lines.
+3. Six. Choose the two positions (of four) that hold the `A` lines: 4-choose-2 is 6; the `B` lines fill the rest in their fixed order. One possible full output:
+
+```text
+B1
+A1
+B2
+A2
+joined
+```
+
+Notes: the count is hand-derived combinatorics, not a run. With three lines per thread it would be 6-choose-3, which is 20 — the lesson's table. Never assert one interleaving as the output; assert the invariants.
+
+:::
+
+## Exercise 4 ★★ — The borrow that cannot cross (error diagnosis)
+
+This program does not compile:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::spawn(|| {
+        let mut sum = 0.0;
+        for v in &readings {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+    println!("{readings:?}");
+}
+```
+
+1. Name the rule it breaks and the error code, and explain why the rejection stands even though `join` runs immediately.
+2. Give the repair that keeps the final `println!("{readings:?}")` working **without cloning**: the worker returns the vector alongside the sum. State the exact output.
+3. Name the cost of your repair versus the clone-before-move repair.
+
+:::details Hint
+
+The closure borrows; `spawn` demands `'static`. For part 2, return a tuple — `join` hands both values back, and the main thread rebinds the vector.
+
+:::
+
+:::details Solution
+
+1. Rule: the closure captures `readings` by shared borrow, but `spawn` requires the closure to be `'static` — the thread may outlive this frame, so the borrow could dangle. E0373. The rejection stands because the checker reasons from `spawn`'s signature, not from the immediate `join` — sound, not complete, exactly like the borrow-across-push rule.
+2. Round-trip repair — move in, hand back through `join`:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &readings {
+            sum += *v;
+        }
+        (sum, readings)
+    });
+    let (total, readings) = handle.join().expect("worker panicked");
+    println!("{total}");
+    println!("{readings:?}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+[7.0, 21.5, -3.0]
+```
+
+3. The round trip costs two header moves — pointer, len, capacity — and no heap work; the clone duplicates the buffer and every element. The round trip also blocks the spawner at `join` before it can touch the data again, while the clone lets both threads work simultaneously. Returning ownership through `join` is the ownership-contract pattern you know, wearing a thread boundary.
+
+:::
+
+## Exercise 5 ★★★ — The crew that loses a worker (debugging)
+
+This program is supposed to sum `1..=100` with four workers and print `total 5050`. It prints `total 4725` instead. Find the bug, explain the missing amount, and fix it.
+
+```rust
+use std::thread;
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    let mut handles = Vec::new();
+    for chunk in data.chunks(25) {
+        let part = chunk.to_vec();
+        handles.push(thread::spawn(move || {
+            let mut sum = 0;
+            for value in part {
+                sum += value;
+            }
+            sum
+        }));
+    }
+    let mut total = 0;
+    for _ in 0..3 {
+        let handle = handles.pop().expect("handle present");
+        total += handle.join().expect("worker panicked");
+    }
+    println!("total {total}");
+}
+```
+
+:::details Hint
+
+`pop` takes from the end. Count the handles pushed versus the handles joined — and ask what happens to the one left in the vector when `main` ends.
+
+:::
+
+:::details Solution
+
+Reasoning: four handles are pushed; the loop pops three — workers 3, 2 and 1, in that order — contributing 2200, 1575 and 950. That is 4725. Worker 0's handle is never joined: it sits in `handles`, is dropped at scope end, and detaches. Its chunk sum, 325, never reaches the total. 4725 plus 325 is 5050 — the missing amount is exactly the first chunk, `1..=25`.
+
+Fix — join every handle, in spawn order:
+
+```rust
+use std::thread;
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    let mut handles = Vec::new();
+    for chunk in data.chunks(25) {
+        let part = chunk.to_vec();
+        handles.push(thread::spawn(move || {
+            let mut sum = 0;
+            for value in part {
+                sum += value;
+            }
+            sum
+        }));
+    }
+    let mut total = 0;
+    for handle in handles {
+        total += handle.join().expect("worker panicked");
+    }
+    println!("total {total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 5050
+```
+
+Notes:
+
+1. `while let Some(handle) = handles.pop()` also joins everyone and totals 5050 — addition commutes — but it waits in reverse spawn order, which matters the moment you print per-worker results.
+2. The general lesson: a dropped handle is lost results and lost failure reporting. When results matter, join every handle you create.
+3. The buggy program still terminates — a detached worker is cut off at process exit, not waited for. That is why the bug is silent, not a hang.
+
+:::
+
+## Exercise 6 ★★★ — A parallel sum with honest edges (abstraction)
+
+Design `fn parallel_sum(data: Vec<i32>, workers: usize) -> i64`. Requirements:
+
+1. Take the data by value; each worker owns its chunk.
+2. Clamp `workers` to at least 1 — a zero-worker request means one worker, a documented policy.
+3. Empty input returns 0 without spawning anything.
+4. More workers than elements is fine: spawn one per non-empty chunk.
+5. Join every handle; return the folded total.
+
+Acceptance table:
+
+| # | Input | workers | Result |
+| --- | --- | --- | --- |
+| 1 | `1..=100` collected | 4 | 5050 |
+| 2 | `1..=100` collected | 1 | 5050 |
+| 3 | empty vec | 4 | 0 |
+| 4 | `vec![7]` | 4 | 7 |
+| 5 | `1..=100` collected | 0 | 5050 |
+
+Several chunking policies are valid; document yours.
+
+:::details Hint
+
+`chunks` panics on a chunk size of 0 — guard the empty case first. A chunk size of `(len + workers - 1) / workers` rounds up, so the chunk count never exceeds `workers`.
+
+:::
+
+:::details Solution
+
+Reasoning: the edge cases are the design. Empty input must return before any chunking, because `chunks(0)` panics. Rounding the chunk size up keeps the crew at or below the requested size; `chunks` then yields one non-empty slice per worker, and the last may be shorter.
+
+Code:
+
+```rust
+use std::thread;
+
+fn parallel_sum(data: Vec<i32>, workers: usize) -> i64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let workers = workers.max(1);
+    let chunk_size = (data.len() + workers - 1) / workers;
+    let mut handles = Vec::new();
+    for chunk in data.chunks(chunk_size) {
+        let part = chunk.to_vec();
+        handles.push(thread::spawn(move || {
+            let mut sum: i64 = 0;
+            for value in part {
+                sum += i64::from(value);
+            }
+            sum
+        }));
+    }
+    let mut total: i64 = 0;
+    for handle in handles {
+        total += handle.join().expect("worker panicked");
+    }
+    total
+}
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    println!("{}", parallel_sum(data.clone(), 4));
+    println!("{}", parallel_sum(data.clone(), 1));
+    println!("{}", parallel_sum(Vec::new(), 4));
+    println!("{}", parallel_sum(vec![7], 4));
+    println!("{}", parallel_sum(data, 0));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+5050
+5050
+0
+7
+5050
+```
+
+Notes:
+
+1. Row 4: `chunk_size` is `(1 + 3) / 4`, which is 1 — one worker, one chunk. Row 5: the clamp turns 0 into 1 before any arithmetic.
+2. The `i64` accumulator with `i64::from(value)` widening means the sum cannot overflow for any `Vec<i32>` whose length fits memory — the checked-arithmetic mindset from the scalars page, applied at the boundary.
+3. Valid variants: fixed-size chunks with the crew size derived from the length; or `chunks_exact` plus a remainder fold. What is not valid: `chunks(0)` on empty input, or dropping handles unjoined.
+4. This is a teaching shape, not a speed claim — for three numbers the crew overhead dominates. The rayon page later in this Part is where parallel speed gets measured honestly.
+
+:::
+
+## Exercise 7 ★★★★ — Panic isolation across a crew (integrated, open-ended)
+
+Build a three-worker crew over the canonical readings, one worker per reading, in vector order. Each worker panics with the message `negative reading` if its value is negative, and otherwise returns the value. The main thread joins in spawn order and prints one status line per worker, then a summary of successes. Acceptance — exact stdout:
+
+```text
+worker 0: ok
+worker 1: ok
+worker 2: panicked
+successes 2 total 28.5
+```
+
+A panic transcript on stderr is expected; the process must still exit with status 0. Then answer: is panic the right channel for a negative reading in production code, and what would you change?
+
+:::details Hint
+
+Spawn one handle per value with a `move` closure — `f64` is `Copy`, so each closure captures its own value. Match on `join`: `Ok(v)` accumulates, `Err(_)` counts a failure. The panic message here is demo wording.
+
+:::
+
+:::details Solution
+
+Reasoning: `join` turns each worker's panic into a value the main thread can branch on, so one bad reading cannot take down the crew's report. Spawn order plus join order makes the status lines deterministic even though the workers' timetables are not.
+
+Code:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut handles = Vec::new();
+    for value in readings {
+        handles.push(thread::spawn(move || {
+            if value < 0.0 {
+                panic!("negative reading");
+            }
+            value
+        }));
+    }
+    let mut successes = 0;
+    let mut total = 0.0;
+    for (i, handle) in handles.into_iter().enumerate() {
+        match handle.join() {
+            Ok(v) => {
+                println!("worker {i}: ok");
+                successes += 1;
+                total += v;
+            }
+            Err(_) => println!("worker {i}: panicked"),
+        }
+    }
+    println!("successes {successes} total {total}");
+}
+```
+
+Expected stdout — guaranteed, as in the acceptance block. Separately on stderr, one trimmed transcript (paraphrased and flagged; the line number depends on your file):
+
+```sh
+thread '<unnamed>' panicked at src/main.rs:
+negative reading
+```
+
+Notes:
+
+1. The exit status is 0: `main` returned normally. A panic in `main` itself would exit non-zero — the contrast from the panic page.
+2. Where the stderr line appears relative to the stdout lines in a terminal is not guaranteed; the streams are separate. Assert the stdout block, not the merged view.
+3. Production answer: no — a negative reading is an expected input failure, so it belongs in `Result`, not a panic. Workers would return `Result<f64, &'static str>` and the main thread would count `Err` values: same report, no panic transcript, no unwinding cost. Panic is for bugs; this exercise uses it deliberately to observe `join`'s `Err` door. That recoverability axis is the error-philosophy page's rule, now enforced across a thread boundary.
+4. Valid variants: pre-validating before spawn (no worker ever panics — but then the exercise's observation is gone); collecting `Result`s from `join` into a vector and reporting after the loop. The invariant across all designs: one failure never loses the other workers' results.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate documented thread guarantees from scheduler behavior;
+- [ ] spawn a worker, move data in, and bring a result back through `join`;
+- [ ] predict per-thread and join-order guarantees, and count possible interleavings;
+- [ ] name the E0373 rule and repair it with `move`, a clone, or a round trip through `join`;
+- [ ] debug a silently lost worker down to the exact missing partial sum;
+- [ ] build a parallel-sum abstraction with honest empty, single, and zero-worker edges;
+- [ ] isolate a worker panic through `join`'s `Err` and keep the crew's report; and
+- [ ] argue why expected failures belong in `Result`, not in a panic, even across threads.

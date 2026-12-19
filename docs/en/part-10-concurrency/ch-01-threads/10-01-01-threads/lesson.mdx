@@ -1,0 +1,539 @@
+---
+title: Threads
+description: The second call stack — spawn and join, move closures across threads, a deterministic worker crew, and how a worker panic reaches you through join.
+page_id: 10.01.01
+location: Part 10 · Concurrency → 1 · Threads
+tier: Intermediate
+Prerequisites: 09.09.01 — Capstone 1
+time: "~55 min lesson + ~60 min exercises"
+format: Code and traces — you run programs and separate guaranteed order from observed interleavings
+---
+
+# Threads
+
+Every program you have written so far ran on one thread: `main` starts, calls your functions, prints, and exits — one call stack, one instruction pointer, one thing happening at a time. Capstone 1's analyzer reads the fixture line by line on that single thread, and for nine lines that is exactly right. This page adds the second stack. `std::thread` gives you native OS threads, and the ownership rules you already know are precisely what make them safe: a value is either owned by one thread or shared under rules the compiler checks — never both by accident. Nothing about ownership changes here. What changes is that "what runs next" stops being a single sequence.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Distinguish concurrency from parallelism and say when a second thread pays.
+2. Spawn a thread and recover its result with `join`, reading `spawn`'s bounds as named shapes.
+3. Separate guaranteed orderings — per-thread order, join order — from observed interleavings.
+4. Explain why `spawn` demands `Send + 'static`, and repair a borrow rejection with `move`, a clone, or a round trip.
+5. Fan work out to a fixed crew of workers and fold the results back deterministically.
+6. Handle a worker panic through `join`'s `Err` without losing the main thread.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. Concurrency adds one reading rule you have not needed before: an output block is either **guaranteed** — deterministic by construction, because results travel through `join` and print in a fixed order — or explicitly labelled **one possible interleaving**, with its guaranteed invariants stated beside it. Never treat an interleaving as expected output. Two forward references: the `Send` and `Sync` bounds appear here as named shapes where the compiler demands them, and their full model comes later in this Part; borrowing locals across threads is the next page's topic.
+
+:::
+
+## 1. Why one thread is not enough
+
+A single thread does one thing at a time. When it blocks — waiting for a file read, a lock, a network reply — the whole program waits. When it computes, one core computes while the others idle. Two distinct needs follow:
+
+1. **Overlap waiting.** While one task waits for I/O, another can use the CPU. The file reads from the I/O page block their calling thread; a second thread lets other work proceed during the block.
+2. **Use the cores.** A computation that splits into independent pieces can run those pieces simultaneously. That is a speedup a single thread can never reach, no matter how well optimized.
+
+The vocabulary separates the two ideas:
+
+1. **Concurrency** is a property of the program's structure: independent tasks make progress in overlapping time, their steps interleaved. A single core can run concurrent tasks by switching between them.
+2. **Parallelism** is a property of the execution: steps literally run at the same instant on different cores. Parallelism needs hardware; concurrency needs only structure.
+
+How other languages approach this: C gives you `pthreads` and full manual responsibility for sharing; Java and C# pair threads with a garbage collector that tolerates shared mutation; Go multiplexes lightweight goroutines onto OS threads. Rust's standard library takes the direct route — **native OS threads**, one language thread per OS thread, the 1:1 model — and makes the sharing rules compile-time checks instead of runtime discipline. The lightweight multiplexed shape exists in Rust too, as async tasks; that is Part 11's topic, and it builds on the concepts here.
+
+The costs are real and you should hear them before the benefits. Each thread is an OS resource with its own stack. Interleavings multiply the orderings your code can experience, and most concurrency bugs live in the orderings you did not imagine. And shared mutable state across threads is the data-race hazard named in Part 03's bug taxonomy — the one Rust promises to eliminate at compile time. This Part keeps that promise visible: this page moves owned values between threads; the shared-state pages that follow add `Arc` and locks; the `Send`/`Sync` page explains the machinery; the hazards page shows what can still go wrong even when the compiler is satisfied.
+
+## 2. Mental model: two stacks, one address space
+
+A process owns an address space: code, globals, the heap. A **thread** is one execution context inside that process — its own stack, its own registers, its own instruction pointer. All threads of a process share the heap and the globals; none can see another's stack. `thread::spawn` moves a closure to a fresh thread and runs it there. The closure's captures travel with it — by value, which is why ownership keeps coming up.
+
+```mermaid
+flowchart TB
+    M["main thread runs main"] --> S["spawn moves the closure to a new thread"]
+    S --> C["main continues its own work"]
+    S --> W["worker thread runs the closure on its own stack"]
+    W --> R["worker finishes and the result waits in the handle"]
+    C --> J["join waits for the worker if needed"]
+    R --> J
+    J --> T["main owns the result value"]
+```
+import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx'
+
+<AnimatedSvg
+  src="/img/part-10/thread-001-spawn-join.svg"
+  alt="Two thread lanes running over time: main spawns a worker, both run simultaneously, main waits at join until the worker finishes and hands back its result."
+  duration={10}
+/>
+
+Three facts from the module documentation shape everything else:
+
+1. **Threads are peers.** There is no parent/child relationship: a spawned thread may outlive the thread that spawned it. Nothing automatically waits for it.
+2. **The main thread is special.** When the main thread terminates, the entire program shuts down, even if other threads are still running — and destructors on those threads' stacks may not run. This is why "just let it finish in the background" is not a plan.
+3. **The OS schedules.** Which thread runs when, and for how long, is the operating system's decision. Your program controls what each thread does and where the synchronization points are — not the timetable.
+
+The default stack size is platform-dependent and subject to change; the docs currently report 2 MiB on Tier-1 platforms, which is an observation, not a promise. The main thread's stack is not sized by Rust at all. Treat every stack-size number as an implementation detail.
+
+## 3. spawn and join
+
+Program A spawns one worker that computes a value, and waits for it:
+
+```rust
+use std::thread;
+
+fn main() {
+    println!("main: before spawn");
+    let handle = thread::spawn(|| {
+        6 * 7
+    });
+    println!("main: after spawn");
+    let answer = handle.join().expect("worker panicked");
+    println!("worker returned {answer}");
+}
+```
+
+Expected output — guaranteed, because the worker prints nothing and every line comes from the main thread in a fixed order:
+
+```text
+main: before spawn
+main: after spawn
+worker returned 42
+```
+
+The worker may start immediately, late, or only after `main` reaches `join` — none of that is observable here, and that is the point: the program's output does not depend on the timetable.
+
+Read the signature as a shape; the bounds are named here and earn their full explanation later in this Part:
+
+```rust
+pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+```
+
+1. `FnOnce() -> T` — the closure runs exactly once, on the new thread, and produces a `T`. The closure families are from the closures page; `FnOnce` is the weakest requirement, so any closure qualifies.
+2. `Send` — the closure is passed by value from this thread to the new one, and the return value travels back. `Send` is the marker meaning "safe to move across threads". Which types are `Send`, and why, is the `Send`/`Sync` page's job.
+3. `'static` — the closure holds no borrowed data that could expire before the thread ends, because the thread may outlive the function that spawned it. Owned captures satisfy this bound; you met the bound-versus-reference distinction in Lifetimes II.
+
+`join` is the other half of the contract:
+
+```rust
+pub fn join(self) -> Result<T>
+```
+
+1. It takes `self` by value — joining consumes the handle. A `JoinHandle<T>` is an owned permission to wait, and the docs are explicit that it cannot be cloned: the permission is unique.
+2. It blocks until the thread finishes. If the thread already finished, it returns immediately.
+3. It returns `Ok(value)` with the closure's return value, or `Err(payload)` if the thread panicked — section 7 opens that door. The alias `thread::Result<T>` spells the error side as `Box<dyn Any + Send + 'static>`.
+
+One failure path to know by name: `spawn` panics if the OS refuses to create the thread. When you need to recover from that, `thread::Builder::new().spawn(...)` returns an `io::Result` instead — a reading shape in section 9's table.
+
+## 4. Interleavings are real
+
+When two threads both print, the timetable becomes visible. This program is an **observation**, not an acceptance test:
+
+```rust
+use std::thread;
+
+fn main() {
+    let a = thread::spawn(|| {
+        for i in 1..=3 {
+            println!("A {i}");
+        }
+    });
+    let b = thread::spawn(|| {
+        for i in 1..=3 {
+            println!("B {i}");
+        }
+    });
+    a.join().expect("A panicked");
+    b.join().expect("B panicked");
+    println!("main: both joined");
+}
+```
+
+One possible interleaving — your run may differ, and that is allowed:
+
+```text
+A 1
+B 1
+A 2
+B 2
+A 3
+B 3
+main: both joined
+```
+
+The guaranteed invariants, which hold on every run:
+
+1. All seven lines appear — both handles are joined before `main` can exit.
+2. `A 1` precedes `A 2` precedes `A 3`; likewise for `B`. A single thread is a sequence; its own order never shuffles.
+3. `main: both joined` is last, because it runs after both joins.
+4. The relative order of the six worker lines is **not** guaranteed. There are twenty possible orders — the number of ways to interleave two three-line sequences.
+
+Here are two of the twenty, side by side:
+
+| # | One possible run | Another possible run |
+| --- | --- | --- |
+| 1 | A 1 | B 1 |
+| 2 | A 2 | A 1 |
+| 3 | A 3 | B 2 |
+| 4 | B 1 | A 2 |
+| 5 | B 2 | B 3 |
+| 6 | B 3 | A 3 |
+| 7 | main: both joined | main: both joined |
+
+Lines do not tear mid-line: the stdout handle is a shared global buffer synchronized by a mutex, and each `println!` call writes under that lock — the same standard-stream locking from the I/O page. What the lock does not give you is order across threads.
+
+:::important The house rule for concurrent output
+
+An interleaving is an observation, never an assertion. Every acceptance block in this Part is deterministic by construction — results travel through `join` or a channel and print in a fixed order — or it is explicitly labelled as one possible run with its invariants beside it. Tests assert invariants: counts, sums, membership, per-thread order. Never a lucky interleaving.
+
+:::
+
+## 5. move closures: owning the captures
+
+The worker usually needs data from the spawner. The obvious attempt borrows it — and the compiler refuses:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::spawn(|| {
+        let mut sum = 0.0;
+        for v in &readings {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+Trimmed diagnostic — the error code is stable; the wording is paraphrased and flagged, cross-checked against the Book's threads chapter, not run here:
+
+```sh
+error[E0373]: closure may outlive the current function, but it borrows `readings`,
+which is owned by the current function
+help: to force the closure to take ownership of `readings`, use the `move` keyword
+```
+
+The rule in prose: the closure only reads `readings`, so capture inference borrows it. But `spawn` requires `'static` — the new thread may outlive `main`'s frame, and a borrow into that frame would dangle. Note what the checker does **not** do: it does not notice that `join` follows immediately. `spawn`'s signature demands `'static` regardless of what you do with the handle afterwards. This is the same conservative-contract reasoning as the `Vec` growth rule: the checker reasons from the contract, not from today's happy path — sound, not complete.
+
+The repair is `move`, which you know from the closures page: it changes capture to by-value, and for a `Vec` that means the header moves into the closure and travels to the new thread. The buffer is not copied; the main thread's binding is moved out.
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &readings {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+The canonical readings sum, computed on another stack. If the main thread still needs the data, clone before moving — a real cost, paid once, deliberately:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let worker_copy = readings.clone();
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &worker_copy {
+            sum += *v;
+        }
+        sum
+    });
+    let total = handle.join().expect("worker panicked");
+    println!("{readings:?}");
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+[7.0, 21.5, -3.0]
+25.5
+```
+
+A third repair returns the data through `join` — the worker hands the vector back with its result, two header moves and no deep copy. Exercise 4 builds it. And the fourth door is the next page: scoped threads let workers borrow locals without `'static`, because the scope guarantees every worker finishes before the borrowed frame ends. Each door has a different cost; none of them weakens the ownership rules.
+
+One boundary to name: using a moved value in the spawner afterwards is the ordinary use-after-move error, E0382 — `move` overrides the conservative borrow default, it does not suspend ownership.
+
+## 6. Fan-out, fan-in: a fixed crew
+
+One worker is a demo; a crew is a pattern. Split the data, give each worker an owned piece, collect the handles, join them in a fixed order, fold the results. The spawn loop is the fan-out; the join loop is the fan-in:
+
+```rust
+use std::thread;
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    let mut handles = Vec::new();
+    for chunk in data.chunks(25) {
+        let part = chunk.to_vec();
+        handles.push(thread::spawn(move || {
+            let mut sum = 0;
+            for value in part {
+                sum += value;
+            }
+            sum
+        }));
+    }
+    let mut total = 0;
+    for handle in handles {
+        let part_sum = handle.join().expect("worker panicked");
+        println!("{part_sum}");
+        total += part_sum;
+    }
+    println!("total {total}");
+}
+```
+
+Expected output — guaranteed, because the partial sums print in join order, not completion order:
+
+```text
+325
+950
+1575
+2200
+total 5050
+```
+
+Walk the guarantees:
+
+1. `chunks(25)` splits the hundred values into four non-overlapping slices; `to_vec()` gives each worker an owned copy, so every closure satisfies `'static` by ownership.
+2. The workers may finish in any order — the fourth chunk's worker might be first. The output order is fixed anyway, because the main thread joins handle 0, then 1, then 2, then 3, and prints each result as it arrives. **Join order is your order; completion order is the OS's.**
+3. `join` carries a documented synchronization guarantee: everything the worker did happens before `join` returns. The result is not just a value — it is a value whose producing writes are all visible to you afterwards.
+4. The fold is ordinary addition on the main thread. Determinism is not luck; it is constructed.
+
+Two honesty notes. First, `to_vec()` copies each chunk — trivial here, but the next page's scoped threads remove the copies by borrowing the slices instead, which is exactly their reason to exist. Second, the crew size is fixed at four because examples must not depend on your machine's core count; sizing real work is section 9's topic. If you want to poll instead of block, `is_finished()` reports whether the thread's main function has returned, without blocking — a reading shape, not a substitute for `join`.
+
+## 7. When a worker panics
+
+A panic unwinds the panicking thread — running its destructors, freeing its owned resources — and that thread exits. It does not, by itself, kill the process. The spawning thread learns the outcome through `join`:
+
+```rust
+use std::thread;
+
+fn main() {
+    let handle = thread::spawn(|| {
+        panic!("worker failed");
+    });
+    match handle.join() {
+        Ok(()) => println!("worker finished"),
+        Err(_) => println!("worker panicked; main continues"),
+    }
+    println!("main still running");
+}
+```
+
+Expected stdout — guaranteed:
+
+```sh
+worker panicked; main continues
+main still running
+```
+
+Separately, the default panic hook writes a transcript to stderr. Trimmed and paraphrased — the wording is current library behavior, not a stability promise, and the line number depends on your file:
+
+```sh
+thread '<unnamed>' panicked at src/main.rs:
+worker failed
+```
+
+The process exits with status 0 here, because `main` returned normally — contrast the panic page, where a panic in `main` itself exits non-zero. Where the stderr transcript appears relative to the stdout lines in your terminal is not guaranteed; the two streams are separate.
+
+The `Err` payload is the value given to `panic!`, type-erased as `Box<dyn Any + Send + 'static>`. You can downcast it — the `Any` machinery from the `Box` page — but most callers only need the fact of failure, as here. Two caveats worth naming:
+
+1. This isolation assumes the default unwinding panic strategy. Under `panic = "abort"` from the performance page, any panic aborts the whole process; there is no `Err` to catch.
+2. A worker panic is still a bug signal. `join` gives you containment, not absolution — the hazards page builds the testing discipline around it.
+
+## 8. Detach by dropping the handle
+
+Dropping a `JoinHandle` detaches its thread: the thread keeps running, but no handle remains, so nothing can join it or collect its result. Combined with the main-thread rule from section 2, that makes a race you can observe:
+
+```rust
+use std::thread;
+
+fn main() {
+    thread::spawn(|| {
+        println!("worker: done");
+    });
+    println!("main: done");
+}
+```
+
+One possible interleaving — this program is an observation. Guaranteed on every run: `main: done` prints. Not guaranteed: whether `worker: done` appears at all, because `main` may return — ending the process — before the worker gets scheduled.
+
+```text
+main: done
+worker: done
+```
+
+Detaching is a deliberate design choice, not an accident to leave in: the spawn docs note it is the program's responsibility to eventually join or detach the threads it creates, or leak resources. A detached thread cannot report failure, cannot hand back a value, and may be cut off mid-work at process exit with its destructors unrun. House policy: join every handle you create unless you have a written reason not to; long-lived background threads belong to service architectures later in the book.
+
+## 9. Engineering notes
+
+When threads pay, and when they do not:
+
+1. **Work per worker must dwarf the overhead.** Spawning costs an OS call and a stack; joining costs a wait. A crew that sums three numbers is slower than a loop — the readings demo teaches the mechanism, not a speedup. Measure with the harness discipline from the performance page: fixtures outside the timer, warm-up, repeated runs.
+2. **Speedup is bounded by the serial fraction.** Reading the input and folding the results stay on one thread in this page's pattern; no crew size removes that floor. The data-parallelism page later in this Part measures honest wins and losses.
+3. **For waiting-bound work, overlap is the win** — and async, in the next Part, is the shape built for very many waiting tasks.
+
+Sizing and policy:
+
+1. Examples in this Part use fixed small crews — two to four workers — so every acceptance block is machine-independent. For real sizing, `thread::available_parallelism()` reports an estimate of the default parallelism a program should use; the data-parallelism page demonstrates it. Never hardcode a core count.
+2. Prefer returning values through `join` over shared mutable state. The fan-in pattern has no locks because nothing is shared — each worker owns its piece. When sharing is genuinely needed, the shared-state pages add `Arc` and locks with their costs stated.
+3. Join every handle unless you deliberately detach, and write down why. A dropped handle is lost results plus lost failure reporting.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `Builder::new().name(...).stack_size(...)` | Configure a thread before spawning; names surface in panic messages | Reading shape |
+| 2 | `Builder::spawn` | Like `spawn`, but returns `io::Result` — recover from OS refusal | Reading shape |
+| 3 | `available_parallelism()` | Estimate of default parallelism for sizing pools | Demonstrated at the rayon page |
+| 4 | `thread::sleep(d)` | Blocks the current thread for at least `d` | A pause, never synchronization |
+| 5 | `thread::yield_now()` | Offers the scheduler a chance to switch | A hint, never synchronization |
+| 6 | `thread::current()`, `Thread::id()`, `Thread::name()` | Inspect the running thread; spawned threads are unnamed by default | Observation aids |
+| 7 | `is_finished()` | Non-blocking check that the worker's main function returned | Reading shape |
+| 8 | `park` / `unpark` | Low-level thread blocking tokens | Named only |
+
+Where this goes next: the next page removes the `'static` straitjacket with scoped threads; then shared state under `Arc` and locks; then channels, which move values between threads without locks; then the hazards page; then rayon, which turns the fan-out/fan-in pattern into a library call; and Capstone 2 rebuilds the log analyzer as a concurrent pipeline whose report stays byte-for-byte identical to Capstone 1's. Concurrency changes how the work runs — never what the answer is.
+
+## 10. Common misconceptions
+
+:::warning spawn runs the closure immediately
+
+`spawn` creates the thread and returns; when the closure starts executing is the OS scheduler's decision. It may run before `spawn` returns, after, or only when the spawner blocks. Design for any timetable — synchronize with `join`, never with hope.
+
+:::
+
+:::warning Dropping the JoinHandle cancels the thread
+
+It detaches the thread: the work continues with no way to wait for it or collect its result. And when `main` returns, the process exits — cutting detached threads off, possibly mid-work, with destructors unrun. Drop a handle only when you mean "fire and forget, results irrelevant".
+
+:::
+
+:::warning If I join right away, the closure can borrow my locals
+
+The rejection comes from `spawn`'s signature, which demands `'static` regardless of what you do with the handle afterwards. The checker reasons from the contract, not your call sequence. To borrow locals across threads, use scoped threads — the next page — which prove the borrow ends before the frame does.
+
+:::
+
+:::warning More threads always means faster
+
+Each thread costs an OS resource and a stack; small workloads lose to the overhead, and the serial fraction of the algorithm caps the speedup at any crew size. Measure before and after, on the release profile, with the benchmarking discipline you already have.
+
+:::
+
+:::warning A worker panic kills the program
+
+Under the default unwinding strategy, a panic unwinds only its own thread; `join` reports it as `Err` and the main thread decides what to do. Under `panic = "abort"` the whole process aborts — know which strategy your profile sets.
+
+:::
+
+:::warning Join order tells you execution order
+
+Join order is the order you wait in. Workers finish in whatever order the OS and the work dictate; joining handle 0 first does not mean worker 0 finished first. That is exactly why join-order printing is deterministic while completion order is not observable from it.
+
+:::
+
+## 11. Summary
+
+1. Concurrency is overlapping progress; parallelism is simultaneous execution. Rust's standard library provides native OS threads, one per language thread; async tasks are a different shape, in the next Part.
+2. A thread is its own stack and registers inside the process's shared address space. Threads are peers; the main thread's return shuts the whole process down.
+3. `spawn` moves a `FnOnce` closure to a new thread and returns a `JoinHandle<T>`; the closure and the result must be `Send + 'static` — named shapes here, full model later in this Part. `join` consumes the handle, blocks, and returns `Ok(value)` or `Err(panic payload)`, with a documented happens-before guarantee.
+4. Per-thread order and join order are guaranteed; cross-thread interleavings are observations. Acceptance blocks in this Part are deterministic by construction or explicitly labelled.
+5. `move` transfers captures by value; clone-before-move keeps a copy; returning data through `join` is a cheap round trip; scoped threads borrow — next page.
+6. Fan-out/fan-in: split, give each worker an owned piece, collect handles, join in a fixed order, fold. Determinism is constructed, not hoped for.
+7. A worker panic unwinds that thread alone under the default strategy; `join` turns it into a value. Dropping a handle detaches — a deliberate choice with real costs.
+
+### Self-check
+
+Why can a single-core machine run a concurrent program but not a parallel one?
+
+:::details Solution
+
+1. Concurrency needs only interleaved progress: the OS switches one core between tasks, so their steps overlap in time.
+2. Parallelism needs steps executing at the same instant, which requires at least two cores.
+3. Structure versus execution: concurrency is how the program is organized; parallelism is what the hardware does with it.
+
+:::
+
+What do the `'static` and `Send` bounds on `spawn` each rule out?
+
+:::details Solution
+
+1. `'static` rules out captures that borrow data which could expire before the thread ends — the thread may outlive its spawner's frame. Owned captures satisfy it.
+2. `Send` rules out types that are unsafe to move across threads; the closure travels to the new thread and the result travels back.
+3. Both apply to the closure and to the return type. Which types qualify, and why, is the `Send`/`Sync` page's topic.
+
+:::
+
+Why does `join` take `self` by value, and why is `JoinHandle<T>` not `Clone`?
+
+:::details Solution
+
+1. Joining is an owned permission: the docs state the ability to join is uniquely owned, so the handle cannot be cloned.
+2. Consuming the handle makes "join twice" unrepresentable — the second call has no handle to call on.
+3. Dropping the handle without joining is the other legal exit: it detaches the thread.
+
+:::
+
+A closure borrows a local vector and you join immediately after spawning. Why is it still rejected, and what are two repairs?
+
+:::details Solution
+
+1. `spawn`'s signature demands `'static`; the checker uses the contract, not your call sequence — the same conservative reasoning as the borrow-across-push rule.
+2. Repair 1: `move` the vector into the closure (optionally clone first if the spawner still needs it).
+3. Repair 2: return the vector through `join` alongside the result — or use scoped threads, which prove the borrow ends before the frame does.
+
+:::
+
+What is guaranteed about a detached thread's output when `main` returns immediately?
+
+:::details Solution
+
+1. Nothing about the detached thread's output: it may print, print partially, or never run — the process exits when `main` returns.
+2. The main thread's own lines before its return are guaranteed.
+3. Destructors on the detached thread's stack may not run; detach only when losing the work is acceptable.
+
+:::
+
+Four workers return partial sums; you join in spawn order. Which orders are guaranteed, and which are not?
+
+:::details Solution
+
+1. Guaranteed: the print order of the results — join order fixes it — and each worker's internal step order.
+2. Not guaranteed: the order workers finish in, or start in; the OS schedules that.
+3. The fold on the main thread is sequential, so the total is deterministic regardless of the timetable.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: thread module](https://doc.rust-lang.org/std/thread/index.html) — the primary source: the threading model, main-thread shutdown, naming and stack-size wording behind sections 2 and 9.
+2. [std: thread::spawn](https://doc.rust-lang.org/std/thread/fn.spawn.html) — the exact bounds and the docs' own explanation of `'static` and `Send`, plus detach-on-drop.
+3. [std: JoinHandle](https://doc.rust-lang.org/std/thread/struct.JoinHandle.html) — join's blocking and happens-before guarantees, `is_finished`, and the unique-permission wording.
+4. [std: Builder](https://doc.rust-lang.org/std/thread/struct.Builder.html) — named threads, stack sizes, and the `io::Result` spawning door.
+5. [The Book, ch. 16.1: Using Threads to Run Code Simultaneously](https://doc.rust-lang.org/book/ch16-01-threads.html) — tutorial framing, including the E0373 and E0382 diagnostics paraphrased here.
