@@ -1,0 +1,573 @@
+---
+title: "Exercises: Logging and Tracing"
+description: Eight exercises on events and spans, structured fields, level and target filtering, the Debug-bound compile error, the dropped-guard bug, and moving a library off println.
+page_id: 09.03.01 · exercises
+location: Part 9 · Professional Rust Practice → 3 · Tracing
+tier: Intermediate
+Prerequisites: 09.03.01 lesson — Logging and Tracing
+time: "~70 min"
+format: Code and transcripts — every program is complete and runnable
+---
+
+# Exercises: Logging and Tracing
+
+Eight problems, rising difficulty: vocabulary, first events, reading field forms,
+predicting filter outcomes, diagnosing a missing `Debug` bound, debugging a dropped span
+guard, moving a library off `println!`, and instrumenting a small analyzer end to end.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Transcripts assume a
+binary package named `demo`; substitute your crate's name for the target. Check the level,
+target, message and field values exactly — spacing, alignment and color are the
+formatter's choice, not a contract. Every program sets its own filter, so no environment
+variable is needed.
+
+:::
+
+Both dependencies are needed, added to `Cargo.toml` as a snippet:
+
+```toml
+[dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+```
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Name the role (comprehension)
+
+For each description, name the term and give a one-line reason.
+
+| # | Description |
+| --- | --- |
+| 1 | A moment in time carrying a level, a target and fields |
+| 2 | A named period of work that events are attributed to while it is entered |
+| 3 | The component that decides whether records are written and where |
+| 4 | The label, defaulting to the module path, that per-target filters select on |
+| 5 | The value returned by `enter()` that exits the span when dropped |
+
+:::details Hint
+
+Three of these are the roles from the lesson's mental model; one is a filtering handle and
+one is an RAII value you have met before in the destructor material.
+
+:::
+
+:::details Solution
+
+1. Event — a moment, comparable to one log line.
+2. Span — a period with a beginning and an end; spans nest into a tree.
+3. Subscriber — the collector; without one, nothing is recorded.
+4. Target — defaults to the module path, overridable with `target:` in a macro.
+5. Span guard — an RAII guard; dropping it exits the span, so it must be bound to a name.
+
+Why it matters: the instrumentation/collection split is what lets a library emit records
+without choosing their destination.
+
+:::
+
+## Exercise 2 ★ — One event per level (syntax)
+
+Write a complete program that installs a formatting subscriber with the timestamp omitted
+and a max level of `INFO`, then emits one event at each of the five levels with a distinct
+message. Acceptance: exactly three records appear, and the `debug` and `trace` events do
+not.
+
+:::details Hint
+
+The five shorthand macros are `error!`, `warn!`, `info!`, `debug!`, `trace!`. A max level of
+`INFO` admits `INFO`, `WARN` and `ERROR`.
+
+:::
+
+:::details Solution
+
+Reasoning: the subscriber's max level is a ceiling; events below it are filtered out
+before recording. Three of the five levels are at or above `INFO`.
+
+Code:
+
+```rust
+use tracing::{debug, error, info, trace, warn, Level};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    error!("level error");
+    warn!("level warn");
+    info!("level info");
+    debug!("level debug");
+    trace!("level trace");
+}
+```
+
+Representative transcript:
+
+```log
+ERROR demo: level error
+ WARN demo: level warn
+ INFO demo: level info
+```
+
+Notes:
+1. Exactly three records; `debug` and `trace` are below the ceiling.
+2. Removing `.init()` produces no output at all — no subscriber, no records.
+3. Raising the ceiling to `Level::TRACE` would show all five.
+
+:::
+
+## Exercise 3 ★★ — Read the field forms (code reading)
+
+Predict which records appear and what field values they carry.
+
+```rust
+use tracing::{debug, info, Level};
+
+#[derive(Debug)]
+struct Entry {
+    service: &'static str,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let entries = 7;
+    let entry = Entry { service: "disk" };
+
+    info!(entries, "counted");
+    info!(?entry, "debug form");
+    info!(service = %entry.service, "display form");
+    debug!(entries, "filtered out");
+}
+```
+
+:::details Hint
+
+The shorthand records the binding under its own name. `?` uses `Debug`, `%` uses
+`Display`. One of these four events is below the ceiling.
+
+:::
+
+:::details Solution
+
+Reasoning: the first three events are at `INFO` and survive; the fourth is `DEBUG` and is
+filtered. The shorthand `entries` becomes `entries = 7`; `?entry` renders the struct with
+`Debug`; `%entry.service` renders the `&str` with `Display`.
+
+Representative transcript:
+
+```log
+ INFO demo: counted entries=7
+ INFO demo: debug form entry=Entry { service: "disk" }
+ INFO demo: display form service=disk
+```
+
+Notes:
+1. The `Debug` form shows the struct wrapper and quotes the string; the `Display` form shows the bare text.
+2. The field name for `?entry` is `entry`; for the explicit `service = %...` it is `service`.
+3. The `debug!` line never appears, and its fields are never rendered.
+
+:::
+
+## Exercise 4 ★★ — Predict the filter (prediction)
+
+A program installs `EnvFilter::new("warn,analyzer=info,analyzer::parse=debug")`. For each
+event, state whether it is recorded and why.
+
+| # | Event |
+| --- | --- |
+| 1 | `info!` with the default target |
+| 2 | `warn!` with the default target |
+| 3 | `info!(target: "analyzer", ...)` |
+| 4 | `debug!(target: "analyzer", ...)` |
+| 5 | `debug!(target: "analyzer::parse", ...)` |
+| 6 | `trace!(target: "analyzer::parse", ...)` |
+
+:::details Hint
+
+The bare level sets the default; each `target=level` directive raises or lowers a target
+prefix. A more specific directive wins for its target.
+
+:::
+
+:::details Solution
+
+1. Not recorded — the default is `warn`, and `info` is below it.
+2. Recorded — `warn` meets the default ceiling.
+3. Recorded — the `analyzer=info` directive admits `info` for that target.
+4. Not recorded — `analyzer` is raised only to `info`, so `debug` is still below it.
+5. Recorded — the more specific `analyzer::parse=debug` admits `debug`.
+6. Not recorded — `trace` is below even the raised `debug` ceiling.
+
+Notes: directives are comma-separated and the most specific match applies. Setting the
+filter in code, as here, makes the program behave the same regardless of `RUST_LOG`.
+
+:::
+
+## Exercise 5 ★★ — The missing Debug bound (error diagnosis)
+
+This program does not compile. State the rule it breaks, give two different fixes, and say
+which one is right for a public type.
+
+```rust
+use tracing::{info, Level};
+
+struct Entry {
+    service: &'static str,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let entry = Entry { service: "disk" };
+    info!(?entry, "one entry");
+}
+```
+
+:::details Hint
+
+The `?` sigil asks for a specific trait implementation. What does the API-design material
+say every public type should implement?
+
+:::
+
+:::details Solution
+
+Reasoning: `?entry` records the value through its `Debug` implementation, and `Entry` has
+none. The compiler reports an unsatisfied trait bound — the `E0277` family; the wording is
+paraphrased and flagged. The fix is to supply the implementation the sigil asks for.
+
+Fix 1 — derive `Debug`:
+
+```rust
+use tracing::{info, Level};
+
+#[derive(Debug)]
+struct Entry {
+    service: &'static str,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let entry = Entry { service: "disk" };
+    info!(?entry, "one entry");
+}
+```
+
+Representative transcript:
+
+```log
+ INFO demo: one entry entry=Entry { service: "disk" }
+```
+
+Fix 2 — record a field that already implements `Display` instead:
+
+```rust
+info!(service = %entry.service, "one entry");
+```
+
+Notes:
+1. Fix 1 is right for a public type: every public type should implement `Debug`, so the whole value can be recorded.
+2. Fix 2 avoids the bound by recording one `Display` field; useful when only part of the value should be logged.
+3. `%entry` would fail for the same reason in the other direction — `Entry` implements neither trait.
+
+:::
+
+## Exercise 6 ★★★ — The vanished span context (debugging)
+
+This program runs, but no record shows the `analyze` span context. Explain why, give two
+fixes, and state the transcript after fixing.
+
+```rust
+use tracing::{info, info_span, Level};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let span = info_span!("analyze", lines = 4);
+    let _ = span.enter();
+    info!(entries = 4, "parsed");
+}
+```
+
+:::details Hint
+
+`enter()` returns a guard whose destructor exits the span. What does `let _ = ...` do to
+a value, and when?
+
+:::
+
+:::details Solution
+
+Reasoning: `let _ = span.enter();` discards the guard immediately — the value is dropped at
+the end of that statement, so the span is exited before the event is recorded. This is the
+RAII-guard rule: a guard must be bound to a name to live to the end of the scope.
+
+Fix 1 — name the guard:
+
+```rust
+use tracing::{info, info_span, Level};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let span = info_span!("analyze", lines = 4);
+    let _guard = span.enter();
+    info!(entries = 4, "parsed");
+}
+```
+
+Fix 2 — use the closure form:
+
+```rust
+span.in_scope(|| {
+    info!(entries = 4, "parsed");
+});
+```
+
+Representative transcript after either fix:
+
+```log
+ INFO analyze{lines=4}: demo: parsed entries=4
+```
+
+Notes:
+1. `_guard` is a name, so the value lives to scope end; `_` is not a binding and drops at once.
+2. `in_scope` enters for the closure and exits when it returns, and it yields the closure's value.
+3. Nothing about this is a compile error — the program was valid and silently lost its context, which is why the habit matters.
+
+:::
+
+## Exercise 7 ★★★ — Move a library off println (refactoring)
+
+This library prints its own diagnostics, which the API-design rule forbids:
+
+```rust
+fn parse_level(tag: &str) -> Option<&'static str> {
+    match tag {
+        "INFO" => Some("INFO"),
+        "WARN" => Some("WARN"),
+        other => {
+            println!("unknown level {other}");
+            None
+        }
+    }
+}
+
+fn analyze(text: &str) -> usize {
+    let mut kept = 0;
+    for line in text.lines() {
+        if let Some(tag) = line.split_whitespace().next() {
+            if parse_level(tag).is_some() {
+                kept += 1;
+            }
+        }
+    }
+    println!("kept {kept}");
+    kept
+}
+```
+
+1. Name the two defects.
+2. Refactor so diagnostics are `tracing` records with fields, the library installs no subscriber, and the returned value is unchanged.
+3. Acceptance: for `"INFO auth ok\nBOGUS disk low\nWARN cache evict"`, `analyze` returns `2`, and with a subscriber installed at `INFO` exactly one `WARN` record appears.
+
+:::details Hint
+
+The unknown tag belongs in a field, not in formatted prose. The `kept` line is a diagnostic
+too — make it an event. Installing the subscriber is the binary's job, so do it in `main`.
+
+:::
+
+:::details Solution
+
+Reasoning: a library must not choose the destination or the verbosity, and a number buried
+in a message cannot be filtered or grouped. Both prints become events with fields; the
+subscriber moves to `main`.
+
+Code:
+
+```rust
+use tracing::{info, warn, Level};
+
+fn parse_level(tag: &str) -> Option<&'static str> {
+    match tag {
+        "INFO" => Some("INFO"),
+        "WARN" => Some("WARN"),
+        other => {
+            warn!(other, "unknown level");
+            None
+        }
+    }
+}
+
+fn analyze(text: &str) -> usize {
+    let mut kept = 0;
+    for line in text.lines() {
+        if let Some(tag) = line.split_whitespace().next() {
+            if parse_level(tag).is_some() {
+                kept += 1;
+            }
+        }
+    }
+    info!(kept, "analysis finished");
+    kept
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let kept = analyze("INFO auth ok\nBOGUS disk low\nWARN cache evict");
+    println!("kept {kept}");
+}
+```
+
+Representative transcript:
+
+```log
+ WARN demo: unknown level other=BOGUS
+ INFO demo: analysis finished kept=2
+kept 2
+```
+
+Notes:
+1. The defects were a library choosing the output channel, and data formatted into prose instead of recorded as fields.
+2. The last line is the report, printed by the binary; it is unchanged by any filter.
+3. Valid variants: an `analyze` span carrying the line count; `#[instrument]` on `analyze`; a `debug!` per accepted line. What is not valid: calling `.init()` inside `analyze` or `parse_level`.
+
+:::
+
+## Exercise 8 ★★★★ — Instrument an analyzer end to end (integrated, open-ended)
+
+Build a complete program that:
+
+1. installs a subscriber with the timestamp omitted and an `EnvFilter` of `info,analyzer=debug`;
+2. wraps the analysis in an `analyze` span whose `lines` field is declared `field::Empty` and recorded once the count is known;
+3. uses `#[instrument]` on the per-line helper, skipping nothing but recording the tag;
+4. emits a `debug!` with target `analyzer` for each accepted entry and a `warn!` for each rejected line, with the line number as a field;
+5. prints a two-line report with `println!` that no filter can change.
+
+State how many records appear for the fixture `"INFO auth ok\nBOGUS disk low\nWARN cache evict"`.
+Several layouts are valid.
+
+:::details Hint
+
+Count the events by level and target before writing code: two accepted entries at `debug`
+on target `analyzer`, one rejection at `warn`, and whatever summary event you add at
+`info`. The report lines are not records.
+
+:::
+
+:::details Solution
+
+Reasoning: the filter admits `info` by default and raises target `analyzer` to `debug`, so
+the per-entry `debug!` records survive while a `debug!` on the default target would not.
+The span field is filled after the count is computed, and the helper's span supplies the
+nested context.
+
+Code (one valid layout):
+
+```rust
+use tracing::{debug, field, info, info_span, instrument, warn};
+use tracing_subscriber::EnvFilter;
+
+#[instrument]
+fn parse_tag(tag: &str) -> Option<&'static str> {
+    match tag {
+        "INFO" => Some("INFO"),
+        "WARN" => Some("WARN"),
+        other => {
+            warn!(other, "unknown level");
+            None
+        }
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_env_filter(EnvFilter::new("info,analyzer=debug"))
+        .init();
+
+    let text = "INFO auth ok\nBOGUS disk low\nWARN cache evict";
+    let span = info_span!("analyze", lines = field::Empty);
+    let _guard = span.enter();
+
+    let lines = text.lines().count();
+    span.record("lines", &lines);
+
+    let mut kept = 0;
+    let mut failures = 0;
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        match line.split_whitespace().next().and_then(parse_tag) {
+            Some(level) => {
+                kept += 1;
+                debug!(target: "analyzer", number, level, "entry");
+            }
+            None => {
+                failures += 1;
+            }
+        }
+    }
+
+    info!(kept, failures, "analysis finished");
+    println!("entries {kept}");
+    println!("failures {failures}");
+}
+```
+
+Representative transcript:
+
+```log
+ WARN analyze{lines=3}:parse_tag{tag="BOGUS"}: demo: unknown level other=BOGUS
+DEBUG analyze{lines=3}: analyzer: entry number=1 level=INFO
+DEBUG analyze{lines=3}: analyzer: entry number=3 level=WARN
+ INFO analyze{lines=3}: demo: analysis finished kept=2 failures=1
+entries 2
+failures 1
+```
+
+Notes:
+1. Four records: one `warn`, two `debug` on target `analyzer`, one `info` summary. The two report lines are `println!` output, not records.
+2. The rejection is counted in the loop but reported by the helper's `warn!`, so the failure is not logged twice — decide that placement deliberately.
+3. `span.record` takes the value by reference and only fills a field declared `field::Empty`; the guard is named so the context survives to the end of `main`.
+4. Valid variants: `in_scope` instead of a guard; `skip(text)` plus `fields(lines = ...)` on an instrumented `analyze`; a `compact()` layout. What is not valid: a `debug!` on the default target for the per-entry records — the filter would drop them.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the event, span, subscriber, target and guard roles;
+- [ ] install a subscriber and predict which levels survive a max level;
+- [ ] read `=`, shorthand, `?` and `%` field forms and their values;
+- [ ] predict record survival under `EnvFilter` directives;
+- [ ] diagnose the missing `Debug` bound behind a `?` field and fix it two ways;
+- [ ] debug a dropped span guard and restore the context;
+- [ ] move a library's diagnostics to `tracing` without changing its report; and
+- [ ] instrument a small analyzer with spans, fields, `#[instrument]` and a filter.

@@ -1,0 +1,727 @@
+---
+title: Logging and Tracing
+description: tracing separates instrumentation from collection — events, spans, structured fields, levels, subscribers and filters, and why a library must never install one.
+page_id: 09.03.01
+location: Part 9 · Professional Rust Practice → 3 · Tracing
+tier: Intermediate
+Prerequisites: 09.02.01 — Documentation
+time: "~60 min lesson + ~70 min exercises"
+format: Code and transcripts — you instrument programs and predict which records appear
+---
+
+# Logging and Tracing
+
+Every program you have written so far reports through `println!` and `eprintln!`. That is
+correct for a report and wrong for diagnostics: a report is the program's answer, while
+diagnostics are a running commentary that must be filterable, structured, and switchable
+off without touching the code that produces it. `tracing` is the ecosystem's answer. It
+splits the job in two — your code *instruments*, a *subscriber* collects — and that split
+is what lets a library emit diagnostics without deciding where they go. This page opens
+logging for the rest of the book.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain the three roles — event, span, subscriber — and why nothing is recorded without a subscriber.
+2. Record structured fields with `=`, the shorthand form, and the `?` and `%` sigils instead of formatting them into a message.
+3. Create spans with `info_span!`, enter them with a named guard, and use `in_scope` for a closure.
+4. Add spans to functions with `#[instrument]`, including `skip` and `fields`.
+5. Filter by level and by target with a max level or `EnvFilter`, and predict which records survive.
+6. Apply the library-versus-application rule: libraries instrument, applications install the subscriber.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder here. The programs need the two
+dependencies shown in the first section, added to `Cargo.toml` as a snippet, never with
+`cargo add`. Transcripts assume a binary package named `demo`, because the default target
+is your crate's name; substitute yours. Each program sets its own filter in code, so no
+environment variable is required.
+
+:::
+
+## 1. Why print statements stop scaling
+
+A `println!` in a library is a design defect, not a style preference. It writes to a
+channel the caller did not choose, it cannot be turned down without editing the source,
+and it carries no structure — a reader must parse `parsed 7 entries in 12 ms` back into
+numbers. The API-design page's rule applies: a library promises behavior, not output.
+
+Diagnostics have requirements a report does not:
+
+| # | Requirement | What a print cannot do |
+| --- | --- | --- |
+| 1 | Severity | distinguish routine detail from a warning |
+| 2 | Filtering | turn detail off per module, at runtime |
+| 3 | Structure | keep `entries=7` a field, not substring text |
+| 4 | Context | say which unit of work produced the line |
+| 5 | Destination | let the application choose where records go |
+
+`tracing` meets all five by refusing to do the printing itself. Your code emits *events*
+and *spans*; a *subscriber* decides whether they are recorded, how they are formatted, and
+where they land. The macros are the instrumentation half; the subscriber is the collection
+half. This is the same facade idea the older `log` crate uses, extended with spans and
+typed fields.
+
+## 2. Mental model: events, spans, subscribers
+
+Three nouns carry the whole model:
+
+| # | Role | What it is |
+| --- | --- | --- |
+| 1 | Event | a moment in time, with a level, a target and fields |
+| 2 | Span | a period of work, with a name and fields, entered and exited |
+| 3 | Subscriber | the collector that filters, formats and writes records |
+
+An event is comparable to one log line. A span is different in kind: it has a beginning
+and an end, it can be entered and exited, and spans nest into a tree. While a span is
+entered, events recorded on that thread are attributed to it — that is how a reader learns
+*which* unit of work produced a line, without you threading a request identifier through
+every signature.
+
+The decisive consequence: **with no subscriber installed, events and spans are not
+recorded at all.** The macros still run, ask whether anyone is interested, get "no", and
+do nothing. A silent program is usually a missing subscriber, not a broken macro. The
+standard library's own diagnostics work the same way in spirit — `dbg!` always prints,
+because it is a debugging tool with a fixed destination; `tracing` deliberately has none.
+
+## 3. Mechanics: the manifest and the first event
+
+Add the two crates to `Cargo.toml`. Requirements are caret ranges, as the packages chapter
+established:
+
+```toml
+[dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+```
+
+Both are pre-1.0, so the semver rule from the API-design page bites here: the leftmost
+non-zero component is the *minor*, so `"0.1"` accepts `0.1.x` only and `"0.3"` accepts
+`0.3.x` only. A `0.2` release of `tracing` would be a breaking change for you. The
+`env-filter` feature is what enables `EnvFilter`; it is not on by default.
+
+Program A installs a subscriber and emits one event per level:
+
+```rust
+use tracing::{debug, error, info, trace, warn, Level};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    error!("input could not be opened");
+    warn!(line = 8, "unknown level");
+    info!(entries = 7, "analysis finished");
+    debug!("per-line detail");
+    trace!("byte-level detail");
+}
+```
+
+Representative transcript — the layout is the formatter's choice, discussed in §9:
+
+```log
+ERROR demo: input could not be opened
+WARN demo: unknown level line=8
+INFO demo: analysis finished entries=7
+```
+
+Three things happened. `.init()` installed a formatting subscriber as the process-wide
+default. `.with_max_level(Level::INFO)` set the ceiling, so the `debug!` and `trace!`
+events were filtered out. And `.without_time()` removed the timestamp, which is why this
+transcript is comparable between runs.
+
+The five levels, from most to least verbose:
+
+| # | Level | Use it for |
+| --- | --- | --- |
+| 1 | `TRACE` | finest detail; per-item or per-byte steps |
+| 2 | `DEBUG` | developer detail useful when diagnosing |
+| 3 | `INFO` | normal progress a operator may want |
+| 4 | `WARN` | something odd that was handled |
+| 5 | `ERROR` | a failure the program could not complete |
+
+Each level has a shorthand event macro (`trace!`, `debug!`, `info!`, `warn!`, `error!`)
+and a matching span macro (`trace_span!` through `error_span!`). The general forms
+`event!(Level::INFO, ...)` and `span!(Level::INFO, "name", ...)` take the level explicitly.
+
+## 4. Fields: structure instead of formatted text
+
+A message is a format string; fields are typed key-value pairs recorded alongside it. Put
+the varying data in fields and keep the message constant, so a machine can group and count
+records without parsing prose.
+
+| # | Form | Records |
+| --- | --- | --- |
+| 1 | `entries = 7` | a named field with a value |
+| 2 | `entries` | shorthand for `entries = entries` |
+| 3 | `?entry` | the field via its `Debug` impl |
+| 4 | `%label` | the field via its `Display` impl |
+| 5 | `user.name = name` | a dotted field name |
+| 6 | `field::Empty` | a span field declared now, filled later |
+
+Program B exercises the first four plus an explicit target:
+
+```rust
+use tracing::{info, Level};
+
+#[derive(Debug)]
+struct Entry {
+    level: &'static str,
+    service: &'static str,
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let entries = 7;
+    let failures = 1;
+    let entry = Entry { level: "WARN", service: "disk" };
+
+    info!(entries, failures, "analysis finished");
+    info!(?entry, "one entry");
+    info!(service = %entry.service, "display field");
+    info!(target: "p4::report", entries, "explicit target");
+}
+```
+
+Representative transcript:
+
+```log
+ INFO demo: analysis finished entries=7 failures=1
+ INFO demo: one entry entry=Entry { level: "WARN", service: "disk" }
+ INFO demo: display field service=disk
+ INFO p4::report: explicit target entries=7
+```
+
+The `?` sigil requires `Debug` on the value — that is the whole reason the API-design page
+insisted every public type implement it. The `%` sigil requires `Display`. Both come
+*before* the message: fields first, then the format string, which becomes a field named
+`message`. The `target:` prefix overrides the default target, which is the module path —
+here the crate name `demo`. Targets matter because filters select on them.
+
+## 5. Spans: a period of work
+
+A span names a unit of work. `info_span!` builds it; entering it makes it the current span
+for this thread; events recorded while it is entered carry its context.
+
+```rust
+use tracing::{info, info_span, Level};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let span = info_span!("analyze", lines = 9);
+    let _guard = span.enter();
+    info!(entries = 7, "parsed");
+
+    let inner = info_span!("report");
+    let _inner_guard = inner.enter();
+    info!("rendering");
+    drop(_inner_guard);
+
+    info!("still inside analyze");
+}
+```
+
+Representative transcript:
+
+```log
+ INFO analyze{lines=9}: demo: parsed entries=7
+ INFO analyze{lines=9}:report: demo: rendering
+ INFO analyze{lines=9}: demo: still inside analyze
+```
+
+`enter()` returns an RAII guard, exactly the shape from the destructor page: dropping the
+guard exits the span. The guard must be bound to a *name*. Writing `let _ = span.enter();`
+drops the guard at the end of that statement, so the span is exited immediately and the
+context vanishes — a real bug, and Exercise 6 is that bug.
+
+`in_scope` is the closure form, and it returns the closure's value. A span field can also
+be declared empty and filled once the value is known:
+
+```rust
+use tracing::{field, info, info_span, Level};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let span = info_span!("analyze", lines = field::Empty);
+    let lines = 9;
+    span.record("lines", &lines);
+
+    let entries = span.in_scope(|| {
+        info!("parsing");
+        7
+    });
+    info!(entries, "done");
+}
+```
+
+Representative transcript:
+
+```log
+ INFO analyze{lines=9}: demo: parsing
+ INFO demo: done entries=7
+```
+
+`record` takes the value by reference and fills a field previously declared
+`field::Empty`; a field that was never declared is not added. Note the second event has no
+span context: `in_scope` exited the span when the closure returned.
+
+## 6. Instrumenting functions with #[instrument]
+
+Writing the same span by hand in every function is boilerplate. `#[instrument]` is an
+attribute macro that creates and enters a span named after the function, recording its
+arguments as fields with `Debug`. You are *using* a procedural macro here; authoring one
+belongs to the metaprogramming part.
+
+```rust
+use tracing::{info, instrument, warn, Level};
+
+#[instrument]
+fn parse_tag(tag: &str) -> Option<&'static str> {
+    match tag {
+        "INFO" => Some("INFO"),
+        "WARN" => Some("WARN"),
+        other => {
+            warn!(other, "unknown level");
+            None
+        }
+    }
+}
+
+#[instrument(skip(text), fields(lines = text.lines().count()))]
+fn analyze(text: &str) -> usize {
+    let mut kept = 0;
+    for line in text.lines() {
+        if let Some(tag) = line.split_whitespace().next() {
+            if parse_tag(tag).is_some() {
+                kept += 1;
+            }
+        }
+    }
+    info!(kept, "analysis finished");
+    kept
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let kept = analyze("INFO auth ok\nBOGUS disk low\nWARN cache evict");
+    info!(kept, "done");
+}
+```
+
+Representative transcript — long lines, which is one reason the compact layout exists:
+
+```log
+ WARN analyze{lines=3}:parse_tag{tag="BOGUS"}: demo: unknown level other=BOGUS
+ INFO analyze{lines=3}: demo: analysis finished kept=2
+ INFO demo: done kept=2
+```
+
+The nesting is visible without any plumbing: `parse_tag`'s span sits inside `analyze`'s.
+The options you will reach for most:
+
+| # | Option | Effect |
+| --- | --- | --- |
+| 1 | `skip(arg)` | do not record that argument |
+| 2 | `skip_all` | record no arguments |
+| 3 | `fields(name = expr)` | add computed span fields |
+| 4 | `level = "debug"` | set the span's level |
+| 5 | `name = "..."` | override the span name |
+
+`skip` matters for two reasons: a large argument would be formatted into every record, and
+an argument may hold data you must not log at all. Here `text` is skipped and replaced by
+a cheap `lines` count.
+
+## 7. Levels and filters
+
+A max level is one global ceiling. Real programs want per-module control, which is what
+`EnvFilter` provides. Its directives are comma-separated: a bare level sets the default,
+and `target=level` overrides it for a target prefix.
+
+```rust
+use tracing::{debug, info, trace};
+use tracing_subscriber::EnvFilter;
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_env_filter(EnvFilter::new("info,p4::parse=debug"))
+        .init();
+
+    info!("root at info");
+    debug!("root at debug");
+    debug!(target: "p4::parse", "parse detail");
+    trace!(target: "p4::parse", "parse trace");
+}
+```
+
+Representative transcript:
+
+```log
+INFO demo: root at info
+DEBUG p4::parse: parse detail
+```
+
+The default `info` suppressed the root `debug!`; the directive `p4::parse=debug` let that
+target's `debug!` through; `trace!` stayed below even the raised ceiling. Setting the
+filter in code makes the program's behavior independent of the environment, which is what
+you want for an example or a test.
+
+For a real tool the filter usually comes from `RUST_LOG`, via
+`EnvFilter::from_default_env()`, or via `tracing_subscriber::fmt::init()`, which installs a
+formatter subscriber taking its filter from that variable. Commands belong in a reference
+table, not in steps:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo run` | run with whatever filter the program sets |
+| 2 | `RUST_LOG=info cargo run` | default level `info` |
+| 3 | `RUST_LOG=debug cargo run` | default level `debug` |
+| 4 | `RUST_LOG=warn,p4::parse=trace cargo run` | quiet except one module |
+| 5 | `RUST_LOG=off cargo run` | record nothing |
+
+## 8. The library-versus-application rule
+
+This is the rule the whole design exists to support, and `tracing`'s own documentation
+states it plainly: libraries link only to `tracing` and instrument; executables install a
+subscriber. A library that calls `set_global_default` breaks any application that later
+tries to install its own.
+
+| # | Layer | Depends on | Does |
+| --- | --- | --- | --- |
+| 1 | Library | `tracing` | emits events and spans |
+| 2 | Application | `tracing` and a subscriber crate | installs the collector once |
+
+Installing globally is a one-shot decision. The scoped alternative is `with_default`,
+which installs a subscriber for one closure on the current thread and restores the
+previous state afterward:
+
+```rust
+use tracing::{info, Level};
+
+fn library_work() {
+    info!("library event");
+}
+
+fn main() {
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .finish();
+
+    info!("before any subscriber");
+    tracing::subscriber::with_default(subscriber, || {
+        library_work();
+    });
+    info!("after the scoped subscriber");
+}
+```
+
+Representative transcript:
+
+```log
+ INFO demo: library event
+```
+
+Only one line. The first and third events had no subscriber, so nothing recorded them —
+the §2 consequence, demonstrated. `.finish()` builds the subscriber without installing
+it; `.init()` builds and installs it globally. `with_default` is the right tool for a test
+or a scoped section, and it is thread-local: other threads do not see it. A globally
+installed subscriber must be safe to share across threads, which is why the subscriber
+bounds include `Send` and `Sync`; those traits are named here with their reason and get
+their full treatment in the concurrency part.
+
+## 9. Formatting is a choice, not a contract
+
+The transcript layout comes from the `fmt` layer, not from the language or from `tracing`'s
+macros. The timestamp, the padding that aligns `INFO` under `ERROR`, the rendering of field
+values, the joining of nested span names, and any color are all formatting decisions. What
+you control is the level, the target, the message and the field names and values.
+
+:::important Check the content, not the layout
+
+The programs on this page call `.without_time()` so transcripts are comparable between
+runs. When you compare your output, check the level, target, message and fields exactly,
+and treat spacing, alignment and color as the formatter's business. A different subscriber
+or a different format option produces a different-looking record of the same information.
+
+:::
+
+The builder's commonly used knobs:
+
+| # | Knob | Effect |
+| --- | --- | --- |
+| 1 | `.without_time()` | omit the timestamp |
+| 2 | `.with_target(false)` | omit the target |
+| 3 | `.compact()` | shorter single-line layout |
+| 4 | `.pretty()` | multi-line indented layout |
+| 5 | `.with_ansi(false)` | no color escape codes |
+| 6 | `.json()` | one JSON object per record |
+| 7 | `.with_writer(w)` | send records to another destination |
+
+The last two are reading shapes here. JSON output requires the subscriber crate's `json`
+feature, and it is the shape a log shipper consumes. `.with_writer` is how a real tool sends
+diagnostics to standard error while the report stays on standard output; writers are the
+I/O page's subject, so this page keeps both channels on stdout and does not use it.
+
+## 10. Case study: instrumenting the log analyzer
+
+The analyzer you built keeps its report and every printed message. Tracing is *added*, not
+substituted — the upgrade is a second channel:
+
+| # | Analyzer element | After instrumenting |
+| --- | --- | --- |
+| 1 | The parse loop | wrapped in an `analyze` span with a line count |
+| 2 | Each rejected line | a `warn!` event with the line number as a field |
+| 3 | Each accepted entry | an `info!` event with number and level fields |
+| 4 | The rendered report | unchanged `println!` output, byte for byte |
+| 5 | Error enums and messages | unchanged; a log record is not an error value |
+| 6 | Filter policy | chosen by the binary, never by the library |
+
+Program G is that idea standalone, on a small demo fixture rather than the project's
+bundled one:
+
+```rust
+use tracing::{info, info_span, warn, Level};
+
+fn parse_level(tag: &str) -> Option<&'static str> {
+    match tag {
+        "TRACE" => Some("TRACE"),
+        "DEBUG" => Some("DEBUG"),
+        "INFO" => Some("INFO"),
+        "WARN" => Some("WARN"),
+        "ERROR" => Some("ERROR"),
+        _ => None,
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .without_time()
+        .with_max_level(Level::INFO)
+        .init();
+
+    let text = "INFO auth ok\nWARN disk low\nBOGUS db odd\nERROR cache fail";
+    let span = info_span!("analyze", lines = text.lines().count());
+    let _guard = span.enter();
+
+    let mut entries = 0;
+    let mut failures = 0;
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        match line.split_whitespace().next().and_then(parse_level) {
+            Some(level) => {
+                entries += 1;
+                info!(number, level, "entry");
+            }
+            None => {
+                failures += 1;
+                warn!(number, "unknown level");
+            }
+        }
+    }
+
+    println!("entries {entries}");
+    println!("failures {failures}");
+}
+```
+
+Representative transcript:
+
+```log
+ INFO analyze{lines=4}: demo: entry number=1 level=INFO
+ INFO analyze{lines=4}: demo: entry number=2 level=WARN
+ WARN analyze{lines=4}: demo: unknown level number=3
+ INFO analyze{lines=4}: demo: entry number=4 level=ERROR
+entries 4
+failures 1
+```
+
+The last two lines are the report, and they are the same lines the uninstrumented program
+printed. Everything above them is diagnostics that a filter can silence without touching
+the report. That separation is the entire point, and it is what the capstone will rely on.
+
+## 11. Engineering notes
+
+Choose spans for work with a duration and events for moments. A span per parsed line is
+usually too much; a span per file or per request, with events for the notable steps inside
+it, is the shape that reads well. `#[instrument]` on a tiny function called in a hot loop
+adds a span per call — measure before keeping it, and remember the performance page is
+where measurement is taught.
+
+A filtered-out event does not format or record its fields, but any work you already did to
+compute its arguments has happened. Building an expensive string before a `debug!` that is
+switched off pays the cost anyway; pass the cheap values as fields and let the subscriber
+render them only when it records.
+
+Do not log secrets. Fields are recorded and often shipped elsewhere, so `skip` on
+credential-bearing arguments is a correctness measure, not a convenience. Keep messages
+constant and data in fields, so records group by message.
+
+Two cautions worth naming now. The `enter` guard must not be held across an `await` point —
+the docs warn it can produce incorrect traces, and the async part covers why. And the
+`log` ecosystem is bridged rather than ignored: the subscriber crate can consume `log`
+records, and `tracing`'s `log` and `log-always` features emit `log` records for consumers
+that only understand that facade. Those are reading shapes here; the library-facing rule
+is that a library should not force `log-always` on its users.
+
+## 12. Common misconceptions
+
+:::warning If nothing prints, the macros are broken
+
+With no subscriber installed, events and spans are not recorded — the macros ask whether
+anyone is interested and get "no". Install a subscriber in the binary, or wrap the code in
+`with_default`. Silence is the expected behavior of an uninstrumented *collector*, not a
+fault in the instrumentation.
+
+:::
+
+:::warning A library should install a subscriber so its logs appear
+
+A library instruments; the application installs. Calling `set_global_default` from a
+library conflicts with the application's own subscriber and takes a decision away from the
+caller. Depend on `tracing` alone in a library and let the binary choose the collector.
+
+:::
+
+:::warning Formatting values into the message is the idiomatic form
+
+`info!("parsed {} entries", n)` buries the number in prose. `info!(entries = n, "parsed")`
+keeps it a field a machine can filter, group and count. Keep the message constant and put
+the varying data in fields; use `?` and `%` when you want a value's `Debug` or `Display`
+rendering.
+
+:::
+
+:::warning let _ = span.enter() enters the span for the block
+
+`let _ = ...` drops the value at the end of that statement, so the guard exits the span
+immediately and no event carries the context. Bind it to a name — `let _guard = ...` — or
+use `in_scope`. This is the RAII-guard rule from the destructor page, applied to spans.
+
+:::
+
+:::warning A span is just a log line with a name
+
+A span is a period with a beginning and an end, it nests, and events recorded while it is
+entered are attributed to it. An event is a moment. Reaching for an event where a span
+belongs loses the context that makes records readable.
+
+:::
+
+:::warning A disabled event costs nothing at all
+
+The macro skips recording when the level is filtered out, but arguments you computed
+before the call were already computed. Pass cheap values as fields rather than building an
+expensive string first, and do not put a span on every call of a hot inner function
+without measuring.
+
+:::
+
+## 13. Summary
+
+`tracing` splits diagnostics into instrumentation and collection. Your code emits events
+(moments) and spans (periods) with a level, a target and structured fields; a subscriber
+decides whether to record them, how to format them and where they go. With no subscriber,
+nothing is recorded.
+
+Fields carry structure: `name = value`, the shorthand `name`, `?name` for `Debug` and
+`%name` for `Display`, with the message becoming a field named `message`. Spans are created
+with `info_span!` and entered with a guard that must be bound to a name; `in_scope` is the
+closure form and returns a value; `field::Empty` plus `record` fills a field later.
+`#[instrument]` generates a span per call, with `skip` and `fields` controlling what is
+recorded.
+
+Filtering is a max level for one ceiling or `EnvFilter` for per-target directives, from
+code or from `RUST_LOG`. Libraries depend on `tracing` alone and never install a
+subscriber; applications install one globally with `.init()` or for a scope with
+`with_default`. Formatting — timestamp, padding, color, layout — is the subscriber's
+choice, not a contract; the level, target, message and fields are what you control.
+
+### Self-check
+
+Why does a program using `info!` print nothing at all?
+
+:::details Solution
+
+1. No subscriber is installed, so nothing records the events.
+2. The macros check whether any subscriber is interested; with none, they do nothing.
+3. Install one in the binary with `.init()`, or scope one with `with_default`.
+
+:::
+
+What is the difference between an event and a span?
+
+:::details Solution
+
+1. An event is a moment in time with a level, target and fields.
+2. A span is a period of work with a name and fields; it is entered and exited and nests.
+3. Events recorded while a span is entered carry that span's context.
+
+:::
+
+What do `?entry` and `%label` mean, and what must the values implement?
+
+:::details Solution
+
+1. `?entry` records the field using its `Debug` implementation, so the value needs `Debug`.
+2. `%label` records it using `Display`, so the value needs `Display`.
+3. Both are fields, not message text; the message stays constant.
+
+:::
+
+Why is `let _ = span.enter();` a bug, and what are two fixes?
+
+:::details Solution
+
+1. `let _ = ...` drops the guard at the end of the statement, exiting the span immediately.
+2. Bind it to a name: `let _guard = span.enter();` keeps it until scope end.
+3. Or use `span.in_scope(|| ...)` to enter for a closure and get its value back.
+
+:::
+
+With the filter `info,p4::parse=debug`, does a `debug!` in the crate root appear? Does one with target `p4::parse`?
+
+:::details Solution
+
+1. The root `debug!` does not appear: the default directive is `info`.
+2. A `debug!` with target `p4::parse` appears: the per-target directive raises that target to `debug`.
+3. A `trace!` on either target stays filtered out; `trace` is below both ceilings.
+
+:::
+
+Why must a library not call `set_global_default`?
+
+:::details Solution
+
+1. Installing the global subscriber is the application's one-shot decision.
+2. A library that installs one conflicts with the application's own choice of collector.
+3. Libraries depend on `tracing` alone and only instrument; the binary installs.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [tracing](https://docs.rs/tracing/latest/tracing/) — the primary source: spans, events, subscribers, field syntax and the `?` and `%` sigils, `#[instrument]`, `in_scope`, and the library-versus-executable guidance.
+- [tracing-subscriber](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/) — the `fmt` subscriber and the feature flags, including `env-filter`, `fmt`, `ansi` and `json`.
+- [The Cargo Book](https://doc.rust-lang.org/cargo/) — manifests, dependencies and features, for the snippet in §3.
+- [Cargo: SemVer Compatibility](https://doc.rust-lang.org/cargo/reference/semver.html) — why a `0.1` requirement accepts only `0.1.x`, and what a pre-1.0 minor bump means for your crate.
