@@ -1,0 +1,494 @@
+---
+title: Scoped Threads
+description: Borrowing across threads without 'static — thread::scope, the scope and environment lifetimes, zero-copy fan-out, shared reads, disjoint writes, and the automatic join.
+page_id: 10.01.02
+location: Part 10 · Concurrency → 1 · Threads
+tier: Intermediate
+Prerequisites: 10.01.01 lesson — Threads
+time: "~50 min lesson + ~55 min exercises"
+format: Code and traces — you run programs and predict which borrows the scope can prove safe
+---
+
+# Scoped Threads
+
+The previous page ended on a rejection: a closure that borrows a local vector cannot cross `thread::spawn`, because `spawn` demands `'static` — the new thread may outlive the frame that owns the data. You repaired it three ways: `move` the value in, clone before moving, or return the data through `join`. Each works, and each pays something — a lost binding, a duplicated buffer, or a round trip. This page is the fourth door. `thread::scope` creates a bounded region and guarantees that every thread spawned inside it finishes before the region ends. With that guarantee in hand, the borrow checker can prove a borrow of your locals stays valid for the whole thread — so scoped threads borrow directly, no clone and no round trip. Nothing about ownership changes; what changes is that the checker now has a proof it lacked before.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why a scoped thread may borrow non-`'static` data when a `spawn`ed thread may not.
+2. Use `thread::scope` and `s.spawn`, and read the two lifetimes of `Scope<'scope, 'env>` as a shape.
+3. Upgrade the fan-out sum from owned chunks to borrowed slices, removing every copy.
+4. Share one slice across many reader threads, and split a mutable slice into disjoint writers.
+5. Say what may escape a scope — an owned result, never a `ScopedJoinHandle` — and why.
+6. Predict what the automatic join does with an unjoined scoped thread, including a panicking one.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. The output rule from the previous page still holds: a block is either **guaranteed** — deterministic by construction, because results travel through `join` and print in a fixed order — or explicitly labelled **one possible interleaving**. Every program here terminates: the scope joins its threads for you, so no example can hang. The `Send` and `Sync` bounds appear as named shapes where the compiler demands them; their full model is the `Send`/`Sync` page later in this Part.
+
+:::
+
+## 1. Why 'static was a straitjacket
+
+Recall the exact reason `spawn` rejects a borrow. Its signature requires the closure to be `'static`, because a detached thread can outlive the function that spawned it — the checker cannot assume you will `join` before the frame ends, so it assumes the worst and demands owned captures. That is the conservative-contract reasoning you have seen since the borrow checker first said no: it reasons from the signature, not from your call sequence.
+
+The cost is real whenever several workers need the same data. The previous page's fan-out gave each worker its own chunk with `to_vec()` — a heap copy per chunk — purely to satisfy `'static`. For a hundred integers that is trivial; for a large buffer, or a structure that is expensive to clone, it is the difference between a useful parallel pass and a pointless one. The data was already there, owned by the caller, readable by every worker at once. The copies existed only to appease a lifetime bound.
+
+What you actually want is to say: "these threads all finish before I use this data again, so let them borrow it." That is a claim about *when the threads end*, and `spawn` has no way to express it. `thread::scope` is the API that expresses it: it ties the threads' lifetimes to a region of your code, and joins every one of them before that region closes. The borrow checker then has the proof it needed.
+
+## 2. Mental model: a scope is a bounded region
+
+Picture `thread::scope` as a fence around a block of work. You spawn threads inside the fence; they may reach out and borrow anything in the enclosing frame. The fence has one rule: **it does not open until every thread inside it has finished.** When `thread::scope` returns, no scoped thread is still running — you joined some explicitly, and the scope joined the rest for you.
+
+That single rule is what makes borrowing sound. A borrow of your local is valid as long as the local lives; the local lives until the end of the enclosing frame; the scope ends before that frame does; therefore every scoped thread finishes while the borrow is still valid. The checker does not need to trust you — the API's contract forces the join.
+
+Two lifetimes name the two sides of that contract, and you will see them on the `Scope` type:
+
+1. `'scope` — the lifetime of the scope call itself. Spawned closures and their captures must live at least this long, and the join handles carry it, which is why a handle cannot escape the scope.
+2. `'env` — the lifetime of the data borrowed *into* the scope from the enclosing frame. It must outlive `'scope`, so every borrow a scoped thread holds stays valid for the thread's whole life.
+
+Here is the contrast with the previous page's `spawn`, side by side:
+
+| # | Aspect | `thread::spawn` | `s.spawn` inside a scope |
+| --- | --- | --- | --- |
+| 1 | Capture bound | `'static` | the scope's lifetime |
+| 2 | May borrow locals | no | yes |
+| 3 | Handle type | `JoinHandle<T>` | `ScopedJoinHandle<T>` |
+| 4 | Handle may escape | yes | no |
+| 5 | Unjoined threads | detached | auto-joined before the scope returns |
+| 6 | `Send` still required | yes | yes |
+| 7 | Thread kind | native OS thread | native OS thread |
+
+The last row matters: a scoped thread is the same kind of OS thread as a `spawn`ed one. Scoping changes what the compiler can prove about lifetimes, not what a thread costs. Keep that in mind before reaching for scopes as a performance tool — section 9 says when they actually pay.
+
+## 3. Mechanics: thread::scope and s.spawn
+
+Program A borrows the canonical readings, sums them on a scoped thread, and keeps the vector afterwards:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total = thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let mut sum = 0.0;
+            for v in &readings {
+                sum += *v;
+            }
+            sum
+        });
+        handle.join().expect("worker panicked")
+    });
+    println!("{total}");
+    println!("{readings:?}");
+}
+```
+
+Expected output — guaranteed, because the only prints happen on the main thread after the scope closes:
+
+```text
+25.5
+[7.0, 21.5, -3.0]
+```
+
+Read the shape. `thread::scope` takes a closure that receives a `&Scope` — here named `s`. That closure runs **on the calling thread**, not on a new one; it is your orchestration code. Inside it, `s.spawn` starts a scoped thread and returns a `ScopedJoinHandle<T>`. The spawned closure borrows `readings` by shared reference — no `move`, no clone — and the checker accepts it because the borrow lives for `'scope`, which ends before `readings` does. `handle.join()` returns the same `thread::Result<T>` as the previous page: `Ok(value)` or `Err(panic payload)`.
+
+The bound that changed is the capture bound. Where `spawn` demands the closure be `'static`, `Scope::spawn` demands it live for the scope's lifetime instead — a bound a borrow of your locals can satisfy. The `Send` requirement is unchanged: the closure still travels to another thread, so it must be `Send`, and a shared borrow `&T` is `Send` exactly when `T: Sync`. `Vec<f64>` is `Sync`, so `&readings` crosses the boundary. Which types are `Sync`, and why, is the `Send`/`Sync` page's job; here you read the bound where the compiler demands it.
+
+Notice what the scope returns: the closure's last expression is `handle.join()...`, so `thread::scope` evaluates to the joined `f64`, which you bind to `total`. An owned value flows out of the scope freely. Section 7 shows what may not.
+
+## 4. Upgrading the fan-out: borrows, not copies
+
+The previous page's fan-out sum gave each worker an owned chunk. Here is the same pattern, upgraded to borrow — the mapping first, so the change is surgical and visible:
+
+| # | Fan-out with `spawn` | Scoped version | Effect |
+| --- | --- | --- | --- |
+| 1 | `chunk.to_vec()` | `chunk`, a `&[i32]` | no copy |
+| 2 | `thread::spawn(move \|\| ...)` | `s.spawn(\|\| ...)` inside `thread::scope` | borrows, not owns |
+| 3 | closure owns a `Vec<i32>` | closure borrows a `&[i32]` | `'static` dropped |
+| 4 | join handles in spawn order | same | deterministic fold |
+| 5 | fold the partial sums | same | same answer |
+
+The loop bodies and the fold do not change. Only the ownership of each chunk changes — from an owned copy to a borrowed slice — and the spawn site moves inside a scope:
+
+```rust
+use std::thread;
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    let mut total = 0;
+    thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in data.chunks(25) {
+            handles.push(s.spawn(move || {
+                let mut sum = 0;
+                for v in chunk {
+                    sum += *v;
+                }
+                sum
+            }));
+        }
+        for handle in handles {
+            let part = handle.join().expect("worker panicked");
+            println!("{part}");
+            total += part;
+        }
+    });
+    println!("total {total}");
+}
+```
+
+Expected output — guaranteed, because the partial sums print in join order:
+
+```text
+325
+950
+1575
+2200
+total 5050
+```
+
+`data.chunks(25)` yields four non-overlapping `&[i32]` slices of the caller's buffer. Each closure captures one of those slices by shared borrow; no `to_vec()` appears anywhere. The handles live in a local vector inside the scope closure, and the fold runs on the calling thread as each `join` returns. The answer is identical to the previous page's — 5050 — but the hundred integers were never copied. That is the payoff: code written against borrows survives the change of ownership model, exactly as the `Vec` page's loops survived the array-to-`Vec` upgrade.
+
+## 5. Many readers, one slice
+
+Shared borrows alias: any number of them may coexist. So several scoped threads can all read the same slice at once, each computing a different aggregate, with no copy and no lock:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    thread::scope(|s| {
+        let sum = s.spawn(|| {
+            let mut t = 0.0;
+            for v in &readings {
+                t += *v;
+            }
+            t
+        });
+        let negatives = s.spawn(|| {
+            let mut n = 0;
+            for v in &readings {
+                if *v < 0.0 {
+                    n += 1;
+                }
+            }
+            n
+        });
+        let above_ten = s.spawn(|| {
+            let mut n = 0;
+            for v in &readings {
+                if *v > 10.0 {
+                    n += 1;
+                }
+            }
+            n
+        });
+        println!("sum {}", sum.join().expect("sum worker"));
+        println!("negatives {}", negatives.join().expect("negatives worker"));
+        println!("above 10 {}", above_ten.join().expect("above-ten worker"));
+    });
+}
+```
+
+Expected output — guaranteed, because the three prints run in a fixed order on the calling thread after each `join`:
+
+```text
+sum 25.5
+negatives 1
+above 10 1
+```
+
+All three closures capture `&readings`. The borrow checker permits it because shared borrows alias freely — the same aliasing-XOR-mutability rule you know, now applied across threads. The cross-thread part is the `Send`/`Sync` story: a shared borrow crosses a thread boundary only when the pointee is `Sync`, and `Vec<f64>` is. Three readers, one buffer, zero copies. The workers may run in any order; the output order is fixed by the join-and-print sequence, so the transcript is deterministic regardless of the timetable.
+
+## 6. Disjoint writers
+
+Mutation is where the rule bites. Two threads cannot both hold `&mut` to the same data — that is a data race, and the checker rejects it even inside a scope:
+
+```rust
+use std::thread;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    thread::scope(|s| {
+        s.spawn(|| {
+            for v in &mut readings {
+                *v *= 2.0;
+            }
+        });
+        s.spawn(|| {
+            for v in &mut readings {
+                *v *= 2.0;
+            }
+        });
+    });
+}
+```
+
+This does not compile. Each closure captures `&mut readings`, so two mutable borrows of the same vector would coexist — the "cannot borrow as mutable more than once" rule, E0499, with the wording paraphrased and flagged. The scope's join guarantee does not help here: the problem is not *when* the threads end but *what they alias while running*. Two writers to one location is a race no matter how carefully you join.
+
+The repair is to give each writer its own region. `split_at_mut` splits a mutable slice into two non-overlapping mutable slices at an index, and the checker knows they are disjoint:
+
+```rust
+use std::thread;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    thread::scope(|s| {
+        let (left, right) = readings.split_at_mut(2);
+        s.spawn(|| {
+            for v in left {
+                *v *= 2.0;
+            }
+        });
+        s.spawn(|| {
+            for v in right {
+                *v *= 2.0;
+            }
+        });
+    });
+    println!("{readings:?}");
+}
+```
+
+Expected output — guaranteed, because the scope joins both writers before the print:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+`readings.split_at_mut(2)` borrows the whole vector mutably for the scope and hands back `left = &mut [7.0, 21.5]` and `right = &mut [-3.0]` — two disjoint views. Each closure captures one, so no two threads ever touch the same element. The canonical doubled readings, produced in place with no copy. For more than two writers, `chunks_mut(n)` is the generalization: it yields non-overlapping mutable slices, one per worker. The principle is the one from the ownership pages — aliasing XOR mutability — and the scope does not weaken it; it just lets the checker see that disjoint regions are not aliases.
+
+## 7. What may escape the scope
+
+A scope returns an owned value, and that value flows out freely — Program A's `total` did. What cannot flow out is a `ScopedJoinHandle`, because it carries `'scope`: letting it escape would let you join a thread after the scope that guarantees its lifetime has closed. This program tries it and is rejected:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::scope(|s| {
+        s.spawn(|| {
+            let mut sum = 0.0;
+            for v in &readings {
+                sum += *v;
+            }
+            sum
+        })
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+The closure's last expression is the `ScopedJoinHandle` itself, so the scope would return it — and the checker refuses with a lifetime error: the handle borrows the scope, and cannot outlive it. The rule in prose: a `ScopedJoinHandle<T>` is bounded by `'scope`, so it must be joined (or dropped) inside the scope closure. This is the same conservative reasoning as every other borrow rejection — the type carries a lifetime, and the checker enforces it at the boundary.
+
+The repair is to join inside and let the owned result escape:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total = thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let mut sum = 0.0;
+            for v in &readings {
+                sum += *v;
+            }
+            sum
+        });
+        handle.join().expect("worker panicked")
+    });
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+The distinction is ownership again: the handle is a borrow of the scope's machinery and stays inside; the joined `f64` is an owned value and leaves. If you need a result after the scope, join inside and return the value — never the handle.
+
+## 8. Panics and the automatic join
+
+You do not have to join every scoped handle yourself. The scope joins any outstanding thread before it returns — that is the guarantee the whole API rests on. And if a scoped thread panicked and you did not handle its `join`, that panic propagates out of the scope, after every thread has been joined. The scope never returns while a thread is still running, on any path.
+
+When you want to handle a failure as a value, join explicitly, exactly as with `spawn`:
+
+```rust
+use std::thread;
+
+fn main() {
+    thread::scope(|s| {
+        let handle = s.spawn(|| {
+            panic!("scoped worker failed");
+        });
+        match handle.join() {
+            Ok(()) => println!("worker finished"),
+            Err(_) => println!("worker panicked; scope continues"),
+        }
+    });
+    println!("main still running");
+}
+```
+
+Expected stdout — guaranteed:
+
+```sh
+worker panicked; scope continues
+main still running
+```
+
+Separately, the default panic hook writes a transcript to stderr — trimmed and paraphrased, the wording current library behavior rather than a promise, the line number dependent on your file:
+
+```sh
+thread '<unnamed>' panicked at src/main.rs:
+scoped worker failed
+```
+
+Because the `join` handled the `Err`, the scope returns normally and `main` continues; the process exits with status 0. Contrast the unhandled case: if you spawn a panicking scoped thread and never join it, the scope still joins it at the end, then resumes the panic — so the panic escapes `thread::scope` rather than vanishing. That is the difference from a detached `spawn`ed thread, whose panic is lost if you drop the handle. A scope gives you containment when you join, and honest propagation when you do not — never a silent loss, and never a thread left running past the fence.
+
+## 9. Engineering notes
+
+When scoped threads pay, and when they do not:
+
+1. **The win is borrowing, not cheap threads.** A scoped thread is the same native OS thread as a `spawn`ed one, with the same spawn cost and stack. Scoping removes the `'static` straitjacket and the copies it forced; it does not make threads lighter. For many small tasks, a thread pool — rayon, later in this Part — is the right tool, not a scope full of tiny spawns.
+2. **Prefer scopes when workers borrow local data and all finish together.** That is the common case for a parallel pass over a buffer you still own afterwards: read it from several threads, or write disjoint regions, then continue on the calling thread. No clone, no round trip, no `Arc`.
+3. **Prefer `spawn` when work must outlive the caller** — a background task, a detached worker, anything you deliberately do not wait for. A scope cannot express that; its whole point is that everything finishes before it returns.
+4. **The scope closure runs on your thread.** You can do sequential work between spawns and joins, spawn in phases, and mutate locals the scope closure owns. Only the *spawned* closures cross a thread boundary and need `Send`.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `chunks_mut(n)` | Non-overlapping mutable slices, one per writer | The many-writer generalization of `split_at_mut` |
+| 2 | `ScopedJoinHandle::thread()` | A handle to the underlying `Thread` | Observation aid |
+| 3 | Nested `thread::scope` | A scoped thread may open its own scope | Reading shape |
+| 4 | `s.spawn` with a `move` closure | Scoped closures may still own captures when they want to | Same `move` as before |
+| 5 | rayon | A work-stealing pool for data parallelism | Later in this Part |
+
+A scope is not a lock and not a channel. It coordinates *lifetimes* — it proves borrows valid by bounding when threads end. Sharing mutable state that several threads write concurrently still needs `Arc` and a lock, the next chapter's topic; moving values between threads without sharing still wants a channel, later in this Part. The scope is the tool for "borrow my locals across a fixed crew that finishes here."
+
+## 10. Common misconceptions
+
+:::warning Scoped threads are lighter than spawned threads
+
+They are the same native OS threads with the same cost. Scoping changes what the borrow checker can prove about lifetimes, not what a thread is. Reach for a scope to borrow without cloning; reach for a pool when you have many small tasks.
+
+:::
+
+:::warning The Send bound goes away inside a scope
+
+It does not. The closure still travels to another thread, so it must be `Send`, and a shared borrow crosses only when the pointee is `Sync`. What relaxes is the `'static` capture bound, replaced by the scope's lifetime. `Send` and `Sync` are unchanged.
+
+:::
+
+:::warning I can return a ScopedJoinHandle from the scope
+
+The handle carries the scope lifetime, so it cannot escape — the checker rejects it with a lifetime error. Join inside the scope and return the owned value instead. The result leaves; the handle stays.
+
+:::
+
+:::warning Two threads can write the same slice if I join them carefully
+
+Joining bounds when threads end, not what they alias while running. Two `&mut` borrows of one location are a data race and are rejected regardless of the scope. Split into disjoint regions with `split_at_mut` or `chunks_mut` first.
+
+:::
+
+:::warning The scope swallows a scoped thread's panic
+
+If you join and handle the `Err`, you contain it. If you do not, the scope joins the thread at the end and then propagates the panic — it never silently loses it, and it never returns while the thread runs. Containment is your choice via `join`; propagation is the default.
+
+:::
+
+:::warning A scoped thread can outlive the scope
+
+It cannot — that is the defining guarantee. Every scoped thread is joined before `thread::scope` returns, on every path including unwinding. If you need work that outlives the caller, use `spawn` and detach deliberately.
+
+:::
+
+## 11. Summary
+
+1. `thread::scope` creates a bounded region and joins every thread spawned in it before returning, on every path. That guarantee lets the borrow checker prove borrows of locals valid for the threads' whole lives.
+2. `Scope<'scope, 'env>` names the two sides: `'scope` is the scope call's lifetime, `'env` the borrowed data's, with `'env` outliving `'scope`. Spawned closures live for `'scope` instead of `'static`.
+3. The fan-out upgrades from `chunk.to_vec()` plus `thread::spawn(move ...)` to a borrowed `&[i32]` plus `s.spawn` inside a scope — same loop bodies, same fold, same answer, zero copies.
+4. Many readers share one slice because shared borrows alias and `&T` is `Send` when `T: Sync`. Disjoint writers use `split_at_mut` or `chunks_mut`; two `&mut` to one location is E0499, scope or no scope.
+5. An owned result escapes the scope; a `ScopedJoinHandle` does not, because it carries `'scope`. Join inside, return the value.
+6. The scope auto-joins outstanding threads; an unhandled scoped panic propagates after the join, never silently lost. `Send` is still required; scoped threads are still native OS threads.
+
+### Self-check
+
+What guarantee lets a scoped thread borrow a local that a `spawn`ed thread cannot?
+
+:::details Solution
+
+1. `thread::scope` joins every scoped thread before it returns, so no scoped thread outlives the scope call.
+2. The scope ends before the enclosing frame, so a borrow of a local in that frame stays valid for every scoped thread's whole life.
+3. `spawn` has no such guarantee — a detached thread may outlive the frame — so it demands `'static` owned captures instead.
+
+:::
+
+What do `'scope` and `'env` name, and how must they relate?
+
+:::details Solution
+
+1. `'scope` is the lifetime of the scope call; spawned closures and their captures must live at least this long, and the join handles carry it.
+2. `'env` is the lifetime of the data borrowed into the scope from the enclosing frame.
+3. `'env` must outlive `'scope`, so every borrow a scoped thread holds stays valid for the thread's whole life.
+
+:::
+
+Why is `Send` still required on a scoped closure, and when does `&T` satisfy it?
+
+:::details Solution
+
+1. The closure still travels to another thread, so it must be `Send` — scoping relaxes the capture lifetime, not the cross-thread transfer.
+2. A shared borrow `&T` is `Send` exactly when `T: Sync`, because several threads will hold shared views of the same `T`.
+3. `Vec<f64>` is `Sync`, so `&readings` crosses the boundary; the full `Sync` story is the `Send`/`Sync` page.
+
+:::
+
+Why does returning a `ScopedJoinHandle` from the scope fail, and what is the repair?
+
+:::details Solution
+
+1. The handle carries `'scope`, so letting it escape would allow joining a thread after the scope that bounds its lifetime has closed — a lifetime error.
+2. Repair: join inside the scope closure and return the owned result value.
+3. The owned value has no scope lifetime, so it escapes freely; the handle stays inside.
+
+:::
+
+You spawn a scoped thread that panics and never join it. What happens?
+
+:::details Solution
+
+1. The scope still joins that thread before returning — the automatic join runs on every path.
+2. Because the panic was not handled through `join`, the scope resumes it after joining, so the panic propagates out of `thread::scope`.
+3. It is never silently lost (unlike a detached `spawn`ed thread with a dropped handle), and the scope never returns while the thread runs.
+
+:::
+
+When do you choose a scope over `spawn`, and when do you choose neither?
+
+:::details Solution
+
+1. Choose a scope when workers borrow local data and all finish together — a parallel pass over a buffer you still own, with no clone or round trip.
+2. Choose `spawn` when work must outlive the caller — a background or detached task a scope cannot express.
+3. Choose neither for many small tasks: a work-stealing pool such as rayon is the right tool; scoped threads are still full OS threads.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: thread::scope](https://doc.rust-lang.org/std/thread/fn.scope.html) — the primary source: the scope guarantee, the automatic join, and the lifetime contract behind sections 2, 3 and 8.
+2. [std: Scope](https://doc.rust-lang.org/std/thread/struct.Scope.html) — the `Scope<'scope, 'env>` type and `spawn`'s bound, the shape read in section 3.
+3. [std: ScopedJoinHandle](https://doc.rust-lang.org/std/thread/struct.ScopedJoinHandle.html) — why the handle carries the scope lifetime and cannot escape, and its `join`.
+4. [std: thread module](https://doc.rust-lang.org/std/thread/index.html) — the threading model and the main-thread rule the scope builds on.
+5. [std: slice::split_at_mut](https://doc.rust-lang.org/std/primitive.slice.html#method.split_at_mut) — the disjoint mutable split behind section 6's writers.

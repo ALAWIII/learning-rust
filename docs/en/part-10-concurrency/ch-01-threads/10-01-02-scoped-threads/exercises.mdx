@@ -1,0 +1,510 @@
+---
+title: "Exercises: Scoped Threads"
+description: Six exercises on scope guarantees, borrowing a slice into a scoped thread, shared-read prediction, the double-writer rejection, an escaping handle, a borrowed parallel sum, and a two-phase read-then-write pipeline.
+page_id: 10.01.02 · exercises
+location: Part 10 · Concurrency → 1 · Threads
+tier: Intermediate
+Prerequisites: 10.01.02 lesson — Scoped Threads
+time: "~55 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Scoped Threads
+
+Six problems, rising difficulty: scope guarantees → borrowing a slice → shared-read prediction → the double-writer rejection → an escaping handle → a borrowed parallel sum → a two-phase pipeline.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. No program here may hang, and none does: the scope joins every thread for you, and every explicitly joined handle is joined.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented guarantee, or scheduler/implementation behavior):
+
+| # | Statement |
+| --- | --- |
+| 1 | A scoped thread may borrow a local variable from the enclosing frame |
+| 2 | `thread::scope` returns only after every scoped thread has finished |
+| 3 | A `ScopedJoinHandle` can be returned from the scope closure and joined later |
+| 4 | Scoped closures no longer need to be `Send` |
+| 5 | A scoped thread is a lighter-weight thread than a `spawn`ed one |
+
+:::details Hint
+
+Three statements are about what the scope guarantees; two are about what it does not change. Re-read sections 2, 3 and 7 of the lesson.
+
+:::
+
+:::details Solution
+
+1. True. The scope joins every thread before returning, so a borrow of a local stays valid for the thread's whole life — the defining guarantee.
+2. True. Documented: the scope joins all outstanding scoped threads before it returns, on every path.
+3. False. The handle carries the scope lifetime `'scope`, so it cannot escape the closure — a lifetime error. Join inside and return the owned value.
+4. False. The closure still crosses a thread boundary, so `Send` is still required; what relaxes is the `'static` capture bound, replaced by the scope lifetime.
+5. False. A scoped thread is the same native OS thread as a `spawn`ed one, with the same cost. Scoping changes lifetime proofs, not thread weight.
+
+Why it matters: every prediction below rests on separating the scope's lifetime guarantee from the unchanged cross-thread rules.
+
+:::
+
+## Exercise 2 ★ — Borrow the readings (syntax)
+
+Write a complete program that creates the canonical readings `vec![7.0, 21.5, -3.0]`, opens a `thread::scope`, spawns one scoped thread that borrows the readings (no `move`, no clone) and returns their sum, joins it inside the scope, and prints the sum. Then print the readings again to show they are still owned by `main`. Acceptance — exact output:
+
+```text
+25.5
+[7.0, 21.5, -3.0]
+```
+
+:::details Hint
+
+The scoped closure can capture `&readings` directly — the scope's join guarantee is what makes the borrow legal. Join inside the scope and let the `f64` escape.
+
+:::
+
+:::details Solution
+
+Reasoning: the worker only reads, so a shared borrow suffices; the scope proves the borrow valid because it joins the thread before `readings` could be used again. No ownership transfer is needed.
+
+Code:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total = thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let mut sum = 0.0;
+            for v in &readings {
+                sum += *v;
+            }
+            sum
+        });
+        handle.join().expect("worker panicked")
+    });
+    println!("{total}");
+    println!("{readings:?}");
+}
+```
+
+Notes:
+
+1. No `move` and no `clone()` appear — the closure borrows `readings`, and `main` still owns it after the scope.
+2. The joined `f64` escapes the scope as an owned value; the `ScopedJoinHandle` was joined inside and never left.
+3. The output is guaranteed: both prints run on the main thread after the scope closes.
+
+:::
+
+## Exercise 3 ★★ — Three readers, one buffer (prediction)
+
+Predict the output of this program, and state which orderings are guaranteed:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    thread::scope(|s| {
+        let sum = s.spawn(|| {
+            let mut t = 0.0;
+            for v in &readings {
+                t += *v;
+            }
+            t
+        });
+        let negatives = s.spawn(|| {
+            let mut n = 0;
+            for v in &readings {
+                if *v < 0.0 {
+                    n += 1;
+                }
+            }
+            n
+        });
+        let above_ten = s.spawn(|| {
+            let mut n = 0;
+            for v in &readings {
+                if *v > 10.0 {
+                    n += 1;
+                }
+            }
+            n
+        });
+        println!("sum {}", sum.join().expect("sum worker"));
+        println!("negatives {}", negatives.join().expect("negatives worker"));
+        println!("above 10 {}", above_ten.join().expect("above-ten worker"));
+    });
+}
+```
+
+Answer:
+
+1. The exact output.
+2. Why three threads may all borrow `readings` at once.
+3. Which orderings are guaranteed, and which are not.
+
+:::details Hint
+
+Shared borrows alias freely. The prints happen in a fixed sequence on the calling thread, each after its own `join`.
+
+:::
+
+:::details Solution
+
+Reasoning: all three closures capture `&readings`, a shared borrow; shared borrows may coexist, and `&Vec<f64>` is `Send` because `Vec<f64>` is `Sync`. The workers compute independently and may finish in any order, but the prints run in a fixed order on the calling thread.
+
+1. Expected output — guaranteed:
+
+```text
+sum 25.5
+negatives 1
+above 10 1
+```
+
+2. Three shared borrows of one buffer alias legally — aliasing XOR mutability permits any number of shared borrows. Across threads, the shared borrow is `Send` because the pointee is `Sync`.
+3. Guaranteed: the three printed lines appear in this order, because each `println!` runs after its `join` on the calling thread. Not guaranteed: the order the three workers start or finish in — the OS schedules that, and it is not observable from this output.
+
+Notes: the values are hand-derived — sum 25.5, one negative (`-3.0`), one value above 10 (`21.5`). No copy of the buffer was made; the readers borrowed it.
+
+:::
+
+## Exercise 4 ★★ — Two writers, one vector (error diagnosis)
+
+This program does not compile:
+
+```rust
+use std::thread;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    thread::scope(|s| {
+        s.spawn(|| {
+            for v in &mut readings {
+                *v *= 2.0;
+            }
+        });
+        s.spawn(|| {
+            for v in &mut readings {
+                *v *= 2.0;
+            }
+        });
+    });
+    println!("{readings:?}");
+}
+```
+
+1. Name the rule it breaks and the error code, and explain why the scope's join guarantee does not fix it.
+2. Give the repair using `split_at_mut`, and state the exact output.
+3. Name the generalization for more than two writers.
+
+:::details Hint
+
+Each closure captures `&mut readings`. Two mutable borrows of one location cannot coexist. Split the vector into two disjoint mutable slices first.
+
+:::
+
+:::details Solution
+
+1. Rule: both closures capture `&mut readings`, so two mutable borrows of the same vector would coexist — "cannot borrow as mutable more than once", E0499 (wording paraphrased and flagged). The scope's join guarantee bounds *when* threads end, not *what they alias while running*; two writers to one location is a data race regardless of joining.
+2. Repair — split into disjoint regions, one writer each:
+
+```rust
+use std::thread;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    thread::scope(|s| {
+        let (left, right) = readings.split_at_mut(2);
+        s.spawn(|| {
+            for v in left {
+                *v *= 2.0;
+            }
+        });
+        s.spawn(|| {
+            for v in right {
+                *v *= 2.0;
+            }
+        });
+    });
+    println!("{readings:?}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+3. `chunks_mut(n)` yields non-overlapping mutable slices, one per writer — the generalization of `split_at_mut` to any number of workers. The principle is unchanged: disjoint regions are not aliases, so each writer holds its own `&mut`.
+
+:::
+
+## Exercise 5 ★★★ — The handle that cannot leave (debugging)
+
+This program is meant to print `25.5`, but it does not compile. Find the bug, explain the rule, and fix it so the output is exactly `25.5`.
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let handle = thread::scope(|s| {
+        s.spawn(|| {
+            let mut sum = 0.0;
+            for v in &readings {
+                sum += *v;
+            }
+            sum
+        })
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+:::details Hint
+
+What is the scope closure's last expression? What type does the scope return, and what lifetime does that type carry?
+
+:::
+
+:::details Solution
+
+Reasoning: the scope closure's last expression is the `ScopedJoinHandle` returned by `s.spawn`, so `thread::scope` would return that handle. But a `ScopedJoinHandle` carries the scope lifetime `'scope` — it cannot outlive the scope, so binding it outside and joining it later is a lifetime error. The handle must be joined inside the scope; only the owned result may escape.
+
+Fix — join inside, return the value:
+
+```rust
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total = thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let mut sum = 0.0;
+            for v in &readings {
+                sum += *v;
+            }
+            sum
+        });
+        handle.join().expect("worker panicked")
+    });
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+Notes:
+
+1. The owned `f64` has no scope lifetime, so it escapes freely; the handle stays inside and is joined there.
+2. This is the same boundary rule as every other borrow rejection: a type carrying a lifetime cannot outlive it. The scope is not special — it just makes the lifetime visible on the handle.
+3. If you need several results, join them all inside and return a tuple or vector of owned values; never return the handles.
+
+:::
+
+## Exercise 6 ★★★ — A borrowed parallel sum (abstraction)
+
+Design `fn parallel_sum(data: &[i32], workers: usize) -> i64`. Requirements:
+
+1. Take the data by shared borrow — no clone of the buffer, no `to_vec()`.
+2. Clamp `workers` to at least 1; empty input returns 0 without spawning.
+3. Use `thread::scope` and `chunks`, giving each worker a borrowed slice.
+4. Join every handle inside the scope and return the folded total.
+
+Acceptance table:
+
+| # | Input | workers | Result |
+| --- | --- | --- | --- |
+| 1 | `1..=100` collected | 4 | 5050 |
+| 2 | `1..=100` collected | 1 | 5050 |
+| 3 | empty slice | 4 | 0 |
+| 4 | `&[7]` | 4 | 7 |
+| 5 | `1..=100` collected | 0 | 5050 |
+
+Several chunking policies are valid; document yours. Then answer: what did this signature drop compared with the previous page's `parallel_sum(data: Vec<i32>, ...)`, and what made that possible?
+
+:::details Hint
+
+`chunks` panics on a chunk size of 0 — guard the empty case first. A chunk size of `(len + workers - 1) / workers` rounds up. Each scoped closure borrows its chunk; no `move` of owned data is needed.
+
+:::
+
+:::details Solution
+
+Reasoning: the scope joins every worker before returning, so each worker may borrow a slice of `data` for the scope's lifetime. The edge cases are the design: empty input returns before any chunking (because `chunks(0)` panics), and rounding the chunk size up keeps the crew at or below the requested size.
+
+Code:
+
+```rust
+use std::thread;
+
+fn parallel_sum(data: &[i32], workers: usize) -> i64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let workers = workers.max(1);
+    let chunk_size = (data.len() + workers - 1) / workers;
+    thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in data.chunks(chunk_size) {
+            handles.push(s.spawn( move || {
+                let mut sum: i64 = 0;
+                for v in chunk {
+                    sum += i64::from(*v);
+                }
+                sum
+            }));
+        }
+        let mut total: i64 = 0;
+        for handle in handles {
+            total += handle.join().expect("worker panicked");
+        }
+        total
+    })
+}
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    println!("{}", parallel_sum(&data, 4));
+    println!("{}", parallel_sum(&data, 1));
+    println!("{}", parallel_sum(&[], 4));
+    println!("{}", parallel_sum(&[7], 4));
+    println!("{}", parallel_sum(&data, 0));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+5050
+5050
+0
+7
+5050
+```
+
+Notes:
+
+1. Row 4: `chunk_size` is `(1 + 3) / 4`, which is 1 — one worker, one chunk. Row 5: the clamp turns 0 into 1 before any arithmetic.
+2. The signature dropped the owned `Vec<i32>` parameter for a shared `&[i32]`, and dropped every `to_vec()` copy. The scope's join guarantee is what made borrowing legal — the previous page needed owned chunks because `spawn` demanded `'static`.
+3. The `i64` accumulator with `i64::from(*v)` widening means the sum cannot overflow for any slice whose length fits memory.
+4. Valid variants: `chunks_mut` is not needed here (read-only); a fixed chunk size with the crew derived from the length also works. What is not valid: `chunks(0)` on empty input, or returning the handles out of the scope.
+
+:::
+
+## Exercise 7 ★★★★ — Read, then write, in phases (integrated, open-ended)
+
+Build a two-phase pipeline over the canonical readings using two scopes. Phase 1 opens a scope with three reader threads that borrow the readings and compute, respectively, the sum, the count of negatives, and the count of values above 10; print them in that order. Phase 2 opens a second scope with one writer thread that borrows the readings mutably and doubles every value in place. Then print the doubled readings and their new sum. Acceptance — exact output:
+
+```text
+before: sum 25.5 negatives 1 above 10 1
+doubled [14.0, 43.0, -6.0]
+after: sum 51
+```
+
+Explain why the reads and the write must be in separate scopes, and name what would go wrong if you tried to run a reader and the writer in the same scope.
+
+:::details Hint
+
+Phase 1 holds shared borrows; phase 2 holds a mutable borrow. Aliasing XOR mutability forbids them coexisting. Two scopes sequence the phases: the first closes (and joins its readers) before the second opens.
+
+:::
+
+:::details Solution
+
+Reasoning: the readers hold `&readings` and the writer holds `&mut readings`; those cannot coexist. Two scopes sequence the phases — the first scope joins all readers before it returns, ending the shared borrows, so the second scope can take the mutable borrow. The owned results of phase 1 escape the first scope and print before phase 2 begins.
+
+Code:
+
+```rust
+use std::thread;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+
+    let (sum, negatives, above_ten) = thread::scope(|s| {
+        let sum = s.spawn(|| {
+            let mut t = 0.0;
+            for v in &readings {
+                t += *v;
+            }
+            t
+        });
+        let negatives = s.spawn(|| {
+            let mut n = 0;
+            for v in &readings {
+                if *v < 0.0 {
+                    n += 1;
+                }
+            }
+            n
+        });
+        let above_ten = s.spawn(|| {
+            let mut n = 0;
+            for v in &readings {
+                if *v > 10.0 {
+                    n += 1;
+                }
+            }
+            n
+        });
+        (
+            sum.join().expect("sum worker"),
+            negatives.join().expect("negatives worker"),
+            above_ten.join().expect("above-ten worker"),
+        )
+    });
+    println!("before: sum {sum} negatives {negatives} above 10 {above_ten}");
+
+    thread::scope(|s| {
+        s.spawn(|| {
+            for v in &mut readings {
+                *v *= 2.0;
+            }
+        });
+    });
+    println!("doubled {readings:?}");
+
+    let after: f64 = readings.iter().sum();
+    println!("after: sum {after}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+before: sum 25.5 negatives 1 above 10 1
+doubled [14.0, 43.0, -6.0]
+after: sum 51
+```
+
+Notes:
+
+1. The reads and the write are in separate scopes because aliasing XOR mutability forbids a shared and a mutable borrow coexisting. The first scope joins its readers before returning, so the shared borrows end before the second scope takes `&mut readings`.
+2. If a reader and the writer ran in the same scope, the checker would reject it: the reader's `&readings` and the writer's `&mut readings` would overlap — E0502, the shared-versus-mutable conflict, not a runtime race the scope could prevent.
+3. The phase-1 results escape the first scope as an owned tuple; the writer is auto-joined at the end of the second scope, so `readings` is safe to print afterwards.
+4. Valid variants: compute the after-sum on another scoped thread instead of `iter().sum()`; fold the readers' results into a struct. The invariant across designs: the shared-read phase fully completes before the mutable-write phase begins, and no buffer is ever copied.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate the scope's lifetime guarantee from the unchanged cross-thread `Send`/`Sync` rules;
+- [ ] borrow a local slice into a scoped thread and keep ownership afterwards;
+- [ ] predict the output of several readers sharing one buffer and name the guaranteed orderings;
+- [ ] name the E0499 double-writer rejection and repair it with `split_at_mut` or `chunks_mut`;
+- [ ] debug an escaping `ScopedJoinHandle` down to the join-inside-return-value fix;
+- [ ] build a borrowed parallel sum with honest empty, single, and zero-worker edges; and
+- [ ] sequence a shared-read phase before a mutable-write phase with two scopes, explaining why they cannot share one.
