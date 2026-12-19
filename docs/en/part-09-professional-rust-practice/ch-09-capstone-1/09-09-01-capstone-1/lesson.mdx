@@ -1,0 +1,860 @@
+---
+title: Capstone 1
+description: A two-crate workspace that upgrades the log analyzer into a documented, serialized, file-reading, clap-driven tool with tracing, tests, and a CI gate list.
+page_id: 09.09.01
+location: Part 9 · Professional Rust Practice → 9 · Capstone 1
+tier: Intermediate
+Prerequisites: 09.08.01 — Performance Basics
+time: "~75 min lesson + ~90 min exercises"
+format: A complete multi-file workspace — you assemble, test, and review the capstone
+---
+
+# Capstone 1
+
+This page assembles Part 09 into one tool. The log analyzer you built earlier becomes a
+two-crate workspace: a core library that parses and reports, and a CLI shell that owns the
+command line, the filesystem, the subscriber, and the error seam. Every professional habit
+from this Part is present — API design, documentation, tracing, serialization, file input,
+dependency policy, argument parsing, and a measurement-aware release profile. The capstone
+is not a replacement of the running project; it is an upgrade. The parse messages, the
+skip-and-report policy, and the canonical fixture counts survive exactly.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Assemble a virtual workspace with a core library and a CLI binary, using inherited package fields and dependency declarations.
+2. Keep the library-versus-application split: the core instruments and computes; the CLI installs the subscriber, reads files, and owns the error seam.
+3. Gate optional serde support behind a feature named `serde`, and enable it from the CLI.
+4. Write a three-layer test suite — unit, integration, and doc — plus CLI parse tests.
+5. Render both a deterministic text report and a JSON summary from the same core data.
+6. Read a CI gate list and explain what each gate protects.
+
+:::note What you will run
+
+This page prints every file of a complete workspace. Create the files as shown, then run
+`cargo test` — that is the only command reminder here. Other commands appear in reference
+tables, never as steps. The workspace is snippet-based: no starter crate folders are
+emitted. Where a number depends on the clock or the environment, the page flags it; the
+fixture counts and report messages are guaranteed.
+
+:::
+
+## 1. Why a capstone is a contract, not a pile of features
+
+A capstone is not "everything you learned, thrown together." It is a small system whose
+parts have explicit contracts. The core library promises parsing and reporting; it does not
+promise to read files, parse arguments, or install a subscriber. The CLI promises to
+orchestrate; it does not promise to re-implement parsing. The workspace promises one
+lockfile, one target directory, and inherited policy. The CI promises that formatting,
+lints, tests, docs, and advisories are checked before merge.
+
+| # | Contract | Owner |
+| --- | --- | --- |
+| 1 | Parse messages and skip-and-report policy | core library |
+| 2 | Deterministic report ordering | core library |
+| 3 | Argument grammar and defaults | CLI |
+| 4 | File input and fixture fallback | CLI |
+| 5 | Subscriber installation and filter | CLI |
+| 6 | Optional serde capability | core feature, enabled by CLI |
+| 7 | Lockfile, MSRV, resolver | workspace root |
+| 8 | Formatting, lints, tests, docs, audit | CI |
+
+The upgrade rule from the ownership pages still holds: mapping tables plus method-level
+before/after plus a standalone demo. This page is the standalone demo. The canonical P4
+fixture still yields seven entries and one failure at line eight; every parse message is
+preserved byte for byte.
+
+## 2. Mental model: the workspace architecture
+
+The workspace has two members. The core library is reusable and testable without a
+terminal. The CLI is a thin shell around it.
+
+```mermaid
+flowchart LR
+    A["c1-cli binary"] --> B["c1-core library"]
+    A --> C["clap"]
+    A --> D["tracing-subscriber"]
+    A --> E["std fs and io"]
+    B --> F["serde optional"]
+    B --> G["thiserror"]
+    B --> H["tracing"]
+```
+
+| # | Layer | Responsibility | Does not do |
+| --- | --- | --- | --- |
+| 1 | `c1-core` | types, parsing, reporting, serde feature | read files, parse argv, install subscriber |
+| 2 | `c1-cli` | argv, file input, subscriber, error seam | re-implement parsing |
+| 3 | workspace root | inheritance, lockfile, resolver, MSRV | contain a package |
+| 4 | CI | gates over the whole workspace | replace local testing |
+
+The dependency direction is one-way: the CLI depends on the core, never the reverse. That
+is what makes the core reusable and the CLI replaceable. The tracing page's rule is
+visible in the graph: the core depends on `tracing` and instruments; only the CLI depends
+on `tracing-subscriber` and installs.
+
+## 3. The workspace manifest and policy
+
+File tree:
+
+```sh
+c1-log-tool/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── c1-core/
+│   ├── Cargo.toml
+│   ├── src/lib.rs
+│   └── tests/report.rs
+├── c1-cli/
+│   ├── Cargo.toml
+│   └── src/main.rs
+└── .github/workflows/ci.yml
+```
+
+Root `Cargo.toml`:
+
+```toml
+[workspace]
+members = ["c1-core", "c1-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+c1-core = { path = "c1-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+```
+
+`rust-toolchain.toml`:
+
+```toml
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+```
+
+The root is virtual: no `[package]`, so it publishes nothing. Members inherit version,
+edition, and MSRV. The resolver is 3, MSRV-aware. The lockfile is committed at the root
+because this is an application workspace. The dependency declarations are the single
+source of truth; members reference them with `workspace = true`.
+
+## 4. c1-core: domain types and parsing
+
+`c1-core/Cargo.toml`:
+
+```toml
+[package]
+name = "c1-core"
+description = "Core parsing and reporting for the capstone log tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json"]
+```
+
+The `serde` feature is named as the API Guidelines recommend. It is on by default so the
+test suite exercises it, but a downstream user who only wants parsing can disable defaults.
+The `dep:` syntax suppresses the implicit feature and keeps the capability name explicit.
+
+`c1-core/src/lib.rs`:
+
+```rust
+//! Core parsing and reporting for the capstone log tool.
+//!
+//! The core is reusable: it parses text, reports deterministically, and
+//! optionally serializes. It does not read files, parse arguments, or
+//! install a tracing subscriber.
+//!
+//! # Examples
+//!
+//! ```
+//! let report = c1_core::Report::analyze(c1_core::FIXTURE);
+//! assert_eq!(report.entries.len(), 7);
+//! assert_eq!(report.failures.len(), 1);
+//! assert_eq!(report.failures[0].line, 8);
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+/// The bundled fixture, preserving the canonical counts.
+pub const FIXTURE: &str = "2026-01-01T00:00:00Z TRACE auth start\n\
+                           2026-01-01T00:00:01Z DEBUG cache warm\n\
+                           2026-01-01T00:00:02Z INFO auth ok\n\
+                           2026-01-01T00:00:03Z WARN disk low\n\
+                           2026-01-01T00:00:04Z ERROR cache fail\n\
+                           2026-01-01T00:00:05Z INFO db ready\n\
+                           \n\
+                           2026-01-01T00:00:06Z BOGUS db odd\n\
+                           2026-01-01T00:00:07Z WARN disk retry\n";
+
+/// Severity level. Declaration order is severity order.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    /// Parses an uppercase level tag.
+    pub fn parse(tag: &str) -> Option<Level> {
+        match tag {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+
+    /// Returns the uppercase tag.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Trace => "TRACE",
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+/// One parsed log entry.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub level: Level,
+    pub service: String,
+    pub message: String,
+}
+
+/// A parse failure. Messages are preserved byte for byte.
+#[derive(Debug, thiserror::Error)]
+pub enum ParseError {
+    #[error("empty line")]
+    EmptyLine,
+    #[error("expected: TIMESTAMP LEVEL SERVICE MESSAGE")]
+    Shape,
+    #[error("unknown level")]
+    UnknownLevel,
+}
+
+/// Parses one non-blank line into an entry.
+pub fn parse_entry(line: &str) -> Result<Entry, ParseError> {
+    if line.trim().is_empty() {
+        return Err(ParseError::EmptyLine);
+    }
+    let mut parts = line.split_whitespace();
+    let _timestamp = parts.next().ok_or(ParseError::Shape)?;
+    let level = parts.next().ok_or(ParseError::Shape)?;
+    let service = parts.next().ok_or(ParseError::Shape)?;
+    let message = parts.next().ok_or(ParseError::Shape)?;
+    let level = Level::parse(level).ok_or(ParseError::UnknownLevel)?;
+    Ok(Entry {
+        level,
+        service: service.to_string(),
+        message: message.to_string(),
+    })
+}
+
+/// One rejected line, with its 1-based line number.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub line: usize,
+    pub message: String,
+}
+
+/// A deterministic report: entries and failures.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Default)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub failures: Vec<Failure>,
+}
+
+/// A short JSON-friendly summary.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug)]
+pub struct Summary {
+    pub entries: usize,
+    pub failures: usize,
+}
+
+impl Report {
+    /// Analyzes text with the skip-and-report policy.
+    ///
+    /// Blank lines are skipped silently. Malformed non-blank lines are
+    /// recorded as failures with their 1-based line numbers.
+    #[tracing::instrument(skip(text))]
+    pub fn analyze(text: &str) -> Report {
+        let mut report = Report::default();
+        for (index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let number = index + 1;
+            match parse_entry(line) {
+                Ok(entry) => report.entries.push(entry),
+                Err(e) => report.failures.push(Failure {
+                    line: number,
+                    message: e.to_string(),
+                }),
+            }
+        }
+        report
+    }
+
+    /// Counts entries per level, in severity order.
+    pub fn level_counts(&self) -> Vec<(Level, usize)> {
+        let levels = [Level::Trace, Level::Debug, Level::Info, Level::Warn, Level::Error];
+        levels
+            .into_iter()
+            .map(|level| {
+                let count = self.entries.iter().filter(|e| e.level == level).count();
+                (level, count)
+            })
+            .collect()
+    }
+
+    /// Counts entries per service, in sorted service order.
+    pub fn service_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.service.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Renders the deterministic text report.
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        writeln!(out, "entries {}", self.entries.len()).expect("write to String");
+        writeln!(out, "failures {}", self.failures.len()).expect("write to String");
+        for failure in &self.failures {
+            writeln!(out, "line {}: {}", failure.line, failure.message).expect("write to String");
+        }
+        for (level, count) in self.level_counts() {
+            writeln!(out, "level {} {}", level.as_str(), count).expect("write to String");
+        }
+        for (service, count) in self.service_counts() {
+            writeln!(out, "service {} {}", service, count).expect("write to String");
+        }
+        out
+    }
+
+    /// Returns the short summary.
+    pub fn summary(&self) -> Summary {
+        Summary {
+            entries: self.entries.len(),
+            failures: self.failures.len(),
+        }
+    }
+
+    /// Renders the JSON summary when the serde feature is enabled.
+    #[cfg(feature = "serde")]
+    pub fn render_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&self.summary())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_counts() {
+        let report = Report::analyze(FIXTURE);
+        assert_eq!(report.entries.len(), 7);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].line, 8);
+        assert_eq!(report.failures[0].message, "unknown level");
+    }
+
+    #[test]
+    fn blank_lines_are_skipped() {
+        let report = Report::analyze("\n\n");
+        assert!(report.entries.is_empty());
+        assert!(report.failures.is_empty());
+    }
+
+    #[test]
+    fn unknown_level_is_reported() {
+        let report = Report::analyze("2026-01-01T00:00:00Z BOGUS db odd\n");
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].message, "unknown level");
+    }
+}
+```
+
+The core owns its entries as `String`s. The zero-copy `Cow` shape from the borrowed-or-owned
+page remains the parsing upgrade when entries are consumed immediately; this capstone owns
+them because the serialized report outlives the input buffer. That is a deliberate storage
+decision, not a reversal. The blank-line policy is explicit: blank lines are skipped, so
+the canonical fixture has exactly one failure, at line eight.
+
+## 5. c1-core: reporting and serialization
+
+The report has two renderings from the same data. `render_text` is deterministic: entries
+and failures counts, each failure with its line number, level counts in severity order,
+service counts in sorted order. `render_json` returns a short summary when the serde
+feature is enabled. The full report also derives `Serialize` and `Deserialize`, so a
+consumer can round-trip the whole structure.
+
+`c1-core/tests/report.rs`:
+
+```rust
+use c1_core::{Report, FIXTURE};
+
+#[test]
+fn canonical_fixture_report() {
+    let report = Report::analyze(FIXTURE);
+    assert_eq!(report.entries.len(), 7);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].line, 8);
+
+    let text = report.render_text();
+    assert!(text.contains("entries 7"));
+    assert!(text.contains("failures 1"));
+    assert!(text.contains("line 8: unknown level"));
+    assert!(text.contains("level TRACE 1"));
+    assert!(text.contains("service auth 2"));
+}
+
+#[test]
+fn json_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    let report = Report::analyze(FIXTURE);
+    let json = serde_json::to_string(&report)?;
+    let back: Report = serde_json::from_str(&json)?;
+    assert_eq!(back.entries.len(), 7);
+    assert_eq!(back.failures.len(), 1);
+    assert_eq!(back.failures[0].line, 8);
+    Ok(())
+}
+```
+
+The integration test links the library as an external crate, so it sees only the public
+API. The doc example in `lib.rs` is the third layer. Together with the unit tests inside
+the module, that is the three-layer suite the testing pages established.
+
+## 6. c1-cli: argument grammar and input selection
+
+`c1-cli/Cargo.toml`:
+
+```toml
+[package]
+name = "c1-cli"
+description = "Capstone 1 log analyzer CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+c1-core = { workspace = true, features = ["serde"] }
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+```
+
+The CLI enables the core's `serde` feature because it emits JSON. It owns clap and the
+subscriber; the core does not.
+
+`c1-cli/src/main.rs`:
+
+```rust
+use clap::Parser;
+use std::path::PathBuf;
+use tracing::{info, info_span};
+
+/// Analyze a log file and print a deterministic report.
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// Log file to analyze; uses the bundled fixture when absent.
+    #[arg(short, long)]
+    path: Option<PathBuf>,
+
+    /// Emit a JSON summary instead of the text report.
+    #[arg(long)]
+    json: bool,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+
+    let args = Args::parse();
+    let span = info_span!("analyze");
+    let _guard = span.enter();
+
+    let text = match args.path {
+        Some(path) => {
+            info!(path = %path.display(), "reading file");
+            std::fs::read_to_string(path)?
+        }
+        None => {
+            info!("using bundled fixture");
+            c1_core::FIXTURE.to_string()
+        }
+    };
+
+    let report = c1_core::Report::analyze(&text);
+    info!(
+        entries = report.entries.len(),
+        failures = report.failures.len(),
+        "analysis finished"
+    );
+
+    if args.json {
+        println!("{}", report.render_json()?);
+    } else {
+        print!("{}", report.render_text());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_parse() {
+        let args = Args::try_parse_from(["c1-cli"]).unwrap();
+        assert!(args.path.is_none());
+        assert!(!args.json);
+    }
+
+    #[test]
+    fn json_flag_parses() {
+        let args = Args::try_parse_from(["c1-cli", "--json"]).unwrap();
+        assert!(args.json);
+    }
+
+    #[test]
+    fn path_parses() {
+        let args = Args::try_parse_from(["c1-cli", "--path", "input.log"]).unwrap();
+        assert_eq!(args.path.unwrap().to_str().unwrap(), "input.log");
+    }
+}
+```
+
+The subscriber writes to stderr, so the report on stdout stays clean. The filter falls
+back to `info` when `RUST_LOG` is unset, so a plain run is deterministic. The error seam is
+`Box<dyn Error>`: file errors, parse errors, and serialization errors unify through `?`.
+The CLI parse tests use `try_parse_from`, so the grammar is checked without spawning a
+process.
+
+## 7. c1-cli: tracing and the error seam
+
+The tracing page's library-versus-application rule is visible in the code. The core
+instruments `Report::analyze` with `#[tracing::instrument]`; it never installs a
+subscriber. The CLI installs the formatter subscriber once, with an `EnvFilter` and a
+stderr writer. The span guard is named, so the context lives to the end of `main`.
+
+| # | Concern | Owner | Mechanism |
+| --- | --- | --- | --- |
+| 1 | Instrumentation | core | `#[tracing::instrument]` |
+| 2 | Subscriber installation | CLI | `fmt().with_env_filter(...).init()` |
+| 3 | Filter policy | CLI | `RUST_LOG`, fallback `info` |
+| 4 | Output channel | CLI | stderr writer |
+| 5 | Error unification | CLI | `Box<dyn Error>` plus `?` |
+| 6 | Typed parse errors | core | `thiserror` enum |
+
+The typed-to-opaque seam is one `?` wide. The core returns `ParseError`; the CLI's `main`
+returns `Box<dyn Error>`. The blanket `From` for `Error + Send + Sync + 'static` makes the
+conversion work. The core's error messages are preserved because `thiserror` generates
+`Display` from the attributes.
+
+## 8. Tests: three layers plus CLI parsing
+
+The test suite has four parts:
+
+| # | Layer | Location | Checks |
+| --- | --- | --- | --- |
+| 1 | Unit | `c1-core/src/lib.rs` | fixture counts, blank policy, unknown level |
+| 2 | Integration | `c1-core/tests/report.rs` | public API, text report, JSON round trip |
+| 3 | Doc | `c1-core/src/lib.rs` doc example | public API from an external crate |
+| 4 | CLI parse | `c1-cli/src/main.rs` | defaults, flags, path parsing |
+
+`cargo test` runs all of them. The integration test is an external crate, so it cannot
+reach private helpers. The doc example is compiled and run against the public API. The CLI
+parse tests use `try_parse_from`, so they do not depend on the process arguments.
+
+The canonical fixture is the acceptance anchor: seven entries, one failure at line eight,
+level counts TRACE 1 / DEBUG 1 / INFO 2 / WARN 2 / ERROR 1, service counts auth 2 / cache 2 /
+db 1 / disk 2. Those numbers are computed from the fixture, not hardcoded in the report.
+
+## 9. Docs and CI gates
+
+The core has crate-level documentation with a doc example, and every public item has a doc
+comment. The CLI's argument doc comments become help text. The CI workflow checks the
+whole workspace:
+
+`.github/workflows/ci.yml`:
+
+```yaml
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt clippy
+      - name: Set default toolchain
+        run: rustup default 1.100.1
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Doc
+        run: cargo doc --workspace --no-deps
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit
+        run: cargo audit
+```
+
+| # | Gate | Protects |
+| --- | --- | --- |
+| 1 | `cargo fmt --check` | consistent layout |
+| 2 | `cargo clippy -- -D warnings` | idiom and likely-bug lints |
+| 3 | `cargo test --workspace` | unit, integration, doc, CLI parse |
+| 4 | `cargo doc --workspace --no-deps` | documentation builds |
+| 5 | `cargo audit` | known advisories in the lockfile |
+| 6 | `cargo deny check` | policy: licenses, bans, sources; requires a `deny.toml` |
+
+The deny gate is named but not enabled in this minimal workflow because it needs a policy
+file. Publishing to crates.io stays a reading shape until the release-engineering page.
+The workflow's action versions are spot-checks; the gates are the contract.
+
+## 10. Running the tool and acceptance traces
+
+Commands belong in a reference table:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo run -p c1-cli` | text report from the bundled fixture |
+| 2 | `cargo run -p c1-cli -- --json` | JSON summary from the fixture |
+| 3 | `cargo run -p c1-cli -- --path input.log` | analyze a file |
+| 4 | `cargo run -p c1-cli -- --help` | generated help |
+| 5 | `RUST_LOG=debug cargo run -p c1-cli` | debug diagnostics on stderr |
+
+Expected stdout for the plain run:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+level TRACE 1
+level DEBUG 1
+level INFO 2
+level WARN 2
+level ERROR 1
+service auth 2
+service cache 2
+service db 1
+service disk 2
+```
+
+Expected stdout for `--json`:
+
+```text
+{"entries":7,"failures":1}
+```
+
+Diagnostics go to stderr, so stdout is the report contract. The JSON summary is a new
+surface; the text report and every parse message are unchanged. The full report also
+round-trips through serde, as the integration test proves.
+
+## 11. Engineering notes
+
+Keep the core pure. It takes `&str` and returns data; it does not read files, parse
+arguments, or install a subscriber. That is what makes it testable without a terminal and
+reusable behind another shell. The CLI is the orchestration layer: argv, filesystem,
+subscriber, error seam.
+
+Keep the report deterministic. Level counts use severity order; service counts use sorted
+order. A consumer comparing whole text can rely on that. The JSON summary is a separate
+surface; do not let its key order become a contract unless you pin it.
+
+Keep the feature additive. The core's `serde` feature enables serialization; disabling
+defaults removes it. The CLI enables it because it emits JSON. A downstream user who only
+wants parsing can disable defaults and pay for nothing extra.
+
+Keep the lockfile committed. This is an application workspace; reproducible builds matter.
+The CI uses the pinned toolchain and checks the whole workspace. The audit gate reads the
+lockfile against the advisory database; the deny gate is a policy decision to add once a
+`deny.toml` exists.
+
+The deeper material stays where it belongs: concurrency-based speedups are Part 10, async
+I/O is Part 11, and release engineering at depth is Part 14. This capstone is the
+professional-practice baseline they build on.
+
+## 12. Common misconceptions
+
+:::warning The core should read the file so the CLI is thinner
+
+Reading files is I/O policy, not parsing. Putting it in the core makes the core untestable
+without a filesystem and couples it to one input source. The CLI reads; the core analyzes
+`&str`.
+
+:::
+
+:::warning The library should install the subscriber so logs appear
+
+A library instruments; the application installs. Installing in the core conflicts with any
+application that chooses its own subscriber. The core depends on `tracing`; only the CLI
+depends on `tracing-subscriber`.
+
+:::
+
+:::warning Optional serde means the test suite cannot use it
+
+The feature is on by default, so `cargo test` exercises it. A downstream user can disable
+defaults. Optional is a capability gate, not a ban on testing.
+
+:::
+
+:::warning The JSON summary replaces the text report
+
+It is an additional surface. The text report and every parse message are preserved. A
+consumer that reads the text report keeps working; a consumer that wants JSON opts in.
+
+:::
+
+:::warning Blank lines should be reported as failures
+
+The canonical fixture has one failure at line eight. Blank lines are skipped silently;
+malformed non-blank lines are reported. The policy is explicit and tested.
+
+:::
+
+:::warning CI gates are optional polish
+
+They are the contract that keeps the workspace honest: formatting, lints, tests, docs, and
+advisories. A capstone without gates is a demo, not a professional baseline.
+
+:::
+
+## 13. Summary
+
+Capstone 1 is a two-crate workspace: `c1-core` parses and reports; `c1-cli` owns argv, file
+input, the subscriber, and the error seam. The workspace root inherits version, edition,
+MSRV, and dependency declarations, and commits one lockfile. The core's `serde` feature is
+additive and named as the API Guidelines recommend; the CLI enables it.
+
+The core preserves the canonical fixture counts and every parse message. Blank lines are
+skipped; malformed non-blank lines are reported with 1-based line numbers. The text report
+is deterministic; the JSON summary is an additional surface. The full report round-trips
+through serde. The test suite has unit, integration, doc, and CLI parse layers. The CI
+checks formatting, lints, tests, docs, and advisories.
+
+The professional-practice baseline is now assembled: API design, documentation, tracing,
+serialization, file input, dependency policy, argument parsing, and measurement-aware
+release profiles. The next Parts build on it with concurrency, async, and deeper
+engineering.
+
+### Self-check
+
+Why does the core take `&str` instead of reading a file?
+
+:::details Solution
+
+1. Parsing is pure computation; file reading is I/O policy.
+2. Keeping I/O out of the core makes it testable without a filesystem and reusable behind another shell.
+3. The CLI owns file input and the fixture fallback.
+
+:::
+
+Why does only the CLI depend on `tracing-subscriber`?
+
+:::details Solution
+
+1. A library instruments; the application installs the subscriber.
+2. Installing in the core would conflict with an application's own subscriber choice.
+3. The core depends on `tracing` and uses `#[instrument]`; the CLI installs the formatter.
+
+:::
+
+What does the core's `serde` feature do, and why is it on by default?
+
+:::details Solution
+
+1. It enables `serde` and `serde_json` and the serialization derives and methods.
+2. It is on by default so the test suite exercises it.
+3. A downstream user can disable defaults to remove the capability; features are additive.
+
+:::
+
+Why are blank lines skipped rather than reported?
+
+:::details Solution
+
+1. The canonical fixture has one failure at line eight; blank lines are not failures.
+2. The policy is explicit: skip blank lines, report malformed non-blank lines.
+3. The unit test `blank_lines_are_skipped` pins the policy.
+
+:::
+
+What are the four test layers in this capstone?
+
+:::details Solution
+
+1. Unit tests inside the core module.
+2. Integration tests in `c1-core/tests/report.rs`, linking the public API.
+3. A doc example in the core's crate-level documentation.
+4. CLI parse tests using `try_parse_from`.
+
+:::
+
+What does the audit gate check, and what does the deny gate add?
+
+:::details Solution
+
+1. `cargo audit` reads `Cargo.lock` against the RustSec advisory database.
+2. `cargo deny check` adds policy: licenses, bans, and sources.
+3. The deny gate requires a `deny.toml` policy file, so it is named but not enabled in the minimal workflow.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Cargo Book](https://doc.rust-lang.org/cargo/) — workspaces, inheritance, features, lockfiles, and the bench profile.
+- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the checklist this capstone's API and feature policy follow.
+- [tracing](https://docs.rs/tracing/latest/tracing/) — instrumentation, spans, and the library-versus-executable rule.
+- [serde](https://docs.rs/serde/latest/serde/) — the data-structure/format split and the derive feature.
+- [clap](https://docs.rs/clap/latest/clap/) — the derive parser, defaults, and `try_parse_from`.

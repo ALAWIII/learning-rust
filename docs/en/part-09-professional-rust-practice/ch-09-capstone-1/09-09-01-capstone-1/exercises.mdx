@@ -1,0 +1,351 @@
+---
+title: "Exercises: Capstone 1"
+description: Eight exercises on the capstone workspace — layer contracts, fixture prediction, feature unification, subscriber placement, serde round trips, pure-core refactoring, and a level filter.
+page_id: 09.09.01 · exercises
+location: Part 9 · Professional Rust Practice → 9 · Capstone 1
+tier: Intermediate
+Prerequisites: 09.09.01 lesson — Capstone 1
+time: "~90 min"
+format: Workspace exercises — every changed file is printed inline
+---
+
+# Exercises: Capstone 1
+
+Eight problems, rising difficulty: layer recall, fixture prediction, core test syntax,
+feature unification, subscriber-placement diagnosis, serde round-trip debugging,
+pure-core refactoring, and a level filter with tests.
+
+:::note How to work
+
+Use the workspace printed in the lesson. Run `cargo test` to check your work. Where an
+exercise changes files, the changed files are printed inline; unchanged files stay as the
+lesson printed them. Expected output is given in `text` blocks where a program is involved.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which layer owns it? (comprehension)
+
+For each responsibility, name the owner and give a one-line reason.
+
+| # | Responsibility |
+| --- | --- |
+| 1 | Parse messages and skip-and-report policy |
+| 2 | Argument grammar and defaults |
+| 3 | Subscriber installation and filter |
+| 4 | Optional serde capability |
+| 5 | Lockfile, MSRV, resolver |
+
+:::details Hint
+
+The lesson's contract table maps each responsibility to one owner. The core computes; the
+CLI orchestrates; the workspace coordinates.
+
+:::
+
+:::details Solution
+
+1. `c1-core` — parsing and reporting are the core's contract; messages are preserved.
+2. `c1-cli` — argv is orchestration policy, not parsing.
+3. `c1-cli` — a library instruments; the application installs the subscriber.
+4. `c1-core` feature, enabled by the CLI — the capability lives in the core; the CLI chooses it.
+5. Workspace root — inheritance, lockfile, resolver, and MSRV are centralized.
+
+Why it matters: the one-way dependency direction is what makes the core reusable and the
+CLI replaceable.
+
+:::
+
+## Exercise 2 ★ — Predict the fixture (prediction)
+
+Using the lesson's `FIXTURE`, predict:
+
+| # | Question |
+| --- | --- |
+| 1 | Number of entries |
+| 2 | Number of failures |
+| 3 | The failure's line number and message |
+| 4 | Level counts in severity order |
+| 5 | Service counts in sorted order |
+
+:::details Hint
+
+Blank lines are skipped. Malformed non-blank lines are reported with 1-based line numbers.
+Level order is declaration order; service order is sorted.
+
+:::
+
+:::details Solution
+
+1. 7 entries.
+2. 1 failure.
+3. Line 8, `unknown level`.
+4. TRACE 1, DEBUG 1, INFO 2, WARN 2, ERROR 1.
+5. auth 2, cache 2, db 1, disk 2.
+
+Notes: the blank line at line 7 is skipped, not reported. The `BOGUS` line at line 8 is the
+only failure. The counts are computed from the fixture, not hardcoded.
+
+:::
+
+## Exercise 3 ★★ — Add a core unit test (syntax)
+
+Add a unit test to `c1-core/src/lib.rs` that checks a malformed non-blank line with too few
+fields produces the `Shape` message. Acceptance: `cargo test` passes, and the test asserts
+the message exactly.
+
+:::details Hint
+
+A line with only a timestamp and level has no service or message. `parse_entry` returns
+`ParseError::Shape`, whose `Display` message is the canonical expected-shape string.
+
+:::
+
+:::details Solution
+
+Reasoning: the shape error is a parse failure, not a panic. The test calls `parse_entry`
+directly and compares the `Display` rendering.
+
+Add to the `tests` module in `c1-core/src/lib.rs`:
+
+```rust
+#[test]
+fn too_few_fields_is_shape_error() {
+    let err = parse_entry("2026-01-01T00:00:00Z INFO").unwrap_err();
+    assert_eq!(err.to_string(), "expected: TIMESTAMP LEVEL SERVICE MESSAGE");
+}
+```
+
+Notes:
+1. `unwrap_err` requires the `Ok` type to implement `Debug`; `Entry` does.
+2. The message is preserved byte for byte from the error enum's attribute.
+3. Valid variant: assert the variant with `matches!(err, ParseError::Shape)`; the message check pins the user-facing contract.
+
+:::
+
+## Exercise 4 ★★ — Predict feature unification (prediction)
+
+The core has `default = ["serde"]` and `serde = ["dep:serde", "dep:serde_json"]`. The CLI
+depends on `c1-core` with `features = ["serde"]`.
+
+| # | Question |
+| --- | --- |
+| 1 | Is serde compiled in a default workspace build? |
+| 2 | Is `render_json` available in the CLI? |
+| 3 | Can a downstream user disable serde? |
+| 4 | Does the CLI's explicit `serde` feature change the default build? |
+
+:::details Hint
+
+Features are additive and unify. The default feature list already enables serde.
+
+:::
+
+:::details Solution
+
+1. Yes — the default feature list enables serde.
+2. Yes — the CLI enables the core's serde feature, and the default already does.
+3. Yes — a downstream user can disable defaults; the capability is additive, not mandatory.
+4. No — it is redundant with the default, but explicit. It documents the CLI's requirement.
+
+Notes: feature unification enables the union. The explicit feature is a statement of
+intent, not a change to the default build.
+
+:::
+
+## Exercise 5 ★★ — The subscriber in the wrong layer (error diagnosis)
+
+A reader moves the subscriber installation into `c1_core::Report::analyze` so "logs always
+appear." Explain why this is a design defect, and give the fix.
+
+:::details Hint
+
+The tracing page's library-versus-application rule. What happens when an application that
+uses the core also installs its own subscriber?
+
+:::
+
+:::details Solution
+
+Reasoning: a library must not install the global subscriber. Doing so conflicts with any
+application that later installs its own, and takes the destination and filter policy away
+from the caller. The core should instrument; the CLI should install.
+
+Fix: remove the subscriber installation from the core. Keep `#[tracing::instrument]` on
+`Report::analyze`. Install the subscriber once in the CLI's `main`, as the lesson prints.
+
+Notes:
+1. The core depends on `tracing`; only the CLI depends on `tracing-subscriber`.
+2. The conflict is a design defect even if it appears to work in a single binary.
+3. Valid variant: the core could offer a test-only scoped subscriber helper, but not install globally.
+
+:::
+
+## Exercise 6 ★★★ — The JSON round trip that will not compile (debugging)
+
+A reader removes the `cfg_attr` derive from `Report` but keeps the integration test
+`json_round_trip`. The test fails to compile. Diagnose and fix.
+
+:::details Hint
+
+`serde_json::to_string` requires `Serialize`; `from_str` requires `Deserialize`. The derive
+is gated behind the serde feature.
+
+:::
+
+:::details Solution
+
+Reasoning: without the derive, `Report` implements neither `Serialize` nor `Deserialize`,
+so the integration test's calls do not compile. The fix is to restore the gated derive.
+
+Fix in `c1-core/src/lib.rs`:
+
+```rust
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Default)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub failures: Vec<Failure>,
+}
+```
+
+Notes:
+1. The derive is gated so the core still compiles without the serde feature.
+2. `Entry` and `Failure` need the same gated derives; they are the report's fields.
+3. What is not a fix: removing the integration test to silence the error — that deletes the contract.
+
+:::
+
+## Exercise 7 ★★★ — Refactor file reading out of the core (refactoring)
+
+A reader adds this to the core:
+
+```rust
+pub fn analyze_file(path: &std::path::Path) -> Result<Report, Box<dyn std::error::Error>> {
+    let text = std::fs::read_to_string(path)?;
+    Ok(Report::analyze(&text))
+}
+```
+
+1. Explain the design defect.
+2. Refactor so the core stays pure and the CLI owns file input.
+3. Acceptance: the CLI still analyzes a file supplied with `--path`, and the core has no `std::fs` dependency.
+
+:::details Hint
+
+The core's contract is parsing `&str`. File reading is I/O policy. Move the read to the
+CLI's match on `args.path`.
+
+:::
+
+:::details Solution
+
+Reasoning: `analyze_file` couples the core to the filesystem and to one input source. The
+core should take `&str`; the CLI should read the file or use the fixture.
+
+Fix: remove `analyze_file` from the core. The CLI's `main` already reads the file in the
+`Some(path)` arm and uses the fixture in the `None` arm, as the lesson prints.
+
+Notes:
+1. The core has no `std::fs` dependency after the refactor.
+2. The CLI's error seam unifies file errors through `?`.
+3. Valid variant: a separate adapter crate could own file input, but the CLI is the right owner at this size.
+
+:::
+
+## Exercise 8 ★★★★ — Add a level filter (integrated, open-ended)
+
+Add a `--min-level` flag that keeps only entries at or above a severity. Requirements:
+
+1. the CLI accepts `--min-level` with an uppercase level tag;
+2. the core filters entries but leaves failures unchanged;
+3. a unit test pins the filtered count for `WARN` on the fixture;
+4. the text report reflects the filtered entries.
+
+Acceptance: with `--min-level WARN`, the fixture report has 3 entries and 1 failure.
+Several designs are valid.
+
+:::details Hint
+
+Add a core method that retains entries whose level is at or above the minimum. Parse the
+tag in the CLI with `Level::parse`. The fixture has WARN 2 and ERROR 1, so the filtered
+count is 3.
+
+:::
+
+:::details Solution
+
+Reasoning: filtering is a core operation on the report; parsing the tag is CLI policy.
+The core method uses the derived `Ord` on `Level`, so severity order is declaration order.
+Failures are untouched because they are not entries.
+
+Add to `c1-core/src/lib.rs`, inside `impl Report`:
+
+```rust
+/// Keeps only entries at or above the minimum level.
+pub fn filter_min_level(&mut self, min: Level) {
+    self.entries.retain(|entry| entry.level >= min);
+}
+```
+
+Add a unit test to the core's `tests` module:
+
+```rust
+#[test]
+fn min_level_warn_keeps_three() {
+    let mut report = Report::analyze(FIXTURE);
+    report.filter_min_level(Level::Warn);
+    assert_eq!(report.entries.len(), 3);
+    assert_eq!(report.failures.len(), 1);
+}
+```
+
+Change the CLI's `Args` and `main`:
+
+```rust
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    #[arg(short, long)]
+    path: Option<PathBuf>,
+
+    #[arg(long)]
+    json: bool,
+
+    /// Keep only entries at or above this level.
+    #[arg(long)]
+    min_level: Option<String>,
+}
+```
+
+In `main`, after `let mut report = c1_core::Report::analyze(&text);`:
+
+```rust
+if let Some(tag) = args.min_level {
+    let min = c1_core::Level::parse(&tag)
+        .ok_or("unknown level")?;
+    report.filter_min_level(min);
+}
+```
+
+Notes:
+1. The derived `Ord` on `Level` makes `>=` severity order; no manual ranking is needed.
+2. Failures are unchanged; the filter applies to entries only.
+3. The CLI parses the tag and returns the canonical `unknown level` message on a bad tag.
+4. Valid variants: a `ValueEnum` derive for `Level`; a `--max-level` flag; a filter that also drops failures below a severity. What is not valid: hardcoding the filtered count, or filtering failures as if they were entries.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the owner of each capstone contract;
+- [ ] predict the canonical fixture counts and failure line;
+- [ ] add a core unit test that pins a parse message;
+- [ ] predict feature unification for the serde capability;
+- [ ] diagnose a subscriber installed in the wrong layer;
+- [ ] debug a missing serde derive on the report;
+- [ ] refactor file reading out of the core; and
+- [ ] add a level filter with a core method, a CLI flag, and a test.
