@@ -1,0 +1,567 @@
+---
+title: "Exercises: Serialization"
+description: Eight exercises on serde — the data model, derives and round trips, attribute direction, tagging, missing-field and asymmetry bugs, replacing a hand-rolled writer, and designing a wire format.
+page_id: 09.04.01 · exercises
+location: Part 9 · Professional Rust Practice → 4 · Serde
+tier: Intermediate
+Prerequisites: 09.04.01 lesson — Serialization
+time: "~70 min"
+format: Code and transcripts — every program is complete and runnable
+---
+
+# Exercises: Serialization
+
+Eight problems, rising difficulty: the data model, a first round trip, reading shape
+mappings, predicting attribute effects, diagnosing a missing field, debugging an
+asymmetric optional field, replacing a hand-rolled JSON writer, and designing a wire format
+with a round-trip proof.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Where a value is a library or map implementation
+choice, the exercise says so — check the guaranteed parts exactly. Everything stays in
+memory; no files are read.
+
+:::
+
+Both dependencies are needed, added to `Cargo.toml` as a snippet:
+
+```toml
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which role, which shape? (comprehension)
+
+For each item, name the role or the JSON rendering and give a one-line reason.
+
+| # | Item |
+| --- | --- |
+| 1 | The crate that decides escaping, grammar, and bytes |
+| 2 | The trait your type implements to describe itself for writing |
+| 3 | `Option::None` |
+| 4 | A unit enum variant such as `Level::Warn` |
+| 5 | `Vec<String>` |
+
+:::details Hint
+
+Two of these are roles from the lesson's mental model; three are rows of the shape-mapping
+table. No runtime reflection is involved anywhere.
+
+:::
+
+:::details Solution
+
+1. The format — `serde_json` here; it knows the grammar, not your type.
+2. `Serialize` — implemented by deriving, generating field-visiting code at compile time.
+3. `null` — JSON's spelling for absence.
+4. A string of the variant name, `"Warn"` — the derive describes a unit variant, the format maps it to a string.
+5. An array of strings — sequences map to JSON arrays.
+
+Why it matters: keeping the roles separate is what lets one derive serve many formats, and
+it tells you where to look when output is wrong — the shape or the format.
+
+:::
+
+## Exercise 2 ★ — Your first round trip (syntax)
+
+Write a complete program with a `Reading` struct holding `service: String` and `value: f64`,
+deriving `Debug`, `Serialize`, and `Deserialize`. Build one with `auth` and `21.5`, serialize
+it, print the JSON, deserialize it back, and print the `Debug` of the result. Acceptance —
+exact output:
+
+```json
+{"service":"auth","value":21.5}
+Reading { service: "auth", value: 21.5 }
+```
+
+:::details Hint
+
+`to_string` takes a reference; `from_str` needs the target type from an annotation. Use
+`main` returning `Result<(), Box<dyn Error>>` so `?` works on both calls.
+
+:::
+
+:::details Solution
+
+Reasoning: serializing borrows the value, so it stays usable; deserializing needs the type
+because the text alone does not determine it. The JSON error converts into the boxed error
+through the standard error trait.
+
+Code:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Reading {
+    service: String,
+    value: f64,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let reading = Reading { service: String::from("auth"), value: 21.5 };
+    let text = serde_json::to_string(&reading)?;
+    println!("{text}");
+
+    let back: Reading = serde_json::from_str(&text)?;
+    println!("{back:?}");
+    Ok(())
+}
+```
+
+Notes:
+1. The key order follows the struct's declaration order, which the derived impl visits in turn.
+2. `21.5` is exactly representable, so it survives the round trip bit for bit.
+3. A round trip proves your type agrees with itself, not that a consumer likes the format — that needs an acceptance table.
+
+:::
+
+## Exercise 3 ★★ — Read the shapes (code reading)
+
+Predict the output.
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Level {
+    Info,
+    Warn,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Entry {
+    level: Level,
+    tags: Vec<String>,
+    line: Option<usize>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let entry = Entry {
+        level: Level::Warn,
+        tags: vec![String::from("low")],
+        line: Some(8),
+    };
+    println!("{}", serde_json::to_string(&entry)?);
+
+    let without = Entry { line: None, ..entry };
+    println!("{}", serde_json::to_string(&without)?);
+    println!("{}", serde_json::to_string(&f64::INFINITY)?);
+    Ok(())
+}
+```
+
+:::details Hint
+
+Unit variants become strings, sequences become arrays, `None` becomes `null`. What can JSON
+spell for infinity?
+
+:::
+
+:::details Solution
+
+Reasoning: the first entry has all three fields present; the second replaces `line` with
+`None`; the third value is not finite, and JSON has no spelling for it.
+
+Expected output:
+
+```json
+{"level":"Warn","tags":["low"],"line":8}
+{"level":"Warn","tags":["low"],"line":null}
+null
+```
+
+Notes:
+1. The struct update syntax moves the remaining fields out of `entry`, which is why the first serialization comes before it.
+2. `null` for infinity is lossy — it does not come back as infinity. Validate finiteness before serializing.
+3. Nothing here needs a manual impl; the derive describes the shapes and the format maps them.
+
+:::
+
+## Exercise 4 ★★ — Predict the attributes (prediction)
+
+Given this type:
+
+```rust
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    service_name: String,
+    #[serde(default)]
+    retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+```
+
+Answer for each case:
+
+| # | Case |
+| --- | --- |
+| 1 | JSON for `service_name = "auth"`, `retry_count = 3`, `note = Some("ok")` |
+| 2 | JSON for `service_name = "auth"`, `retry_count = 0`, `note = None` |
+| 3 | Result of deserializing `{"serviceName":"auth"}` |
+| 4 | Result of deserializing `{"service_name":"auth"}` |
+| 5 | Does `retry_count` appear in case 2's output? |
+
+:::details Hint
+
+`rename_all` changes the key in both directions. `default` fills absent keys on input;
+`skip_serializing_if` omits on output. Which fields have which?
+
+:::
+
+:::details Solution
+
+1. `{"serviceName":"auth","retryCount":3,"note":"ok"}`.
+2. `{"serviceName":"auth","retryCount":0}` — `note` is omitted by its predicate.
+3. Succeeds: `Config { service_name: "auth", retry_count: 0, note: None }`, both absent fields filled by `default`.
+4. Fails — the expected key is `serviceName`; `service_name` is unknown and ignored, so the required field is missing.
+5. Yes. Nothing skips it, so `0` is written. Only `note` carries a skip predicate.
+
+Notes: case 4 is the trap — `rename_all` is not an alias, it replaces the key. If you must
+accept both spellings during a migration, that is an explicit compatibility decision, not
+something the case convention gives you.
+
+:::
+
+## Exercise 5 ★★ — The missing field (error diagnosis)
+
+This program fails at runtime. State which class of failure it is, explain the rule, and
+give two different fixes with their trade-offs.
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    service: String,
+    retries: u32,
+}
+
+fn main() {
+    let text = r#"{"service":"auth"}"#;
+    match serde_json::from_str::<Config>(text) {
+        Ok(c) => println!("{c:?}"),
+        Err(e) => println!("err: {e}"),
+    }
+}
+```
+
+:::details Hint
+
+The text is valid JSON, so this is not a syntax failure. What does the derive do when a
+field it expects was never seen, and which attribute changes that?
+
+:::
+
+:::details Solution
+
+Reasoning: the input parses, so this is a *data* failure, not syntax. `retries` has no
+`default`, so the derived impl treats it as required and reports the missing field. The
+message names the field; the wording and position are library details (paraphrased and
+flagged).
+
+Fix 1 — make the field optional on input:
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    service: String,
+    #[serde(default)]
+    retries: u32,
+}
+
+fn main() {
+    let text = r#"{"service":"auth"}"#;
+    match serde_json::from_str::<Config>(text) {
+        Ok(c) => println!("{c:?}"),
+        Err(e) => println!("err: {e}"),
+    }
+}
+```
+
+Expected output:
+
+```text
+Config { service: "auth", retries: 0 }
+```
+
+Fix 2 — supply the key in the input, keeping the field required:
+
+```rust
+let text = r#"{"service":"auth","retries":0}"#;
+```
+
+Notes:
+1. Fix 1 is a wire-format change: absent now means zero, permanently. Choose it when that default is meaningful.
+2. Fix 2 keeps the strict contract and pushes the obligation onto the producer — right when a missing value is a real error.
+3. What is not a fix: catching the error and substituting a value at the call site, which scatters the default away from the type.
+
+:::
+
+## Exercise 6 ★★★ — The asymmetric optional field (debugging)
+
+This program serializes successfully and then fails to read back its own output. Explain
+why, fix it, and give the output after the fix.
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    service: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    retries: u32,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let config = Config { service: String::from("auth"), retries: 0 };
+    let text = serde_json::to_string(&config)?;
+    println!("{text}");
+
+    let back: Config = serde_json::from_str(&text)?;
+    println!("{back:?}");
+    Ok(())
+}
+```
+
+:::details Hint
+
+The skip predicate removed the key. What does the reader expect when that key is absent,
+and which attribute tells it otherwise?
+
+:::
+
+:::details Solution
+
+Reasoning: `skip_serializing_if` affects output only, so `retries` is omitted when zero. On
+input the field has no `default`, so the derived impl still requires it and reports a missing
+field. The writer and reader disagree — the asymmetry the lesson warned about. The `?` on
+`from_str` propagates the error out of `main`, which then exits non-zero.
+
+Fix — pair the skip with `default`:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    service: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    retries: u32,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let config = Config { service: String::from("auth"), retries: 0 };
+    let text = serde_json::to_string(&config)?;
+    println!("{text}");
+
+    let back: Config = serde_json::from_str(&text)?;
+    println!("{back:?}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"service":"auth"}
+Config { service: "auth", retries: 0 }
+```
+
+Notes:
+1. The predicate takes a reference to the field type and returns `bool`; that is its whole contract.
+2. Removing the skip instead would also fix the round trip, at the cost of always writing the field — a format choice, not a bug fix.
+3. The general rule: any field the writer may omit must be one the reader may miss. A round-trip test catches this class immediately.
+
+:::
+
+## Exercise 7 ★★★ — Replace the hand-rolled writer (refactoring)
+
+This code builds JSON by hand:
+
+```rust
+struct Reading {
+    service: String,
+    value: f64,
+}
+
+fn to_json(r: &Reading) -> String {
+    format!("{{\"service\":\"{}\",\"value\":{}}}", r.service, r.value)
+}
+```
+
+1. Name two defects, one of which is a correctness bug.
+2. Refactor to a derived implementation.
+3. Acceptance: for `service = "auth"`, `value = 21.5`, the output is
+   `{"service":"auth","value":21.5}`; and a service name containing a double quote produces
+   valid JSON that round-trips.
+
+:::details Hint
+
+The correctness bug is escaping: a quote inside `service` terminates the JSON string early.
+The other defect is that nothing can read the format back.
+
+:::
+
+:::details Solution
+
+Reasoning: string concatenation cannot know JSON's escaping rules, so any quote, backslash,
+or control character in the data corrupts the output. And a writer with no reader is half a
+contract. The derive supplies both directions and the format crate handles escaping.
+
+Code:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Reading {
+    service: String,
+    value: f64,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let plain = Reading { service: String::from("auth"), value: 21.5 };
+    println!("{}", serde_json::to_string(&plain)?);
+
+    let quoted = Reading { service: String::from("a\"b"), value: 7.0 };
+    let text = serde_json::to_string(&quoted)?;
+    println!("{text}");
+
+    let back: Reading = serde_json::from_str(&text)?;
+    println!("{}", back.service);
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"service":"auth","value":21.5}
+{"service":"a\"b","value":7}
+a"b
+```
+
+Notes:
+1. The escaped quote in the second line is the format doing its job; the hand-rolled version would have emitted invalid JSON.
+2. `7.0` prints as `7` because the JSON number rendering does not keep a trailing `.0` — a format choice, not a lost value.
+3. Valid variants: `to_string_pretty` for human-readable output; `rename_all` if a consumer wants different keys. What is not valid: keeping `format!` and adding a manual escape function — that is reimplementing the format crate, badly.
+
+:::
+
+## Exercise 8 ★★★★ — Design a wire format (integrated, open-ended)
+
+Design a JSON format for analyzer outcomes and prove it round-trips. Requirements:
+
+1. an `Outcome` enum with two struct variants, `Parsed { entries: usize }` and
+   `Failed { line: usize, reason: String }`, internally tagged with the key `kind`;
+2. a `Summary` struct with `total_outcomes: usize` and an optional `note`, written in
+   `camelCase`, where an absent `note` is tolerated and an absent one is not written;
+3. a `Vec<Outcome>` inside `Summary`;
+4. a program that builds a summary, prints the JSON, reads it back, and prints the counts.
+
+Acceptance: the JSON contains `"kind":"Parsed"` and `"kind":"Failed"`, the failure reason is
+exactly `unknown level`, the line number is `8`, and the round-trip count matches. Several
+layouts are valid.
+
+:::details Hint
+
+Put `tag` on the enum and `rename_all` on the struct. Pair `default` with
+`skip_serializing_if` on the optional field. Count from the vector rather than hardcoding.
+
+:::
+
+:::details Solution
+
+Reasoning: the tag makes each outcome self-describing, so a consumer can dispatch on one
+key. The struct's case convention keeps Rust names idiomatic while the wire keys match a
+JSON API. The optional field is symmetric, so the writer's omission cannot break the reader.
+
+Code (one valid layout):
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+enum Outcome {
+    Parsed { entries: usize },
+    Failed { line: usize, reason: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Summary {
+    total_outcomes: usize,
+    outcomes: Vec<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let outcomes = vec![
+        Outcome::Parsed { entries: 7 },
+        Outcome::Failed { line: 8, reason: String::from("unknown level") },
+    ];
+    let total_outcomes = outcomes.len();
+    let summary = Summary { total_outcomes, outcomes, note: None };
+
+    let text = serde_json::to_string(&summary)?;
+    println!("{text}");
+
+    let back: Summary = serde_json::from_str(&text)?;
+    println!("{} {}", back.total_outcomes, back.outcomes.len());
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"totalOutcomes":2,"outcomes":[{"kind":"Parsed","entries":7},{"kind":"Failed","line":8,"reason":"unknown level"}]}
+2 2
+```
+
+Notes:
+1. The tag sits beside the variant's fields, which is why internally tagged suits struct variants.
+2. `note` is absent from the output and tolerated on input — the pairing from Exercise 6.
+3. The counts are computed from the vector, not written as literals; a hardcoded acceptance number is not a test.
+4. Valid variants: adjacently tagged with `tag` plus `content`; a `BTreeMap` of counts instead of a vector; `deny_unknown_fields` for a strict consumer. What is not valid: `untagged` here — the two variants share no distinguishing key, so matching would depend on declaration order and a bad input would report only that nothing matched.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name serde's three roles and the JSON rendering of each Rust shape;
+- [ ] derive both traits and round-trip a value through JSON;
+- [ ] read `Option`, `Vec`, and unit-variant mappings, including non-finite floats;
+- [ ] predict what `rename_all`, `default`, and `skip_serializing_if` do in each direction;
+- [ ] diagnose a missing-field data error and fix it two ways;
+- [ ] debug an asymmetric optional field and pair the attributes;
+- [ ] replace a hand-rolled JSON writer with a derived one and show the escaping fix; and
+- [ ] design a tagged wire format and prove it round-trips.

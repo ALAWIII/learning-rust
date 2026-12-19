@@ -1,0 +1,778 @@
+---
+title: Serialization
+description: serde separates data structures from formats — derives, the data model, field attributes, tagged enums, untyped JSON, and the error contract that makes a wire format an API.
+page_id: 09.04.01
+location: Part 9 · Professional Rust Practice → 4 · Serde
+tier: Intermediate
+Prerequisites: 09.03.01 — Logging and Tracing
+time: "~60 min lesson + ~70 min exercises"
+format: Code and transcripts — you derive, reshape, and round-trip data
+---
+
+# Serialization
+
+The tracing page added a second output channel: diagnostics beside the report. This page
+adds a third — a machine-readable rendering of the data itself. That sounds like a
+formatting job, and it is not. The moment another program reads your output, the shape of
+that output becomes an API with the same obligations as a function signature: names that
+must not drift, fields that must tolerate absence, variants that must stay decodable. Rust's
+answer is `serde`, and its central idea is the same split you just learned for logging —
+your types describe themselves once, and a separate crate decides the format.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain serde's three roles — data structure, format, and the trait pair between them — and why no runtime reflection is involved.
+2. Derive `Serialize` and `Deserialize` and round-trip a value through JSON.
+3. Predict how structs, enums, `Option`, `Vec`, and maps map onto JSON, including what `None` becomes.
+4. Reshape the wire form with `rename`, `rename_all`, `default`, and `skip_serializing_if`, and say which direction each affects.
+5. Choose an enum tagging strategy and explain what untagged costs you.
+6. Read a `serde_json::Error`, distinguish syntax from data failures, and treat the wire form as a versioned contract.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder here. The two dependencies are shown as a
+`Cargo.toml` snippet in the first section, never added with `cargo add`. Everything stays
+in memory: values become `String`s and `String`s become values. Reading JSON from a file
+is the next page's subject, so the reader and writer helpers are named here and used there.
+
+:::
+
+## 1. Why serialization is a design problem
+
+Hand-rolling JSON with `format!` works right up to the first string containing a quote. Then
+it produces invalid output, silently, and the failure surfaces in somebody else's parser.
+Escaping, number formatting, nested structure, and Unicode are not hard individually; they
+are hard to get right together, every time, by hand.
+
+The deeper problem is the contract. Consider what a consumer depends on:
+
+| # | Consumer assumption | What breaks it |
+| --- | --- | --- |
+| 1 | A field is named `totalEntries` | renaming a Rust field |
+| 2 | A missing field means "use the default" | making a field required |
+| 3 | An object's `kind` says which variant it is | changing the enum's representation |
+| 4 | A number is a number | writing `NaN` where JSON has no spelling for it |
+
+None of those are compiler-checked in a `format!` string. All of them are the same class of
+promise the API-design page catalogued, and the semver rules apply to their full force: a
+renamed JSON key is a breaking change for every consumer, exactly as a renamed public
+function is. Serialization deserves a library because the library makes the mapping
+declarative, reviewable, and testable.
+
+## 2. Mental model: three roles, one trait pair
+
+serde splits the world into three parts, and its own documentation states the design
+plainly: data structures that know how to serialize themselves, formats that know how to
+serialize other things, and a layer where the two meet.
+
+| # | Role | Example | Responsibility |
+| --- | --- | --- | --- |
+| 1 | Data structure | your `Report` | describe its fields and variants |
+| 2 | Format | `serde_json` | decide the bytes, escaping, and grammar |
+| 3 | Trait pair | `Serialize`, `Deserialize` | the protocol both sides speak |
+
+Your type implements `Serialize` and `Deserialize` — almost always by deriving them. The
+format crate implements the driving side. Neither knows the other's concrete type: the
+derive describes *what* the value is (a struct with these named fields, an enum with these
+variants), and the format decides *how* that description becomes bytes. This is why one
+derive supports JSON, TOML, YAML, and binary formats without changing your type.
+
+The important consequence: there is no runtime reflection. The derive generates ordinary
+Rust code at compile time that visits your fields in order. Languages that inspect types at
+runtime pay for that flexibility on every call; serde's approach lets the compiler see
+through the whole path, which is why it is competitive with hand-written code. The cost is
+that the mapping must be expressible at compile time — which is what the attributes in the
+next sections are for.
+
+## 3. Mechanics: the first derive and a round trip
+
+Add the two crates. `serde` needs its `derive` feature to expose the derive macros:
+
+```toml
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+Both requirements are caret ranges. `serde` is past 1.0, so `"1"` accepts any `1.x`; the
+same reasoning as the packages chapter. Program A derives both traits and round-trips a
+value:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Reading {
+    service: String,
+    value: f64,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let reading = Reading { service: String::from("auth"), value: 21.5 };
+    let text = serde_json::to_string(&reading)?;
+    println!("{text}");
+
+    let back: Reading = serde_json::from_str(&text)?;
+    println!("{back:?}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"service":"auth","value":21.5}
+Reading { service: "auth", value: 21.5 }
+```
+
+Four things to notice. `to_string` takes a reference — serializing does not consume the
+value. `from_str` needs the target type, supplied here by the annotation on `back`. Both
+return `Result`, and `?` unifies their error into `Box<dyn Error>` because the JSON error
+type implements `std::error::Error`, the seam opened when owning error wrappers were
+introduced. And `main` returning `Result` is the same shape the errors chapter established.
+
+The round trip is the cheapest test you can write for a wire format, and the exercises use
+it repeatedly: serialize, deserialize, compare. It does not prove the format is what a
+consumer expects — only that your type agrees with itself.
+
+## 4. How Rust shapes map to JSON
+
+The derive describes your type's shape; the format maps that shape onto its own grammar.
+For JSON the mapping is direct:
+
+| # | Rust shape | JSON |
+| --- | --- | --- |
+| 1 | struct with named fields | object with those keys |
+| 2 | tuple struct / tuple | array |
+| 3 | unit enum variant | string of the variant name |
+| 4 | `Option::Some(x)` | the rendering of `x` |
+| 5 | `Option::None` | `null` |
+| 6 | `Vec<T>`, slice, array | array |
+| 7 | `BTreeMap<String, V>` | object, keys in map order |
+| 8 | `bool`, integers, finite floats | `true`/`false`, number |
+
+Program B exercises several rows at once, plus the case JSON cannot spell:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Entry {
+    level: Level,
+    service: String,
+    tags: Vec<String>,
+    line: Option<usize>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let entry = Entry {
+        level: Level::Warn,
+        service: String::from("disk"),
+        tags: vec![String::from("low"), String::from("space")],
+        line: Some(8),
+    };
+    println!("{}", serde_json::to_string(&entry)?);
+
+    let without_line = Entry { line: None, ..entry };
+    println!("{}", serde_json::to_string(&without_line)?);
+
+    println!("{}", serde_json::to_string(&f64::NAN)?);
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"level":"Warn","service":"disk","tags":["low","space"],"line":8}
+{"level":"Warn","service":"disk","tags":["low","space"],"line":null}
+null
+```
+
+A unit variant becomes a plain string, so the severity enum needs no special handling. The
+struct update syntax moves the remaining fields out of `entry`, which is why the first
+serialization happens before it.
+
+The third line is the one to remember: JSON has no way to write `NaN` or infinity, so the
+JSON format writes `null` for a non-finite float. That is a format decision, not a Rust
+one, and it is lossy — the value does not come back as `NaN`. It is the same hazard the
+plugin pipeline guarded against with its finite check, arriving from the other direction:
+validate before you serialize, because the wire cannot carry what you meant.
+
+Two ordering facts, separated by what guarantees them. A derived impl visits struct fields
+in declaration order, so the key order in the output follows your struct. A `HashMap`'s
+iteration order is unspecified, as the collections chapter established, so JSON built from
+one has no stable key order; use `BTreeMap` when a consumer or a test compares whole text.
+And JSON objects are unordered by specification — a consumer that depends on key order is
+depending on something the format does not promise.
+
+## 5. Shaping the wire form: rename and rename_all
+
+Rust names are `snake_case`; many JSON APIs are `camelCase`. Renaming your Rust fields to
+match would violate the naming conventions the API-design page covered. The attribute layer
+exists precisely so the two naming worlds stay independent:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    total_entries: usize,
+    failed_lines: usize,
+    #[serde(rename = "maxLevel")]
+    max_level: String,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let report = Report {
+        total_entries: 7,
+        failed_lines: 1,
+        max_level: String::from("ERROR"),
+    };
+    let text = serde_json::to_string(&report)?;
+    println!("{text}");
+
+    let back: Report = serde_json::from_str(&text)?;
+    println!("{} {}", back.total_entries, back.failed_lines);
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"totalEntries":7,"failedLines":1,"maxLevel":"ERROR"}
+7 1
+```
+
+`rename_all` on the container applies a case convention to every field; `rename` on one
+field overrides it. The available conventions include `camelCase`, `snake_case`,
+`kebab-case`, `PascalCase`, and `SCREAMING_SNAKE_CASE`. Both attributes affect *both*
+directions: the renamed key is what is written and what is expected on input.
+
+:::important A renamed key is a public name
+
+Once a consumer reads `totalEntries`, that string is part of your API. Changing the Rust
+field name is now free; changing the wire key is a breaking change and needs a major
+version bump, exactly as the semver table said. This is the payoff of keeping the two
+namings separate — refactoring your Rust stops being a compatibility event.
+
+:::
+
+## 6. Optional and missing: default and skip_serializing_if
+
+Two different questions get confused constantly: what happens when a field is *absent on
+input*, and whether a field is *written on output*. They are controlled by different
+attributes.
+
+| # | Attribute | Direction | Effect |
+| --- | --- | --- | --- |
+| 1 | `default` | input | use `Default` when the key is absent |
+| 2 | `skip_serializing_if = "path"` | output | omit the field when the predicate returns true |
+| 3 | `skip` | both | never write it, never read it |
+| 4 | `rename` / `rename_all` | both | change the key |
+
+Program D pairs the first two, which is the common idiom:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Config {
+    service: String,
+    #[serde(default)]
+    retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let full = Config {
+        service: String::from("auth"),
+        retries: 3,
+        note: Some(String::from("ok")),
+    };
+    println!("{}", serde_json::to_string(&full)?);
+
+    let minimal: Config = serde_json::from_str(r#"{"service":"auth"}"#)?;
+    println!("{minimal:?}");
+    println!("{}", serde_json::to_string(&minimal)?);
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"service":"auth","retries":3,"note":"ok"}
+Config { service: "auth", retries: 0, note: None }
+{"service":"auth","retries":0}
+```
+
+The minimal input has one key; `default` supplies `0` and `None` for the other two. On
+output, `note` is omitted because the predicate says so, while `retries` is still written as
+`0` because nothing tells serde to skip it.
+
+The pairing is the point. `skip_serializing_if` alone creates a field your own writer omits
+and your own reader may then demand — a round trip that fails on data you produced.
+Exercise 6 is exactly that bug. Write `default` alongside it, and the two directions agree.
+
+By default, *unknown* keys on input are ignored. That is a deliberate forward-compatibility
+choice: a newer producer can add fields without breaking an older reader. When you need the
+opposite — rejecting anything unrecognized — `deny_unknown_fields` is the attribute, and
+choosing it is a policy decision with the same trade-off the semver discussion named.
+
+## 7. Enums on the wire: tagging
+
+An enum is a sum: exactly one variant is active. JSON has no sum type, so the format needs a
+convention for carrying the variant name. serde offers four, and the choice is a wire-format
+decision you make once:
+
+| # | Strategy | Attribute | Shape for `Failed { line: 8 }` |
+| --- | --- | --- | --- |
+| 1 | Externally tagged (default) | none | `{"Failed":{"line":8}}` |
+| 2 | Internally tagged | `tag = "kind"` | `{"kind":"Failed","line":8}` |
+| 3 | Adjacently tagged | `tag = "t", content = "c"` | `{"t":"Failed","c":{"line":8}}` |
+| 4 | Untagged | `untagged` | `{"line":8}` |
+
+Program E contrasts the first two:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+enum External {
+    Parsed { entries: usize },
+    Failed { line: usize },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+enum Internal {
+    Parsed { entries: usize },
+    Failed { line: usize },
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    println!("{}", serde_json::to_string(&External::Parsed { entries: 7 })?);
+    println!("{}", serde_json::to_string(&Internal::Parsed { entries: 7 })?);
+    println!("{}", serde_json::to_string(&Internal::Failed { line: 8 })?);
+
+    let back: Internal = serde_json::from_str(r#"{"kind":"Failed","line":8}"#)?;
+    println!("{back:?}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+{"Parsed":{"entries":7}}
+{"kind":"Parsed","entries":7}
+{"kind":"Failed","line":8}
+Failed { line: 8 }
+```
+
+Internally tagged is usually the friendliest for a consumer: one flat object with a
+discriminator field, which is what most JSON APIs do. It works by putting the variant's
+fields alongside the tag, so it suits struct variants; a variant holding a bare number has
+nowhere to put the tag.
+
+Untagged is the tempting one and the one to be careful with. Without a discriminator, serde
+tries each variant in declaration order and takes the first that fits. Two consequences
+follow. Ambiguity is resolved by *order*, not by meaning, so adding a variant can silently
+change which one an existing input selects. And when nothing fits, the error cannot say what
+you intended — it reports only that no variant matched. Prefer a tag when you control the
+format; reach for untagged when you must accept somebody else's untagged shape, and keep the
+variant list small and disjoint.
+
+## 8. Untyped JSON: Value and the json macro
+
+Sometimes the shape is not known at compile time: a configuration file with arbitrary keys,
+or a payload you only need to probe. `serde_json::Value` is the format's own tree type — an
+enum of null, bool, number, string, array, and object.
+
+```rust
+use serde_json::{json, Value};
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let text = r#"{"service":"auth","entries":7,"tags":["a","b"]}"#;
+    let v: Value = serde_json::from_str(text)?;
+
+    println!("{}", v["service"]);
+    println!("{}", v["missing"]);
+    println!("{:?}", v["service"].as_str());
+    println!("{:?}", v["entries"].as_u64());
+
+    let built = json!({ "service": "auth", "entries": 7 });
+    println!("{built}");
+    Ok(())
+}
+```
+
+Representative transcript — the last line's key order is the map's choice, discussed below:
+
+```rust
+"auth"
+null
+Some("auth")
+Some(7)
+{"entries":7,"service":"auth"}
+```
+
+Indexing a `Value` yields a `&Value`, and a key that is not there yields `Value::Null` rather
+than panicking — the value-shaped door, not the panicking one. Printing a `Value` writes
+JSON, which is why the string arrives with quotes; `as_str` gives the bare text. The `as_*`
+family returns `Option`, so a wrong-type probe is `None` rather than a panic.
+
+The `json!` macro builds a `Value` with JSON-like syntax and interpolates Rust expressions.
+It is convenient for tests and small payloads, and it is *untyped*: a typo in a key is not a
+compile error, which is the same trade-off the API-design page named for string-keyed data.
+Prefer a derived struct when the shape is yours; use `Value` when it genuinely is not.
+
+One implementation detail to keep straight: `serde_json`'s object type orders its keys by
+default, and the crate's `preserve_order` feature switches to insertion order. So the key
+order of a `json!` object is a property of that map choice, not a JSON guarantee. Do not
+write tests that depend on it unless you have pinned the choice.
+
+## 9. Errors: syntax, data, and the field contract
+
+`serde_json::Error` implements `std::error::Error`, so it participates in `source` chains and
+converts into `Box<dyn Error>` — which is why `?` worked in every program above. Failures
+fall into distinct classes, and telling them apart is the debugging skill:
+
+| # | Class | Cause | Example input |
+| --- | --- | --- | --- |
+| 1 | Syntax | the text is not valid JSON | a trailing comma |
+| 2 | Data | valid JSON, wrong shape for the type | a string where a number is required |
+| 3 | Data | a required field is absent | a missing key with no `default` |
+| 4 | End of input | the text stops mid-value | a truncated payload |
+
+Program G produces three of them:
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Reading {
+    service: String,
+    value: f64,
+}
+
+fn main() {
+    let inputs = [
+        r#"{"service":"auth"}"#,
+        r#"{"service":"auth","value":"21.5"}"#,
+        r#"{"service":"auth","value":21.5,}"#,
+    ];
+    for text in inputs {
+        match serde_json::from_str::<Reading>(text) {
+            Ok(reading) => println!("ok {reading:?}"),
+            Err(e) => println!("err: {e}"),
+        }
+    }
+}
+```
+
+Representative transcript — paraphrased and flagged. The message wording and the reported
+position are library details, not a stability promise; what must match is which cases fail
+and what each complaint is about:
+
+```sh
+err: missing field `value` at line 1 column 18
+err: invalid type: string "21.5", expected f64 at line 1 column 32
+err: trailing comma at line 1 column 33
+```
+
+The first two are data failures: the text parsed, but it does not describe a `Reading`. The
+third is a syntax failure — no type was ever consulted. The error also exposes its position
+programmatically through `line()` and `column()`, and a classification through `classify()`,
+which is how a tool reports a bad configuration file with a caret rather than a dump.
+
+Note what the messages name: a *field* or a *type*. That is the field contract doing its
+job. A hand-rolled parser would have produced a substring mismatch or, worse, a silently
+wrong value.
+
+## 10. Case study: the log analyzer gains a JSON surface
+
+The analyzer keeps its report and every printed message. Serialization is *added*, not
+substituted — a third channel beside the report and the diagnostics:
+
+| # | Analyzer element | After adding serde |
+| --- | --- | --- |
+| 1 | The severity enum | derives both traits; unit variants become strings |
+| 2 | The entry type | derives both traits; borrowed fields become owned on the way in |
+| 3 | The report struct | derives both traits, `rename_all` for the wire keys |
+| 4 | The rendered text report | unchanged, byte for byte |
+| 5 | Every parse error message | unchanged; a JSON error is a new, separate surface |
+| 6 | The bundled fixture's counts | unchanged: seven entries, one failure at line eight |
+
+Program H is that idea standalone, on a small demo fixture rather than the project's
+bundled one, so the counts are computed rather than asserted:
+
+```rust
+use serde::{Deserialize, Serialize};
+use std::error::Error;
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    entries: usize,
+    failed_lines: usize,
+    levels: Vec<Level>,
+}
+
+fn parse_level(tag: &str) -> Option<Level> {
+    match tag {
+        "TRACE" => Some(Level::Trace),
+        "DEBUG" => Some(Level::Debug),
+        "INFO" => Some(Level::Info),
+        "WARN" => Some(Level::Warn),
+        "ERROR" => Some(Level::Error),
+        _ => None,
+    }
+}
+
+fn analyze(text: &str) -> Report {
+    let mut levels = Vec::new();
+    let mut failed_lines = 0;
+    for line in text.lines() {
+        let tag = line.split_whitespace().nth(1).unwrap_or("");
+        match parse_level(tag) {
+            Some(level) => levels.push(level),
+            None => failed_lines += 1,
+        }
+    }
+    let entries = levels.len();
+    Report { entries, failed_lines, levels }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let text = "2026-01-01T00:00:00Z INFO auth ok\n\
+                2026-01-01T00:00:01Z WARN disk low\n\
+                2026-01-01T00:00:02Z BOGUS db odd\n\
+                2026-01-01T00:00:03Z ERROR cache fail";
+    let report = analyze(text);
+
+    println!("entries {}", report.entries);
+    println!("failures {}", report.failed_lines);
+
+    let json = serde_json::to_string(&report)?;
+    println!("{json}");
+
+    let back: Report = serde_json::from_str(&json)?;
+    println!("round-trip {}", back.entries);
+    Ok(())
+}
+```
+
+Expected output:
+
+```json
+entries 3
+failures 1
+{"entries":3,"failedLines":1,"levels":["Info","Warn","Error"]}
+round-trip 3
+```
+
+The first two lines are the report the unserialized program printed. The third is the new
+surface. The fourth proves the two directions agree — the cheapest wire-format test there
+is. The capstone builds on exactly this arrangement: one core type, a text rendering for
+people, a JSON rendering for programs, and a round-trip test guarding the pair.
+
+## 11. Engineering notes
+
+Treat the wire form as a versioned artifact. Write down the keys, decide the tagging, decide
+whether unknown fields are tolerated, and put a round-trip test beside it. When the format
+is public, the semver table applies to the *keys*, not to your Rust field names.
+
+Validate before serializing, not after deserializing. A non-finite float becomes `null` and
+does not come back; a number outside a consumer's range is their problem now. The boundary
+validation habit from the type-modeling material applies at this boundary too.
+
+Make optional fields symmetric. If the writer omits a field, the reader must tolerate its
+absence — pair `skip_serializing_if` with `default`. Asymmetry produces the worst kind of
+bug: your own output that your own parser rejects.
+
+Gate serde support behind a feature when your crate is a library. The API Guidelines ask
+for exactly this, with the feature named `serde`, so downstream users pay for the derive
+only when they want the impls. The pattern is a container attribute,
+`#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]`, over an optional
+dependency; the features page is where that machinery gets its full treatment.
+
+Two things named here and used later. The reader and writer helpers — `from_reader` and
+`to_writer` — take any reader or writer, which is how a file or a socket replaces the
+`String`; they belong to the I/O page. And serde can deserialize into borrowed fields when
+the input needs no unescaping, with `Cow` as the flexible middle ground; the derived impl
+for a `Cow` field produces owned data unless you opt into borrowing. Manual `Serialize` and
+`Deserialize` implementations are possible and occasionally necessary for a format-specific
+representation, but they are deferred: the derive plus attributes covers the overwhelm
+majority of cases, and hand-written impls are easier to get subtly wrong.
+
+## 12. Common misconceptions
+
+:::warning Debug output is a serialization format
+
+`{:?}` is developer-facing rendering, and the formatting chapter said so explicitly: it is
+not stable, not parseable by contract, and not a wire format. Deriving `Serialize` gives you
+a documented mapping you control. Never ship `format!("{:?}", value)` as an API.
+
+:::
+
+:::warning skip_serializing_if also makes a field optional on input
+
+It only affects output. Absence on input is governed by `default`. Using the skip alone can
+produce text your own reader rejects — pair the two so both directions agree.
+
+:::
+
+:::warning Untagged enums are the simplest choice
+
+They remove the discriminator, so serde tries variants in declaration order and takes the
+first fit. Adding a variant can change which one an existing input selects, and a failure
+reports only that nothing matched. Prefer a tag when you control the format.
+
+:::
+
+:::warning Renaming a Rust field breaks consumers
+
+Not when the wire key is pinned by `rename` or `rename_all` — the Rust name is then free to
+change. The *key* is the public name; changing that is the breaking change. Keeping the two
+separate is the whole point of the attribute layer.
+
+:::
+
+:::warning JSON can carry any f64
+
+It cannot spell `NaN` or infinity, so the JSON format writes `null`, and the value does not
+round-trip. Validate finiteness before serializing, as the pipeline stages already did for
+their own reasons.
+
+:::
+
+:::warning Key order in JSON is part of the contract
+
+JSON objects are unordered by specification. A derived struct's output follows declaration
+order and `serde_json`'s map orders keys by default, but those are choices, not promises.
+Use `BTreeMap` and a pinned map policy if a test compares whole text.
+
+:::
+
+## 13. Summary
+
+serde separates data structures from formats through the `Serialize` and `Deserialize`
+trait pair, with no runtime reflection: the derive generates field-visiting code at compile
+time, and a format crate decides the bytes. `serde_json::to_string` borrows the value;
+`from_str` needs the target type; both return `Result` whose error implements
+`std::error::Error`, so `?` unifies it.
+
+Rust shapes map directly: structs to objects, unit variants to strings, `Some` to the value,
+`None` to `null`, sequences to arrays. Non-finite floats become `null` and do not round-trip.
+`rename` and `rename_all` decouple Rust names from wire keys in both directions;
+`default` governs absence on input; `skip_serializing_if` governs omission on output, and the
+two must be paired. Unknown keys are ignored unless you opt into strictness.
+
+Enums need a tagging convention: externally tagged by default, internally tagged with
+`tag`, adjacently tagged with `tag` plus `content`, or untagged at the cost of order-dependent
+matching and unhelpful errors. `Value` and `json!` handle genuinely unknown shapes, with
+`Option`-returning accessors instead of panics. Errors divide into syntax, data, and
+truncated input, and they name the field or type at fault. The wire form is an API: version
+it, validate before writing it, and guard it with a round-trip test.
+
+### Self-check
+
+What are serde's three roles, and why is no runtime reflection needed?
+
+:::details Solution
+
+1. Data structures describe themselves; formats decide the bytes; `Serialize` and `Deserialize` are the protocol between them.
+2. The derive generates ordinary code at compile time that visits fields in order.
+3. Because the mapping is compiled, the optimizer can see through it — no runtime type inspection is involved.
+
+:::
+
+What does `Option::None` become in JSON, and what does a unit enum variant become?
+
+:::details Solution
+
+1. `None` becomes `null`; `Some(x)` becomes the rendering of `x`.
+2. A unit variant becomes a string of its name, such as `"Warn"`.
+3. Both follow from the derive describing the shape and the format mapping it.
+
+:::
+
+Which attribute governs a missing key on input, and which governs omission on output?
+
+:::details Solution
+
+1. `default` governs input: an absent key takes the field's `Default` value.
+2. `skip_serializing_if` governs output: the field is omitted when the predicate holds.
+3. They must be paired, or your writer can produce text your reader rejects.
+
+:::
+
+Why is an untagged enum riskier than an internally tagged one?
+
+:::details Solution
+
+1. Without a discriminator, serde tries variants in declaration order and takes the first that fits.
+2. Adding a variant can change which one an existing input selects — a silent behavior change.
+3. A failure reports only that no variant matched, so the error cannot say what you intended.
+
+:::
+
+A consumer reads `totalEntries`. Is renaming the Rust field to `entry_count` a breaking change?
+
+:::details Solution
+
+1. No, if the wire key stays pinned by `rename` or `rename_all`.
+2. The public name is the JSON key, not the Rust field.
+3. Changing the key would be breaking and would need a major version bump.
+
+:::
+
+Why does serializing `f64::NAN` lose information?
+
+:::details Solution
+
+1. JSON has no spelling for `NaN` or infinity.
+2. The JSON format writes `null` instead, which deserializes as an absent or invalid number, not as `NaN`.
+3. Validate finiteness before serializing rather than hoping to recover it afterwards.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [serde](https://docs.rs/serde/latest/serde/) — the framework's own description of the data-structure/format split, the trait pair, and the `derive` feature.
+- [serde_json](https://docs.rs/serde_json/latest/serde_json/) — `Value` and its variants, `from_str`, `to_string`, the `json!` macro, and the indexing behavior this page relies on.
+- [The API Guidelines checklist](https://rust-lang.github.io/api-guidelines/checklist.html) — `C-SERDE` and the guidance to gate serde impls behind a feature named `serde`.
+- [std::error::Error](https://doc.rust-lang.org/std/error/trait.Error.html) — the trait the JSON error implements, which is what lets `?` unify it.
+- [The Cargo Book](https://doc.rust-lang.org/cargo/) — manifests, optional dependencies, and features, for the snippet in §3 and the gating note in §11.
