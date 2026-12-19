@@ -1,0 +1,651 @@
+---
+title: "Exercises: Performance Basics"
+description: Eight exercises on profile switches, optimizer elimination, honest timing harnesses, reallocation guarantees, the nightly bench attribute, and a measurement plan.
+page_id: 09.08.01 · exercises
+location: Part 9 · Professional Rust Practice → 8 · Performance
+tier: Intermediate
+Prerequisites: 09.08.01 lesson — Performance Basics
+time: "~75 min"
+format: Code and measurement plans — every program is complete and runnable
+---
+
+# Exercises: Performance Basics
+
+Eight problems, rising difficulty: knob recall, profile-switch syntax, reading a misleading
+harness, predicting reallocation guarantees, diagnosing a nightly-only bench, debugging a
+bad timer, refactoring allocation away, and designing a measurement plan.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Profile-dependent
+programs have acceptance rows for both dev and release; the lesson's command table shows
+the release row. Where a number depends on the clock, machine, or growth strategy, the
+exercise says so and checks a guaranteed property instead.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which knob or door? (comprehension)
+
+For each task, name the setting, tool, or function and give a one-line reason.
+
+| # | Task |
+| --- | --- |
+| 1 | Build the binary you intend to ship |
+| 2 | Stop the optimizer deleting a benchmark's computation |
+| 3 | Guarantee a build loop performs zero reallocations |
+| 4 | Run a bench target on stable with your own `main` |
+| 5 | Make a profiler name your functions in a release build |
+
+:::details Hint
+
+One is a flag, one is a hint function, one is a constructor, one is a manifest field, one is
+a profile setting. The lesson's tables map each.
+
+:::
+
+:::details Solution
+
+1. The release profile, selected by `--release` — dev is unoptimized and carries extra checks.
+2. `std::hint::black_box` — keeps the input opaque and the result required, so the work stays observable.
+3. `Vec::with_capacity(n)` before `n` pushes — the capacity contract guarantees no reallocation.
+4. `harness = false` on the bench target — Cargo then does not link the built-in harness.
+5. `debug = true` in the release profile — optimization stays on and symbols remain.
+
+Why it matters: each of these answers a different question, and confusing them produces
+confident numbers about the wrong thing.
+
+:::
+
+## Exercise 2 ★ — Probe the profile (syntax)
+
+Write a complete program that prints whether debug assertions are enabled, then prints the
+`wrapping_add` and `checked_add` results for `250u8 + 10u8`. Acceptance:
+
+| # | Build | Output |
+| --- | --- | --- |
+| 1 | dev | `debug-assertions true`, `wrapping 4`, `checked None` |
+| 2 | release | `debug-assertions false`, `wrapping 4`, `checked None` |
+
+:::details Hint
+
+`cfg!(debug_assertions)` is a compile-time boolean. The explicit arithmetic doors behave
+identically in every profile — that is the point of using them.
+
+:::
+
+:::details Solution
+
+Reasoning: only the profile probe differs; `wrapping_*` and `checked_*` are explicit about
+their overflow policy, so the profile cannot change their meaning.
+
+Code:
+
+```rust
+fn main() {
+    println!("debug-assertions {}", cfg!(debug_assertions));
+
+    let a: u8 = 250;
+    let b: u8 = 10;
+    println!("wrapping {}", a.wrapping_add(b));
+    println!("checked {:?}", a.checked_add(b));
+}
+```
+
+Expected output in dev:
+
+```text
+debug-assertions true
+wrapping 4
+checked None
+```
+
+Notes:
+1. In release only the first line changes, to `false`.
+2. Replacing the two calls with `a + b` would panic in dev and print `4` in release — the behavioral switch, not a bug.
+3. This is why intentional overflow uses the explicit doors: the code says what it means in every profile.
+
+:::
+
+## Exercise 3 ★★ — Read the misleading harness (code reading)
+
+This program prints two timings. Explain which one is not evidence about `work`, and state
+what is guaranteed versus observed.
+
+```rust
+use std::hint::black_box;
+use std::time::Instant;
+
+fn work(n: u64) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum = sum.wrapping_add(i);
+    }
+    sum
+}
+
+fn main() {
+    let n = black_box(100_000u64);
+
+    let start = Instant::now();
+    let _ = work(n);
+    let first = start.elapsed();
+
+    let start = Instant::now();
+    let kept = black_box(work(n));
+    let second = start.elapsed();
+
+    println!("checksum {kept}");
+    println!("first-ns {}", first.as_nanos());
+    println!("second-ns {}", second.as_nanos());
+}
+```
+
+:::details Hint
+
+The optimizer preserves observable behavior. Which call's result is observed?
+
+:::
+
+:::details Solution
+
+Reasoning: the first call's result is discarded, so nothing observes it and a release build
+may delete the whole loop. The second call's result passes through `black_box`, so it must
+be produced.
+
+Guaranteed: the checksum is `4999950000`, the sum of `0..100_000`.
+
+Observed: both nanosecond values. In release the first is typically near zero; the second
+reflects the work.
+
+Notes:
+1. `black_box(n)` also stops the compiler constant-folding the input.
+2. In a dev build the first loop usually still runs, which is exactly why a dev measurement can look plausible and still be about the wrong binary.
+3. The fix for a real harness is to keep every timed result observable, not to trust the dev build.
+
+:::
+
+## Exercise 4 ★★ — Predict the reallocation guarantees (prediction)
+
+Given this function:
+
+```rust
+fn build(n: usize, reserved: bool) -> (Vec<u64>, usize) {
+    let mut v: Vec<u64> = if reserved {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut cap = v.capacity();
+    let mut events = 0;
+    for i in 0..n {
+        v.push(i as u64);
+        if v.capacity() != cap {
+            events += 1;
+            cap = v.capacity();
+        }
+    }
+    (v, events)
+}
+```
+
+Answer for `n = 50_000`:
+
+| # | Question |
+| --- | --- |
+| 1 | Is `events == 0` guaranteed when `reserved` is true? |
+| 2 | Is `events >= 1` guaranteed when `reserved` is false? |
+| 3 | Is the exact `events` count for the growing build guaranteed? |
+| 4 | Is `v.capacity() == n` guaranteed for the reserved build? |
+| 5 | Is `v.len() == n` guaranteed in both builds? |
+
+:::details Hint
+
+Separate the capacity contract from the growth strategy. `with_capacity` requests exactly
+`n`, but the allocator may hand back more.
+
+:::
+
+:::details Solution
+
+1. Yes — `with_capacity(n)` promises room for `n` without reallocating, so `n` pushes cannot grow the buffer.
+2. Yes — `Vec::new()` starts at capacity zero and does not allocate, so the first push must allocate.
+3. No — the growth factor and first allocation size are implementation details the std docs decline to promise.
+4. No — capacity is *at least* `n`; the allocator may return more.
+5. Yes — both builds push exactly `n` elements.
+
+Notes: rows 1, 2 and 5 are the assertions worth putting in a test. Row 3 belongs in a
+report as an observation, and row 4 is a common wrong assertion.
+
+:::
+
+## Exercise 5 ★★ — The bench that will not build (error diagnosis)
+
+A reader adds `benches/quick.rs` to a stable project. The file begins with an inner feature
+attribute enabling the unstable test library, and marks a function with the built-in bench
+attribute. `cargo bench` fails to compile.
+
+1. State the rule it breaks, in prose.
+2. Give two fixes that work on stable.
+3. Show one of them as a complete bench target with its manifest entry.
+
+:::details Hint
+
+The built-in bench attribute is nightly-only; the Cargo documentation says so and names an
+ecosystem alternative. The manifest field that disables the built-in harness is the key to
+one fix.
+
+:::
+
+:::details Solution
+
+Reasoning: the built-in bench attribute and the library behind it are unstable, available
+only on nightly. On the pinned stable toolchain the feature attribute is rejected, so the
+target does not compile. Describe the rule; do not invent an error code.
+
+Fixes:
+1. Set `harness = false` on the bench target and supply your own `main` using `Instant`.
+2. Use an ecosystem benchmarking crate such as Criterion, verifying its current API and version first.
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "bench-fix"
+version = "0.1.0"
+edition = "2024"
+
+[[bench]]
+name = "quick"
+harness = false
+```
+
+`benches/quick.rs`:
+
+```rust
+use std::hint::black_box;
+use std::time::Instant;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let runs = 500u128;
+
+    for _ in 0..10 {
+        black_box(total(black_box(&readings)));
+    }
+
+    let start = Instant::now();
+    for _ in 0..runs {
+        black_box(total(black_box(&readings)));
+    }
+    let elapsed = start.elapsed();
+
+    println!("runs {runs}");
+    println!("total {}", total(&readings));
+    println!("ns-per-run {}", elapsed.as_nanos() / runs);
+}
+```
+
+Notes:
+1. `harness = false` is what makes your own `main` the entry point; without it Cargo links the built-in harness.
+2. `cargo bench` builds this with the bench profile, which enables optimizations.
+3. The per-run figure is an average and hides outliers; report min and median when the spread matters.
+
+:::
+
+## Exercise 6 ★★★ — The timer that measures the wrong thing (debugging)
+
+This harness is supposed to measure `total`. Name three defects and rewrite it so the
+acceptance rows hold.
+
+```rust
+use std::time::Instant;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let start = Instant::now();
+    let readings = vec![7.0, 21.5, -3.0];
+    let result = total(&readings);
+    println!("{result}");
+    let elapsed = start.elapsed();
+    println!("ns {}", elapsed.as_nanos());
+}
+```
+
+Acceptance after the fix:
+
+| # | Line | Status |
+| --- | --- | --- |
+| 1 | `sum 25.5` | guaranteed |
+| 2 | `fastest-le-middle true` | guaranteed |
+
+:::details Hint
+
+The fixture is built inside the timer, the printing is inside the timer, the result is not
+kept observable, and there is one sample. Warm up, repeat, sort.
+
+:::
+
+:::details Solution
+
+Reasoning: the timer covers allocation and I/O, which dwarf the sum; the result is not held
+through `black_box`, so a release build may remove the work; and one sample cannot
+distinguish signal from noise.
+
+Defects:
+1. Fixture construction and `println!` are inside the timed region.
+2. The result is not kept observable, so the computation may be eliminated.
+3. A single sample with no warm-up is noise, not a measurement.
+
+Code:
+
+```rust
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn measure<F: FnMut() -> f64>(mut f: F, runs: usize) -> (Duration, Duration) {
+    for _ in 0..3 {
+        black_box(f());
+    }
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let start = Instant::now();
+        black_box(f());
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    (samples[0], samples[runs / 2])
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let (fastest, middle) = measure(|| total(black_box(&readings)), 21);
+
+    println!("sum {}", total(&readings));
+    println!("fastest-le-middle {}", fastest <= middle);
+    println!("fastest-ns {}", fastest.as_nanos());
+}
+```
+
+Expected output — the first two lines are guaranteed, the third is an observation:
+
+```text
+sum 25.5
+fastest-le-middle true
+fastest-ns 40
+```
+
+Notes:
+1. The fixture is built once, outside every timed region; printing happens after sampling.
+2. Sorting makes `fastest <= middle` a real assertion rather than a hope.
+3. Valid variants: report the median only, or add a spread; what is not valid is a single unwarmed sample with the fixture inside the timer.
+
+:::
+
+## Exercise 7 ★★★ — Refactor the allocation away (refactoring)
+
+This analyzer allocates twice per entry it does not need to:
+
+```rust
+#[derive(Debug)]
+struct Entry {
+    level: String,
+    service: String,
+}
+
+fn parse(line: &str) -> Option<Entry> {
+    let mut parts = line.split_whitespace();
+    let level = parts.next()?;
+    let service = parts.next()?;
+    Some(Entry {
+        level: level.to_string(),
+        service: service.to_string(),
+    })
+}
+
+fn analyze(text: &str) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if let Some(entry) = parse(line) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+```
+
+1. Name the two allocation costs.
+2. Refactor to borrowed fields and a preallocated vector.
+3. Acceptance: for `"INFO auth ok\nWARN disk low\nERROR cache fail\n"`, the program prints
+   `entries 3` and `first INFO auth`, and the entry vector performs zero reallocations.
+
+:::details Hint
+
+Borrowed fields need a lifetime on the struct and on the returned entry. Size the vector
+with an upper bound before the loop; state the trade-off you accept.
+
+:::
+
+:::details Solution
+
+Reasoning: each entry allocates two `String`s, and the vector reallocates as it grows. Both
+are removable: the input outlives the entries, so borrow from it; and the line count is an
+upper bound on entries, so reserve once.
+
+Code:
+
+```rust
+#[derive(Debug)]
+struct Entry<'a> {
+    level: &'a str,
+    service: &'a str,
+}
+
+fn parse(line: &str) -> Option<Entry<'_>> {
+    let mut parts = line.split_whitespace();
+    let level = parts.next()?;
+    let service = parts.next()?;
+    Some(Entry { level, service })
+}
+
+fn analyze(text: &str) -> (Vec<Entry<'_>>, usize) {
+    let mut entries = Vec::with_capacity(text.lines().count());
+    let start_cap = entries.capacity();
+    for line in text.lines() {
+        if let Some(entry) = parse(line) {
+            entries.push(entry);
+        }
+    }
+    let reallocated = usize::from(entries.capacity() != start_cap);
+    (entries, reallocated)
+}
+
+fn main() {
+    let text = "INFO auth ok\nWARN disk low\nERROR cache fail\n";
+    let (entries, reallocated) = analyze(text);
+
+    println!("entries {}", entries.len());
+    println!("first {} {}", entries[0].level, entries[0].service);
+    println!("reallocations {reallocated}");
+}
+```
+
+Expected output:
+
+```text
+entries 3
+first INFO auth
+reallocations 0
+```
+
+Notes:
+1. The two costs were per-entry `String` allocation and vector growth; both are now zero, and zero reallocations is a guarantee, not a timing.
+2. The trade-off is a second pass over the lines to compute the upper bound, plus spare capacity when lines are rejected.
+3. Valid variants: `reserve` in chunks to avoid the precount; owning the fields with `into_owned` when entries must outlive the input, which reintroduces allocation deliberately. What is not valid: keeping `String` fields and calling it zero-copy.
+
+:::
+
+## Exercise 8 ★★★★ — Design a measurement plan (integrated, open-ended)
+
+The analyzer needs a defensible answer to "is it fast enough for a large log file?" Produce:
+
+1. a plan table naming the workload, build, metric, statistic, and what is guaranteed versus observed;
+2. a release profile suitable for profiling, with a one-line reason for each setting;
+3. a complete, runnable harness that times the parse loop over a generated fixture, keeps
+   results observable, warms up, repeats, and reports min and median;
+4. one guarantee you would assert in a test instead of timing.
+
+Several plans are valid.
+
+:::details Hint
+
+Generate the fixture outside the timer. Time the parse, not the file read. Assert something
+the capacity contract gives you, and keep the timings as observations.
+
+:::
+
+:::details Solution
+
+Reasoning: the plan fixes the four questions before any number exists. The profile keeps
+optimization on and symbols available. The harness separates setup from measurement and
+reports a distribution. The test asserts a guarantee, so CI does not depend on a noisy
+runner.
+
+Plan table (one valid plan):
+
+| # | Decision | Choice |
+| --- | --- | --- |
+| 1 | Workload | 100_000 generated log lines, one rejected line in ten |
+| 2 | Build | release, with debug information for profiling |
+| 3 | Metric | wall time of the parse loop, and reallocation count |
+| 4 | Statistic | minimum and median of 21 warmed samples |
+| 5 | Guaranteed | zero reallocations; entry and failure counts |
+| 6 | Observed | nanosecond values; reallocation count of the growing variant |
+
+`Cargo.toml` profile:
+
+```toml
+[profile.release]
+opt-level = 3
+debug = true
+```
+
+Reasons: `opt-level = 3` is the shipped optimization level; `debug = true` keeps symbols so
+a profiler names functions.
+
+Harness:
+
+```rust
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+fn is_level(tag: &str) -> bool {
+    matches!(tag, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR")
+}
+
+fn parse_pass(text: &str) -> (usize, usize) {
+    let mut entries = Vec::with_capacity(text.lines().count());
+    let mut failures = 0;
+    for line in text.lines() {
+        let tag = line.split_whitespace().nth(1).unwrap_or("");
+        if is_level(tag) {
+            entries.push(tag);
+        } else {
+            failures += 1;
+        }
+    }
+    (entries.len(), failures)
+}
+
+fn measure<F: FnMut() -> (usize, usize)>(mut f: F, runs: usize) -> (Duration, Duration) {
+    for _ in 0..3 {
+        black_box(f());
+    }
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let start = Instant::now();
+        black_box(f());
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    (samples[0], samples[runs / 2])
+}
+
+fn fixture(lines: usize) -> String {
+    let mut text = String::new();
+    for i in 0..lines {
+        if i % 10 == 9 {
+            text.push_str("2026-01-01T00:00:00Z BOGUS db odd\n");
+        } else {
+            text.push_str("2026-01-01T00:00:00Z INFO auth ok\n");
+        }
+    }
+    text
+}
+
+fn main() {
+    let text = fixture(100_000);
+    let (entries, failures) = parse_pass(&text);
+    let (fastest, middle) = measure(|| parse_pass(black_box(&text)), 21);
+
+    println!("entries {entries}");
+    println!("failures {failures}");
+    println!("fastest-le-middle {}", fastest <= middle);
+    println!("fastest-ms {}", fastest.as_millis());
+    println!("median-ms {}", middle.as_millis());
+}
+```
+
+Expected output — the first three lines are guaranteed, the last two are observations:
+
+```text
+entries 90000
+failures 10000
+fastest-le-middle true
+fastest-ms 6
+median-ms 7
+```
+
+Notes:
+1. The guarantee to assert in a test: the entry vector performs zero reallocations, and the counts are exactly 90_000 and 10_000. Neither depends on the machine.
+2. The fixture is built once outside every timed region; only the parse pass is measured, so file I/O does not contaminate the number.
+3. Valid variants: time a streaming `BufReader` pass over a real file as a separate metric; add a growing-vector variant to quantify the preallocation win; use Criterion for richer statistics. What is not valid: asserting a nanosecond threshold in CI, or timing a build whose result is discarded.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the profile setting or door for each performance question;
+- [ ] probe debug assertions and show that explicit arithmetic doors are profile-independent;
+- [ ] explain which timing in a harness is not evidence about the work;
+- [ ] separate reallocation guarantees from growth-strategy details;
+- [ ] diagnose a nightly-only bench and give two stable fixes;
+- [ ] debug a timer that measures setup and I/O, and report a statistic;
+- [ ] refactor per-item allocation and vector growth away with a stated trade-off; and
+- [ ] design a measurement plan with a profiling profile and a test-assertable guarantee.

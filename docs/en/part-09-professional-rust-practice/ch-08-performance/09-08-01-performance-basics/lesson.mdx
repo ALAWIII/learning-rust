@@ -1,0 +1,772 @@
+---
+title: Performance Basics
+description: Release profiles, honest measurement with Instant and black_box, what the optimizer may remove, the stable benchmarking situation, and a first look at profiling.
+page_id: 09.08.01
+location: Part 9 · Professional Rust Practice → 8 · Performance
+tier: Intermediate
+Prerequisites: 09.07.01 — Everyday Crates
+time: "~65 min lesson + ~75 min exercises"
+format: Code and measurement plans — you separate guaranteed facts from observed timings
+---
+
+# Performance Basics
+
+You now have a tool that reads files, parses lines, serializes reports, and takes arguments.
+The next question is whether it is fast enough — and that question is meaningless until you
+say *fast at what, measured how*. This page gives you the two things a performance claim
+needs: a build that represents what you will ship, and a measurement that survives contact
+with the optimizer. It also names the doors that are deliberately not opened here: the
+built-in bench harness is nightly-only, and performance engineering at depth belongs to a
+later part.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a Cargo profile is and which behavioral switches differ between dev and release.
+2. Tune the release knobs — `opt-level`, `lto`, `codegen-units`, `panic`, `strip`, `debug` — and say where profile tables must live.
+3. Explain why an unobserved computation may be optimized away, and use `black_box` to keep it observable.
+4. Build an honest timing harness with warm-up, repeats, and a reported statistic instead of a single number.
+5. State the stable benchmarking situation and write a custom harness that runs on stable.
+6. Describe sampling versus instrumentation profiling and why a profiled build needs debug information.
+
+:::note What you will run
+
+Every program on this page is complete and uses only the standard library. Type it into
+your own project and run it with `cargo run` — that is the only command reminder here.
+Several programs behave differently per profile, so the command table in the profiles
+section shows the release row; other commands and flags stay in reference tables. Where a
+number depends on the clock, the machine, or the growth strategy, the page says so and
+checks a guaranteed property instead.
+
+:::
+
+## 1. Why "is it fast?" is not yet a question
+
+A performance claim needs four things stated before any number means anything: the
+workload, the build, the metric, and the statistic. Without them, "it got faster" is an
+anecdote.
+
+| # | Question | Why it changes the answer |
+| --- | --- | --- |
+| 1 | Which workload? | Three readings and three million exercise different costs |
+| 2 | Which build? | A dev build is not what you ship |
+| 3 | Which metric? | Throughput, latency, memory, and compile time trade against each other |
+| 4 | Which statistic? | One run is noise; a distribution is a measurement |
+
+The order of work matters too. Correctness comes first, then measurement, then change. The
+API-design page's rules still hold: a faster function that breaks its contract is not an
+improvement. And the largest wins are usually algorithmic or allocation-related, not knob
+settings — a linear scan replaced by a hash lookup beats any amount of optimization tuning.
+The knobs are the last ten percent, not the first.
+
+This page stays at the basics: how to build representatively, how to measure honestly, and
+how to find out where time goes. Cache behavior, data layout, and allocation-cost modelling
+are the performance-engineering part later in the book.
+
+## 2. Mental model: source, optimizer, binary, measurement
+
+Between your source and the number you print sits an optimizer that is allowed to change
+anything that does not change observable behavior. That is the whole rule, and it has a
+sharp consequence: if nothing observes a computation's result, the computation is not
+observable, and it may disappear.
+
+| # | Stage | What decides | What you control |
+| --- | --- | --- | --- |
+| 1 | Source | your algorithm and allocations | the biggest lever |
+| 2 | Profile | optimization level and switches | `Cargo.toml` |
+| 3 | Optimizer | what it may remove or rewrite | only what you make observable |
+| 4 | Measurement | clock, noise, statistic | your harness |
+
+Two failure modes follow. Timing a dev build measures unoptimized code you will never ship.
+Timing a release build whose result is discarded measures nothing at all. Both produce
+confident, wrong numbers. The rest of the page is about closing those two holes.
+
+## 3. Mechanics: dev and release
+
+A profile is a named set of build settings. `dev` is what `cargo run` uses; `release` is
+what the `--release` flag selects. Two switches are *behavioral*, not just speed knobs, and
+you already know them: overflow checks and debug assertions are on in dev and test, off in
+release by default.
+
+Program A probes the difference without triggering it:
+
+```rust
+fn main() {
+    println!("debug-assertions {}", cfg!(debug_assertions));
+
+    let a: u8 = 250;
+    let b: u8 = 10;
+    println!("wrapping {}", a.wrapping_add(b));
+    println!("checked {:?}", a.checked_add(b));
+}
+```
+
+Expected output in a dev build:
+
+```text
+debug-assertions true
+wrapping 4
+checked None
+```
+
+Expected output in a release build:
+
+```text
+debug-assertions false
+wrapping 4
+checked None
+```
+
+`cfg!(debug_assertions)` is a compile-time boolean, the read-only sibling of the `cfg`
+attribute the dependency page used. Only the first line changes; the explicit `wrapping_*`
+and `checked_*` doors mean the same thing in every profile, which is exactly why the
+integers chapter preferred them for intentional arithmetic.
+
+Now the behavioral difference itself:
+
+```rust
+fn main() {
+    let a: u8 = 250;
+    let b: u8 = 10;
+    println!("{}", a + b);
+}
+```
+
+In a dev build this panics; the transcript is paraphrased and flagged, and the location
+depends on your file:
+
+```sh
+error: this arithmetic operation will overflow
+ --> src/main.rs:4:20
+  |
+4 |     println!("{}", a + b);
+  |                    ^^^^^ attempt to compute `250_u8 + 10_u8`, which would overflow
+```
+
+In a release build the same program prints:
+
+```text
+4
+```
+
+Same source, two behaviors. That is the profile switch, not a compiler bug, and it is why
+"it works in release" is never evidence of correctness.
+
+Commands belong in a reference table:
+
+| # | Command | Profile |
+| --- | --- | --- |
+| 1 | `cargo run` | dev |
+| 2 | `cargo run --release` | release |
+| 3 | `cargo build` | dev, no run |
+| 4 | `cargo build --release` | release, no run |
+| 5 | `cargo bench` | bench, which inherits release |
+
+## 4. Tuning the release knobs
+
+Profiles are tables in `Cargo.toml`. The commonly used settings:
+
+| # | Setting | Trades |
+| --- | --- | --- |
+| 1 | `opt-level` | runtime speed and size against compile time |
+| 2 | `lto` | cross-crate optimization against link time |
+| 3 | `codegen-units` | optimization opportunity against parallel compilation |
+| 4 | `panic` | binary size and landing pads against unwinding |
+| 5 | `strip` | binary size against symbol names in diagnostics |
+| 6 | `debug` | debug information against binary size |
+| 7 | `overflow-checks` | checked arithmetic against speed |
+| 8 | `debug-assertions` | `debug_assert!` against speed |
+
+A tuned release profile looks like this:
+
+```toml
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+```
+
+`opt-level` takes a number from 0 to 3, or `"s"` and `"z"` when size matters more than
+speed. `lto` accepts `false`, `"thin"`, and `true`; thin gives most of the benefit for less
+link time. `codegen-units = 1` gives the optimizer whole-crate visibility at the cost of
+parallelism. None of these change what your program computes — except the two behavioral
+switches from §3, which is why they deserve their own row in any review.
+
+:::important Profiles live at the workspace root
+
+A `[profile.*]` table in a member's manifest is ignored; only the root manifest's profiles
+apply to the whole workspace. Setting them in a member and wondering why nothing changed is
+a common, silent mistake. The dependency page's inheritance rules cover package fields and
+dependencies — profiles are not inherited that way, they are simply centralized.
+
+:::
+
+`panic` deserves its own warning, because it is not a free win:
+
+:::warning panic = "abort" removes unwinding
+
+Setting `panic = "abort"` in a profile makes a panic terminate the process without
+unwinding. The destructor page established that RAII guards run on every scope exit
+including unwinding, but not on non-unwinding termination. So this setting means your
+guards do not run on panic: buffers may stay unflushed and state may stay unrestored. It
+also changes what a caller can rely on. Choose it deliberately, for a binary whose panic
+policy is "die immediately", and note that the test harness needs unwinding, so the setting
+does not apply to test builds.
+
+:::
+
+## 5. What the optimizer may remove
+
+The optimizer preserves observable behavior. A computation whose result nothing observes is
+not observable. Program B makes that visible:
+
+```rust
+use std::hint::black_box;
+use std::time::Instant;
+
+fn work(n: u64) -> u64 {
+    let mut sum = 0u64;
+    for i in 0..n {
+        sum = sum.wrapping_add(i);
+    }
+    sum
+}
+
+fn main() {
+    let n = black_box(200_000u64);
+
+    let start = Instant::now();
+    let _ = work(n);
+    let discarded = start.elapsed();
+
+    let start = Instant::now();
+    let kept = black_box(work(n));
+    let observed = start.elapsed();
+
+    println!("checksum {kept}");
+    println!("discarded-ns {}", discarded.as_nanos());
+    println!("observed-ns {}", observed.as_nanos());
+}
+```
+
+The checksum is guaranteed; the two timings are observations to verify on your machine:
+
+```text
+checksum 19999900000
+discarded-ns 0
+observed-ns 180000
+```
+
+`std::hint::black_box` is an identity function the optimizer treats opaquely: it hides the
+value from analysis on the way in and forces the value to be produced on the way out.
+`black_box(n)` stops the compiler from constant-folding the input; `black_box(work(n))`
+forces the call's result to exist, so the work cannot be deleted. The first call's result is
+discarded, so in a release build the whole loop may vanish and the timer measures almost
+nothing.
+
+Two honesty notes. `black_box` is a *hint*, not a formal fence — it is the standard tool for
+this job, not a guarantee about every optimization. And the numbers above are illustrative:
+your clock, machine, and toolchain will differ. What must hold everywhere is that the
+discarded measurement is not evidence about `work`.
+
+## 6. An honest timing harness
+
+One run is noise. A defensible harness warms up, repeats, and reports a statistic. Program C
+does the minimum honest thing with `Instant`, which the everyday-crates page established as
+the monotonic door:
+
+```rust
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn measure<F: FnMut() -> f64>(mut f: F, runs: usize) -> (Duration, Duration) {
+    for _ in 0..3 {
+        black_box(f());
+    }
+
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let start = Instant::now();
+        black_box(f());
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    (samples[0], samples[runs / 2])
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let (fastest, middle) = measure(|| total(black_box(&readings)), 21);
+
+    println!("sum {}", total(&readings));
+    println!("fastest-le-middle {}", fastest <= middle);
+    println!("nonzero {}", fastest.as_nanos() > 0);
+}
+```
+
+Expected output — the first two lines are guaranteed, the third is an observation:
+
+```text
+sum 25.5
+fastest-le-middle true
+nonzero true
+```
+
+The fixture is built outside the timed region. Three warm-up runs happen before sampling.
+Twenty-one samples are sorted, and the minimum and median are returned; the minimum is the
+least-noisy estimate of the work, the median tells you whether the minimum is typical.
+`fastest <= middle` is guaranteed by sorting, which makes it a real acceptance check rather
+than a hope.
+
+The rules this harness encodes:
+
+| # | Rule | Reason |
+| --- | --- | --- |
+| 1 | Build fixtures outside the timer | otherwise you measure setup |
+| 2 | Warm up before sampling | caches, branch predictors, lazy init |
+| 3 | Keep the result observable | otherwise the work may vanish |
+| 4 | Repeat and sort | one run is noise |
+| 5 | Report min and median | a single number hides the spread |
+| 6 | No printing inside the timer | I/O dwarfs the work |
+
+## 7. The first win: allocations and reallocations
+
+Before touching knobs, remove work. The `Vec` page's capacity contract gives you a
+*guaranteed* improvement you can assert without any timing at all: `with_capacity(n)`
+followed by `n` pushes never reallocates. Program D counts reallocations instead of
+nanoseconds:
+
+```rust
+use std::hint::black_box;
+
+fn growth_events(n: usize, reserved: bool) -> usize {
+    let mut v: Vec<u64> = if reserved {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+
+    let mut cap = v.capacity();
+    let mut events = 0;
+    for i in 0..n {
+        v.push(black_box(i as u64));
+        if v.capacity() != cap {
+            events += 1;
+            cap = v.capacity();
+        }
+    }
+    events
+}
+
+fn main() {
+    let n = black_box(100_000usize);
+    let growing = growth_events(n, false);
+    let reserved = growth_events(n, true);
+
+    println!("growing-at-least-one {}", growing >= 1);
+    println!("reserved-zero {}", reserved == 0);
+    println!("growing-events {growing}");
+}
+```
+
+Expected output — the first two lines are guarantees, the third is an implementation detail:
+
+```text
+growing-at-least-one true
+reserved-zero true
+growing-events 18
+```
+
+`Vec::new()` starts at capacity zero and must allocate at least once, so the growing build
+has at least one event. The reserved build has exactly zero: that is the capacity contract,
+not a measurement. The *count* for the growing build is the growth strategy, which the std
+docs deliberately decline to promise — your number may differ, and that is allowed.
+
+This is the shape of a good performance argument: state a guarantee, then measure the
+remainder. "Zero reallocations" is a fact; "18 versus 0 reallocations, and here is the
+timing distribution" is a fact plus evidence. "It felt faster" is neither.
+
+## 8. Benchmarking on stable
+
+The built-in bench harness is not available on stable, and pretending otherwise wastes an
+afternoon.
+
+:::warning The bench attribute is nightly-only
+
+The `#[bench]` attribute and the library behind it are unstable and available only on the
+nightly channel. A bench file using them does not compile on the pinned stable toolchain.
+The Cargo documentation says so directly and points to ecosystem crates for stable
+benchmarking.
+
+:::
+
+Your three doors on stable:
+
+| # | Door | What it gives | Cost |
+| --- | --- | --- | --- |
+| 1 | `Instant` harness in a binary | full control, no dependency | you write the statistics |
+| 2 | Custom bench target, `harness = false` | runs under the bench profile | you write the harness |
+| 3 | Criterion | statistics, warm-up, comparison, plots | a dependency to audit |
+
+Criterion is the ecosystem's standard answer and is named here as a reading shape; verify
+its current API and version before using it, as the dependency page requires. The second
+door is the one to know, because it is stable, dependency-free, and uses Cargo's own bench
+profile. Program E is a complete custom harness:
+
+File tree:
+
+```text
+bench-demo/
+├── Cargo.toml
+└── benches/throughput.rs
+```
+
+`Cargo.toml`:
+
+```toml
+[package]
+name = "bench-demo"
+version = "0.1.0"
+edition = "2024"
+
+[[bench]]
+name = "throughput"
+harness = false
+```
+
+`benches/throughput.rs`:
+
+```rust
+use std::hint::black_box;
+use std::time::Instant;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let runs = 1000u128;
+
+    for _ in 0..10 {
+        black_box(total(black_box(&readings)));
+    }
+
+    let start = Instant::now();
+    for _ in 0..runs {
+        black_box(total(black_box(&readings)));
+    }
+    let elapsed = start.elapsed();
+
+    println!("runs {runs}");
+    println!("total {}", total(&readings));
+    println!("ns-per-run {}", elapsed.as_nanos() / runs);
+}
+```
+
+Expected output — the first two lines are guaranteed, the third is an observation:
+
+```text
+runs 1000
+total 25.5
+ns-per-run 12
+```
+
+`harness = false` tells Cargo not to link the built-in test harness, so the bench target
+supplies its own `main`. `cargo bench` builds it with the bench profile, which enables
+optimizations. The per-run figure is a total divided by a count — an average, which hides
+outliers; Program C's min-and-median pair is the better report when the spread matters.
+
+## 9. Profiling: finding where time goes
+
+Timing tells you *how long*; profiling tells you *where*. Two families:
+
+| # | Family | How | Trade-off |
+| --- | --- | --- | --- |
+| 1 | Sampling | interrupt periodically, record the stack | low overhead, statistical |
+| 2 | Instrumentation | record every call or event | exact counts, high overhead |
+
+Sampling is the usual first tool: it perturbs the program least, so what you see resembles
+what you ship. Platform profilers exist per operating system — `perf` on Linux, Instruments
+on macOS — and the ecosystem has flamegraph front-ends that turn samples into a picture.
+Verify a tool's current installation and flags before relying on it; this page names the
+category, not a command line.
+
+One build detail matters more than the tool choice: a stripped release binary gives you
+addresses instead of names. Keep debug information in the profiled build:
+
+```toml
+[profile.release]
+debug = true
+```
+
+That keeps optimization on and symbols available, so the profiler can name your functions.
+It makes the binary larger; it does not make it slower in any way you should treat as
+significant, but measure if you doubt it.
+
+Read a profile in the order the work happens: find the widest frame, ask whether that work
+is necessary at all, and only then ask whether it can be made faster. The most common
+finding in a first profile is not a slow instruction — it is an allocation or a copy that
+did not need to exist.
+
+## 10. Case study: the analyzer's hot path
+
+The analyzer keeps its report and every printed message. The performance upgrade removes
+work, not behavior:
+
+| # | Analyzer element | After the performance pass |
+| --- | --- | --- |
+| 1 | Per-entry storage | borrowed `&str` fields, no per-entry `String` |
+| 2 | Entry vector | preallocated with an upper bound, zero reallocations |
+| 3 | Line reading | streaming, one owned line at a time |
+| 4 | Parse messages | unchanged, byte for byte |
+| 5 | Report text | unchanged for the same input |
+| 6 | Measurement | `Instant` harness in the binary, never in the core |
+
+Program F is that idea standalone, on a small demo fixture:
+
+```rust
+use std::hint::black_box;
+
+#[derive(Debug)]
+struct Entry<'a> {
+    level: &'a str,
+    service: &'a str,
+}
+
+fn parse_entry(line: &str) -> Result<Entry<'_>, &'static str> {
+    if line.trim().is_empty() {
+        return Err("empty line");
+    }
+    let mut parts = line.split_whitespace();
+    let _timestamp = parts.next();
+    let level = parts.next().ok_or("expected: TIMESTAMP LEVEL SERVICE MESSAGE")?;
+    let service = parts.next().ok_or("expected: TIMESTAMP LEVEL SERVICE MESSAGE")?;
+    let _message = parts.next().ok_or("expected: TIMESTAMP LEVEL SERVICE MESSAGE")?;
+    if !matches!(level, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR") {
+        return Err("unknown level");
+    }
+    Ok(Entry { level, service })
+}
+
+fn analyze(text: &str) -> (Vec<Entry<'_>>, usize) {
+    let mut entries = Vec::with_capacity(text.lines().count());
+    let mut failures = 0;
+    for line in text.lines() {
+        match parse_entry(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => failures += 1,
+        }
+    }
+    (entries, failures)
+}
+
+fn main() {
+    let text = black_box(
+        "2026-01-01T00:00:00Z INFO auth ok\n\
+         \n\
+         2026-01-01T00:00:01Z WARN disk low\n\
+         2026-01-01T00:00:02Z BOGUS db odd\n",
+    );
+    let (entries, failures) = analyze(text);
+
+    println!("entries {}", entries.len());
+    println!("failures {failures}");
+    println!("first {} {}", entries[0].level, entries[0].service);
+}
+```
+
+Expected output:
+
+```text
+entries 2
+failures 2
+first INFO auth
+```
+
+Two costs are traded here, and both are worth naming. Sizing the vector with
+`text.lines().count()` walks the lines once before the parse walk — two passes instead of
+one, bought to guarantee zero reallocations. And the capacity is an upper bound, so rejected
+lines leave spare capacity; that is memory held, not memory leaked. On a large file where
+the pass cost matters more than the allocations, drop the precount and use `reserve` in
+chunks instead. Either is defensible; measure which one your workload prefers.
+
+The borrowed fields are the bigger win and need no measurement to justify: the zero-copy
+parsing shape from the log-analyzer page allocates nothing per entry. That is a property of
+the code, not a timing.
+
+## 11. Engineering notes
+
+Measure in release, always. A dev build's numbers describe a binary nobody runs. Keep the
+harness in the repository so a claim can be re-checked; a benchmark you cannot re-run is a
+rumor.
+
+Remove work before tuning knobs. Preallocate when the count is known or estimable, borrow
+instead of cloning at boundaries, and pick the collection whose costs match the access
+pattern — the collections page's decision table is a performance document already.
+
+Report a distribution. Minimum and median from a warmed-up loop is the honest minimum;
+add a spread if the variance matters. Never compare numbers across machines, and treat
+timing assertions in CI as flaky by construction: a shared runner's noise floor is usually
+wider than the regression you want to catch. Assert *guarantees* in tests — zero
+reallocations, no allocation per entry — and track timings separately.
+
+Keep `panic` and the two behavioral switches under review. A profile change that turns off
+overflow checks or removes unwinding is a semantics change wearing a performance label.
+The capstone's CI will run the test suite in a profile where those checks are on.
+
+The deeper material stays where it belongs: cache behavior, allocation cost models, data
+layout, and profiling methodology are the performance-engineering part; concurrency-based
+speedups are the concurrency part; and `unsafe` is not a performance tool you reach for
+here.
+
+## 12. Common misconceptions
+
+:::warning Dev-build timings tell you about performance
+
+They describe unoptimized code with overflow checks and debug assertions on. That is not
+the binary you ship. Measure with the release profile, and use dev only for correctness.
+
+:::
+
+:::warning The optimizer cannot remove my computation
+
+It can, if nothing observes the result. A discarded return value makes the whole
+computation unobservable, and a release build may delete it. Keep the result observable
+with `black_box` or by using it.
+
+:::
+
+:::warning black_box guarantees the work happens
+
+It is a hint the optimizer treats opaquely, not a formal fence around every transformation.
+It is the right tool for keeping a benchmark honest; it is not a promise about all
+optimizations, and it does not make an incorrect harness correct.
+
+:::
+
+:::warning One timing run is a measurement
+
+It is a sample from a noisy distribution. Warm up, repeat, sort, and report a statistic —
+minimum and median at least. A single number cannot distinguish a regression from a
+scheduler hiccup.
+
+:::
+
+:::warning cargo bench works on stable
+
+The built-in bench attribute is nightly-only. On stable, use a custom bench target with
+`harness = false`, an `Instant` harness in a binary, or an ecosystem crate such as
+Criterion.
+
+:::
+
+:::warning panic = "abort" is a free speed win
+
+It removes unwinding, so destructors and RAII guards do not run on panic. Buffers may stay
+unflushed and state unrestored. It is a semantics decision, not a knob, and it does not
+apply to test builds.
+
+:::
+
+## 13. Summary
+
+A Cargo profile is a named build configuration. Dev and release differ in optimization and
+in two behavioral switches: overflow checks and debug assertions are on in dev and test,
+off in release. The release knobs — `opt-level`, `lto`, `codegen-units`, `strip`, `debug` —
+trade compile time and size for runtime; `panic` changes semantics. Profile tables apply
+only from the workspace root.
+
+The optimizer preserves observable behavior, so an unobserved computation may be deleted.
+`std::hint::black_box` keeps inputs opaque and results required. An honest harness builds
+fixtures outside the timer, warms up, repeats, keeps results observable, and reports a
+statistic rather than one number.
+
+The first wins are removals: preallocation gives a *guaranteed* zero-reallocation build,
+and borrowed fields remove per-item allocation with no measurement needed. On stable, the
+built-in bench attribute is unavailable; use `harness = false` with your own `main`, an
+`Instant` harness, or Criterion. Profiling locates the cost: sampling perturbs least, and a
+profiled release build should keep debug information so frames have names.
+
+### Self-check
+
+Which switch makes `debug_assert!` run, and what else does it control?
+
+:::details Solution
+
+1. Debug assertions, on in dev and test profiles and off in release by default.
+2. The same profile family controls overflow checks, which is why `a + b` can panic in dev and wrap in release.
+3. `cfg!(debug_assertions)` is the compile-time probe for which build you are in.
+
+:::
+
+Why time in release, and what does `black_box` contribute?
+
+:::details Solution
+
+1. Release is the profile you ship; dev measures unoptimized code with extra checks.
+2. `black_box` hides a value from analysis and forces a result to be produced, so the work stays observable.
+3. Without it, the optimizer may constant-fold the input or delete the computation entirely.
+
+:::
+
+Why is the timing of a discarded result meaningless in a release build?
+
+:::details Solution
+
+1. The optimizer preserves observable behavior, and a discarded result is not observable.
+2. The whole computation may be removed, so the timer measures almost nothing.
+3. Keep the result with `black_box` or use it, then the timing is about the work.
+
+:::
+
+What are your benchmarking options on stable?
+
+:::details Solution
+
+1. A custom bench target with `harness = false` and your own `main`, run under the bench profile.
+2. An `Instant` harness in a binary, with warm-up, repeats, and a reported statistic.
+3. An ecosystem crate such as Criterion; the built-in bench attribute is nightly-only.
+
+:::
+
+Why does `panic = "abort"` change RAII guarantees?
+
+:::details Solution
+
+1. It terminates without unwinding on panic.
+2. Destructors and RAII guards do not run on non-unwinding termination, so cleanup is skipped.
+3. It is a semantics decision; the test harness needs unwinding, so it does not apply to test builds.
+
+:::
+
+Where do profile tables live in a workspace, and why does that matter?
+
+:::details Solution
+
+1. In the root manifest only; a member's `[profile.*]` tables are ignored.
+2. Settings placed in a member appear to do nothing, which is a silent mistake.
+3. Profiles are centralized, unlike package fields and dependencies, which members inherit explicitly.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Cargo Book](https://doc.rust-lang.org/cargo/) — profiles, targets, and the bench profile's relationship to release.
+- [Cargo: profiles reference](https://doc.rust-lang.org/cargo/reference/profiles.html) — every setting in §4, its accepted values, and its default.
+- [Cargo: cargo bench](https://doc.rust-lang.org/cargo/commands/cargo-bench.html) — the nightly-only bench attribute, `harness = false`, and the bench profile.
+- [std::time](https://doc.rust-lang.org/std/time/) — `Instant` and `Duration`, the monotonic door this page measures with.
+- [std::hint](https://doc.rust-lang.org/std/hint/) — `black_box` and what the standard library says about its guarantees.
