@@ -1,0 +1,644 @@
+---
+title: Everyday Crates
+description: Time, randomness, environment, and clap — the everyday boundaries where a program meets the clock, the operating system, and the user's command line.
+page_id: 09.07.01
+location: Part 9 · Professional Rust Practice → 7 · Everyday crates
+tier: Intermediate
+Prerequisites: 09.06.01 — Dependency Management
+time: "~60 min lesson + ~70 min exercises"
+format: Code and acceptance tables — you measure, sample, read the environment, and parse arguments
+---
+
+# Everyday Crates
+
+Four boundaries show up in almost every real program: the clock, randomness, the process
+environment, and the command line. They look mundane, and each has a trap that bites in
+production. Wall clocks jump; monotonic clocks do not. Random ranges are easy to off-by-one.
+Environment variables are platform text, not `String`. Hand-rolled argument parsing turns
+every typo into a panic. This page opens all four, using the standard library where it is
+enough and two ecosystem crates where it is not: `rand` for randomness and `clap` for
+argument parsing.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between `Duration`, `Instant`, and `SystemTime`, and say which guarantees each gives.
+2. Explain why civil time needs a crate and why this book does not reach for `chrono`.
+3. Sample random values with `rand`, state what is and is not guaranteed, and choose degenerate ranges for reproducible checks.
+4. Read arguments and environment variables through the `OsStr` doors, not the panicking `String` doors.
+5. Build a `clap` derive parser with defaults, subcommands, and testable `try_parse_from`.
+6. Upgrade the analyzer's input selection from hand-rolled parsing to a clap-driven CLI without changing its report.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder here. Programs that accept arguments have
+default behavior, so a plain run succeeds; invocations with arguments appear in reference
+tables, never as steps. Manifests are shown as snippets, never added with `cargo add`.
+Where a value depends on the clock, the environment, or a random draw, the page flags it
+and checks a guaranteed property instead.
+
+:::
+
+## 1. Why everyday boundaries need policy
+
+These four boundaries share a shape: the value comes from outside your program, so the
+program cannot assume it. A clock reading depends on the OS and possibly on network time
+adjustments. A random draw depends on a generator and its seed. An environment variable
+depends on the shell and may not be valid UTF-8. An argument list depends on what the user
+typed.
+
+| # | Boundary | Wrong assumption | Safer door |
+| --- | --- | --- | --- |
+| 1 | Elapsed time | wall clock measures duration | `Instant` |
+| 2 | Wall clock | always moves forward | `SystemTime` plus `Result` |
+| 3 | Randomness | exact values are reproducible | bounds and degenerate ranges |
+| 4 | Environment | variables are `String` | `var_os`, `args_os` |
+| 5 | Arguments | hand-rolled parsing is enough | `clap` |
+
+The API-design page's rule applies: a boundary is where validation lives. The tracing page's
+rule applies too: a library should not decide the process's policy. A library takes a
+`Duration` or a reader; the binary reads the clock, the environment, and the command line.
+
+## 2. Mental model: four doors, four contracts
+
+| # | Door | Contract | Failure mode |
+| --- | --- | --- | --- |
+| 1 | `Duration` | a span of time, seconds plus nanoseconds | overflow on arithmetic |
+| 2 | `Instant` | a monotonic clock reading for measuring | resolution is platform detail |
+| 3 | `SystemTime` | a wall-clock reading | can move backwards |
+| 4 | `rand` | samples from a distribution | values are not predictable |
+| 5 | `std::env` | process environment and arguments | platform text, missing keys |
+| 6 | `clap` | a declared argument grammar | usage errors are values or exits |
+
+Two separations matter. Monotonic time is for *how long*; wall-clock time is for *when*.
+And `OsStr` is for *what the OS gave you*; `String` is for *what you have validated as
+UTF-8*. Keeping those pairs apart prevents most of the bugs on this page.
+
+## 3. Time I: Duration and Instant
+
+`Duration` is a span: seconds plus a nanosecond remainder. It is a value type, so arithmetic
+is explicit and overflow is checked when you ask for it. Program A is deterministic:
+
+```rust
+use std::time::Duration;
+
+fn main() {
+    let d = Duration::from_millis(1500);
+    println!("{} {}", d.as_secs(), d.subsec_millis());
+
+    let twice = d * 2;
+    println!("{}", twice.as_millis());
+
+    let overflow = Duration::from_secs(u64::MAX).checked_add(Duration::from_secs(1));
+    println!("{overflow:?}");
+}
+```
+
+Expected output:
+
+```text
+1 500
+3000
+None
+```
+
+`as_secs` truncates to whole seconds; `subsec_millis` is the fractional part in milliseconds.
+Multiplication by an integer is available; `checked_add` returns `Option` instead of
+panicking on overflow, the same policy door the integers chapter established.
+
+`Instant` is the monotonic clock. It has no meaningful absolute value; you subtract two
+readings to get a `Duration`. Program B measures a small computation:
+
+```rust
+use std::time::Instant;
+
+fn main() {
+    let start = Instant::now();
+    let total: u64 = (0..1000).sum();
+    let elapsed = start.elapsed();
+
+    println!("{total}");
+    println!("{}", elapsed.as_nanos() > 0);
+}
+```
+
+Expected output:
+
+```text
+499500
+true
+```
+
+The sum is guaranteed. The second line is an observation: on a normal toolchain the clock
+advances across the loop, but resolution and scheduling are platform details. Check the
+sum exactly; treat the timing boolean as something to verify on your machine. `Instant` is
+the right door for benchmarks and timeouts; the performance page builds on it.
+
+## 4. Time II: SystemTime and civil time
+
+`SystemTime` is the wall clock. It can move backwards — a time adjustment, a suspend/resume,
+an administrator changing the clock. So comparing two readings is fallible:
+
+```rust
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() {
+    let now = SystemTime::now();
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(d) => println!("{}", d.as_secs() > 0),
+        Err(_) => println!("before epoch"),
+    }
+}
+```
+
+Expected output on a current system:
+
+```text
+true
+```
+
+`duration_since` returns `Result<Duration, SystemTimeError>` because the argument may be
+later than the receiver. That is the API refusing to pretend wall clocks are monotonic.
+Use `SystemTime` for timestamps you store or compare across processes; use `Instant` for
+measuring your own code.
+
+Civil time — years, months, time zones, daylight saving — is not in the standard library.
+The ecosystem crates are `time` and `jiff`. This book names them as reading shapes and does
+not build a calendar program here.
+
+:::warning chrono is deprecated
+
+`chrono`'s own documentation states it is deprecated and no longer maintained, recommends
+migrating to `jiff` or `time`, and references advisory `RUSTSEC-2026-0543`. That is a
+supply-chain fact from the dependency page, not a type error. Do not reach for `chrono` in
+new code; if you inherit it, treat the migration as a dependency-policy decision.
+
+:::
+
+## 5. Randomness: rand
+
+The standard library's general-purpose randomness is not the door this book uses; the
+ecosystem crate is `rand`. Add it as a snippet:
+
+```toml
+[dependencies]
+rand = "0.10"
+```
+
+The requirement is a caret range. `rand` is pre-1.0, so `"0.10"` accepts `0.10.x` only — the
+semver rule from the API-design page. The API changed across majors; the shapes here are the
+current free functions.
+
+```rust
+fn main() {
+    let roll = rand::random_range(1..=6);
+    println!("{}", (1..=6).contains(&roll));
+
+    let always = rand::random_range(7..=7);
+    println!("{always}");
+
+    let coin = rand::random::<bool>();
+    println!("{}", matches!(coin, true | false));
+}
+```
+
+Expected output:
+
+```text
+true
+7
+true
+```
+
+The first and third lines check guaranteed properties, not exact draws. The second line is
+a degenerate range: a range with one value always yields that value, which is how you write
+a reproducible check against a random source. `random_range` accepts the range forms the
+control-flow chapter established; an empty range is a panic, so validate the range before
+calling it.
+
+Two policy notes. For secrets, use a source explicitly documented as cryptographic; do not
+assume a general-purpose generator is suitable. And a seeded, reproducible generator is a
+different door from the thread-local convenience used here; name it when you need
+reproducibility across runs, and verify its API at writing time rather than guessing from
+an older major.
+
+## 6. Environment: args_os, var_os, current_dir
+
+The process environment is platform text. `std::env::args` yields `String` and panics if an
+argument is not valid UTF-8; `args_os` yields `OsString` and does not. The same pair exists
+for variables: `var` versus `var_os`. The strings chapter introduced `OsString`; the I/O
+page discharged it; this page is where you read it from the process.
+
+```rust
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    println!("{}", args.len());
+    println!("{}", std::env::args_os().count() >= 1);
+    println!("{}", std::env::current_dir().is_ok());
+    println!("{}", std::env::current_exe().is_ok());
+    println!("{}", std::env::var_os("PATH").is_some());
+}
+```
+
+Expected output under a plain run in a normal shell:
+
+```text
+0
+true
+true
+true
+true
+```
+
+The first four lines are guaranteed under `cargo run` with no extra arguments. The last is
+environment-dependent: `PATH` is present on a normal system, but the program still compiles
+and prints `false` where it is absent. Check the guaranteed lines exactly.
+
+| # | Door | Returns | Use when |
+| --- | --- | --- | --- |
+| 1 | `args()` | `String`, panics on invalid UTF-8 | you control the arguments |
+| 2 | `args_os()` | `OsString` | arguments may be platform text |
+| 3 | `var(key)` | `Result<String, VarError>` | the value must be UTF-8 |
+| 4 | `var_os(key)` | `Option<OsString>` | the value may be platform text |
+| 5 | `current_dir()` | `io::Result<PathBuf>` | the working directory |
+| 6 | `current_exe()` | `io::Result<PathBuf>` | the running binary's path |
+
+Mutating the process environment is a concurrency hazard and is not used on this page; in
+edition 2024 the mutating doors are `unsafe` because other threads may be reading the
+environment. Read here; let the binary's caller set policy.
+
+## 7. CLI I: why hand-rolled parsing fails
+
+The analyzer's earlier input selection was acceptable for a teaching tool: read stdin or a
+bundled fixture. A real tool needs flags, defaults, help, and errors that do not panic.
+Hand-rolled parsing fails in predictable ways:
+
+| # | Hand-rolled habit | Failure |
+| --- | --- | --- |
+| 1 | `args[1]` | panics when the argument is absent |
+| 2 | `parse().unwrap()` | panics on a typo |
+| 3 | no `--help` | users guess the grammar |
+| 4 | no validation | bad values reach the core |
+| 5 | string comparison of flags | silent mismatch on a typo |
+
+The fix is a declared grammar. `clap` is the ecosystem's argument parser; the derive feature
+turns a struct into that grammar. The parser validates at the boundary, so the core receives
+typed values, exactly the pattern the type-modeling page established.
+
+## 8. CLI II: clap derive
+
+Add clap with its derive feature:
+
+```toml
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+```
+
+Program D is a complete greeting CLI. Every field has a default, so a plain run succeeds:
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    #[arg(short, long, default_value = "world")]
+    name: String,
+
+    #[arg(short, long, default_value_t = 1)]
+    count: u8,
+}
+
+fn main() {
+    let args = Args::parse();
+    for _ in 0..args.count {
+        println!("Hello {}!", args.name);
+    }
+}
+```
+
+Expected output with a plain run:
+
+```text
+Hello world!
+```
+
+`Parser::parse` reads the process arguments, prints a usage error and exits on bad input,
+and returns the typed struct on success. `default_value` supplies a string default;
+`default_value_t` supplies a typed default. `short` and `long` generate `-n` and `--name`.
+The `command` attribute pulls version and about from Cargo metadata.
+
+Invocations belong in a reference table:
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo run` | defaults: one greeting to `world` |
+| 2 | `cargo run -- --name A-1 --count 3` | three greetings to `A-1` |
+| 3 | `cargo run -- --count 0` | no greetings |
+| 4 | `cargo run -- --help` | generated help |
+| 5 | `cargo run -- --version` | generated version |
+
+The `--` separates Cargo's arguments from the program's. Help and version text are
+generated; their exact wording is a library detail, not a contract.
+
+## 9. CLI III: testable parsing and subcommands
+
+`parse` is for `main`. For tests and exercises, `try_parse_from` takes an explicit argument
+list and returns `Result`, so you can assert on the parser without spawning a process:
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[arg(long, default_value_t = 1)]
+    count: u8,
+}
+
+fn main() {
+    let ok = Args::try_parse_from(["demo", "--count", "3"]);
+    println!("{:?}", ok.map(|a| a.count));
+
+    let bad = Args::try_parse_from(["demo", "--count", "not"]);
+    println!("{}", bad.is_err());
+}
+```
+
+Expected output:
+
+```text
+Ok(3)
+true
+```
+
+The first element of the argument list is the program name; the parser skips it. A value
+that does not fit the field's type is an error, not a panic. This is the reproducible check
+the exercises use.
+
+Subcommands are an enum deriving `Subcommand`. Making the field optional keeps a plain run
+valid:
+
+```rust
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Analyze {
+        #[arg(default_value = "input.log")]
+        path: PathBuf,
+    },
+    Report {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Analyze { path }) => println!("analyze {}", path.display()),
+        Some(Command::Report { json }) => println!("report json {json}"),
+        None => println!("no subcommand"),
+    }
+}
+```
+
+Expected output with a plain run:
+
+```text
+no subcommand
+```
+
+| # | Command | Effect |
+| --- | --- | --- |
+| 1 | `cargo run -- analyze` | analyze the default path |
+| 2 | `cargo run -- analyze other.log` | analyze a supplied path |
+| 3 | `cargo run -- report --json` | report with the JSON flag |
+
+Variant names become subcommand names; a `PathBuf` field is parsed as a path, and a `bool`
+field with `long` becomes a flag. The parser does the validation; the match dispatches.
+
+## 10. Case study: the analyzer's CLI surface
+
+The analyzer keeps its report and every printed message. The CLI is *added*, not
+substituted for the core:
+
+| # | Analyzer element | After adding clap |
+| --- | --- | --- |
+| 1 | Input selection | optional `--path`, else the bundled demo fixture |
+| 2 | Parse policy | unchanged: skip-and-report with line numbers |
+| 3 | Report text | unchanged for the same input |
+| 4 | Error messages | unchanged; clap usage errors are a new, separate surface |
+| 5 | Timing | measured with `Instant` in the binary, not the core |
+| 6 | Random sampling | named for a future flag; not part of the report contract |
+
+Program H is the seed of the capstone's CLI, standalone:
+
+```rust
+use clap::Parser;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+struct Args {
+    #[arg(short, long)]
+    path: Option<PathBuf>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let text = match args.path {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => String::from("INFO auth ok\nBOGUS db odd\nWARN disk low\n"),
+    };
+
+    let mut entries = 0;
+    let mut failures = 0;
+    for line in text.lines() {
+        let tag = line.split_whitespace().next().unwrap_or("");
+        if matches!(tag, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR") {
+            entries += 1;
+        } else {
+            failures += 1;
+        }
+    }
+
+    println!("entries {entries}");
+    println!("failures {failures}");
+    Ok(())
+}
+```
+
+Expected output with a plain run:
+
+```text
+entries 2
+failures 1
+```
+
+The demo fixture has three lines, so its counts differ from the canonical fixture; the
+policy and messages are the same. The capstone will add subcommands, tracing, and JSON
+output around this shape, and will keep the core free of clock, environment, and argument
+policy.
+
+## 11. Engineering notes
+
+Keep the boundaries at the edge. The core takes `&str`, `&[f64]`, a `Duration`, or a reader;
+the binary reads the clock, the environment, and argv. That is what makes the core testable
+without a terminal, a shell, or a fixed time.
+
+Use `Instant` for elapsed time and `SystemTime` for timestamps. Do not measure a duration
+with wall-clock readings; a time adjustment can make the result negative or absurd. When
+you store a timestamp, store the wall-clock value and accept that it is not monotonic.
+
+Use `args_os` and `var_os` when the input may be platform text. Convert with
+`to_string_lossy` for display or `to_str` for validation, deliberately. Do not unwrap a
+missing variable; match it.
+
+Let clap own the grammar. Defaults, required arguments, subcommands, help, and version are
+declared once and validated at the boundary. Use `try_parse_from` in tests so parsing is
+checked without spawning a process. The capstone's CI will run those tests; this page is
+where the grammar is declared.
+
+## 12. Common misconceptions
+
+:::warning SystemTime measures elapsed time
+
+It is the wall clock and can move backwards. `duration_since` returns `Result` for exactly
+this reason. Use `Instant` for measuring your own code; use `SystemTime` for timestamps.
+
+:::
+
+:::warning A random draw can be asserted exactly
+
+Only degenerate ranges are reproducible. For a real range, assert bounds, length, or a
+statistical property — not the exact value. A test that asserts a specific draw is flaky by
+construction.
+
+:::
+
+:::warning std::env::args is the safe door
+
+It yields `String` and panics on invalid UTF-8. `args_os` yields `OsString` and does not.
+The same pair exists for variables. Use the `Os` doors when the input may be platform text.
+
+:::
+
+:::warning Hand-rolled argument parsing is simpler
+
+It is simpler until the first missing argument, typo, or help request. Then it panics or
+silently misparses. A declared grammar with defaults and generated help is both safer and
+less code.
+
+:::
+
+:::warning clap::parse is the testable door
+
+`parse` reads the process arguments and exits on error. `try_parse_from` takes an explicit
+argument list and returns `Result`, which is what tests and exercises should use.
+
+:::
+
+:::warning chrono is the default calendar crate
+
+Its own documentation states it is deprecated and unmaintained, and recommends `jiff` or
+`time`. Treat that as a supply-chain decision, not a habit. The standard library covers
+spans and clock readings; civil time needs a maintained crate.
+
+:::
+
+## 13. Summary
+
+`Duration` is a span with checked arithmetic; `Instant` is a monotonic reading for
+measuring; `SystemTime` is the wall clock and can move backwards, so comparisons are
+fallible. Civil time belongs to a maintained crate; `chrono` is deprecated per its own
+documentation.
+
+`rand` samples from ranges and distributions; assert guaranteed properties, not exact
+draws, and use degenerate ranges for reproducible checks. The environment is platform text:
+`args_os` and `var_os` are the non-panicking doors, and environment mutation is a hazard
+this page does not use.
+
+`clap` turns a struct into a declared argument grammar with defaults, flags, subcommands,
+help, and version. `Parser::parse` is for `main`; `try_parse_from` returns `Result` for
+tests. The analyzer upgrades by adding a clap-driven input selection around an unchanged
+core, keeping clock, environment, and argument policy in the binary.
+
+### Self-check
+
+Which clock door measures elapsed time, and which stores a timestamp?
+
+:::details Solution
+
+1. `Instant` measures elapsed time; it is monotonic and has no meaningful absolute value.
+2. `SystemTime` stores a wall-clock timestamp; it can move backwards.
+3. `duration_since` on `SystemTime` returns `Result` because of that possibility.
+
+:::
+
+Why is `rand::random_range(7..=7)` useful in a test?
+
+:::details Solution
+
+1. A degenerate range has exactly one value, so the draw is reproducible.
+2. It lets you check the plumbing without asserting a flaky exact value.
+3. For real ranges, assert bounds or properties instead.
+
+:::
+
+What is the difference between `args` and `args_os`?
+
+:::details Solution
+
+1. `args` yields `String` and panics on invalid UTF-8.
+2. `args_os` yields `OsString` and preserves platform text.
+3. Use the `Os` door when arguments may not be UTF-8, then convert deliberately.
+
+:::
+
+Why is `try_parse_from` preferred over `parse` in tests?
+
+:::details Solution
+
+1. `parse` reads the process arguments and exits on a usage error.
+2. `try_parse_from` takes an explicit argument list and returns `Result`.
+3. That makes parsing assertable without spawning a process.
+
+:::
+
+What does `default_value_t` do that `default_value` does not?
+
+:::details Solution
+
+1. `default_value` supplies a string default parsed into the field type.
+2. `default_value_t` supplies a typed default directly.
+3. Both keep a plain run valid; the typed form avoids a string round trip.
+
+:::
+
+Why does the analyzer's core not read the clock or argv?
+
+:::details Solution
+
+1. Boundaries belong at the edge; the core takes typed values or borrows.
+2. That keeps the core testable without a terminal, shell, or fixed time.
+3. The binary owns clock, environment, and argument policy.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std::time](https://doc.rust-lang.org/std/time/) — `Duration`, `Instant`, `SystemTime`, and the monotonic versus wall-clock distinction.
+- [std::env](https://doc.rust-lang.org/std/env/) — arguments, variables, and the `Os` doors.
+- [clap](https://docs.rs/clap/latest/clap/) — the derive parser, attributes, subcommands, and `try_parse_from`.
+- [rand](https://docs.rs/rand/latest/rand/) — the current free functions and range sampling.
+- [time](https://docs.rs/time/latest/time/) — a maintained civil-time crate, named as a reading shape.
+- [chrono](https://docs.rs/chrono/latest/chrono/) — its own deprecation notice and migration recommendation.

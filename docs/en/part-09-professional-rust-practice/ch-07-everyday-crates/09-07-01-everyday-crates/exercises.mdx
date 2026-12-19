@@ -1,0 +1,500 @@
+---
+title: "Exercises: Everyday Crates"
+description: Eight exercises on Duration arithmetic, random bounds, environment doors, clap parsing, usage errors, and a clap-driven analyzer CLI.
+page_id: 09.07.01 · exercises
+location: Part 9 · Professional Rust Practice → 7 · Everyday crates
+tier: Intermediate
+Prerequisites: 09.07.01 lesson — Everyday Crates
+time: "~70 min"
+format: Code and acceptance tables — every program is complete and runnable
+---
+
+# Exercises: Everyday Crates
+
+Eight problems, rising difficulty: boundary recall, `Duration` syntax, reading random
+bounds, predicting clap outcomes, diagnosing a usage error, debugging an environment
+unwrap, refactoring manual parsing to clap, and designing the analyzer's CLI.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Argument-taking
+programs have default behavior; invocations with arguments are in the lesson's reference
+tables. Expected output is given in `text` blocks; where a value depends on the clock,
+environment, or a random draw, the exercise says so and checks a guaranteed property
+instead.
+
+:::
+
+The ecosystem dependencies used here, added to `Cargo.toml` as a snippet:
+
+```toml
+[dependencies]
+rand = "0.10"
+clap = { version = "4", features = ["derive"] }
+```
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which door? (comprehension)
+
+For each task, name the type, function, or crate and give a one-line reason.
+
+| # | Task |
+| --- | --- |
+| 1 | Measure how long a computation took |
+| 2 | Store a timestamp that other processes can compare |
+| 3 | Sample a value in `1..=6` |
+| 4 | Read an argument that may not be valid UTF-8 |
+| 5 | Parse arguments in a test without spawning a process |
+
+:::details Hint
+
+Two of these are clock doors; one is a crate; two are doors that return platform text or a
+`Result`. The lesson's mental-model table maps each task.
+
+:::
+
+:::details Solution
+
+1. `Instant` — monotonic; subtract two readings to get a `Duration`.
+2. `SystemTime` — wall clock; comparisons are fallible because it can move backwards.
+3. `rand::random_range` — samples from a range; assert bounds, not exact draws.
+4. `std::env::args_os` — yields `OsString`, preserving platform text.
+5. `clap::Parser::try_parse_from` — takes an explicit argument list and returns `Result`.
+
+Why it matters: each door has a different failure mode; choosing the wrong one turns a
+recoverable condition into a panic or a wrong measurement.
+
+:::
+
+## Exercise 2 ★ — Duration arithmetic (syntax)
+
+Write a complete program that builds a `Duration` of 1500 milliseconds, prints its whole
+seconds and subsecond milliseconds, doubles it and prints the total milliseconds, then
+tries to add one second to `Duration::from_secs(u64::MAX)` with `checked_add` and prints the
+`Debug` of the result. Acceptance — exact output:
+
+```text
+1 500
+3000
+None
+```
+
+:::details Hint
+
+`as_secs` truncates; `subsec_millis` is the fractional part. `checked_add` returns
+`Option`, so print it with `{:?}`.
+
+:::
+
+:::details Solution
+
+Reasoning: `Duration` is a value type with explicit arithmetic; the checked door reports
+overflow as `None` instead of panicking.
+
+Code:
+
+```rust
+use std::time::Duration;
+
+fn main() {
+    let d = Duration::from_millis(1500);
+    println!("{} {}", d.as_secs(), d.subsec_millis());
+
+    let twice = d * 2;
+    println!("{}", twice.as_millis());
+
+    let overflow = Duration::from_secs(u64::MAX).checked_add(Duration::from_secs(1));
+    println!("{overflow:?}");
+}
+```
+
+Notes:
+1. The first two lines are guaranteed by the constructors and accessors.
+2. Multiplication by an integer is available; the literal is inferred as the multiplier type.
+3. The overflow case is deterministic: the maximum seconds value cannot grow by one second.
+
+:::
+
+## Exercise 3 ★★ — Read the random bounds (code reading)
+
+Predict the output, and state which lines are guaranteed and which are observations.
+
+```rust
+fn main() {
+    let a = rand::random_range(0..1);
+    let b = rand::random_range(7..=7);
+    let c = rand::random_range(1..=6);
+
+    println!("{a} {b} {}", (1..=6).contains(&c));
+}
+```
+
+:::details Hint
+
+A half-open range `0..1` contains only 0. A degenerate inclusive range contains only its
+endpoint. The third draw is checked by containment, not by value.
+
+:::
+
+:::details Solution
+
+Reasoning: `0..1` yields only 0; `7..=7` yields only 7; `1..=6` yields some value in the
+range, so the containment check is true.
+
+Expected output:
+
+```text
+0 7 true
+```
+
+Notes:
+1. All three lines are guaranteed: the first two by degenerate ranges, the third by the containment check.
+2. Printing `c` directly would be an observation, not a reproducible acceptance value.
+3. An empty range such as `1..1` would panic; validate the range before sampling.
+
+:::
+
+## Exercise 4 ★★ — Predict the parser (prediction)
+
+Given this parser:
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[arg(long, default_value = "world")]
+    name: String,
+
+    #[arg(long, default_value_t = 1)]
+    count: u8,
+}
+```
+
+Predict `Ok` or `Err` for each argument list passed to `try_parse_from`, and the parsed
+values where it succeeds.
+
+| # | Argument list |
+| --- | --- |
+| 1 | `["demo"]` |
+| 2 | `["demo", "--name", "A-1"]` |
+| 3 | `["demo", "--count", "3"]` |
+| 4 | `["demo", "--count", "not"]` |
+| 5 | `["demo", "--count", "300"]` |
+
+:::details Hint
+
+Defaults fill absent fields. A value that does not fit the field's type is an error; `u8`
+has a maximum of 255.
+
+:::
+
+:::details Solution
+
+1. `Ok` — `name = "world"`, `count = 1`, both defaults.
+2. `Ok` — `name = "A-1"`, `count = 1`.
+3. `Ok` — `name = "world"`, `count = 3`.
+4. `Err` — `"not"` does not parse as `u8`.
+5. `Err` — 300 is outside `u8`'s range.
+
+Notes: the parser validates at the boundary, so the core receives typed values. Usage
+errors are values here because `try_parse_from` returns `Result`; `parse` would print and
+exit.
+
+:::
+
+## Exercise 5 ★★ — The missing required argument (error diagnosis)
+
+This program fails at runtime when run with no arguments. Diagnose the rule and give two
+fixes with their trade-offs.
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[arg(short, long)]
+    name: String,
+}
+
+fn main() {
+    let args = Args::parse();
+    println!("Hello {}!", args.name);
+}
+```
+
+:::details Hint
+
+The field has no default and is not `Option`, so the argument is required. What does clap
+do when a required argument is absent?
+
+:::
+
+:::details Solution
+
+Reasoning: a non-`Option` field without a default is a required argument. With no
+arguments, clap prints a usage error and exits; it does not return a struct. The fix is to
+make the argument optional or give it a default.
+
+Fix 1 — supply a default:
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[arg(short, long, default_value = "world")]
+    name: String,
+}
+
+fn main() {
+    let args = Args::parse();
+    println!("Hello {}!", args.name);
+}
+```
+
+Fix 2 — make it optional and handle absence:
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[arg(short, long)]
+    name: Option<String>,
+}
+
+fn main() {
+    let args = Args::parse();
+    match args.name {
+        Some(name) => println!("Hello {name}!"),
+        None => println!("no name supplied"),
+    }
+}
+```
+
+Notes:
+1. Fix 1 keeps the argument optional with a sensible default; the plain run prints `Hello world!`.
+2. Fix 2 makes absence explicit in the type; the plain run prints `no name supplied`.
+3. What is not a fix: unwrapping `args.name` after making it `Option` — that reintroduces the panic.
+
+:::
+
+## Exercise 6 ★★★ — The environment unwrap (debugging)
+
+This program panics. Explain why, and refactor to a version that prints `absent` without
+panicking. Acceptance — exact output after the fix:
+
+```text
+absent
+```
+
+```rust
+fn main() {
+    let value = std::env::var("RUST_BOOK_MISSING_VAR").unwrap();
+    println!("{value}");
+}
+```
+
+:::details Hint
+
+The variable is not set. `var` returns `Result`; `unwrap` turns absence into a panic. The
+`Os` door returns `Option`.
+
+:::
+
+:::details Solution
+
+Reasoning: `var` returns `Err` for a missing variable, and `unwrap` panics on `Err`. The
+fix is to handle absence as a value. `var_os` returns `Option<OsString>` and does not
+require UTF-8.
+
+Code:
+
+```rust
+fn main() {
+    match std::env::var_os("RUST_BOOK_MISSING_VAR") {
+        Some(value) => println!("{}", value.to_string_lossy()),
+        None => println!("absent"),
+    }
+}
+```
+
+Notes:
+1. The variable name is deliberately absent, so the output is deterministic.
+2. `to_string_lossy` is the display door for platform text; `to_str` is the validation door.
+3. Valid variant: keep `var` and match `Ok`/`Err`; the `Os` door is safer when the value may not be UTF-8.
+
+:::
+
+## Exercise 7 ★★★ — Refactor manual parsing to clap (refactoring)
+
+This code parses a count by hand and panics on bad input:
+
+```rust
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let count: u8 = if args.len() > 1 {
+        args[1].parse().unwrap()
+    } else {
+        1
+    };
+    for _ in 0..count {
+        println!("tick");
+    }
+}
+```
+
+1. Name two defects.
+2. Refactor to a clap derive parser with a default, and use `try_parse_from` to show the parsed count for `["demo", "--count", "3"]`.
+3. Acceptance: the program prints `3`, and a plain run of the refactored CLI prints `tick` once.
+
+:::details Hint
+
+The defects are indexing without checking and unwrapping a parse. clap declares the
+grammar and validates at the boundary.
+
+:::
+
+:::details Solution
+
+Reasoning: manual indexing and unwrapping turn missing or malformed input into panics. A
+declared parser gives defaults, help, and typed errors. `try_parse_from` makes the parse
+assertable.
+
+Code:
+
+```rust
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    #[arg(long, default_value_t = 1)]
+    count: u8,
+}
+
+fn main() {
+    let args = Args::parse();
+    for _ in 0..args.count {
+        println!("tick");
+    }
+
+    let checked = Args::try_parse_from(["demo", "--count", "3"]);
+    println!("{:?}", checked.map(|a| a.count));
+}
+```
+
+Expected output with a plain run:
+
+```text
+tick
+Ok(3)
+```
+
+Notes:
+1. The defects were unchecked indexing and an unwrapped parse; clap removes both.
+2. The plain run prints `tick` once because of the default; the checked parse prints `Ok(3)`.
+3. Valid variant: keep the checked parse in a test rather than in `main`; the acceptance here shows both doors.
+
+:::
+
+## Exercise 8 ★★★★ — Design the analyzer's CLI (integrated, open-ended)
+
+Design a clap-driven CLI for the analyzer. Requirements:
+
+1. an optional `--path` argument of type `PathBuf`;
+2. when absent, use the demo fixture `"INFO auth ok\nBOGUS db odd\nWARN disk low\n"`;
+3. count accepted entries using the level set `TRACE | DEBUG | INFO | WARN | ERROR`, and count rejected lines;
+4. print `entries {n}` and `failures {n}`;
+5. use `try_parse_from` to show that `["demo", "--path", "other.log"]` parses.
+
+Acceptance: a plain run prints exactly:
+
+```text
+entries 2
+failures 1
+```
+
+and the checked parse prints `true` for `is_ok`. Several layouts are valid.
+
+:::details Hint
+
+Make the path `Option<PathBuf>` so absence selects the fixture. Count from the lines, not
+from hardcoded numbers. The checked parse only needs to show that the grammar accepts the
+argument.
+
+:::
+
+:::details Solution
+
+Reasoning: the parser owns the grammar; the core counts lines. Absence of the path selects
+the fixture, so a plain run is valid. The checked parse proves the grammar without reading
+a file.
+
+Code (one valid layout):
+
+```rust
+use clap::Parser;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+struct Args {
+    #[arg(short, long)]
+    path: Option<PathBuf>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let text = match args.path {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => String::from("INFO auth ok\nBOGUS db odd\nWARN disk low\n"),
+    };
+
+    let mut entries = 0;
+    let mut failures = 0;
+    for line in text.lines() {
+        let tag = line.split_whitespace().next().unwrap_or("");
+        if matches!(tag, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR") {
+            entries += 1;
+        } else {
+            failures += 1;
+        }
+    }
+
+    println!("entries {entries}");
+    println!("failures {failures}");
+
+    let checked = Args::try_parse_from(["demo", "--path", "other.log"]);
+    println!("{}", checked.is_ok());
+    Ok(())
+}
+```
+
+Expected output with a plain run:
+
+```text
+entries 2
+failures 1
+true
+```
+
+Notes:
+1. The counts are computed from the fixture, not hardcoded.
+2. The checked parse does not read `other.log`; it only validates the grammar.
+3. Valid variants: a subcommand instead of a flag; a `--json` flag using serde_json; timing with `Instant` printed as an observation. What is not valid: indexing argv by hand or unwrapping a missing path.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose the right clock door and explain its failure mode;
+- [ ] do `Duration` arithmetic and report overflow as a value;
+- [ ] sample random values and check guaranteed properties;
+- [ ] predict clap parse outcomes from a declared grammar;
+- [ ] diagnose a missing required argument and fix it two ways;
+- [ ] debug an environment unwrap and use the `Os` door;
+- [ ] refactor manual argv parsing to a clap derive parser; and
+- [ ] design a clap-driven analyzer CLI with a fixture fallback and a checked parse.
