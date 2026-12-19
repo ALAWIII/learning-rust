@@ -1,0 +1,737 @@
+---
+title: API Design
+description: The Rust API Guidelines as a review tool — naming, type safety, flexibility, error design, and the semver promises that let a crate change without breaking its callers.
+page_id: 09.01.01
+location: Part 9 · Professional Rust Practice → 1 · API design
+tier: Core
+Prerequisites: 08.07.02 — Trees, Graphs, and Arenas
+time: "~60 min lesson + ~70 min exercises"
+format: Prose, tables, and small programs — you review APIs against a checklist
+---
+
+# API Design
+
+Every type and function you have written so far was an API, even when the only caller was
+`main`. This page makes that explicit. Rust pushes more of an API's contract into the
+compiler than most languages do — ownership, borrows, and enums are checked, not merely
+documented — so designing an API in Rust is partly a type-design exercise and partly a
+promise about what you will not change. The Rust API Guidelines collect the ecosystem's
+consensus on how to make those promises well. We use them as a checklist to review the
+running projects, and we treat semver as the discipline that keeps a published crate
+usable while it grows.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why the orphan rule makes eager trait implementation a design obligation, not a nicety.
+2. Apply the `as_` / `to_` / `into_` naming convention and the no-`get_` getter rule.
+3. Use newtypes, validating constructors, and enums to make illegal states unrepresentable at an API boundary.
+4. Choose parameter and return types that accept more inputs and promise less.
+5. Design error types that satisfy `std::error::Error` and pick the library-versus-application strategy.
+6. Classify an API change as major, minor, or possibly-breaking, and use `#[non_exhaustive]`, private fields, and sealed traits to keep room to change.
+
+:::note What you will run
+
+This page is prose-and-table heavy: the programs are small, complete, and use only the
+standard library. Type any of them into your own project and run it with `cargo run` —
+that is the only command reminder here. No third-party crate is needed on this page; the
+ones named later in this Part are referenced, not used yet. The Rust API Guidelines are a
+permitted source, but everything below is original prose citing their checklist names —
+nothing is adapted from them.
+:::
+
+## 1. Why API design is a Rust skill
+
+In a garbage-collected language, a function signature tells you the types but little about
+who owns the data, who may mutate it, or whether a call can fail. Rust's signatures carry
+that information: `&str` versus `String` says whether the callee keeps the data;
+`&mut self` versus `&self` says whether it mutates; `Result<T, E>` says failure is a value
+you must handle. Callers read these signatures and the compiler enforces them, so a vague
+signature is not just unclear prose — it is a contract the compiler will hold you to.
+
+That raises the stakes of two decisions. First, the _types_ you choose decide which
+mistakes are even expressible. Second, the _promises_ you make decide which future changes
+are allowed. The Rust API Guidelines address both. They are organized as a checklist of
+named items — `C-CASE`, `C-CONV`, `C-GOOD-ERR`, and so on — grouped under headings like
+Naming, Interoperability, Type safety, Dependability, and Future proofing. Each item is a
+recommendation, not a law; the guidelines say so explicitly. Their value is that they are
+the shared expectations of the ecosystem, so conforming crates compose with everything
+else. We cite the item names so you can look them up; the explanations here are ours.
+
+## 2. Mental model: an API is a bundle of promises
+
+An API is more than its signatures. It is the set of public items, their types, their
+documented behavior, and the implicit promise that existing callers keep working. Split
+those promises by who checks them:
+
+| #   | Promise                                         | Checked by             | Example                     |
+| --- | ----------------------------------------------- | ---------------------- | --------------------------- |
+| 1   | This call borrows, it does not consume          | compiler               | `fn len(&self)`             |
+| 2   | This function cannot fail                       | compiler               | return type is not `Result` |
+| 3   | This enum has exactly these states              | compiler               | exhaustiveness              |
+| 4   | This method panics only on out-of-range indices | documentation          | the Panics section          |
+| 5   | Equal values hash equally                       | documentation          | the `Hash`/`Eq` contract    |
+| 6   | Adding a variant later will not break you       | attribute + convention | `#[non_exhaustive]`         |
+
+The compiler-checked promises are the ones Rust adds over other languages; the
+documentation-checked ones are where the guidelines spend most of their effort, because
+the compiler cannot enforce them. A good API makes the compiler-checked promises as strong
+as possible and writes the rest down. The next sections walk the checklist groups that
+matter most for a library: naming, type safety, flexibility, predictability, errors, and
+the versioning discipline that ties them together.
+
+## 3. Naming: conventions that carry meaning
+
+Casing is the easy part (`C-CASE`): `UpperCamelCase` for types, traits, and enum variants;
+`snake_case` for functions, methods, modules, and locals; `SCREAMING_SNAKE_CASE` for
+constants and statics. Acronyms count as one word — `Uuid`, not `UUID`. Constructors are
+`new` or `with_more_details`; conversion constructors are `from_some_other_type`.
+
+The part that carries real information is the conversion prefix (`C-CONV`). The prefix
+tells the caller the cost and the ownership transfer before they read the body:
+
+| #   | Prefix  | Cost      | Ownership                      | Example              |
+| --- | ------- | --------- | ------------------------------ | -------------------- |
+| 1   | `as_`   | free      | borrowed to borrowed           | `str::as_bytes`      |
+| 2   | `to_`   | expensive | borrowed to owned, or computes | `str::to_lowercase`  |
+| 3   | `into_` | variable  | owned to owned, consumes       | `String::into_bytes` |
+
+`as_` gives a cheap view; `to_` does work (often allocating); `into_` consumes the input.
+A wrapper that exposes its inner value provides `into_inner`. Program A shows the contrast
+on a small wrapper:
+
+```rust
+struct Label(String);
+
+impl Label {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+fn main() {
+    let label = Label(String::from("A-1"));
+    let view: &str = label.as_str();
+    println!("{view}");
+    println!("{}", label.as_str());
+    let owned: String = label.into_inner();
+    println!("{owned}");
+}
+```
+
+Expected output:
+
+```text
+A-1
+A-1
+A-1
+```
+
+`as_str` borrows, so `label` is still usable after each call; `into_inner` consumes it, so
+nothing may use `label` afterward. The names told you that before you ran it.
+
+Getters follow `C-GETTER`: the `get_` prefix is _not_ used. A field accessor is `first()`,
+not `get_first()`, and its mutable form is `first_mut()`. The bare `get` is reserved for
+the single obvious thing a type can get, like `Cell::get`, or for a validating lookup that
+returns `Option`, like `slice::get`. Iterator-producing methods follow `iter`, `iter_mut`,
+`into_iter` (`C-ITER`), and their return types are named `Iter`, `IterMut`, `IntoIter`
+(`C-ITER-TY`). Error types use verb-object-error word order (`C-WORD-ORDER`):
+`ParseFloatError`, not `FloatParseError`. Consistency within your crate and with the
+standard library matters more than the particular choice.
+
+## 4. Type safety: newtypes and the validation boundary
+
+The guidelines' type-safety group asks you to lean on the type system: newtypes provide
+static distinctions (`C-NEWTYPE`), arguments convey meaning through types rather than
+`bool` or `Option` (`C-CUSTOM-TYPE`), and builders construct complex values (`C-BUILDER`).
+The dependability group adds `C-VALIDATE`: functions validate their arguments. Together
+these are the "make illegal states unrepresentable" discipline you have used since the
+inventory project, now stated as an API rule.
+
+The pattern is a newtype with a private field and a validating constructor — the only
+sanctioned way in. Program B is the `Sku` shape from the CLI project, standalone:
+
+```rust
+mod sku {
+    pub struct Sku(String);
+
+    impl Sku {
+        pub fn new(text: &str) -> Result<Sku, &'static str> {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("sku is blank");
+            }
+            Ok(Sku(trimmed.to_string()))
+        }
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+}
+
+fn main() {
+    match sku::Sku::new("A-1") {
+        Ok(sku) => println!("ok {}", sku.as_str()),
+        Err(e) => println!("err {e}"),
+    }
+    match sku::Sku::new("   ") {
+        Ok(sku) => println!("ok {}", sku.as_str()),
+        Err(e) => println!("err {e}"),
+    }
+}
+```
+
+Expected output:
+
+```text
+ok A-1
+err sku is blank
+```
+
+The field is private, so no caller can build a blank `Sku` or mutate a valid one into an
+invalid one; `new` is the boundary that checks once, and every later function may assume
+the invariant holds. This demo uses `&'static str` as the error type to stay standalone;
+the project itself uses a typed error enum, and the message is preserved exactly. Making
+the field `pub` would surrender all of this — which is exactly what `C-STRUCT-PRIVATE`
+warns against, and why §9 treats public fields as a strong commitment.
+
+A `bool` parameter is the classic `C-CUSTOM-TYPE` violation: `connect(host, true)` does not
+say what `true` means at the call site. An enum `Security::Tls` does. Reach for an enum or
+a newtype whenever a parameter's meaning is not obvious from its type.
+
+## 5. Flexibility: accept borrows, return owned
+
+The flexibility group asks functions to minimize assumptions about parameters
+(`C-GENERIC`), let the caller decide where to copy and place data (`C-CALLER-CONTROL`),
+and expose intermediate results to avoid duplicate work (`C-INTERMEDIATE`). The everyday
+form of this is the ownership-contract rule from earlier in the book: a function that only
+reads should take a borrowed view, not an owned value or a reference to a specific owner.
+
+Program C takes `&[f64]`, so one signature serves arrays, vectors, and sub-slices:
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let fixed = [7.0, 21.5, -3.0];
+    let owned = vec![7.0, 21.5, -3.0];
+    println!("{}", total(&fixed));
+    println!("{}", total(owned.as_slice()));
+    println!("{}", total(&owned));
+}
+```
+
+Expected output:
+
+```text
+25.5
+25.5
+25.5
+```
+
+Taking `&Vec<f64>` instead would reject the array and the sub-slice for no benefit — an
+over-narrow parameter. The same idea applies to text: take `&str`, not `&String`. When you
+want to accept several owned-or-borrowed forms generically, `impl AsRef<str>` is the
+standard door (`C-CONV-TRAITS`):
+
+```rust
+fn byte_len(text: impl AsRef<str>) -> usize {
+    text.as_ref().len()
+}
+
+fn main() {
+    let owned = String::from("héllo");
+    println!("{}", byte_len("héllo"));
+    println!("{}", byte_len(&owned));
+    println!("{}", byte_len(owned));
+}
+```
+
+Expected output:
+
+```text
+6
+6
+6
+```
+
+`byte_len` accepts a `&str`, a `&String`, and a `String`, because all three provide
+`AsRef<str>`. The length is 6 bytes, not 5 characters — `len` counts bytes, as the strings
+chapter established. Generics are not free to apply everywhere: be generic at the boundary
+where callers vary, and concrete inside the body where you need a specific type. The
+guideline is about minimizing _assumptions_, not about making every function generic.
+
+## 6. Predictability: conversions and the common traits
+
+The predictability group wants code that acts how it looks: constructors are static
+inherent methods (`C-CTOR`), only smart pointers implement `Deref` (`C-DEREF`), operator
+overloads are unsurprising (`C-OVERLOAD`), and functions with a clear receiver are methods
+(`C-METHOD`). The interoperability group adds two rules you will use constantly.
+
+First, conversions use the standard traits (`C-CONV-TRAITS`): implement `From`, `TryFrom`,
+`AsRef`, `AsMut` where they make sense, and _never_ implement `Into` or `TryInto` by hand —
+the library already provides them through blanket impls based on `From` and `TryFrom`.
+Program E implements `TryFrom` for a `Port` newtype:
+
+```rust
+#[derive(Debug)]
+struct Port(u16);
+
+impl TryFrom<u32> for Port {
+    type Error = &'static str;
+    fn try_from(value: u32) -> Result<Port, &'static str> {
+        if value < 1024 {
+            return Err("privileged port");
+        }
+        if value > 65535 {
+            return Err("out of range");
+        }
+        Ok(Port(value as u16))
+    }
+}
+
+fn main() {
+    println!("{:?}", Port::try_from(80u32));
+    println!("{:?}", Port::try_from(70000u32));
+    println!("{:?}", Port::try_from(8080u32));
+}
+```
+
+Expected output:
+
+```rust
+Err("privileged port")
+Err("out of range")
+Ok(Port(8080))
+```
+
+Because `TryFrom` is implemented, `TryInto` comes for free; callers can write
+`8080u32.try_into()` when the target type is inferred. Implementing `Into` yourself would
+collide with that blanket impl. The messages here are the project's canonical ones; the
+exercises build the typed error enum.
+
+Second, types eagerly implement the common traits (`C-COMMON-TRAITS`). The reason is the
+orphan rule: a downstream crate can implement a trait for a type only if it defines the
+trait or the type. If your crate defines `Url` and does not implement `Display`, no user
+can add it — they define neither. So the defining crate should implement the applicable
+common traits up front:
+
+| #   | Trait                | Implement when                            |
+| --- | -------------------- | ----------------------------------------- |
+| 1   | `Debug`              | always, for every public type (`C-DEBUG`) |
+| 2   | `Clone`              | duplication is meaningful                 |
+| 3   | `Default`            | a sensible empty or zero value exists     |
+| 4   | `PartialEq` / `Eq`   | equality is meaningful                    |
+| 5   | `PartialOrd` / `Ord` | an order exists                           |
+| 6   | `Hash`               | equality exists and hashing is meaningful |
+| 7   | `Display`            | a user-facing rendering exists            |
+| 8   | `Copy`               | bitwise duplication is sound              |
+
+`Debug` is singled out by the debuggability group: all public types implement it
+(`C-DEBUG`), and the representation is never empty (`C-DEBUG-NONEMPTY`). It is common and
+expected to provide both `Default` and an argument-free `new` even when they coincide.
+Eager implementation is not about deriving everything blindly — `f64` is `PartialEq` but
+not `Eq`, and a type holding floats cannot be `Eq` or `Ord`. Implement what is _sound and
+meaningful_, and do it in the crate that defines the type.
+
+## 7. Error design: errors are part of the API
+
+An error type is any `E` in a public `Result<T, E>`. The interoperability group's
+`C-GOOD-ERR` says such types should implement `std::error::Error`, plus `Send` and `Sync`,
+and should be meaningful. The `Error` trait requires `Debug` and `Display` and defaults
+every method; the one you usually override is `source`, whose exact signature is:
+
+```rust
+fn source(&self) -> Option<&(dyn Error + 'static)>
+```
+
+`source` exposes the underlying cause so callers can walk the chain. Program F builds a
+two-level error and walks it:
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug)]
+enum ReadingError {
+    Empty,
+    NotANumber,
+}
+
+impl fmt::Display for ReadingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadingError::Empty => write!(f, "empty input"),
+            ReadingError::NotANumber => write!(f, "not a number"),
+        }
+    }
+}
+impl Error for ReadingError {}
+
+#[derive(Debug)]
+enum ReportError {
+    BadReading(ReadingError),
+    NoReadings,
+}
+
+impl fmt::Display for ReportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReportError::BadReading(_) => write!(f, "bad reading"),
+            ReportError::NoReadings => write!(f, "no readings"),
+        }
+    }
+}
+impl Error for ReportError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ReportError::BadReading(cause) => Some(cause),
+            ReportError::NoReadings => None,
+        }
+    }
+}
+
+fn main() {
+    let err = ReportError::BadReading(ReadingError::NotANumber);
+    println!("{err}");
+    let mut cause = err.source();
+    while let Some(e) = cause {
+        println!("caused by: {e}");
+        cause = e.source();
+    }
+}
+```
+
+Expected output:
+
+```text
+bad reading
+caused by: not a number
+```
+
+The canonical messages `empty input`, `not a number`, and `no readings` are preserved;
+`bad reading` is this standalone demo's wrapper wording. `Send` and `Sync` matter because
+an error that is not `Send` cannot cross a thread boundary, and `std::io::Error::new`
+requires `Error + Send + Sync`. The guideline also says the `Display` message should be
+lowercase without trailing punctuation, and that `()` is never a fine error type: it has
+no `Error` or `Display` impl, so it cannot carry a message or work with `?`. A unit struct
+with the right impls is the minimum.
+
+The strategy split from the errors chapter still holds, now as an API decision:
+
+| #   | Layer              | Error type                          | Why                                 |
+| --- | ------------------ | ----------------------------------- | ----------------------------------- |
+| 1   | Library            | typed enum implementing `Error`     | callers match variants, not text    |
+| 2   | Library ergonomics | `thiserror` derive                  | generates the impls from attributes |
+| 3   | Application        | `anyhow::Error` or `Box<dyn Error>` | opaque, with context, at one seam   |
+
+`thiserror` is a convenience over the same contract, not a different one:
+
+| #   | Attribute               | Generates                       |
+| --- | ----------------------- | ------------------------------- |
+| 1   | `#[error("...")]`       | `Display`                       |
+| 2   | `#[from]`               | `From` plus `source()`          |
+| 3   | `#[source]`             | `source()` only                 |
+| 4   | `#[error(transparent)]` | forwards `Display` and `source` |
+
+Finally, document the failure and panic behavior (`C-FAILURE`): the `# Errors` and
+`# Panics` sections are part of the API, and the next page shows how rustdoc renders and
+tests them. A function that panics on some inputs must say so; a function that returns
+`Result` should say when. The recoverability axis from the errors chapter decides which:
+recoverable failures are `Result`, programmer errors and broken invariants panic.
+
+## 8. Semver: the version number is a promise
+
+A published crate's version is a compatibility promise. Cargo's default caret requirement
+allows changes that do not modify the leftmost non-zero component: `"1.4"` accepts
+`>=1.4.0, <2.0.0`. The convention is that MAJOR marks incompatible API change, MINOR marks
+compatible addition, and PATCH marks compatible fixes. For `0.y.z` releases, `y` plays the
+role of major and `z` of minor; `0.0.z` changes are always major. This discharges the
+semver pointer from the packages chapter: the version requirement is a range, and the
+version number tells callers which ranges of change they are opting into.
+
+The Cargo book's SemVer compatibility reference catalogs what counts as breaking. The
+short version, for a crate at `1.0.0` or later:
+
+| #   | Breaking change (major)                                                   |
+| --- | ------------------------------------------------------------------------- |
+| 1   | Removing, renaming, or moving a public item                               |
+| 2   | Adding a public field to a struct whose fields are all public             |
+| 3   | Adding an enum variant without `#[non_exhaustive]`                        |
+| 4   | Adding a non-defaulted trait method, or changing a trait method signature |
+| 5   | Tightening a generic bound                                                |
+| 6   | Adding or removing a function parameter                                   |
+| 7   | Removing a Cargo feature                                                  |
+
+| #   | Compatible change (minor) or judgment call                         |
+| --- | ------------------------------------------------------------------ |
+| 1   | Adding a new public item (minor)                                   |
+| 2   | Adding a private field when a private field already exists (minor) |
+| 3   | Loosening a generic bound (minor)                                  |
+| 4   | Making an `unsafe` function safe (minor)                           |
+| 5   | Adding a Cargo feature or a dependency (minor)                     |
+| 6   | Adding a defaulted trait method (possibly-breaking)                |
+| 7   | Raising the minimum supported Rust version (possibly-breaking)     |
+
+Two surprises worth internalizing. Adding an enum variant is _breaking_, because a
+downstream `match` with no wildcard stops being exhaustive. And adding a private field is
+breaking if every current field is public — it defeats struct-literal construction — but
+compatible if a private field already exists. The "possibly-breaking" category is real:
+a defaulted trait method can collide with an inherent method of the same name, and an MSRV
+bump can strand callers on older compilers. The reference is explicit that these are
+guidelines and judgment calls, not hard laws; when in doubt, treat a risky change as major.
+
+## 9. Future proofing: room to change
+
+The future-proofing group is about keeping the freedom to make those minor changes later.
+Four tools do most of the work:
+
+| #   | Tool                                | What it buys                                      |
+| --- | ----------------------------------- | ------------------------------------------------- |
+| 1   | Private fields (`C-STRUCT-PRIVATE`) | change representation and keep invariants         |
+| 2   | `#[non_exhaustive]`                 | add variants or fields later without a major bump |
+| 3   | Sealed trait (`C-SEALED`)           | add methods later; downstream cannot implement    |
+| 4   | Newtype hiding (`C-NEWTYPE-HIDE`)   | promise less, change internals freely             |
+
+`#[non_exhaustive]` on an enum tells downstream crates that more variants may appear, so
+their `match` must include a wildcard arm; adding a variant then becomes a minor change.
+On a struct it prevents literal construction and exhaustive destructuring outside the
+defining crate, so fields can be added. Note the asymmetry from §8: _adding_
+`#[non_exhaustive]` to an existing enum is itself breaking, because it forces callers to
+add wildcards — apply it from the start.
+
+A sealed trait is a public trait with a supertrait that lives in a private module:
+
+```rust
+mod private {
+    pub trait Sealed {}
+}
+
+pub trait Stage: private::Sealed {
+    fn name(&self) -> &str;
+}
+
+struct Scale;
+impl private::Sealed for Scale {}
+impl Stage for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+
+fn main() {
+    let s = Scale;
+    println!("{}", s.name());
+}
+```
+
+Expected output:
+
+```text
+scale
+```
+
+Downstream crates cannot name `private::Sealed`, so they cannot implement `Stage`. That
+means the defining crate may add methods to `Stage` in a minor release — ordinarily a
+breaking change for an open trait. Removing or changing a _public_ method is still
+breaking, sealed or not. Document that the trait is sealed so users do not try.
+
+The last item, `C-STRUCT-BOUNDS`, says generic data structures should not duplicate
+derivable trait bounds: write `struct Good<T>` with `#[derive(Clone, Debug)]`, not
+`struct Bad<T: Clone + Debug>`. Adding a bound to a struct is breaking; deriving one more
+standard trait is not. Keeping bounds off the struct keeps that freedom.
+
+## 10. Case study: the running projects through the checklist
+
+The projects you have built already make most of these decisions. Reading them against
+the checklist is the review habit this page wants to leave you with:
+
+| #   | Decision in the running projects                                 | Checklist item                          |
+| --- | ---------------------------------------------------------------- | --------------------------------------- |
+| 1   | `Sku` has a private field and a validating `new`                 | C-NEWTYPE, C-VALIDATE, C-STRUCT-PRIVATE |
+| 2   | `Stock` and `Event` enums model states, not `bool` flags         | C-CUSTOM-TYPE                           |
+| 3   | `parse_reading` returns `Result`, never panics on bad input      | C-GOOD-ERR, C-VALIDATE                  |
+| 4   | `total(&[f64])` accepts arrays, vectors, and sub-slices          | C-GENERIC, C-CALLER-CONTROL             |
+| 5   | `Level` derives `Ord` so severity order is the declaration order | C-COMMON-TRAITS                         |
+| 6   | The log report's ordering is a documented, asserted contract     | C-FAILURE                               |
+| 7   | The plugin trait is dyn-compatible so the host can erase types   | C-OBJECT                                |
+| 8   | Error enums implement `Error` and `Display` with a source chain  | C-GOOD-ERR                              |
+
+A review would also flag what is still open. The log analyzer's `Level` enum is public and
+exhaustive; if it ever gains a variant, that is a major bump unless `#[non_exhaustive]` is
+added now. The plugin trait is intentionally open — downstream crates implement it — so it
+is _not_ sealed, and adding a required method to it would be breaking; a default method
+would be the possibly-breaking path. Neither is a defect today; both are decisions to make
+deliberately before publishing. That is the point of the checklist: it turns "is this API
+good?" into a list of concrete, answerable questions.
+
+## 11. Engineering notes
+
+A few habits make the checklist practical. Review the _public_ surface first: `pub` items,
+their signatures, and their docs are the contract; private internals are free to change.
+Write the `# Errors` and `# Panics` sections as you write the function, not afterward —
+they are the documentation-checked half of the contract, and the next page makes them
+executable as doc tests. Keep a changelog (`C-RELNOTES`) and classify each change against
+the semver table before you bump a version; automated public-API diff and semver-checking
+tools exist in the ecosystem to help, but the judgment is yours. Gate optional serde
+support behind a feature literally named `serde` (`C-SERDE`), as the serialization page
+will show, so downstream crates pay for it only when they want it. And remember that
+features are additive (`C-FEATURE`): a feature named `no-abc` is almost always wrong,
+because enabling a feature must never remove capability.
+
+The deeper treatments stay where they belong: feature unification and workspace mechanics
+later in this Part, release engineering and MSRV policy in the advanced-engineering part.
+This page is the design lens you apply before any of that.
+
+## 12. Common misconceptions
+
+:::warning A getter should be called get_name
+
+Rust drops the `get_` prefix (`C-GETTER`): the accessor is `name()`, and the mutable form
+is `name_mut()`. Bare `get` is reserved for the single obvious thing a type can get, like
+`Cell::get`, or a validating lookup returning `Option`. A `get_name` method reads as
+unidiomatic to every Rust reviewer.
+:::
+
+:::warning Implementing Into is the polite thing to do
+
+Never implement `Into` or `TryInto` by hand (`C-CONV-TRAITS`). The library already provides
+them through blanket impls based on `From` and `TryFrom`. Implementing both `From` and
+`Into` for the same pair produces conflicting implementations; implement `From` and let
+`Into` come for free.
+:::
+
+:::warning Adding an enum variant is a minor change
+
+It is a major change unless the enum is `#[non_exhaustive]`. A downstream `match` without a
+wildcard stops being exhaustive when a variant appears. Mark public enums
+`#[non_exhaustive]` from the start if you expect to add variants; adding the attribute
+later is itself breaking.
+:::
+
+:::warning Public fields are fine for any struct
+
+Public fields pin down a representation and let callers mutate freely, so the type can
+keep no invariant (`C-STRUCT-PRIVATE`). They suit passive C-style data records; for
+anything with a rule — a non-blank sku, a non-privileged port — hide the fields and provide
+a validating constructor and accessors.
+
+:::
+
+:::warning `Result<(), ()>` is a fine error type
+
+`()` implements neither `Error` nor `Display`, so it carries no message, cannot be a
+`source`, and cannot work with `?` conversions (`C-GOOD-ERR`). Use a meaningful type; a
+unit struct with `Debug`, `Display`, and `Error` impls is the minimum when there is nothing
+to carry.
+
+:::
+
+:::warning as* and to* are interchangeable prefixes
+
+They signal different costs (`C-CONV`). `as_` is a free borrowed view; `to_` does expensive
+work, often allocating; `into_` consumes. Naming a UTF-8-checking conversion `as_str`
+would mislead callers about its cost — the standard library calls it `to_str` for exactly
+this reason.
+:::
+
+## 13. Summary
+
+An API in Rust is a bundle of promises, some checked by the compiler (ownership, borrows,
+exhaustiveness) and some only by documentation (panic conditions, behavioral contracts).
+The Rust API Guidelines are the ecosystem's checklist for making those promises well; we
+cited their item names and reviewed the running projects against them.
+
+Naming carries cost and ownership: `as_` is free and borrowed, `to_` is expensive, `into_`
+consumes; getters drop the `get_` prefix. Type safety means newtypes with private fields
+and validating constructors, and enums instead of `bool` flags. Flexibility means borrowed
+view parameters (`&[T]`, `&str`, `impl AsRef<str>`) that accept more inputs. Predictability
+means standard conversion traits — implement `From`/`TryFrom`, never `Into`/`TryInto` — and
+eager common-trait implementation, because the orphan rule blocks downstream impls.
+
+Error types implement `std::error::Error` with `Debug`, `Display`, and a `source` chain,
+and should be `Send + Sync`; libraries expose typed enums, applications erase at one seam.
+Semver turns the version number into a compatibility promise: removing items, adding
+variants, and tightening bounds are major; adding items and loosening bounds are minor.
+`#[non_exhaustive]`, private fields, sealed traits, and unduplicated bounds keep the freedom
+to make those minor changes later.
+
+### Self-check
+
+Why does the orphan rule make eager common-trait implementation a design obligation?
+
+:::details Solution
+
+1. A downstream crate can implement a trait for a type only if it defines the trait or the type.
+2. If your crate defines a type and omits an applicable trait such as `Display`, no user can add it later.
+3. Therefore the defining crate should implement the applicable common traits up front (`C-COMMON-TRAITS`), and `Debug` on every public type (`C-DEBUG`).
+
+:::
+
+What do `as_str`, `to_string`, and `into_inner` signal about cost and ownership?
+
+:::details Solution
+
+1. `as_str`: free, borrowed to borrowed; the owner stays usable.
+2. `to_string`: expensive, produces an owned `String` from a borrowed view; allocates.
+3. `into_inner`: consumes the wrapper and returns the owned inner value; the wrapper is gone afterward.
+
+:::
+
+Is adding a variant to a public enum a breaking change, and how do you make it non-breaking?
+
+:::details Solution
+
+1. Yes, by default: a downstream exhaustive `match` stops compiling.
+2. Mark the enum `#[non_exhaustive]` so downstream matches must include a wildcard; then adding a variant is minor.
+3. Adding `#[non_exhaustive]` to an already-published enum is itself breaking, so apply it from the start.
+
+:::
+
+Why implement `From` rather than `Into`?
+
+:::details Solution
+
+1. The library provides a blanket `Into` impl for every `From`, so implementing `From` gives `Into` for free.
+2. Implementing `Into` by hand duplicates that blanket impl and conflicts with it.
+3. The guideline (`C-CONV-TRAITS`) says implement `From`/`TryFrom`/`AsRef`/`AsMut`, never `Into`/`TryInto`.
+
+:::
+
+What must a library error type implement, and why `Send + Sync`?
+
+:::details Solution
+
+1. `std::error::Error`, which requires `Debug` and `Display`; override `source` to expose a cause.
+2. `Send` so the error can cross a thread boundary; `Sync` so it can be shared across threads.
+3. `std::io::Error::new` requires `Error + Send + Sync`, so those bounds let the error be packaged into an I/O error.
+
+:::
+
+Why does `total` take `&[f64]` rather than `&Vec<f64>`?
+
+:::details Solution
+
+1. `&[f64]` accepts arrays, vectors, and sub-slices; `&Vec<f64>` accepts only a vector reference.
+2. The function only reads, so a borrowed view is the right ownership contract and costs nothing extra.
+3. This is the over-narrow-parameter rule and `C-GENERIC`/`C-CALLER-CONTROL`: minimize assumptions about the caller's data.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the entry point; the checklist and the topical chapters this page cites by item name.
+- [The API Guidelines checklist](https://rust-lang.github.io/api-guidelines/checklist.html) — every `C-*` item with its one-line requirement, suitable for a crate review.
+- [API Guidelines: Naming](https://rust-lang.github.io/api-guidelines/naming.html) — the `as_`/`to_`/`into_` cost table, the getter rule, and iterator naming.
+- [Cargo: SemVer Compatibility](https://doc.rust-lang.org/cargo/reference/semver.html) — the catalog of major, minor, and possibly-breaking changes behind §8.
+- [std::error::Error](https://doc.rust-lang.org/std/error/trait.Error.html) — the trait, its `source` signature, and the `Box<dyn Error>` conversions.

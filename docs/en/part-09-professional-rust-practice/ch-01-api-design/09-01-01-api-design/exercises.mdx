@@ -1,0 +1,573 @@
+---
+title: "Exercises: API Design"
+description: Eight exercises on the API Guidelines checklist — naming, validation, semver classification, over-narrow parameters, refactoring, a validated newtype, and a full API review.
+page_id: 09.01.01 · exercises
+location: Part 9 · Professional Rust Practice → 1 · API design
+tier: Core
+Prerequisites: 09.01.01 lesson — API Design
+time: "~70 min"
+format: Prose, tables, and small programs — every program is complete and runnable
+---
+
+# Exercises: API Design
+
+Eight problems, rising difficulty: checklist recall, conversion naming, reading a
+validated newtype, classifying semver changes, debugging an over-narrow parameter,
+refactoring an unidiomatic API, building a validated `Port`, and a full API review with a
+corrected implementation.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Several exercises are open-ended — more than one
+design is valid, and the solution shows one with its trade-offs.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which guideline does it serve? (comprehension)
+
+For each decision, name the checklist item it serves and give a one-line reason.
+
+| # | Decision |
+| --- | --- |
+| 1 | A public struct keeps its fields private and exposes a validating `new` |
+| 2 | A function takes `&[f64]` instead of `&Vec<f64>` |
+| 3 | Every public type derives or implements `Debug` |
+| 4 | A public enum is marked `#[non_exhaustive]` |
+| 5 | A conversion is implemented as `From`, not `Into` |
+
+:::details Hint
+
+The lesson's case-study table and the future-proofing section map decisions to item names.
+Two of these are about keeping room to change; two are about accepting more callers.
+
+:::
+
+:::details Solution
+
+1. `C-STRUCT-PRIVATE` and `C-VALIDATE`: private fields let the type keep an invariant, and the constructor is the boundary that checks it.
+2. `C-GENERIC` / `C-CALLER-CONTROL`: a borrowed slice accepts arrays, vectors, and sub-slices, minimizing assumptions about the caller's data.
+3. `C-DEBUG` (and `C-COMMON-TRAITS`): the orphan rule blocks downstream `Debug` impls, so the defining crate must provide it.
+4. Future proofing (`C-SEALED` is the trait analogue; for enums this is the `#[non_exhaustive]` guidance): it lets variants be added later without a major bump.
+5. `C-CONV-TRAITS`: `Into` comes free from a blanket impl over `From`; implementing `Into` by hand conflicts with it.
+
+Why it matters: the checklist turns a vague "is this API good?" into concrete, named
+questions you can answer in a review.
+
+:::
+
+## Exercise 2 ★ — Name the conversion (syntax)
+
+Write a complete program with a `Label(String)` wrapper that provides `as_str` (borrowed
+view) and `into_inner` (consuming). In `main`, build `Label("A-1")`, print the view with
+`as_str`, then consume it with `into_inner` and print the owned `String`. Acceptance —
+exact output:
+
+```text
+A-1
+A-1
+```
+
+:::details Hint
+
+`as_str` takes `&self` and returns `&str`; `into_inner` takes `self` and returns `String`.
+After `into_inner`, the wrapper is moved — do not use it again.
+
+:::
+
+:::details Solution
+
+Reasoning: the two prefixes signal the ownership transfer. `as_str` borrows, so the
+wrapper stays usable; `into_inner` consumes it.
+
+Code:
+
+```rust
+struct Label(String);
+
+impl Label {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+fn main() {
+    let label = Label(String::from("A-1"));
+    println!("{}", label.as_str());
+    let owned = label.into_inner();
+    println!("{owned}");
+}
+```
+
+Notes:
+1. The names follow `C-CONV`: `as_` is free and borrowed, `into_` consumes.
+2. A `to_` method would signal expensive work; there is none here, so no `to_` method is needed.
+3. Adding `println!("{}", label.as_str())` after `into_inner` would not compile — the wrapper was moved.
+
+:::
+
+## Exercise 3 ★★ — Read the validated newtype (code reading)
+
+Predict the output, then answer: what invariant does `Sku` keep, where is it enforced, and
+what would change if the field were `pub`?
+
+```rust
+mod sku {
+    pub struct Sku(String);
+
+    impl Sku {
+        pub fn new(text: &str) -> Result<Sku, &'static str> {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err("sku is blank");
+            }
+            Ok(Sku(trimmed.to_string()))
+        }
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+}
+
+fn main() {
+    match sku::Sku::new("A-1") {
+        Ok(sku) => println!("ok {}", sku.as_str()),
+        Err(e) => println!("err {e}"),
+    }
+    match sku::Sku::new("   ") {
+        Ok(sku) => println!("ok {}", sku.as_str()),
+        Err(e) => println!("err {e}"),
+    }
+}
+```
+
+:::details Hint
+
+The field is private and `new` is the only constructor. What can a caller do with a `pub`
+field that they cannot do here?
+
+:::
+
+:::details Solution
+
+Reasoning: `new` trims and rejects blank input, so every `Sku` that exists is non-blank.
+The second call passes only whitespace, which trims to empty and is rejected.
+
+Expected output:
+
+```text
+ok A-1
+err sku is blank
+```
+
+Notes:
+1. The invariant is "the inner string is non-blank"; it is enforced once, in `new` (`C-VALIDATE`).
+2. The private field (`C-STRUCT-PRIVATE`) means no caller can construct or mutate a `Sku` into a blank one.
+3. If the field were `pub`, callers could write `Sku(String::new())` or assign a blank string, breaking the invariant with no compiler help — which is why public fields are a strong commitment.
+
+:::
+
+## Exercise 4 ★★ — Classify the change (prediction)
+
+A crate is at `1.2.0`. For each change, classify it as major, minor, or possibly-breaking,
+and give a one-line reason.
+
+| # | Change |
+| --- | --- |
+| 1 | Add a new public function |
+| 2 | Add a variant to a public enum that is not `#[non_exhaustive]` |
+| 3 | Add a private field to a struct that already has a private field |
+| 4 | Change a function to take one more parameter |
+| 5 | Loosen a generic bound from `T: Ord` to `T: PartialOrd` |
+| 6 | Add a defaulted method to a public trait |
+
+:::details Hint
+
+Ask whether existing downstream code could stop compiling. A new `match` arm requirement
+and a new required parameter both break callers; a new item nobody uses yet does not.
+
+:::
+
+:::details Solution
+
+1. Minor — adding a new public item breaks no existing caller.
+2. Major — a downstream exhaustive `match` stops being exhaustive; `#[non_exhaustive]` would make it minor.
+3. Minor — a private field already exists, so literal construction was already impossible; representation stays free.
+4. Major — every call site must supply the new argument.
+5. Minor — loosening a bound accepts strictly more types; tightening would be major.
+6. Possibly-breaking — a defaulted method can collide with an inherent method of the same name on an implementor; usually minor, but the risk is real.
+
+Notes: the Cargo SemVer reference is the catalog behind these answers. When a change is
+possibly-breaking and you cannot bound the risk, treat it as major.
+
+:::
+
+## Exercise 5 ★★ — The over-narrow parameter (debugging)
+
+This program does not compile. Diagnose the rule it breaks, fix the signature, and give
+the output after the fix.
+
+```rust
+fn first_word(text: &String) -> &str {
+    text.split(' ').next().unwrap_or("")
+}
+
+fn main() {
+    println!("{}", first_word("hello world"));
+}
+```
+
+:::details Hint
+
+What is the type of the literal `"hello world"`? What does the parameter ask for? The
+function only reads the text.
+
+:::
+
+:::details Solution
+
+Reasoning: the literal is a `&str`, but the parameter asks for `&String`. These are
+different types, and there is no implicit conversion from `&str` to `&String` (that would
+require allocating an owned `String`). The compiler reports a mismatched-types error
+(E0308 family; wording paraphrased and flagged). The parameter is over-narrow: the
+function only reads, so it should take `&str`.
+
+Fix:
+
+```rust
+fn first_word(text: &str) -> &str {
+    text.split(' ').next().unwrap_or("")
+}
+
+fn main() {
+    println!("{}", first_word("hello world"));
+}
+```
+
+Expected output:
+
+```text
+hello
+```
+
+Notes:
+1. `&str` accepts string literals, `&String` (via deref coercion), and sub-slices — strictly more inputs at the same cost.
+2. This is the ownership-contract rule and `C-GENERIC`: minimize assumptions about the caller's data.
+3. The reverse direction works too: a caller with a `String` can pass `&s` where `&str` is expected.
+
+:::
+
+## Exercise 6 ★★★ — Refactor the unidiomatic API (refactoring)
+
+This function works but violates several guidelines:
+
+```rust
+fn get_total(readings: &Vec<f64>, include_negative: bool) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        if include_negative || *value >= 0.0 {
+            sum += *value;
+        }
+    }
+    sum
+}
+```
+
+1. Name three guideline violations.
+2. Refactor to an idiomatic version. Several designs are valid; pick one and justify it.
+3. Acceptance: for `[7.0, 21.5, -3.0]`, the all-readings total is `25.5` and the
+   non-negative total is `28.5`.
+
+:::details Hint
+
+The `get_` prefix, the `&Vec<f64>` parameter, and the `bool` flag are the three smells.
+An enum makes the flag's meaning visible at the call site.
+
+:::
+
+:::details Solution
+
+Reasoning: `get_total` should be `total` (`C-GETTER`); `&Vec<f64>` should be `&[f64]`
+(`C-GENERIC`); the `bool` should be a type whose meaning is visible (`C-CUSTOM-TYPE`).
+
+Code (one valid design — an enum for the filter):
+
+```rust
+#[derive(Debug, Clone, Copy)]
+enum Filter {
+    All,
+    NonNegative,
+}
+
+fn total(readings: &[f64], filter: Filter) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        let keep = match filter {
+            Filter::All => true,
+            Filter::NonNegative => *value >= 0.0,
+        };
+        if keep {
+            sum += *value;
+        }
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", total(&readings, Filter::All));
+    println!("{}", total(&readings, Filter::NonNegative));
+}
+```
+
+Expected output:
+
+```text
+25.5
+28.5
+```
+
+Notes:
+1. `Filter::NonNegative` reads at the call site; `true` did not.
+2. Valid alternatives: two functions `total` and `total_non_negative`; or a closure parameter. The enum keeps the set of modes closed and matchable.
+3. The parameter is `&[f64]`, so arrays and vectors both work; the numeric results are unchanged.
+
+:::
+
+## Exercise 7 ★★★ — A validated Port (abstraction)
+
+Design a `Port` newtype with a private `u16` field, built via `TryFrom<u32>`. Values below
+1024 are privileged; values above 65535 are out of range. Use a typed error enum
+`PortError` with variants `Privileged` and `OutOfRange`, implementing `Debug`, `Display`,
+and `std::error::Error`, with messages exactly `privileged port` and `out of range`.
+Acceptance:
+
+| # | Input | Result |
+| --- | --- | --- |
+| 1 | `80u32` | `Err(Privileged)` |
+| 2 | `70000u32` | `Err(OutOfRange)` |
+| 3 | `8080u32` | `Ok(Port(8080))` |
+
+Print the `Debug` of each result, and the `Display` of the first error.
+
+:::details Hint
+
+Implement `TryFrom<u32>` with `type Error = PortError`. Check the low bound first, then the
+high bound, then cast. `Display` is lowercase without trailing punctuation (`C-GOOD-ERR`).
+
+:::
+
+:::details Solution
+
+Reasoning: the newtype keeps the invariant "a non-privileged port that fits in `u16`"; the
+`TryFrom` boundary is the only way in. The error enum is meaningful and implements the
+`Error` contract, so it can be a `source` and work with `?`.
+
+Code:
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug)]
+struct Port(u16);
+
+#[derive(Debug)]
+enum PortError {
+    Privileged,
+    OutOfRange,
+}
+
+impl fmt::Display for PortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PortError::Privileged => write!(f, "privileged port"),
+            PortError::OutOfRange => write!(f, "out of range"),
+        }
+    }
+}
+impl Error for PortError {}
+
+impl TryFrom<u32> for Port {
+    type Error = PortError;
+    fn try_from(value: u32) -> Result<Port, PortError> {
+        if value < 1024 {
+            return Err(PortError::Privileged);
+        }
+        if value > 65535 {
+            return Err(PortError::OutOfRange);
+        }
+        Ok(Port(value as u16))
+    }
+}
+
+fn main() {
+    let low = Port::try_from(80u32);
+    println!("{low:?}");
+    println!("{:?}", Port::try_from(70000u32));
+    println!("{:?}", Port::try_from(8080u32));
+    if let Err(e) = low {
+        println!("{e}");
+    }
+}
+```
+
+Expected output:
+
+```text
+Err(Privileged)
+Err(OutOfRange)
+Ok(Port(8080))
+privileged port
+```
+
+Notes:
+1. `TryFrom` gives `TryInto` free; do not implement `TryInto` by hand (`C-CONV-TRAITS`).
+2. The messages are the project's canonical ones, lowercase without trailing punctuation.
+3. The cast `value as u16` is safe only after the `> 65535` check — validation before conversion, in that order.
+
+:::
+
+## Exercise 8 ★★★★ — Review and repair an API (integrated, open-ended)
+
+Here is a deliberately flawed public API:
+
+```rust
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub secure: bool,
+}
+
+pub fn get_host(c: &Config) -> &String {
+    &c.host
+}
+
+pub fn connect(c: &Config) -> Result<(), ()> {
+    let _ = c;
+    Ok(())
+}
+```
+
+1. Produce a review table: each flaw, the checklist item it violates, and a fix.
+2. Implement a corrected, standalone version with a private-field `Config`, a validating
+   constructor, an idiomatic accessor, a type for the security mode, and a meaningful error
+   type. Several designs are valid.
+3. Acceptance: building `Config` with host `example.com`, port `8080` succeeds and the
+   accessor returns `example.com`; building with a blank host is rejected.
+
+:::details Hint
+
+The flaws are public fields, the `get_` getter returning `&String`, the `bool` flag, the
+`Result<(), ()>`, and the missing validation. Fix each with the tool from the matching
+section of the lesson.
+
+:::
+
+:::details Solution
+
+Reasoning: each flaw maps to a named guideline, and the fix is the tool that guideline
+recommends. The corrected type keeps its invariant at the constructor boundary.
+
+Review table:
+
+| # | Flaw | Item | Fix |
+| --- | --- | --- | --- |
+| 1 | All fields public | C-STRUCT-PRIVATE | private fields plus a constructor |
+| 2 | `get_host` | C-GETTER | rename to `host` |
+| 3 | Returns `&String` | C-GENERIC | return `&str` |
+| 4 | `secure: bool` | C-CUSTOM-TYPE | a `Security` enum |
+| 5 | `Result<(), ()>` | C-GOOD-ERR | a typed error enum |
+| 6 | No validation | C-VALIDATE | check in the constructor |
+
+Code (one valid design):
+
+```rust
+use std::error::Error;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy)]
+enum Security {
+    Plain,
+    Tls,
+}
+
+#[derive(Debug)]
+struct Config {
+    host: String,
+    port: u16,
+    security: Security,
+}
+
+#[derive(Debug)]
+enum ConfigError {
+    BlankHost,
+    PrivilegedPort,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::BlankHost => write!(f, "blank host"),
+            ConfigError::PrivilegedPort => write!(f, "privileged port"),
+        }
+    }
+}
+impl Error for ConfigError {}
+
+impl Config {
+    fn new(host: &str, port: u16, security: Security) -> Result<Config, ConfigError> {
+        if host.trim().is_empty() {
+            return Err(ConfigError::BlankHost);
+        }
+        if port < 1024 {
+            return Err(ConfigError::PrivilegedPort);
+        }
+        Ok(Config { host: host.to_string(), port, security })
+    }
+    fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+fn main() {
+    match Config::new("example.com", 8080, Security::Tls) {
+        Ok(c) => println!("host {}", c.host()),
+        Err(e) => println!("err {e}"),
+    }
+    let bad = Config::new("   ", 80, Security::Plain);
+    println!("{bad:?}");
+}
+```
+
+Expected output:
+
+```text
+host example.com
+Err(BlankHost)
+```
+
+Notes:
+1. The constructor checks the blank host first, so the blank-host case returns `BlankHost` even though the port is also privileged; the order of checks is a design choice worth stating.
+2. `privileged port` is the project's canonical message; `blank host` is this demo's wording.
+3. Valid variants: a builder for `Config` (`C-BUILDER`); `#[non_exhaustive]` on `ConfigError` if more failure cases are expected; returning `&str` from `host` is the key ergonomic fix. What is not valid: leaving the fields public and "documenting" the invariant — the compiler cannot enforce prose.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] map an API decision to the checklist item it serves;
+- [ ] apply the `as_` / `to_` / `into_` convention and the no-`get_` getter rule;
+- [ ] read a validated newtype and say where its invariant is enforced;
+- [ ] classify an API change as major, minor, or possibly-breaking;
+- [ ] diagnose and fix an over-narrow `&String` parameter;
+- [ ] refactor a `bool`-flagged, `&Vec`-taking API into idiomatic form;
+- [ ] build a validated newtype with `TryFrom` and a meaningful error enum; and
+- [ ] review a flawed public API and implement a corrected version.
