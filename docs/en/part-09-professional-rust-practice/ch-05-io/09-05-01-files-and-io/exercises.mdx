@@ -1,0 +1,551 @@
+---
+title: "Exercises: Files and I/O"
+description: Eight exercises on paths, whole-file helpers, buffering, directory order, invalid UTF-8, streaming refactor, and a file-backed report pipeline.
+page_id: 09.05.01 · exercises
+location: Part 9 · Professional Rust Practice → 5 · I/O
+tier: Core
+Prerequisites: 09.05.01 lesson — Files and I/O
+time: "~75 min"
+format: Code and traces — every program is complete and writes only under target/io-demo
+---
+
+# Exercises: Files and I/O
+
+Eight problems, rising difficulty: layer recall, whole-file syntax, path prediction,
+buffering prediction, invalid-UTF-8 diagnosis, directory-order debugging, streaming
+refactor, and a file-backed report pipeline.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. The programs create
+and overwrite files under `target/io-demo`; use a scratch project. Expected output is given
+in `text` blocks; where a value is an implementation detail, the exercise says so. No
+external fixture is required.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which layer? (comprehension)
+
+For each task, name the type or trait and give a one-line reason.
+
+| # | Task |
+| --- | --- |
+| 1 | Build a path by adding components |
+| 2 | Own an OS file handle |
+| 3 | Move bytes into a caller-supplied buffer |
+| 4 | Add read-ahead and line framing |
+| 5 | Classify a missing-file failure portably |
+
+:::details Hint
+
+The lesson's four-layer table maps each task to one name. Buffering is a wrapper, not the
+handle itself.
+
+:::
+
+:::details Solution
+
+1. `PathBuf` — owned path with component-aware `push` / `join`.
+2. `File` — an owned OS handle; dropping it closes the resource.
+3. `Read` — the byte-pulling contract; `read` fills a caller buffer.
+4. `BufReader` — wraps a reader and implements `BufRead` for framing.
+5. `ErrorKind` — coarse portable classification, such as `NotFound`.
+
+Why it matters: keeping the layers separate is what lets the same parsing code work over
+a file, stdin, or an in-memory cursor.
+
+:::
+
+## Exercise 2 ★ — Write and read a whole file (syntax)
+
+Write a complete program that creates `target/io-demo`, writes the three canonical readings
+to `target/io-demo/ex2.txt` with `fs::write`, reads the text back with `read_to_string`,
+prints it, then reads the bytes with `fs::read` and prints their length. Acceptance — exact
+output:
+
+```text
+7.0
+21.5
+-3.0
+14
+```
+
+:::details Hint
+
+Use `main` returning `Result<(), Box<dyn Error>>`. The byte count is the sum of the three
+line lengths including newlines.
+
+:::
+
+:::details Solution
+
+Reasoning: whole-file helpers allocate proportional to the file; the byte count is a
+guaranteed property of the written bytes, not an implementation detail.
+
+Code:
+
+```rust
+use std::fs;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/ex2.txt";
+    fs::write(path, "7.0\n21.5\n-3.0\n")?;
+
+    let text = fs::read_to_string(path)?;
+    print!("{text}");
+
+    let bytes = fs::read(path)?;
+    println!("{}", bytes.len());
+    Ok(())
+}
+```
+
+Notes:
+1. `fs::write` creates or truncates; repeated runs are deterministic.
+2. `read_to_string` requires valid UTF-8; these bytes are valid.
+3. The count 14 is `4 + 5 + 5`; it does not depend on the platform.
+
+:::
+
+## Exercise 3 ★★ — Predict the path components (prediction)
+
+Predict the output:
+
+```rust
+use std::path::PathBuf;
+
+fn main() {
+    let mut p = PathBuf::from("target/io-demo/input.log");
+    p.set_extension("txt");
+    println!("{:?}", p.file_name().map(|s| s.to_string_lossy().into_owned()));
+
+    let q = p.with_file_name("output.txt");
+    println!("{:?}", q.file_name().map(|s| s.to_string_lossy().into_owned()));
+    println!("{}", p.components().count());
+}
+```
+
+:::details Hint
+
+`set_extension` changes the final component's extension; `with_file_name` replaces the
+final component. The component count is independent of the rendered separator.
+
+:::
+
+:::details Solution
+
+Reasoning: the path has three components. Changing the extension keeps the stem; replacing
+the file name keeps the parent. The count stays three.
+
+Expected output:
+
+```rust
+Some("input.txt")
+Some("output.txt")
+3
+```
+
+Notes:
+1. `to_string_lossy` is used because `file_name` returns `OsStr`, not `str`.
+2. The rendered separator may differ by platform; the component count does not.
+3. `with_file_name` returns a new `PathBuf`; it does not mutate `p`.
+
+:::
+
+## Exercise 4 ★★ — Predict the buffer (prediction)
+
+Predict the output, and state which part is guaranteed by the chosen capacity.
+
+```rust
+use std::io::{BufWriter, Write};
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut w = BufWriter::with_capacity(64, Vec::new());
+    writeln!(w, "7.0")?;
+    writeln!(w, "21.5")?;
+    writeln!(w, "-3.0")?;
+    println!("before {}", w.get_ref().len());
+    w.flush()?;
+    println!("after {}", w.get_ref().len());
+    Ok(())
+}
+```
+
+:::details Hint
+
+The three lines total 14 bytes, less than the explicit capacity 64. What does `flush` do
+to the underlying `Vec<u8>`?
+
+:::
+
+:::details Solution
+
+Reasoning: with capacity 64, the 14 bytes stay in the buffer until flush. `get_ref`
+inspects the underlying writer, which is empty before flush and holds 14 bytes after.
+
+Expected output:
+
+```text
+before 0
+after 14
+```
+
+Notes:
+1. The explicit capacity makes the prediction stable; the default buffer size is an implementation detail.
+2. `flush` returns `Result`; a failed flush is a real error.
+3. Using a `Vec<u8>` as the underlying writer avoids filesystem sharing questions while demonstrating the same buffering contract.
+
+:::
+
+## Exercise 5 ★★ — Invalid UTF-8 (error diagnosis)
+
+This program fails at runtime. State the error kind, explain the rule, and refactor to a
+lossy version that prints the byte count and the replacement-character count. Acceptance —
+exact output after the fix:
+
+```text
+bytes 2
+chars 2
+```
+
+```rust
+use std::fs;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/ex5.txt";
+    fs::write(path, [0xFF, 0xFE])?;
+    let text = fs::read_to_string(path)?;
+    println!("{text}");
+    Ok(())
+}
+```
+
+:::details Hint
+
+`read_to_string` requires valid UTF-8. The lossy door is `String::from_utf8_lossy` over
+bytes read with `fs::read`.
+
+:::
+
+:::details Solution
+
+Reasoning: `[0xFF, 0xFE]` is not valid UTF-8, so `read_to_string` returns an I/O error,
+commonly `InvalidData`. The lossy policy reads bytes and replaces each invalid subpart with
+the replacement character.
+
+Code:
+
+```rust
+use std::fs;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/ex5.txt";
+    fs::write(path, [0xFF, 0xFE])?;
+
+    let bytes = fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    println!("bytes {}", bytes.len());
+    println!("chars {}", text.chars().count());
+    Ok(())
+}
+```
+
+Notes:
+1. The two invalid bytes produce two replacement characters, as the lossy-conversion page established.
+2. `from_utf8_lossy` returns a `Cow`; here it owns the repaired string.
+3. Valid variant: keep rejection and match `ErrorKind::InvalidData` to report a bad file. What is not valid: assuming `read_to_string` is lossy.
+
+:::
+
+## Exercise 6 ★★★ — Directory order (debugging)
+
+This program is supposed to print `["a.txt", "b.txt", "c.txt"]`, but it sometimes does not.
+Explain why, fix it, and give the output after the fix.
+
+```rust
+use std::fs;
+use std::path::Path;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let dir = Path::new("target/io-demo/ex6");
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("c.txt"), "C")?;
+    fs::write(dir.join("a.txt"), "A")?;
+    fs::write(dir.join("b.txt"), "B")?;
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    println!("{names:?}");
+    Ok(())
+}
+```
+
+:::details Hint
+
+`read_dir` does not promise sorted order. The collections chapter's rule for unordered
+containers applies here.
+
+:::
+
+:::details Solution
+
+Reasoning: directory iteration order is unspecified. The fix is to sort the collected
+names before printing, making the report deterministic.
+
+Code:
+
+```rust
+use std::fs;
+use std::path::Path;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let dir = Path::new("target/io-demo/ex6");
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("c.txt"), "C")?;
+    fs::write(dir.join("a.txt"), "A")?;
+    fs::write(dir.join("b.txt"), "B")?;
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    println!("{names:?}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```rust
+["a.txt", "b.txt", "c.txt"]
+```
+
+Notes:
+1. Sorting is a report policy, not a filesystem property.
+2. `file_name` returns `OsString`; `to_string_lossy` is the human-facing door.
+3. Valid variant: sort by `entry.path()` or by metadata; the acceptance here is name order.
+
+:::
+
+## Exercise 7 ★★★ — Refactor to streaming (refactoring)
+
+This analyzer reads the whole file into memory:
+
+```rust
+let text = fs::read_to_string(path)?;
+for (index, line) in text.lines().enumerate() {
+    // parse and report
+}
+```
+
+1. Explain the memory trade-off.
+2. Refactor to `BufReader::lines` over a `File`, preserving the skip-and-report policy and the messages `empty line` and `unknown level`.
+3. Acceptance: for the demo fixture `"INFO auth ok\n\nWARN disk low\nBOGUS db odd\n"` written to `target/io-demo/ex7.log`, the program prints exactly:
+
+```text
+entry 1 INFO auth
+line 2: empty line
+entry 3 WARN disk
+line 4: unknown level
+entries 2
+failures 2
+```
+
+:::details Hint
+
+The loop body can stay almost the same; the source changes from `text.lines()` to
+`reader.lines()`, and each item is now `io::Result<String>`.
+
+:::
+
+:::details Solution
+
+Reasoning: whole-file reading allocates proportional to the file; streaming holds one line
+at a time. The parse policy is unchanged because it was written against lines, not against
+the owner.
+
+Code:
+
+```rust
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::error::Error;
+
+fn parse_entry(line: &str) -> Result<(String, String), &'static str> {
+    if line.trim().is_empty() {
+        return Err("empty line");
+    }
+    let mut parts = line.split_whitespace();
+    let level = parts.next().ok_or("empty line")?;
+    let service = parts.next().ok_or("empty line")?;
+    if !matches!(level, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR") {
+        return Err("unknown level");
+    }
+    Ok((level.to_string(), service.to_string()))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/ex7.log";
+    fs::write(path, "INFO auth ok\n\nWARN disk low\nBOGUS db odd\n")?;
+
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut entries = 0;
+    let mut failures = 0;
+
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        let number = index + 1;
+        match parse_entry(&line) {
+            Ok((level, service)) => {
+                entries += 1;
+                println!("entry {number} {level} {service}");
+            }
+            Err(e) => {
+                failures += 1;
+                println!("line {number}: {e}");
+            }
+        }
+    }
+
+    println!("entries {entries}");
+    println!("failures {failures}");
+    Ok(())
+}
+```
+
+Notes:
+1. This demo fixture omits timestamps to keep the exercise focused; the canonical analyzer's format and messages are preserved in the lesson's case study.
+2. Each `reader.lines()` item is `io::Result<String>`; `?` propagates read failures.
+3. Valid variant: keep whole-file reading for small trusted fixtures; the refactor is required when bounded memory matters.
+
+:::
+
+## Exercise 8 ★★★★ — A file-backed report pipeline (integrated, open-ended)
+
+Build a complete program that:
+
+1. creates `target/io-demo/ex8`;
+2. writes two log files, `a.log` with `"INFO auth ok\nBOGUS db odd\n"` and `b.log` with
+   `"WARN disk low\nERROR cache fail\n"`;
+3. lists the directory deterministically, reads each `.log` file with `BufReader::lines`,
+   counts accepted entries and rejected lines using the level set
+   `TRACE | DEBUG | INFO | WARN | ERROR`;
+4. writes a summary file `summary.txt` containing `entries 3\nfailures 1\n`;
+5. reads the summary back and prints it.
+
+Acceptance — exact final output:
+
+```text
+entries 3
+failures 1
+```
+
+Several layouts are valid.
+
+:::details Hint
+
+Sort the directory entries before processing. Count from the lines, not from hardcoded
+numbers. The summary is written and then read back to prove the round trip.
+
+:::
+
+:::details Solution
+
+Reasoning: deterministic order comes from sorting; bounded memory comes from streaming;
+the counts are computed from the data. Writing and reading the summary proves the file
+round trip.
+
+Code (one valid layout):
+
+```rust
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::error::Error;
+
+fn is_level(tag: &str) -> bool {
+    matches!(tag, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR")
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let dir = Path::new("target/io-demo/ex8");
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("a.log"), "INFO auth ok\nBOGUS db odd\n")?;
+    fs::write(dir.join("b.log"), "WARN disk low\nERROR cache fail\n")?;
+
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().map(|s| s == "log").unwrap_or(false) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut entries = 0;
+    let mut failures = 0;
+    for path in paths {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let line = line?;
+            let tag = line.split_whitespace().next().unwrap_or("");
+            if is_level(tag) {
+                entries += 1;
+            } else {
+                failures += 1;
+            }
+        }
+    }
+
+    let summary = dir.join("summary.txt");
+    let mut out = File::create(&summary)?;
+    writeln!(out, "entries {entries}")?;
+    writeln!(out, "failures {failures}")?;
+    out.flush()?;
+    drop(out);
+
+    let text = fs::read_to_string(&summary)?;
+    print!("{text}");
+    Ok(())
+}
+```
+
+Notes:
+1. The summary file is excluded from processing because its extension is not `.log`.
+2. `paths.sort()` makes the report deterministic; `read_dir` order alone does not.
+3. Valid variants: use `BufWriter` for the summary; collect per-file counts; return a typed error instead of `Box<dyn Error>`. What is not valid: hardcoding `entries 3` before counting, or relying on `read_dir` order.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the path, handle, byte-stream, and buffering layers;
+- [ ] write and read a whole file and state its byte count;
+- [ ] predict `PathBuf` component operations without platform separators;
+- [ ] predict buffered-write visibility with an explicit capacity;
+- [ ] diagnose invalid UTF-8 and choose the lossy door deliberately;
+- [ ] debug nondeterministic directory order by sorting;
+- [ ] refactor whole-file reading to streaming without changing report messages; and
+- [ ] build a deterministic file-backed report pipeline with a round-trip proof.

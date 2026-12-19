@@ -1,0 +1,712 @@
+---
+title: Files and I/O
+description: std::fs and std::io — paths, files, Read and Write, buffering, directories, standard-stream locks, and the error kinds that make I/O failures handleable.
+page_id: 09.05.01
+location: Part 9 · Professional Rust Practice → 5 · I/O
+tier: Core
+Prerequisites: 09.04.01 — Serialization
+time: "~65 min lesson + ~75 min exercises"
+format: Code and traces — you create, read, and inspect files under target/io-demo
+---
+
+# Files and I/O
+
+Every program so far has lived inside the process: values, strings, vectors, JSON in
+memory. This page opens the boundary. Files are not strings; they are external resources
+accessed through handles, with partial failure, platform paths, encodings, and buffering
+between your code and the operating system. Rust's I/O library makes those layers explicit:
+`Path` names a location, `File` owns a handle, `Read` and `Write` move bytes, and
+`BufReader` / `BufWriter` add buffering without changing the underlying contract. The
+result is ordinary `Result`-based code — no exceptions, no hidden retries, no silent
+truncation.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain the four layers — path, handle, byte stream, buffered text — and what each owns.
+2. Use `Path` / `PathBuf` component semantics and `OsString` / `OsStr` lossy conversion correctly.
+3. Read and write whole files with `std::fs`, and stream bytes through `Read` and `Write`.
+4. Use `BufReader`, `BufWriter`, and `BufRead::lines`, and state what buffering does and does not guarantee.
+5. List directories deterministically, handle `io::Error` by `ErrorKind`, and lock standard streams.
+6. Upgrade a stdin-only analyzer to file input without changing its report messages or skip-and-report policy.
+
+:::note What you will run
+
+Every program on this page is complete and uses only the standard library. Type it into
+your own project and run it with `cargo run` — that is the only command reminder here.
+The programs create and overwrite a small scratch area under `target/io-demo`; use a
+scratch project, not a directory containing data you care about. No external fixture file
+is required: each program writes the files it later reads.
+
+:::
+
+## 1. Why files are not strings
+
+A `String` is an owned, valid UTF-8 buffer in your process. A file is none of those things
+by default. It lives outside the process, may be larger than memory, may contain invalid
+UTF-8, may be changed by another program while you read it, and may fail halfway through an
+operation. Treating it as "just a string" hides the places where failure and policy live.
+
+The boundary has four separate questions:
+
+| # | Question | Rust type |
+| --- | --- | --- |
+| 1 | Where is the data? | `Path` / `PathBuf` |
+| 2 | Who holds the resource? | `File` |
+| 3 | How do bytes move? | `Read` / `Write` |
+| 4 | How is text framed and buffered? | `BufReader` / `BufWriter` / `BufRead` |
+
+Keeping the questions separate is what makes the API composable. A function that sums
+readings should not care whether the bytes come from a file, standard input, or an
+in-memory cursor; it should take a reader. A function that writes a report should not care
+whether the destination is a file or stdout; it should take a writer. The ownership
+contracts from earlier in the book apply unchanged: borrows for views, owned values for
+resources, `Result` for recoverable failure.
+
+## 2. Mental model: handles, bytes, text, paths
+
+A `File` is an owned handle to an operating-system resource. Dropping it closes the handle;
+that is RAII, not a garbage collector. The handle does not contain the file's bytes. Reading
+pulls bytes from the OS into your buffer; writing pushes bytes from your buffer to the OS.
+Both can fail, and both can make partial progress.
+
+The layers are:
+
+| # | Layer | Owns | Failure mode |
+| --- | --- | --- | --- |
+| 1 | `PathBuf` / `Path` | a name, not a file | invalid or missing path |
+| 2 | `File` | an OS handle | open / permission / locking errors |
+| 3 | `Read` / `Write` | byte movement | short reads, short writes, I/O errors |
+| 4 | `BufReader` / `BufWriter` | an in-memory buffer | flush errors, invalid UTF-8 at text boundaries |
+
+Two consequences follow. First, a path can exist as a value even when no file exists;
+`Path::new` does not touch the filesystem. Second, buffering is an optimization and a
+framing convenience, not a durability guarantee. A `BufWriter` may hold bytes in memory;
+`flush` pushes them to the underlying writer, and even then the OS may still cache them.
+Durability is a separate concern beyond this page.
+
+## 3. Paths: Path, PathBuf, OsString, OsStr
+
+A path is not a `String`. Operating-system paths are platform text: on Unix they are bytes
+that may not be valid UTF-8; on Windows they are Unicode-like values that may contain
+unpaired surrogates. Rust models that with `OsString` / `OsStr`, and builds
+`PathBuf` / `Path` on top. The string chapter introduced the names; this page discharges the
+pointer.
+
+| # | Type | Role |
+| --- | --- | --- |
+| 1 | `OsString` | owned platform text |
+| 2 | `OsStr` | borrowed platform text |
+| 3 | `PathBuf` | owned path, component semantics |
+| 4 | `Path` | borrowed path, component semantics |
+
+Use `PathBuf` when building or owning a path; take `&Path` or `impl AsRef<Path>` at
+boundaries. `join` / `push` add components; `parent`, `file_name`, `extension`,
+`file_stem` inspect them. `display()` is for human output and may be lossy; `to_str()`
+returns `Option<&str>` and is the honest UTF-8 door. Program A inspects components without
+printing platform separators:
+
+```rust
+use std::path::PathBuf;
+
+fn main() {
+    let mut path = PathBuf::from("target");
+    path.push("io-demo");
+    path.push("input.log");
+
+    println!("{:?}", path.file_name().map(|s| s.to_string_lossy().into_owned()));
+    println!("{:?}", path.extension().map(|s| s.to_string_lossy().into_owned()));
+    println!("{}", path.components().count());
+
+    let parent = path.parent().and_then(|p| p.file_name());
+    println!("{:?}", parent.map(|s| s.to_string_lossy().into_owned()));
+}
+```
+
+Expected output:
+
+```rust
+Some("input.log")
+Some("log")
+3
+Some("io-demo")
+```
+
+`components()` yields parsed pieces, not split-on-slash strings; that is why the count is
+stable even though the rendered separator is platform-dependent. `to_string_lossy()`
+returns a `Cow`: borrowed when the platform text is already valid UTF-8, owned with
+replacement characters when it is not. The lossy-conversion contract from the `Cow` page
+applies exactly.
+
+:::important join is component-aware, not string concatenation
+
+`PathBuf::join` replaces the whole path when the argument is absolute. That is the
+component contract, not a bug. Never build a path by formatting strings with a hardcoded
+separator; use `join` / `push`, and validate untrusted input before letting it escape a
+base directory. Path traversal is a security boundary, not a formatting detail.
+
+:::
+
+## 4. Whole-file convenience: fs::write and fs::read_to_string
+
+For small files, the standard library gives whole-file helpers. They are convenient, not
+streaming: they allocate a buffer proportional to the file size. Program B writes and reads
+a readings file:
+
+```rust
+use std::fs;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/whole.txt";
+
+    fs::write(path, "7.0\n21.5\n-3.0\n")?;
+    let text = fs::read_to_string(path)?;
+    print!("{text}");
+
+    let bytes = fs::read(path)?;
+    println!("{}", bytes.len());
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+7.0
+21.5
+-3.0
+14
+```
+
+`fs::write` creates or truncates the file and writes the bytes. `fs::read_to_string` reads
+the whole file and requires valid UTF-8; invalid bytes produce an I/O error, not a lossy
+string. `fs::read` returns `Vec<u8>` and leaves encoding to you. The byte count is 14:
+four bytes for `7.0\n`, five for `21.5\n`, five for `-3.0\n`.
+
+Use whole-file helpers for configuration, small fixtures, and tests. Use streaming when the
+file may be large, when you want bounded memory, or when you need to process lines as they
+arrive. The next sections build the streaming form.
+
+## 5. Read and Write: the byte contracts
+
+`File::open` opens an existing file for reading. `File::create` opens for writing,
+creating or truncating. The traits `Read` and `Write` are the byte-moving contracts:
+`read` pulls into a caller-supplied buffer, `write` pushes from one. Both return
+`io::Result<usize>` and may make partial progress; the convenience methods loop for you.
+
+Program C writes through a generic writer and sums through a generic buffered reader:
+
+```rust
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Write};
+use std::error::Error;
+
+fn write_readings<W: Write>(mut out: W) -> io::Result<()> {
+    writeln!(out, "7.0")?;
+    writeln!(out, "21.5")?;
+    writeln!(out, "-3.0")
+}
+
+fn total<R: BufRead>(input: R) -> Result<f64, Box<dyn Error>> {
+    let mut sum = 0.0;
+    for line in input.lines() {
+        let line = line?;
+        let value: f64 = line.trim().parse()?;
+        sum += value;
+    }
+    Ok(sum)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/readings.txt";
+
+    let file = File::create(path)?;
+    write_readings(file)?;
+
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    println!("{}", total(reader)?);
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+25.5
+```
+
+`write_readings` takes the writer by value. That is the API Guidelines' reader/writer rule:
+`Read` and `Write` are implemented for `&mut R` / `&mut W` as well, so a caller who needs to
+keep the handle can pass `&mut file`. Taking by value is the flexible default. `total`
+takes any `BufRead`, so the same function serves a file, stdin, or an in-memory cursor.
+The parse error converts into `Box<dyn Error>` through the standard error trait, the same
+seam used on the serialization page.
+
+`write!` and `writeln!` format into a writer and return `io::Result`. They are the I/O
+siblings of `format!`, not panicking printers. Forgetting to handle their result is a
+`#[must_use]` warning, because a failed write is a real failure.
+
+## 6. Buffering: BufReader and BufWriter
+
+A raw `File` read or write may cross the OS boundary on every call. Buffering amortizes
+that cost by keeping an in-memory block. `BufReader` wraps a reader and pulls ahead;
+`BufWriter` wraps a writer and batches pushes. The buffer size is an implementation detail
+unless you choose it with `with_capacity`.
+
+```mermaid
+flowchart LR
+    A["File on disk"] --> B["OS file handle"]
+    B --> C["BufReader buffer"]
+    C --> D["lines iterator"]
+    D --> E["Entry parser"]
+```
+
+| # | Wrapper | Adds | Does not add |
+| --- | --- | --- | --- |
+| 1 | `BufReader<R>` | read-ahead, `BufRead` framing | ownership of the path |
+| 2 | `BufWriter<W>` | batched writes, explicit flush | durability |
+| 3 | `BufRead::lines` | owned `String` per line | infallible I/O |
+
+Program D makes the flush contract visible:
+
+```rust
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/buffered.txt";
+
+    let file = File::create(path)?;
+    let mut writer = BufWriter::with_capacity(64, file);
+    for value in [7.0, 21.5, -3.0] {
+        writeln!(writer, "{value}")?;
+    }
+    writer.flush()?;
+    drop(writer);
+
+    let text = fs::read_to_string(path)?;
+    print!("{text}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+7.0
+21.5
+-3.0
+```
+
+`flush` returns `io::Result`, so you can handle a failed flush. Dropping a `BufWriter`
+also attempts to flush, but it cannot return an error; that is the RAII limitation from the
+destructor page. When a write error matters, flush explicitly. `into_inner` is the
+consuming door that flushes and returns the underlying writer as a `Result`; it is named
+here and used when you need the writer back.
+
+Buffering is not a promise about timing. A `BufReader` may read ahead; a `BufWriter` may
+hold bytes until flush or drop. The guarantee is the contract of the methods, not the
+current buffer size.
+
+## 7. Lines: BufRead::lines and text framing
+
+`BufRead` is the buffered-reader trait. Its `lines` method returns an iterator of
+`io::Result<String>`. Each item is an owned line with the trailing newline removed; a final
+line without a newline is still yielded. The iterator stops at end of file, but an I/O
+error is yielded as `Err` and should be propagated.
+
+Program C already used `lines` to sum readings. The important policy points:
+
+| # | Fact | Consequence |
+| --- | --- | --- |
+| 1 | Each line is owned `String` | no borrow into the reader survives the next call |
+| 2 | Newline bytes are stripped | parse the content, not the terminator |
+| 3 | Items are `io::Result` | a read failure is a value, not a panic |
+| 4 | UTF-8 is required | invalid bytes fail the line, not silently replace |
+
+For lossy text, read bytes and use `String::from_utf8_lossy` explicitly. That is a policy
+choice: replace invalid sequences, or reject them. `read_to_string` chooses rejection.
+The lossy-conversion page already established the replacement character and the
+borrowed-or-owned return; the I/O page is where you choose which door to use.
+
+## 8. Directories: create_dir_all and read_dir
+
+A directory is a container of names, not a sorted list. `fs::create_dir_all` creates every
+missing component and succeeds if the directory already exists. `fs::read_dir` yields
+entries as `io::Result<DirEntry>`; the order is unspecified. If your report is
+deterministic, sort the names yourself.
+
+Program E creates a directory, writes two files, and prints sorted names:
+
+```rust
+use std::fs;
+use std::path::Path;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let dir = Path::new("target/io-demo/dir");
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join("b.txt"), "B")?;
+    fs::write(dir.join("a.txt"), "A")?;
+
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    println!("{names:?}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```rust
+["a.txt", "b.txt"]
+```
+
+`DirEntry::file_name` returns an `OsString`; `to_string_lossy` is the human-facing door.
+`entry.path()` gives a `PathBuf` for further operations. `file_type` and `metadata` report
+what the OS knows, but they can fail and may follow symlinks depending on the call; treat
+them as I/O operations, not pure queries. Removal helpers exist, but they are destructive:
+validate the base directory before calling them, and never run them on untrusted paths.
+
+## 9. Errors and standard-stream locks
+
+`std::io::Error` implements `std::error::Error`, so `?` unifies it with other errors.
+Its `kind()` returns an `ErrorKind`, a coarse classification you can match. The variant list
+is non-exhaustive; always include a wildcard arm. Program G shows two common kinds:
+
+```rust
+use std::fs;
+use std::error::Error;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+
+    match fs::read_to_string("target/io-demo/missing.txt") {
+        Ok(text) => println!("{text}"),
+        Err(e) => println!("{:?}", e.kind()),
+    }
+
+    fs::write("target/io-demo/bad.txt", [0xFF, 0xFE])?;
+    match fs::read_to_string("target/io-demo/bad.txt") {
+        Ok(text) => println!("{text}"),
+        Err(e) => println!("{:?}", e.kind()),
+    }
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+NotFound
+InvalidData
+```
+
+`NotFound` means the path does not exist. `InvalidData` here means the bytes were not valid
+UTF-8. The `Display` rendering and `raw_os_error` carry platform detail; `ErrorKind` is the
+portable handle. Match on kind for policy, keep the original error for context, and do not
+decide by comparing message text.
+
+Standard streams are shared resources. `io::stdout()` and `io::stdin()` return handles;
+`lock()` returns a guard that holds the stream lock for a scope. Locking once around many
+writes avoids repeated lock acquisition and gives you the buffered form of stdin. Program F
+locks without blocking on input:
+
+```rust
+use std::io::{self, Write};
+
+fn main() -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    writeln!(out, "line 1")?;
+    writeln!(out, "line 2")?;
+    out.flush()?;
+    drop(out);
+
+    let stdin = io::stdin();
+    let _input = stdin.lock();
+    println!("stdin locked without reading");
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+line 1
+line 2
+stdin locked without reading
+```
+
+`StdoutLock` implements `Write`; `StdinLock` implements `BufRead`. The convenience
+`stdin().read_line` locks internally for one call; for many lines, lock once and use
+`.lines()`. The guard is RAII: dropping it releases the lock. Do not hold a lock across
+unrelated work, and do not expect locking to make two separate writes atomic with respect
+to another process.
+
+## 10. Case study: the log analyzer reads files
+
+The analyzer keeps its report and every printed message. File input is *added*, not
+substituted for the bundled fixture or stdin path:
+
+| # | Analyzer element | After adding file input |
+| --- | --- | --- |
+| 1 | Input source | stdin, bundled fixture, or a file path |
+| 2 | Line reading | `BufReader::new(File::open(path)?)` plus `.lines()` |
+| 3 | Parse errors | unchanged: `empty line`, `expected: TIMESTAMP LEVEL SERVICE MESSAGE`, `unknown level` |
+| 4 | Skip-and-report policy | unchanged: continue past bad lines, report line numbers |
+| 5 | Canonical fixture counts | unchanged: seven entries, one failure at line eight |
+| 6 | Report text | unchanged for the same input |
+
+Program H is that idea standalone, on a small demo fixture rather than the project's
+bundled one:
+
+```rust
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::error::Error;
+
+#[derive(Debug)]
+struct Entry {
+    level: String,
+    service: String,
+}
+
+fn parse_entry(line: &str) -> Result<Entry, &'static str> {
+    if line.trim().is_empty() {
+        return Err("empty line");
+    }
+    let mut parts = line.split_whitespace();
+    let _timestamp = parts.next();
+    let level = parts.next().ok_or("expected: TIMESTAMP LEVEL SERVICE MESSAGE")?;
+    let service = parts.next().ok_or("expected: TIMESTAMP LEVEL SERVICE MESSAGE")?;
+    let _message = parts.next().ok_or("expected: TIMESTAMP LEVEL SERVICE MESSAGE")?;
+    if !matches!(level, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR") {
+        return Err("unknown level");
+    }
+    Ok(Entry { level: level.to_string(), service: service.to_string() })
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all("target/io-demo")?;
+    let path = "target/io-demo/analyzer.log";
+    fs::write(
+        path,
+        "2026-01-01T00:00:00Z INFO auth ok\n\
+         \n\
+         2026-01-01T00:00:01Z WARN disk low\n\
+         2026-01-01T00:00:02Z BOGUS db odd\n",
+    )?;
+
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut entries = 0;
+    let mut failures = 0;
+
+    for (index, line) in reader.lines().enumerate() {
+        let line = line?;
+        let number = index + 1;
+        match parse_entry(&line) {
+            Ok(entry) => {
+                entries += 1;
+                println!("entry {number} {} {}", entry.level, entry.service);
+            }
+            Err(e) => {
+                failures += 1;
+                println!("line {number}: {e}");
+            }
+        }
+    }
+
+    println!("entries {entries}");
+    println!("failures {failures}");
+    Ok(())
+}
+```
+
+Expected output:
+
+```text
+entry 1 INFO auth
+line 2: empty line
+entry 3 WARN disk
+line 4: unknown level
+entries 2
+failures 2
+```
+
+The demo fixture has four lines, so its counts differ from the canonical fixture; the
+policy and messages are the same. The streaming form uses bounded memory: one owned line at
+a time, not the whole file. That is the upgrade the capstone will use when it reads a log
+file supplied on the command line.
+
+## 11. Engineering notes
+
+Choose the door by size and policy. Whole-file helpers are fine for small, trusted files;
+streaming is the default for logs, user input, and anything that may grow. Take `&Path` or
+`impl AsRef<Path>` at boundaries, not `&PathBuf`; take `Read` / `Write` by value, and pass
+`&mut` when the caller keeps the handle.
+
+Make buffering explicit when errors matter. Flush a `BufWriter` before reporting success;
+do not rely on drop to surface a flush failure. Remember that flush pushes to the underlying
+writer, not necessarily to durable storage. Durability, file locking, and atomic replace
+are separate policies beyond this page.
+
+Treat paths as untrusted input when they come from users. `join` with an absolute path
+replaces the base; component-aware validation is required before letting a path escape a
+sandbox. The security page later in the book gives the full treatment; the habit starts
+here.
+
+Three doors are named and closed for now. `Seek` moves a file cursor and is useful for
+random access, but this page stays sequential. Memory-mapped files expose a file as bytes
+through the OS mapping machinery; they are a specialized performance tool. Async I/O
+belongs to the async part, where non-blocking readiness and executors are taught. None of
+those are needed to read a log file correctly.
+
+## 12. Common misconceptions
+
+:::warning A path is just a String
+
+A path is platform text with component semantics. `OsStr` may not be valid UTF-8, and
+`join` understands components, not string concatenation. Use `PathBuf` / `Path`, and use
+`to_string_lossy` or `to_str` deliberately when you need text.
+
+:::
+
+:::warning read_to_string replaces invalid UTF-8
+
+It rejects invalid UTF-8 with an I/O error. Lossy replacement is a separate policy:
+read bytes and call `String::from_utf8_lossy`, or use a lossy decoder. Do not assume the
+whole-file helper is lossy.
+
+:::
+
+:::warning BufWriter writes are durable when the method returns
+
+A buffered write may sit in memory. `flush` pushes to the underlying writer and returns a
+`Result`; drop flushes best-effort and cannot report an error. Even after flush, the OS may
+still cache the data. Durability is a separate guarantee.
+
+:::
+
+:::warning read_dir returns entries in sorted order
+
+It does not. Directory order is unspecified. If your report is deterministic, collect the
+names and sort them, as the collections chapter established for unordered containers.
+
+:::
+
+:::warning ErrorKind is the full error
+
+`ErrorKind` is a coarse portable classification. The original `io::Error` carries platform
+detail and context. Match on kind for policy, keep the error for reporting, and do not
+compare message text.
+
+:::
+
+:::warning Locking stdout makes a whole report atomic
+
+A lock guard serializes access through that handle in your process; it does not make two
+writes atomic with respect to another process, and it does not flush. Lock for efficiency
+and scoped access, not as a durability or cross-process transaction mechanism.
+
+:::
+
+## 13. Summary
+
+Files are external resources, not strings. `Path` / `PathBuf` name locations with component
+semantics over `OsStr` / `OsString`; `File` owns an OS handle; `Read` and `Write` move bytes
+and return `io::Result`. Whole-file helpers are convenient but allocate; streaming with
+`BufReader` / `BufWriter` bounds memory and batches OS crossings.
+
+`BufRead::lines` yields owned, newline-stripped `String`s as `io::Result`, so read failures
+are values. `BufWriter` needs explicit flush when errors matter; drop is best-effort.
+Directories are created with `create_dir_all` and listed with `read_dir` in unspecified
+order; sort for deterministic reports. `io::Error::kind` gives a portable, non-exhaustive
+classification; standard-stream locks are RAII guards for scoped access.
+
+The log analyzer upgrades by adding a file source beside stdin and the bundled fixture.
+The parse messages, skip-and-report policy, and report text survive because they were
+written against lines, not against a particular owner. That is the ownership-contract
+payoff: the source changes, the core does not.
+
+### Self-check
+
+What does `PathBuf::join` do when the argument is an absolute path?
+
+:::details Solution
+
+1. It replaces the existing path with the absolute argument.
+2. That is component-aware behavior, not string concatenation.
+3. Validate untrusted input before joining it to a base directory.
+
+:::
+
+Why does `read_to_string` fail on invalid UTF-8 instead of replacing bytes?
+
+:::details Solution
+
+1. Its contract is to produce a valid UTF-8 `String`.
+2. Invalid bytes are an I/O error, commonly `InvalidData`.
+3. Lossy replacement is a separate policy: read bytes and use `String::from_utf8_lossy`.
+
+:::
+
+What does `BufWriter::flush` guarantee, and what does drop not guarantee?
+
+:::details Solution
+
+1. `flush` pushes buffered bytes to the underlying writer and returns `io::Result`.
+2. Drop attempts to flush but cannot return an error.
+3. Neither guarantees durable storage; the OS may still cache the data.
+
+:::
+
+Why must a deterministic directory report sort `read_dir` entries?
+
+:::details Solution
+
+1. `read_dir` yields entries in unspecified order.
+2. A report that compares whole text needs a stable order.
+3. Collect the names and sort them, just as with unordered collections.
+
+:::
+
+What does `BufRead::lines` yield, and what happens to the newline?
+
+:::details Solution
+
+1. An iterator of `io::Result<String>`.
+2. Each owned line has the trailing newline stripped; a final line without one is still yielded.
+3. An I/O error is yielded as `Err`, so propagate it rather than unwrapping blindly.
+
+:::
+
+Why take `Read` / `Write` by value in a generic function?
+
+:::details Solution
+
+1. The traits are implemented for `&mut R` / `&mut W` as well, so callers can pass a mutable borrow.
+2. By value is the flexible default: it accepts owned handles and borrows.
+3. It matches the API Guidelines' reader/writer rule and keeps the function usable with files, stdin, and cursors.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std::fs](https://doc.rust-lang.org/std/fs/) — whole-file helpers, directory operations, and `File` constructors.
+- [std::io](https://doc.rust-lang.org/std/io/) — `Read`, `Write`, `BufRead`, `Error`, `ErrorKind`, and standard-stream locks.
+- [std::path::Path](https://doc.rust-lang.org/std/path/struct.Path.html) — component semantics, `join`, `parent`, `file_name`, and `extension`.
+- [std::io::BufReader](https://doc.rust-lang.org/std/io/struct.BufReader.html) — buffered reading and `BufRead` framing.
+- [std::io::BufWriter](https://doc.rust-lang.org/std/io/struct.BufWriter.html) — buffered writing, `flush`, and `into_inner`.
