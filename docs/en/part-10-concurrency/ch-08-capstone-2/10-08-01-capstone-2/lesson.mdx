@@ -1,0 +1,855 @@
+---
+title: Capstone 2
+description: The concurrent pipeline — Capstone 1's analyzer upgraded to a bounded work queue, scoped workers and deterministic aggregation, with a Fetch trait standing in for the crawler.
+page_id: 10.08.01
+location: Part 10 · Concurrency → 8 · Capstone 2
+tier: Intermediate
+Prerequisites: 10.07.01 lesson — Atomics I
+time: "~60 min lesson + ~75 min exercises"
+format: Code and traces — you assemble a workspace and check that concurrency never changes the report
+---
+
+# Capstone 2
+
+Capstone 1's analyzer reads the fixture one line at a time on one thread, and for nine lines that is exactly right. This capstone upgrades it to a concurrent worker pipeline — and the whole discipline of Part 10 is in the acceptance criterion: **the report must not change**. Same seven entries, same failure at line 8, same twelve lines of text, same JSON summary, for one worker or four, on every run. Concurrency changes how the work runs, never what the answer is. The "web crawler" half of this page's scope is realised honestly: a `Fetch` trait with a local fixture behind it, so the pipeline has the exact shape a network crawler would have, with no networking — that belongs to the async Part and the networking track. Every tool from this Part appears where it earns its place: a bounded channel for backpressure, scoped threads borrowing a mutex-wrapped receiver, join-order folding, sorted aggregation, and a contract test that repeats.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Assemble a two-crate workspace whose core computes concurrently and whose CLI orchestrates.
+2. Build a bounded work queue with a shared receiver, and explain why the lock covers only the handoff.
+3. Fold worker partials in join order and sort by line number so the report is deterministic by construction.
+4. Explain the termination cascade: drop the sender, every `recv` fails, every worker exits, every join returns.
+5. Realise a crawler as a `Fetch` boundary over a local fixture, and say where a real client would slot in.
+6. Test a concurrent upgrade against its sequential baseline across worker counts and repeated runs.
+
+:::note What you will run
+
+Every file of the workspace is printed on this page. Type them into a fresh directory tree and run `cargo test` from the workspace root — the only command reminder on this page, because the contract tests are the point. The CLI's run command and the remaining gates are in the reference table in section 8. Every output block is **guaranteed**: the report is deterministic by construction, and the tests assert it against the sequential baseline. No program here hangs: the producer drops the sender, and every worker is joined.
+
+:::
+
+## 1. Why Capstone 1 stayed sequential
+
+C1's `Report::analyze` walks `text.lines()` in a `for` loop. That was the right call: the fixture is nine lines, the parse is cheap, and a single thread makes the report trivially deterministic. The honest engineering note from the data-parallelism page applies — for tiny work, threads lose.
+
+So why upgrade? Because the *shape* is what you are learning, and the shape scales:
+
+1. **The input can grow.** A real log is millions of lines; parsing dominates, and the parse of each line is independent. That is the fan-out pattern's home ground.
+2. **The source can multiply.** A crawler analyzes many documents; each fetch-then-parse is independent of the others. Same pattern, different granularity.
+3. **The contract is the hard part.** Making it concurrent is easy; making the output byte-for-byte identical is the engineering. That is what this page drills.
+
+The upgrade rule from every running project applies: mapping tables, method-level before/after, nothing replaced. C1's parse contract, error messages, fixture, report rendering and feature design survive untouched. What is added is a concurrent entry point beside the sequential one — which stays as the baseline the tests compare against.
+
+## 2. Mental model: the architecture
+
+```mermaid
+flowchart TB
+    P["producer: enumerate lines with 1-based numbers"] --> Q["bounded sync_channel, capacity workers times 2"]
+    Q --> W1["worker 1: lock, recv, unlock, parse"]
+    Q --> W2["worker 2: lock, recv, unlock, parse"]
+    W1 --> J["join in spawn order: partial reports"]
+    W2 --> J
+    J --> S["sort entries and failures by line number"]
+    S --> R["Report: identical to the sequential baseline"]
+```
+
+Each Part 10 tool, where it lands, and why:
+
+| # | Tool | Where | Why here |
+| --- | --- | --- | --- |
+| 1 | `sync_channel` | work queue | backpressure: the producer never buffers the whole file |
+| 2 | `Mutex<Receiver>` | shared handoff | `mpsc` is single-consumer; workers take turns receiving |
+| 3 | `thread::scope` | worker crew | workers borrow the receiver; no `Arc` needed |
+| 4 | join-order fold | aggregation | partials merge in a fixed order |
+| 5 | sort by line number | determinism | arrival order is erased before reporting |
+| 6 | `BTreeMap` counts | rendering | severity and service order are contracts |
+| 7 | `Fetch` trait | crawler seam | a local fixture now, a network client later |
+
+Two design decisions worth naming before the code. First, the lock around the receiver covers **only the `recv` call** — the parse runs outside the lock. Holding the lock across the parse would serialize the very work you are trying to parallelize; the hazards page's "keep critical sections short" rule is load-bearing here. Second, workers return their partials through `join`, not through a second channel — one queue, one direction, no cycle, no second disconnect to manage.
+
+## 3. The workspace
+
+The tree, mirroring Capstone 1's split — the core computes, the CLI orchestrates, the dependency points one way:
+
+```sh
+c2-pipeline/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── c2-core/
+│   ├── Cargo.toml
+│   ├── src/lib.rs
+│   └── tests/pipeline.rs
+└── c2-cli/
+    ├── Cargo.toml
+    └── src/main.rs
+```
+
+The root is a virtual manifest, as in C1 — inheritance, one lockfile, resolver 3:
+
+`c2-pipeline/Cargo.toml`:
+```toml
+[workspace]
+resolver = "3"
+members = ["c2-core", "c2-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+```
+
+`c2-pipeline/rust-toolchain.toml`:
+```toml
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+```
+
+The core keeps C1's additive, default-on `serde` feature; the CLI is a plain clap shell:
+
+`c2-pipeline/c2-core/Cargo.toml`:
+```toml
+[package]
+name = "c2-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+```
+
+`c2-pipeline/c2-cli/Cargo.toml`:
+```toml
+[package]
+name = "c2-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+c2-core = { path = "../c2-core" }
+clap = { workspace = true }
+```
+
+The mapping from C1, so the upgrade is surgical and visible:
+
+| # | C1 element | C2 | Change |
+| --- | --- | --- | --- |
+| 1 | `Report::analyze` (sequential) | kept, unchanged in behavior | the baseline |
+| 2 | `parse_entry`, `ParseError`, messages | unchanged | contract |
+| 3 | `Entry` (owned `String` fields) | plus `line: usize` | the sort key |
+| 4 | `FIXTURE` (nine lines) | unchanged | contract |
+| 5 | `render_text`, `render_json`, `Summary` | unchanged | contract |
+| 6 | `serde` feature, default-on | unchanged | design |
+| 7 | — | `analyze_concurrent` | the upgrade |
+| 8 | — | `Fetch`, `LocalFetch`, `fetch_targets` | the crawler seam |
+| 9 | `Args { path, json }` | plus `workers` | the CLI knob |
+
+C1's tracing subscriber and CI workflow are orthogonal to concurrency and apply unchanged; the CLI printed here is the minimal shell so the pipeline stays in focus. The `Entry` fields and fixture timestamps below are defined self-contained from the documented contract; reconcile them against your repo's C1, as with every carried type.
+
+## 4. The core contract and the sequential baseline
+
+Here is `c2-core/src/lib.rs`, part one — the types C1 established, reprinted with the one added field. The error messages are the registry's, byte-for-byte:
+
+`c2-pipeline/c2-core/src/lib.rs`:
+```rust
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn parse(text: &str) -> Option<Level> {
+        match text {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Level::Trace => "TRACE",
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ParseError {
+    EmptyLine,
+    Shape,
+    UnknownLevel,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::EmptyLine => write!(f, "empty line"),
+            ParseError::Shape => write!(f, "expected: TIMESTAMP LEVEL SERVICE MESSAGE"),
+            ParseError::UnknownLevel => write!(f, "unknown level"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+#[derive(Debug)]
+pub struct Entry {
+    pub line: usize,
+    pub level: Level,
+    pub service: String,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub struct Failure {
+    pub line: usize,
+    pub message: String,
+}
+
+pub fn parse_entry(line: &str, number: usize) -> Result<Entry, ParseError> {
+    if line.trim().is_empty() {
+        return Err(ParseError::EmptyLine);
+    }
+    let mut parts = line.splitn(4, char::is_whitespace);
+    let (Some(_timestamp), Some(level), Some(service), Some(message)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ParseError::Shape);
+    };
+    let level = Level::parse(level).ok_or(ParseError::UnknownLevel)?;
+    Ok(Entry {
+        line: number,
+        level,
+        service: service.to_string(),
+        message: message.to_string(),
+    })
+}
+
+pub const FIXTURE: &str = "\
+2026-01-01T00:00:00Z TRACE auth starting
+2026-01-01T00:00:01Z DEBUG cache warming
+2026-01-01T00:00:02Z INFO auth ready
+2026-01-01T00:00:03Z WARN disk slow
+2026-01-01T00:00:04Z ERROR cache lost
+2026-01-01T00:00:05Z INFO db connected
+
+2026-01-01T00:00:07Z BOGUS db strange
+2026-01-01T00:00:08Z WARN disk slow again
+";
+```
+
+The derived `Ord` on `Level` compares in declaration order, so severity order falls out of the type — the P4 decision, unchanged. The `line` field is the one addition: it is the sort key that makes aggregation deterministic, and it rides on every entry from parse to report.
+
+Part two — the report, the sequential baseline, and the renderings. This is C1's contract, reprinted:
+
+`c2-pipeline/c2-core/src/lib.rs`:
+
+```rust
+#[derive(Debug)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub failures: Vec<Failure>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Summary {
+    pub entries: usize,
+    pub failures: usize,
+}
+
+impl Report {
+    pub fn analyze(text: &str) -> Report {
+        let mut report = Report { entries: Vec::new(), failures: Vec::new() };
+        for (index, line) in text.lines().enumerate() {
+            match parse_entry(line, index + 1) {
+                Ok(entry) => report.entries.push(entry),
+                Err(ParseError::EmptyLine) => {}
+                Err(error) => report.failures.push(Failure {
+                    line: index + 1,
+                    message: error.to_string(),
+                }),
+            }
+        }
+        report
+    }
+
+    pub fn level_counts(&self) -> BTreeMap<Level, usize> {
+        let mut counts = BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.level).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn service_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.service.as_str()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn render_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        writeln!(out, "entries {}", self.entries.len()).expect("String writes are infallible");
+        writeln!(out, "failures {}", self.failures.len()).expect("String writes are infallible");
+        for failure in &self.failures {
+            writeln!(out, "line {}: {}", failure.line, failure.message)
+                .expect("String writes are infallible");
+        }
+        for (level, count) in self.level_counts() {
+            writeln!(out, "level {} {}", level.tag(), count)
+                .expect("String writes are infallible");
+        }
+        for (service, count) in self.service_counts() {
+            writeln!(out, "service {} {}", service, count)
+                .expect("String writes are infallible");
+        }
+        out
+    }
+
+    pub fn summary(&self) -> Summary {
+        Summary { entries: self.entries.len(), failures: self.failures.len() }
+    }
+
+    #[cfg(feature = "serde")]
+    pub fn render_json(&self) -> String {
+        serde_json::to_string(&self.summary()).expect("summary cannot fail to serialize")
+    }
+}
+```
+
+The acceptance trace — the baseline every concurrent run must equal. `Report::analyze(FIXTURE).render_text()` prints exactly these twelve lines:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+level TRACE 1
+level DEBUG 1
+level INFO 2
+level WARN 2
+level ERROR 1
+service auth 2
+service cache 2
+service db 1
+service disk 2
+```
+
+And `render_json()` produces exactly:
+
+```text
+{"entries":7,"failures":1}
+```
+
+Blank line 7 is skipped silently; line 8 is the only failure, and its message is the registry's `unknown level`. The `BTreeMap` counts iterate in key order — severity for levels (derived `Ord`), alphabetical for services — so the rendering order is a contract, not an accident. The JSON field order follows the struct's declaration order, which is the derive's behavior; treat it as a spot-check on your toolchain, as with every serde transcript.
+
+## 5. The concurrent upgrade
+
+First the idea stripped to a skeleton — a single file, the canonical readings, the exact queue-and-worker shape the analyzer will use. Two workers sum whatever they receive; the fold is deterministic because addition commutes:
+
+`src/main.rs`:
+```rust
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::sync_channel::<f64>(4);
+    let rx = Mutex::new(rx);
+    let total = thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let rx = &rx;
+            handles.push(s.spawn(move || {
+                let mut sum = 0.0;
+                loop {
+                    let item = { rx.lock().expect("receiver lock poisoned").recv() };
+                    match item {
+                        Ok(value) => sum += value,
+                        Err(_) => break,
+                    }
+                }
+                sum
+            }));
+        }
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).expect("workers gone");
+        }
+        drop(tx);
+        let mut total = 0.0;
+        for handle in handles {
+            total += handle.join().expect("worker panicked");
+        }
+        total
+    });
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+Read the five decisions in that skeleton, because the analyzer repeats every one:
+
+| # | Decision | Why |
+| --- | --- | --- |
+| 1 | `sync_channel(4)` | bounded: the producer is throttled, memory is capped |
+| 2 | `Mutex<Receiver>` | `mpsc` has one consumer; the lock serializes the handoff |
+| 3 | lock covers only `recv` | the work runs outside the lock — real parallelism |
+| 4 | `drop(tx)` before joining | the termination signal: every `recv` then fails |
+| 5 | join in spawn order, fold | deterministic aggregation, no second channel |
+
+The scoped crew borrows the receiver — no `Arc`, because the scope guarantees every worker finishes before the receiver's frame ends. The block around the lock is deliberate: the guard drops at the block's end, before the `match`, so a slow parse never holds the handoff lock.
+
+Now the real thing — `c2-core/src/lib.rs`, part three. A work item carries its 1-based line number; a worker accumulates a private partial; the merge sorts:
+
+`c2-pipeline/c2-core/src/lib.rs`:
+```rust
+struct WorkItem {
+    number: usize,
+    text: String,
+}
+
+struct Partial {
+    entries: Vec<Entry>,
+    failures: Vec<Failure>,
+}
+
+impl Partial {
+    fn new() -> Partial {
+        Partial { entries: Vec::new(), failures: Vec::new() }
+    }
+
+    fn absorb(&mut self, work: WorkItem) {
+        match parse_entry(&work.text, work.number) {
+            Ok(entry) => self.entries.push(entry),
+            Err(ParseError::EmptyLine) => {}
+            Err(error) => self.failures.push(Failure {
+                line: work.number,
+                message: error.to_string(),
+            }),
+        }
+    }
+}
+
+/// Analyze text with a crew of parse workers; the report equals the sequential baseline.
+///
+/// ```
+/// let report = c2_core::analyze_concurrent(c2_core::FIXTURE, 4);
+/// assert_eq!(report.entries.len(), 7);
+/// assert_eq!(report.failures.len(), 1);
+/// ```
+pub fn analyze_concurrent(text: &str, workers: usize) -> Report {
+    let workers = workers.max(1);
+    let (tx, rx) = mpsc::sync_channel::<WorkItem>(workers * 2);
+    let rx = Mutex::new(rx);
+    let partials: Vec<Partial> = thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let rx = &rx;
+            handles.push(s.spawn(move || {
+                let mut partial = Partial::new();
+                loop {
+                    let item = { rx.lock().expect("receiver lock poisoned").recv() };
+                    match item {
+                        Ok(work) => partial.absorb(work),
+                        Err(_) => break,
+                    }
+                }
+                partial
+            }));
+        }
+        for (index, line) in text.lines().enumerate() {
+            tx.send(WorkItem { number: index + 1, text: line.to_string() })
+                .expect("workers gone");
+        }
+        drop(tx);
+        let mut partials = Vec::new();
+        for handle in handles {
+            partials.push(handle.join().expect("worker panicked"));
+        }
+        partials
+    });
+    Report::from_partials(partials)
+}
+
+impl Report {
+    fn from_partials(partials: Vec<Partial>) -> Report {
+        let mut entries = Vec::new();
+        let mut failures = Vec::new();
+        for partial in partials {
+            entries.extend(partial.entries);
+            failures.extend(partial.failures);
+        }
+        entries.sort_by_key(|entry| entry.line);
+        failures.sort_by_key(|failure| failure.line);
+        Report { entries, failures }
+    }
+}
+```
+
+Walk the guarantees:
+
+1. **Termination.** The producer sends every line, then drops `tx`. Each worker's `recv` returns `Err`, the loop breaks, the partial is returned, the join collects it. No worker can wait forever, and no join can either.
+2. **Backpressure.** The queue holds at most `workers * 2` items. A million-line input never lands in memory at once; the producer blocks when the crew is behind.
+3. **Determinism.** Workers receive items in whatever order the schedule produces, so each partial's contents vary — but the merge sorts entries and failures by line number, and the renderings count into ordered maps. The report is identical to the baseline for any worker count, on every run. That is a construction, not a hope.
+4. **Failure handling.** A malformed line is data — a `Failure` value in a partial — not a panic. A worker panic would be a bug, surfaced by `join`'s `expect`; the receiver-lock `expect` treats a poisoned handoff the same way. The recoverability axis, applied across threads.
+
+The before/after is one method pair: `analyze` walks lines on the calling thread; `analyze_concurrent` sends the same lines, with the same numbers, to the same `parse_entry`, and sorts what comes back. Everything downstream — counts, rendering, JSON — is untouched, which is exactly why the contract survives.
+
+## 6. The crawler stand-in
+
+A crawler is this pipeline at a different granularity: the work items are documents, and each worker fetches then analyzes. The fetch is the only part that would touch a network — so it gets a trait, and the trait gets a local implementation:
+
+`c2-pipeline/c2-core/src/lib.rs`:
+```rust
+pub trait Fetch {
+    fn fetch(&self, target: &str) -> Option<String>;
+}
+
+pub struct LocalFetch {
+    pages: BTreeMap<String, String>,
+}
+
+impl LocalFetch {
+    pub fn new() -> LocalFetch {
+        LocalFetch { pages: BTreeMap::new() }
+    }
+
+    pub fn insert(&mut self, target: &str, text: &str) {
+        self.pages.insert(target.to_string(), text.to_string());
+    }
+}
+
+impl Fetch for LocalFetch {
+    fn fetch(&self, target: &str) -> Option<String> {
+        self.pages.get(target).cloned()
+    }
+}
+
+pub fn fetch_targets<F: Fetch + Sync>(
+    fetcher: &F,
+    targets: &[String],
+    workers: usize,
+) -> Vec<(String, Option<Report>)> {
+    let workers = workers.max(1);
+    let (tx, rx) = mpsc::sync_channel::<String>(workers * 2);
+    let rx = Mutex::new(rx);
+    let mut results = thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let rx = &rx;
+            handles.push(s.spawn(move || {
+                let mut done = Vec::new();
+                loop {
+                    let item = { rx.lock().expect("receiver lock poisoned").recv() };
+                    match item {
+                        Ok(target) => {
+                            let report = fetcher.fetch(&target).map(|text| Report::analyze(&text));
+                            done.push((target, report));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                done
+            }));
+        }
+        for target in targets {
+            tx.send(target.clone()).expect("workers gone");
+        }
+        drop(tx);
+        let mut results = Vec::new();
+        for handle in handles {
+            results.extend(handle.join().expect("worker panicked"));
+        }
+        results
+    });
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+}
+```
+
+The shape is the skeleton's shape, with three deliberate differences:
+
+1. **The work item is a target name**, and the worker fetches its document through `fetcher.fetch`. A missing target is `None` — absence as a value, reported per target, never a panic.
+2. **The per-document parse is sequential** (`Report::analyze`). The concurrency is across documents; nesting a line-level crew inside each worker would multiply threads for no gain at this size. Choose the granularity that matches the work — section 9 returns to this.
+3. **The sort key is the target name**, not a line number. Same principle: erase arrival order before anyone observes it.
+
+The `F: Fetch + Sync` bound is the `Send`/`Sync` page doing its job: the scoped closures capture `&F`, and a shared reference crosses threads only when `F: Sync`. A real HTTP client would implement the same trait — with interior synchronization where needed — and nothing in `fetch_targets` would change. That is the seam's whole value: the async Part and the networking track can swap the implementation without touching the pipeline. The local fixture keeps every test deterministic and offline today.
+
+## 7. The CLI shell
+
+`c2-cli/src/main.rs` — clap declares the grammar, the file read is the only I/O, the core computes, and the error seam is C1's `Box<dyn Error>`:
+
+`c2-pipeline/c2-cli/src/main.rs`:
+```rust
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+struct Args {
+    /// Log file to analyze; the bundled fixture when omitted.
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Print the JSON summary instead of the text report.
+    #[arg(long)]
+    json: bool,
+    /// Worker threads for the parse pipeline.
+    #[arg(long, default_value_t = 4)]
+    workers: usize,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = Args::parse();
+    let text = match args.path {
+        Some(path) => fs::read_to_string(path)?,
+        None => c2_core::FIXTURE.to_string(),
+    };
+    let report = c2_core::analyze_concurrent(&text, args.workers);
+    if args.json {
+        println!("{}", report.render_json());
+    } else {
+        print!("{}", report.render_text());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let args = Args::try_parse_from(["c2-cli"]).expect("valid");
+        assert_eq!(args.workers, 4);
+        assert!(!args.json);
+        assert!(args.path.is_none());
+    }
+
+    #[test]
+    fn workers_flag() {
+        let args = Args::try_parse_from(["c2-cli", "--workers", "2", "--json"]).expect("valid");
+        assert_eq!(args.workers, 2);
+        assert!(args.json);
+    }
+}
+```
+
+With no arguments the CLI prints the twelve-line acceptance trace from section 4 — guaranteed, for the default four workers and for any other count. With `--json` it prints the one-line summary. The `?` on `fs::read_to_string` converts `io::Error` into the boxed seam; the parse failures never reach it, because they are report data. `try_parse_from` keeps the grammar tests argv-free and independent, exactly as in C1.
+
+## 8. Tests and gates
+
+`c2-core/tests/pipeline.rs` — the contract test and the crawler test. The contract test is the page's thesis in executable form:
+
+`c2-pipeline/c2-core/tests/pipeline.rs`:
+```rust
+use c2_core::{analyze_concurrent, fetch_targets, LocalFetch, Report, FIXTURE};
+
+#[test]
+fn concurrent_matches_sequential() {
+    let baseline = Report::analyze(FIXTURE).render_text();
+    for workers in [1, 2, 4] {
+        for _ in 0..20 {
+            let report = analyze_concurrent(FIXTURE, workers);
+            assert_eq!(report.render_text(), baseline);
+            assert_eq!(report.entries.len(), 7);
+            assert_eq!(report.failures.len(), 1);
+            assert_eq!(report.failures[0].line, 8);
+        }
+    }
+}
+
+#[test]
+fn local_fetch_is_sorted() {
+    let mut fetcher = LocalFetch::new();
+    fetcher.insert("b.log", "2026-01-01T00:00:00Z INFO auth ok\nBAD LINE\n");
+    fetcher.insert("a.log", "2026-01-01T00:00:00Z WARN disk slow\n");
+    let targets = vec!["b.log".to_string(), "a.log".to_string()];
+    let results = fetch_targets(&fetcher, &targets, 2);
+    assert_eq!(results[0].0, "a.log");
+    assert_eq!(results[1].0, "b.log");
+    let a = results[0].1.as_ref().expect("present");
+    let b = results[1].1.as_ref().expect("present");
+    assert_eq!(a.entries.len(), 1);
+    assert_eq!(b.entries.len(), 1);
+    assert_eq!(b.failures.len(), 1);
+}
+```
+
+The contract test applies the hazards page's discipline: assert the invariant (the whole rendered text equals the baseline), vary the schedule pressure (three worker counts), and repeat (twenty runs each) so a rare interleaving cannot hide. It never asserts an arrival order — there is none to assert. The fetch test's `BAD LINE` has two fields, so it is the `Shape` failure, and the message is the registry's `expected: TIMESTAMP LEVEL SERVICE MESSAGE`.
+
+The gates, as in C1 — commands live in this table, never as steps:
+
+| # | Gate | Command | Where |
+| --- | --- | --- | --- |
+| 1 | tests | `cargo test` | workspace root: 2 integration + 1 doc + 2 CLI parse |
+| 2 | run the CLI | `cargo run` | from the `c2-cli` directory |
+| 3 | format | `cargo fmt --check` | workspace root |
+| 4 | lints | `cargo clippy --workspace --all-targets` | workspace root |
+| 5 | docs | `cargo doc --workspace --no-deps` | workspace root |
+
+C1's CI workflow and supply-chain gates apply unchanged; the audit and deny notes carry over as they were. Five tests is the count for the printed files; the exercises add more.
+
+## 9. Engineering notes
+
+1. **Granularity is a design choice.** Line-level concurrency suits one large document; document-level suits many small ones. Both appear here because both are real. For nine lines, the sequential baseline wins on speed — the capstone teaches the structure that scales, and the performance page's harness is how you decide where the crossover lives. Measure on the release profile, fixture built outside the timer, warm-up, repeated runs.
+2. **The queue capacity is a memory bound.** `workers * 2` keeps a small buffer ahead of the crew without letting the producer run away. An unbounded channel would quietly buffer the entire input when the consumer is slower — the backpressure lesson, applied.
+3. **The lock granularity is the parallelism.** Lock, receive, unlock, then parse. If the parse ran under the lock, the crew would take turns parsing and the "concurrent" analyzer would be sequential with extra steps.
+4. **Poisoning is a policy, stated once.** The receiver-lock `expect` declares a worker panic a bug that should abort the run; `join` surfaces the panic itself. A service that must survive a bad line would recover through `PoisonError::into_inner` or restart the crew — the shared-state page's doors, chosen deliberately.
+5. **rayon is the alternative when streaming is not needed.** `lines.par_iter()`-style parsing with an ordered collect gives the same determinism with less plumbing — but it materializes the lines and offers no backpressure. The channel version streams; choose by the input's size and shape.
+6. **The seam is where the future plugs in.** crossbeam's MPMC channel would remove the receiver mutex (a reading shape, as before); an async fetch client slots into `Fetch` when the async Part lands; real sockets arrive with the networking track. None of them changes the aggregation or the contract.
+
+## 10. Common misconceptions
+
+:::warning Concurrent parsing changes the report
+
+It must not, and here it cannot: entries and failures are sorted by line number, counts iterate ordered maps, and the contract test asserts the whole text against the sequential baseline across worker counts and repeated runs. Determinism is constructed before anyone observes the output.
+
+:::
+
+:::warning Workers can share an mpsc Receiver directly
+
+`mpsc` is single-consumer: `Receiver` is neither `Clone` nor `Sync`. The `Mutex` serializes the handoff — each worker locks, receives, unlocks. Sharing the bare receiver across threads does not compile.
+
+:::
+
+:::warning The bounded queue is a performance tweak
+
+It is a memory bound and a throttle. With a slow consumer, an unbounded channel buffers the whole input; `sync_channel` blocks the producer instead. The capacity choice is about memory and flow, not speed.
+
+:::
+
+:::warning More workers always means faster
+
+For nine lines the crew overhead dominates and the sequential baseline wins. The capstone's point is the structure that scales to millions of lines — measure the crossover on your workload, not on the fixture.
+
+:::
+
+:::warning Dropping the sender is optional cleanup
+
+It is the termination signal. Without `drop(tx)`, the channel never disconnects, every worker's `recv` waits forever, and the joins never return. The forgotten sender is the classic pipeline hang.
+
+:::
+
+:::warning The Fetch trait is a network client
+
+It is the boundary's shape. `LocalFetch` serves documents from a map, offline and deterministic; a real client would implement the same trait later. The pipeline, the aggregation and the tests do not change when the implementation does — that is what a seam buys.
+
+:::
+
+## 11. Summary
+
+1. Capstone 2 upgrades C1's analyzer without replacing it: the sequential `analyze` stays as the baseline; `analyze_concurrent` sends the same numbered lines to the same `parse_entry` and sorts what returns. Every message, count and rendering survives byte-for-byte.
+2. The pipeline is Part 10 assembled: a bounded `sync_channel` for backpressure, a `Mutex<Receiver>` for the single-consumer handoff, scoped workers borrowing the receiver, join-order folding, and sorted aggregation. The lock covers only the receive.
+3. Termination is a cascade: the producer drops the sender, every `recv` fails, every worker returns its partial, every join collects it. No hangs by construction.
+4. The crawler is a `Fetch` trait over a local fixture: document-level work items, per-target reports, `None` for absence, sorted by target. A network client slots into the seam in later Parts without touching the pipeline.
+5. The contract test is the thesis: the concurrent report equals the sequential baseline, across worker counts, over repeated runs. Assert invariants, never interleavings — and measure before believing any speedup.
+
+### Self-check
+
+Why is the report identical for one worker and four, on every run?
+
+:::details Solution
+
+1. Entries and failures carry their 1-based line numbers and are sorted by them after the merge, erasing arrival order.
+2. Counts iterate `BTreeMap`s — severity order for levels, alphabetical for services — so rendering order is fixed.
+3. The contract test asserts the whole rendered text against the sequential baseline across worker counts and repeated runs.
+
+:::
+
+Why does the lock cover only the `recv` call?
+
+:::details Solution
+
+1. The lock serializes the handoff — `mpsc` has one consumer, so workers must take turns receiving.
+2. The parse is the expensive work; running it under the lock would serialize the crew and defeat the concurrency.
+3. The block around the guard drops it before the `match`, so the critical section is exactly the receive.
+
+:::
+
+What terminates the workers, and what happens if you forget it?
+
+:::details Solution
+
+1. `drop(tx)` after the send loop: the channel disconnects, every worker's `recv` returns `Err`, each loop breaks.
+2. Each worker returns its partial and every join collects it; the scope closes cleanly.
+3. Without the drop, the sender lives in the calling frame, the channel never disconnects, and the workers wait forever — the classic hang.
+
+:::
+
+Why does the receiver need a Mutex, and why not an Arc?
+
+:::details Solution
+
+1. `Receiver` is not `Sync`, so several workers cannot hold shared references to it; the `Mutex` makes the handoff safe.
+2. No `Arc` is needed because the workers are scoped: they borrow the receiver, and the scope guarantees they finish before its frame ends.
+3. With `spawn` instead of a scope, `Arc<Mutex<Receiver>>` would be the owning form — the channels page's pattern.
+
+:::
+
+What does the Fetch trait buy if it never touches a network?
+
+:::details Solution
+
+1. It fixes the boundary's shape: target in, document or absence out. The pipeline depends on the shape, not the source.
+2. `LocalFetch` makes every test offline and deterministic today.
+3. A real client implements the same trait later — the async Part and the networking track — without changing `fetch_targets` or the tests' structure.
+
+:::
+
+Where would you measure before trusting a speedup, and what do you expect for the fixture?
+
+:::details Solution
+
+1. The release profile, fixture built outside the timer, warm-up runs, repeated samples reporting min and median — the performance page's harness.
+2. For nine lines, expect the sequential baseline to win: the queue, lock and joins cost more than the parses.
+3. The crossover is workload-dependent; the capstone's deliverable is the structure and the contract, not a speed claim.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: sync::mpsc](https://doc.rust-lang.org/std/sync/mpsc/index.html) — the channel constructors and the disconnect contract behind the work queue.
+2. [std: thread::scope](https://doc.rust-lang.org/std/thread/fn.scope.html) — the scoped crew and its automatic join, behind both pipelines.
+3. [std: BTreeMap](https://doc.rust-lang.org/std/collections/struct.BTreeMap.html) — the ordered counts that make the rendering order a contract.
+4. [Cargo Book: Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html) — the virtual root, inheritance and the shared lockfile behind section 3.
+5. [clap documentation](https://docs.rs/clap/latest/clap/) — the derive parser and `try_parse_from` behind the CLI shell.

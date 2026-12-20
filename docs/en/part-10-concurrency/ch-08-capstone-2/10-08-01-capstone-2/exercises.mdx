@@ -1,0 +1,407 @@
+---
+title: "Exercises: Capstone 2"
+description: Eight exercises on pipeline guarantees, a bounded-queue worker, report prediction, the aggregation code, the forgotten-sender hang, an arrival-order bug, a level filter, and a crawl with a missing target.
+page_id: 10.08.01 · exercises
+location: Part 10 · Concurrency → 8 · Capstone 2
+tier: Intermediate
+Prerequisites: 10.08.01 lesson — Capstone 2
+time: "~75 min"
+format: Code and prediction — every runnable program is complete; the hang is code to read
+---
+
+# Exercises: Capstone 2
+
+Eight problems, rising difficulty: guarantees → a bounded-queue worker → report prediction → reading the aggregation → the forgotten-sender hang → an arrival-order bug → a level filter → a crawl with a missing target. Exercises that extend the core use the workspace printed on this page — within-page reuse, every file already in front of you.
+
+:::note How to work
+
+Assemble the workspace from the lesson, then run `cargo test` from its root — the single command reminder. Standalone programs run in your own project with the usual run command. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. One exercise shows a hanging program as **code to read — do not run**; it is never executed.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (the construction, the contract, or neither):
+
+| # | Statement |
+| --- | --- |
+| 1 | The report can differ between one worker and four |
+| 2 | Two workers can call `recv` on the bare `Receiver` at once |
+| 3 | The producer blocks when the bounded queue is full |
+| 4 | Forgetting `drop(tx)` makes the program hang |
+| 5 | Entries arrive from the workers already sorted by line number |
+
+:::details Solution
+
+1. False. The merge sorts by line number and the counts iterate ordered maps; the contract test asserts equality with the baseline across worker counts.
+2. False. `mpsc` is single-consumer; the `Mutex` serializes the handoff. The bare receiver is not `Sync`.
+3. True. `sync_channel`'s documented contract: `send` blocks when the buffer is full — that is the backpressure.
+4. True. The channel never disconnects while the sender lives, so every worker's `recv` waits forever.
+5. False. Each partial's contents depend on the schedule; the sort after the merge is what imposes order.
+
+Why it matters: every exercise below rests on knowing where the determinism is constructed.
+
+:::
+
+## Exercise 2 ★ — One bounded queue, one worker (syntax)
+
+Write a complete standalone program: a `sync_channel(2)`, one scoped worker that receives `i32` values and sums them, a producer sending `1..=10`, an explicit sender drop, and a join inside the scope. Print the total. Acceptance — exact output:
+
+```text
+total 55
+```
+
+:::details Hint
+
+The worker loops on `recv` under a `Mutex`, breaking on `Err`. Drop `tx` before joining. The scope returns the joined sum.
+
+:::
+
+:::details Solution
+
+Reasoning: the bounded queue throttles the producer; the worker drains until disconnect; the join returns the sum. One producer plus a fixed fold makes the output deterministic.
+
+Code:
+
+```rust
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::sync_channel::<i32>(2);
+    let rx = Mutex::new(rx);
+    let total = thread::scope(|s| {
+        let rx = &rx;
+        let handle = s.spawn(move || {
+            let mut sum = 0;
+            loop {
+                let item = { rx.lock().expect("receiver lock poisoned").recv() };
+                match item {
+                    Ok(value) => sum += value,
+                    Err(_) => break,
+                }
+            }
+            sum
+        });
+        for value in 1..=10 {
+            tx.send(value).expect("worker gone");
+        }
+        drop(tx);
+        handle.join().expect("worker panicked")
+    });
+    println!("total {total}");
+}
+```
+
+Notes:
+
+1. With one worker the `Mutex` is not strictly needed, but it is the shape that scales to a crew — keep it.
+2. `drop(tx)` is the termination signal; without it the worker waits forever.
+3. The sum of `1..=10` is 55; the output is guaranteed.
+
+:::
+
+## Exercise 3 ★★ — Predict the report (prediction)
+
+Using the `c2-core` printed on this page, predict `analyze_concurrent(text, 3).render_text()` for this input:
+
+```rust
+let text = "\
+2026-01-01T00:00:00Z INFO auth ok
+
+2026-01-01T00:00:01Z WARN disk slow
+BAD LINE
+2026-01-01T00:00:02Z ERROR cache down
+";
+```
+
+State the entry count, the failure count and line, and the exact twelve-or-fewer-line report.
+
+:::details Hint
+
+Line 2 is blank — skipped silently. `BAD LINE` has two fields, so it is the `Shape` failure. Levels render in severity order; services alphabetically.
+
+:::
+
+:::details Solution
+
+Reasoning: five lines. Line 1 parses (INFO auth); line 2 is blank, skipped; line 3 parses (WARN disk); line 4 has two fields — `Shape`, message `expected: TIMESTAMP LEVEL SERVICE MESSAGE`; line 5 parses (ERROR cache). Three entries, one failure at line 4. The sort makes this identical for any worker count.
+
+Expected output — guaranteed:
+
+```text
+entries 3
+failures 1
+line 4: expected: TIMESTAMP LEVEL SERVICE MESSAGE
+level INFO 1
+level WARN 1
+level ERROR 1
+service auth 1
+service cache 1
+service disk 1
+```
+
+Notes: nine lines, not twelve — the level and service counts cover only what is present. The failure message is the registry's, byte-for-byte. Blank lines never appear as failures.
+
+:::
+
+## Exercise 4 ★★ — Read the aggregation (code reading)
+
+Here is the merge step from the lesson:
+
+```rust
+fn from_partials(partials: Vec<Partial>) -> Report {
+    let mut entries = Vec::new();
+    let mut failures = Vec::new();
+    for partial in partials {
+        entries.extend(partial.entries);
+        failures.extend(partial.failures);
+    }
+    entries.sort_by_key(|entry| entry.line);
+    failures.sort_by_key(|failure| failure.line);
+    Report { entries, failures }
+}
+```
+
+Answer:
+
+1. Why is the concatenation order alone not enough for determinism?
+2. Why sort failures as well as entries?
+3. What would break if `Entry` had no `line` field?
+
+:::details Solution
+
+1. The partials merge in join order, but each partial's contents depend on which items its worker received — schedule-dependent. Concatenation preserves that variability; only the sort erases it.
+2. Failures render as `line {n}: {msg}` rows in the report; their order is part of the contract too. An unsorted failure list would vary between runs with more than one malformed line.
+3. There would be no sort key: no way to restore source order after concurrent parsing, and no way to report which line failed. The `line` field is the one addition the upgrade makes to C1's `Entry`, and it is load-bearing.
+
+:::
+
+## Exercise 5 ★★★ — The pipeline that never ends (error diagnosis)
+
+This standalone program is **code to read — do not run**; it hangs. Identify why, and give the one-line fix.
+
+```rust
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::sync_channel::<i32>(2);
+    let rx = Mutex::new(rx);
+    let total = thread::scope(|s| {
+        let rx = &rx;
+        let handle = s.spawn(move || {
+            let mut sum = 0;
+            loop {
+                let item = { rx.lock().expect("receiver lock poisoned").recv() };
+                match item {
+                    Ok(value) => sum += value,
+                    Err(_) => break,
+                }
+            }
+            sum
+        });
+        for value in 1..=10 {
+            tx.send(value).expect("worker gone");
+        }
+        handle.join().expect("worker panicked")
+    });
+    println!("total {total}");
+}
+```
+
+:::details Hint
+
+The worker breaks only when `recv` returns `Err`, which happens only when the channel disconnects. Who still holds a sender?
+
+:::
+
+:::details Solution
+
+Reasoning: `tx` lives in the scope closure's frame for the whole call. The worker drains the ten values, then waits for more; the channel never disconnects because the sender is still alive; the join waits for a worker that never exits. Hang.
+
+Fix — drop the sender before joining:
+
+```rust
+        for value in 1..=10 {
+            tx.send(value).expect("worker gone");
+        }
+        drop(tx);
+        handle.join().expect("worker panicked")
+```
+
+Expected output after the fix — guaranteed:
+
+```text
+total 55
+```
+
+Notes: this is the channels page's classic hang, now inside a pipeline. The disconnect is the termination protocol; the drop is not cleanup, it is the signal. An alternative is receiving a known count instead of looping to disconnect — both terminate.
+
+:::
+
+## Exercise 6 ★★★ — The crawl that shuffles (debugging)
+
+A variant of the lesson's `fetch_targets` omits the final sort:
+
+```rust
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+```
+
+With the sort line deleted, the printed target order varies between runs. Explain why join-order collection is still not deterministic here, and restore the fix. Then state the acceptance for two targets `"b.log"` and `"a.log"`, both present.
+
+:::details Hint
+
+Join order fixes the order of the partials, not the order of the items inside each partial. What determines which worker fetched which target?
+
+:::
+
+:::details Solution
+
+Reasoning: each worker's `done` vector holds targets in the order it received them — schedule-dependent. Joining in spawn order concatenates those vectors deterministically, but their contents vary, so the overall order varies. The sort on the target name erases the arrival order, exactly as the line-number sort does for entries.
+
+Fix — restore the sort before returning:
+
+```rust
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+```
+
+Acceptance after the fix — guaranteed: `results[0].0` is `"a.log"` and `results[1].0` is `"b.log"`, on every run, for any worker count.
+
+Notes: the general rule — a deterministic fold needs a deterministic key at every level. Join order alone is not enough when the items within each partial are unordered.
+
+:::
+
+## Exercise 7 ★★★★ — A level filter on the concurrent report (refactoring)
+
+Add `Report::filter_min_level(&mut self, min: Level)` to the `c2-core` printed on this page: it keeps entries at or above `min` and leaves failures unchanged — the Capstone 1 exercise's operation, now on the concurrent path. Acceptance — this program:
+
+```rust
+fn main() {
+    let mut report = c2_core::analyze_concurrent(c2_core::FIXTURE, 4);
+    report.filter_min_level(c2_core::Level::Warn);
+    print!("{}", report.render_text());
+}
+```
+
+prints exactly:
+
+```text
+entries 3
+failures 1
+line 8: unknown level
+level WARN 2
+level ERROR 1
+service cache 1
+service disk 2
+```
+
+Explain why the filter runs after aggregation rather than inside the workers, and name the CLI knob you would add.
+
+:::details Hint
+
+`retain` with a closure comparing `entry.level >= min` — the derived `Ord` is severity order. Filtering is a report operation, not a parse operation.
+
+:::
+
+:::details Solution
+
+Reasoning: the filter is a view over the finished report, so it belongs after the merge — one implementation serves both `analyze` and `analyze_concurrent`, and the workers stay single-purpose. `retain` keeps the entries whose level is at or above the minimum; failures are untouched.
+
+Code — add to `impl Report`:
+
+```rust
+    pub fn filter_min_level(&mut self, min: Level) {
+        self.entries.retain(|entry| entry.level >= min);
+    }
+```
+
+Expected output — guaranteed, as in the acceptance block: the WARN and ERROR entries survive (two disk WARNs, one cache ERROR), the failure at line 8 remains, and the counts recompute from the filtered entries.
+
+Notes:
+
+1. After aggregation means one code path, tested once; inside the workers it would be duplicated and could drift between the sequential and concurrent entries.
+2. The CLI knob is `--min-level`, parsed into a `Level` and applied before rendering — the Capstone 1 exercise's flag, unchanged.
+3. Valid variants: a consuming `filtered_min_level(self, min) -> Report`; returning a new report instead of mutating. What is not valid: filtering failures — they are line-level facts, independent of severity.
+
+:::
+
+## Exercise 8 ★★★★ — A crawl with a missing target (integrated, open-ended)
+
+Using the `c2-core` printed on this page, write a complete `main` that builds a `LocalFetch` with two documents — `"a.log"` holding two valid lines and `"b.log"` holding one valid line plus `BAD LINE` — then crawls the targets `["b.log", "missing.log", "a.log"]` with two workers and prints one line per target, sorted by name. Acceptance — exact output:
+
+```text
+a.log entries 2 failures 0
+b.log entries 1 failures 1
+missing.log missing
+```
+
+Then answer: where would a real network client slot in, what would it need to implement, and what in the pipeline would change?
+
+:::details Hint
+
+`fetch_targets` returns sorted `(String, Option<Report>)` pairs. `None` is the missing case — print `missing`, never panic. Construct valid lines in the fixture's four-field shape.
+
+:::
+
+:::details Solution
+
+Reasoning: the crawl is the lesson's document-level pipeline; the missing target is `None`, handled as a value. The sort inside `fetch_targets` makes the printed order deterministic regardless of which worker fetched what.
+
+Code:
+
+```rust
+use c2_core::{fetch_targets, LocalFetch};
+
+fn main() {
+    let mut fetcher = LocalFetch::new();
+    fetcher.insert(
+        "a.log",
+        "2026-01-01T00:00:00Z INFO auth ok\n2026-01-01T00:00:01Z WARN disk slow\n",
+    );
+    fetcher.insert(
+        "b.log",
+        "2026-01-01T00:00:00Z ERROR cache down\nBAD LINE\n",
+    );
+    let targets = vec!["b.log".to_string(), "missing.log".to_string(), "a.log".to_string()];
+    for (target, report) in fetch_targets(&fetcher, &targets, 2) {
+        match report {
+            Some(report) => println!(
+                "{target} entries {} failures {}",
+                report.entries.len(),
+                report.failures.len()
+            ),
+            None => println!("{target} missing"),
+        }
+    }
+}
+```
+
+Expected output — guaranteed, as in the acceptance block.
+
+Notes:
+
+1. A real client implements `Fetch` — target in, document or absence out — with whatever interior synchronization it needs (`Sync` is the bound the pipeline requires). Nothing in `fetch_targets`, the aggregation or the tests' structure changes; that is the seam's value.
+2. The async Part supplies a client that does not block a worker per fetch; the networking track supplies real sockets. Both are implementation swaps behind the same trait.
+3. Valid variants: reporting missing targets as a separate list; a `Result`-shaped fetch distinguishing "not found" from "unreachable". What is not valid: panicking on a missing target, or printing in arrival order — absence is data, and order is a contract.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate the pipeline's constructed guarantees from schedule-dependent behavior;
+- [ ] build a bounded-queue worker with the lock covering only the handoff;
+- [ ] predict a report's exact text from a fixture, including the blank-line and shape policies;
+- [ ] explain why the merge sorts entries and failures, and what the line field buys;
+- [ ] diagnose the forgotten-sender hang and fix it with the explicit drop;
+- [ ] debug an arrival-order leak and restore the sort at the right level;
+- [ ] add a report-level filter that serves both entry points without touching the workers; and
+- [ ] run a crawl with a missing target as data, and say where a real client slots into the seam.
