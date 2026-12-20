@@ -1,0 +1,548 @@
+---
+title: Coordination Primitives
+description: Waiting on a condition with Condvar, the lost-wakeup hazard and why waits loop, bounded waits, and one-time initialization with Once and OnceLock.
+page_id: 10.02.02
+location: Part 10 · Concurrency → 2 · Shared state
+tier: Intermediate
+Prerequisites: 10.02.01 lesson — Arc, Mutex, RwLock
+time: "~50 min lesson + ~55 min exercises"
+format: Code and traces — you run programs and predict which waits can and cannot make progress
+---
+
+# Coordination Primitives
+
+A lock answers "who may touch the data right now." It does not answer "wait until the data is ready." The previous page's counter never waits — every worker locks, increments, and leaves. But a consumer that needs a non-empty queue, or a thread that must not start until configuration is loaded, needs to *wait for a condition*, not just take a turn. Spinning on `try_lock` burns CPU; sleeping guesses at timing. This page adds the tools built for waiting and for one-time setup: `Condvar` blocks a thread until another thread signals that a predicate may have changed, and `Once`/`OnceLock` run an initialization exactly once across all threads. The ownership rules do not change — the predicate lives in the same mutex-protected state you already know, and the condition variable is the door that waits on it.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why a lock alone cannot express "wait until ready," and what a condition variable adds.
+2. Use `Condvar::wait` and `wait_while` with a mutex-protected predicate, and say what `wait` does atomically.
+3. Explain the lost-wakeup hazard and why every wait must re-check its predicate in a loop.
+4. Bound a wait with `wait_timeout` so no program hangs, and choose `notify_one` versus `notify_all`.
+5. Run a side effect exactly once with `Once`, and share a lazily initialized value with `OnceLock`.
+6. Say what happens when a `Once` initializer panics, and why `OnceLock::set` cannot overwrite.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. Every runnable output block is **guaranteed**: results are collected through `join` or read after the workers finish, and the timeout demo uses a bounded wait so nothing blocks forever. Two programs are clearly labelled **code to read — do not run**: they are the lost-wakeup and single-check hazards, shown only so you can see the mistake, never executed. The `Send` and `Sync` bounds appear as named shapes where the compiler demands them; their full model is the next chapter's page.
+
+:::
+
+## 1. Why locks alone are not enough
+
+A mutex serializes access, but it has no notion of *waiting for a condition*. Consider a consumer that must process items only when a queue is non-empty. With only a mutex, the consumer has two bad options:
+
+1. **Spin.** Lock, check the queue, unlock, repeat. This burns a core doing nothing, and between the unlock and the next lock a producer may slip in — the consumer is always one step behind.
+2. **Sleep.** Lock, check, unlock, sleep a fixed duration, repeat. Now the consumer is either too slow (sleeping while items wait) or too eager (waking to an empty queue). The duration is a guess.
+
+What you want is to say: "put this thread to sleep, and wake it when the queue might be non-empty." That is a **condition variable**. `Condvar` is the door that blocks a thread until another thread signals, and it works *with* a mutex: the predicate ("queue is non-empty") lives in the mutex-protected state, and the condition variable is how a thread waits on it without spinning.
+
+The same gap appears for setup. A configuration value must be computed once, then read by every worker. A mutex can protect it, but every reader pays a lock forever, and you must arrange the "compute once" yourself. `Once` and `OnceLock` are the tools built for exactly-once initialization: the first caller computes, everyone else waits and then reads, and no reader pays a lock after the value exists.
+
+## 2. Mental model: a waiting room keyed to a predicate
+
+Picture a `Condvar` as a waiting room attached to a mutex. A thread that needs a condition does three things under the lock: check the predicate, and if it is false, enter the waiting room. Entering the room **releases the mutex** so another thread can change the state, and blocks the thread. When a producer changes the state, it signals the room; a waiting thread wakes, **re-acquires the mutex**, and checks the predicate again.
+
+Three facts make this safe, and each is a reason the API is shaped the way it is:
+
+1. **The predicate lives in the mutex-protected state.** The condition variable carries no data of its own. "Ready" is a `bool` or a queue length inside the `Mutex`, not inside the `Condvar`.
+2. **The release-and-wait is atomic.** There is no window between "I checked and it was false" and "I am waiting" where a signal could be missed. That atomicity is what prevents the lost wakeup.
+3. **A signal is not a stored token.** If no thread is waiting when you notify, the notification is simply gone. That is why the predicate must be checked in a loop: a wakeup tells you to *re-check*, not that the condition is true.
+
+Here is how the coordination tools divide the work:
+
+| # | Tool | Question it answers | Reusable |
+| --- | --- | --- | --- |
+| 1 | `Mutex` / `RwLock` | who may touch the data now | yes, every access |
+| 2 | `Condvar` | wait until a predicate may hold | yes, every wait |
+| 3 | `Once` | run this side effect exactly once | no, one shot |
+| 4 | `OnceLock` | initialize this value once, then read | no, one shot |
+| 5 | `Barrier` | wait until N threads all arrive | yes, generations |
+
+`Barrier` is the rendezvous tool — it waits until a fixed number of threads all reach a point — and it belongs to the hazards page, where it makes concurrent tests deterministic. This page covers the first four.
+
+## 3. Condvar: wait and notify
+
+Program A is the canonical ready flag: a worker waits until the main thread sets the flag, then proceeds. The output is the same whichever thread runs first:
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_pair = Arc::clone(&pair);
+    let handle = thread::spawn(move || {
+        let (lock, cvar) = &*worker_pair;
+        let mut ready = lock.lock().expect("poisoned");
+        while !*ready {
+            ready = cvar.wait(ready).expect("poisoned");
+        }
+        println!("worker: ready");
+    });
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut ready = lock.lock().expect("poisoned");
+        *ready = true;
+        cvar.notify_one();
+    }
+
+    handle.join().expect("worker panicked");
+    println!("main: joined");
+}
+```
+
+Expected output — guaranteed, because the worker prints only after it observes the flag true, and the main print runs after the join:
+
+```text
+worker: ready
+main: joined
+```
+
+Walk the contract. The shared state is a tuple `(Mutex<bool>, Condvar)` behind an `Arc` — the mutex holds the predicate, the condition variable is the waiting room. The worker locks, checks `*ready`, and while it is false calls `cvar.wait(ready)`. `wait` does three things as one atomic step: it releases the mutex, blocks the thread, and — when notified — re-acquires the mutex and hands the guard back. The main thread locks, sets the flag, and calls `notify_one`, then drops the guard at the block's end.
+
+The two orderings both work. If the worker runs first, it sees `false`, waits (releasing the lock), and the main thread's `notify_one` wakes it. If the main thread runs first, it sets the flag before the worker ever checks, so the worker sees `true` and skips the wait entirely. Either way the worker proceeds only when the flag is true, and the output is identical. That is the payoff of keeping the predicate in the shared state: the signal is an optimization, not the source of truth.
+
+`wait_while` is the house form for the same loop — it re-checks the predicate for you:
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_pair = Arc::clone(&pair);
+    let handle = thread::spawn(move || {
+        let (lock, cvar) = &*worker_pair;
+        let ready = lock.lock().expect("poisoned");
+        let _ready = cvar.wait_while(ready, |r| !*r).expect("poisoned");
+        println!("worker: ready");
+    });
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut ready = lock.lock().expect("poisoned");
+        *ready = true;
+        cvar.notify_one();
+    }
+
+    handle.join().expect("worker panicked");
+    println!("main: joined");
+}
+```
+
+Expected output — guaranteed, identical to Program A:
+
+```text
+worker: ready
+main: joined
+```
+
+`wait_while(guard, predicate)` loops internally: while the predicate holds, it waits; when the predicate becomes false, it returns the guard. The closure receives `&mut` to the guarded data. Prefer it over a hand-written loop — it is harder to get wrong.
+
+## 4. Why the wait must loop
+
+A wakeup is a hint to re-check, not a guarantee that the condition holds. Two things make a single check unsound:
+
+1. **Spurious wakeups.** A `wait` can return even though no one notified. The docs permit this; it is a property of the underlying OS primitives, not a bug.
+2. **Stolen wakeups.** With several waiters, another thread may take the item or reset the condition between your wakeup and your re-acquisition of the lock.
+
+This program checks the flag once and then waits — it is **code to read — do not run**. It is not guaranteed to make progress, and on a spurious wakeup it proceeds while the flag is still false:
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_pair = Arc::clone(&pair);
+    let handle = thread::spawn(move || {
+        let (lock, cvar) = &*worker_pair;
+        let mut ready = lock.lock().expect("poisoned");
+        if !*ready {
+            ready = cvar.wait(ready).expect("poisoned");
+        }
+        println!("worker: ready, flag is {}", *ready);
+    });
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut ready = lock.lock().expect("poisoned");
+        *ready = true;
+        cvar.notify_one();
+    }
+
+    handle.join().expect("worker panicked");
+}
+```
+
+The `if` checks once; after `wait` returns, the worker proceeds without re-checking. If the wakeup was spurious, `*ready` is still false and the worker prints a lie. The fix is the `while` loop from Program A, or `wait_while` — both re-check the predicate after every wakeup. The rule: **never trust a wakeup; trust the predicate.**
+
+## 5. The lost-wakeup hazard
+
+The atomic release-and-wait is what keeps the signal from being missed. Check the predicate *outside* the lock and you reopen the window. This program is **code to read — do not run**; it can hang:
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_pair = Arc::clone(&pair);
+    let handle = thread::spawn(move || {
+        let (lock, cvar) = &*worker_pair;
+        let ready = lock.lock().expect("poisoned");
+        if !*ready {
+            drop(ready);
+            let ready = lock.lock().expect("poisoned");
+            let _ready = cvar.wait(ready).expect("poisoned");
+        }
+        println!("worker: ready");
+    });
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut ready = lock.lock().expect("poisoned");
+        *ready = true;
+        cvar.notify_one();
+    }
+
+    handle.join().expect("worker panicked");
+}
+```
+
+The worker checks the flag, drops the guard, and *then* re-locks and waits. Between the drop and the wait, the main thread can set the flag and notify — with no thread waiting, the notification is lost, and the worker then waits forever. The check and the wait are no longer atomic. The repair is to hold the guard across both, exactly as `wait` and `wait_while` do: the mutex is released only *inside* the wait, atomically with blocking. This is the single most important reason the `Condvar` API takes the guard by value and hands it back.
+
+## 6. Bounded waits
+
+Sometimes you want to wait, but not forever. `wait_timeout` waits up to a duration and reports whether it timed out. Program B waits on a flag that no one ever sets, so the timeout is guaranteed:
+
+```rust
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+fn main() {
+    let pair = (Mutex::new(false), Condvar::new());
+    let (lock, cvar) = &pair;
+    let ready = lock.lock().expect("poisoned");
+    let (ready, result) = cvar
+        .wait_timeout(ready, Duration::from_millis(50))
+        .expect("poisoned");
+    println!("timed out: {}", result.timed_out());
+    println!("flag is {}", *ready);
+}
+```
+
+Expected output — guaranteed, because nothing notifies, so the wait always reaches its deadline:
+
+```text
+timed out: true
+flag is false
+```
+
+`wait_timeout` returns the guard and a `WaitTimeoutResult`; `timed_out()` reports whether the deadline elapsed without the condition being signaled. `wait_timeout_while` combines the timeout with the predicate loop. Bounded waits are the no-hang door for this Part: a consumer that might wait forever can instead report a timeout and let the caller decide. The timeout is a ceiling, not a schedule — the thread may wake earlier on a signal, and the usual loop-and-re-check rule still applies.
+
+## 7. notify_one versus notify_all
+
+`notify_one` wakes one waiting thread; `notify_all` wakes every waiting thread. The choice is about the predicate, not about fairness:
+
+1. **`notify_one`** when any single waiter can make progress — one item arrived in a queue, and one consumer can take it. Waking everyone would just cause a thundering herd that re-checks and mostly goes back to sleep.
+2. **`notify_all`** when the change affects every waiter — a shutdown flag, or a condition that all waiters must observe. Waking one would leave the rest waiting forever.
+
+Program C broadcasts a shutdown to two workers:
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        let pair = Arc::clone(&pair);
+        handles.push(thread::spawn(move || {
+            let (lock, cvar) = &*pair;
+            let shutdown = lock.lock().expect("poisoned");
+            let _shutdown = cvar.wait_while(shutdown, |s| !*s).expect("poisoned");
+            println!("worker {i}: shutdown");
+        }));
+    }
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut shutdown = lock.lock().expect("poisoned");
+        *shutdown = true;
+        cvar.notify_all();
+    }
+
+    for (i, handle) in handles.into_iter().enumerate() {
+        handle.join().expect("worker panicked");
+        println!("main: joined {i}");
+    }
+}
+```
+
+Expected output — guaranteed, because each worker prints only after observing the flag, and the main prints run in join order:
+
+```text
+worker 0: shutdown
+worker 1: shutdown
+main: joined 0
+main: joined 1
+```
+
+With `notify_one` here, only one worker would wake; the other would wait forever, because the shutdown flag is a condition *both* must observe. That is the rule in miniature: broadcast when every waiter must proceed, signal one when a single waiter can. And note — waking is not running. `notify_all` wakes both, but they re-acquire the mutex one at a time; the lock still serializes the actual work.
+
+## 8. Once: exactly-once side effects
+
+`Once` runs a closure exactly once across all threads, even when many call it concurrently. The first caller runs the closure; every other caller blocks until it finishes, then returns without running it. Program D has three workers race to initialize:
+
+```rust
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+
+fn main() {
+    let once = Arc::new(Once::new());
+    let runs = Arc::new(Mutex::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let once = once.clone();
+        let runs = runs.clone();
+        handles.push(thread::spawn(move || {
+            once.call_once(|| {
+                let mut n = runs.lock().expect("poisoned");
+                *n += 1;
+            });
+            let n = runs.lock().expect("poisoned");
+            println!("init runs {}", *n);
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+}
+```
+
+Expected output — guaranteed, because the closure runs exactly once and every print runs after a join:
+
+```text
+init runs 1
+init runs 1
+init runs 1
+```
+
+The closure increments a shared counter, yet the counter ends at 1: `call_once` guarantees the closure executes once, no matter how many threads call it. The workers may start in any order, but the counter is 1 before any of them prints, so every line reads 1. `Once` is the tool for one-time *side effects* — install a handler, open a resource, set up a logger — where you do not need to store a value, just ensure the work happens once.
+
+One caveat: if the closure panics, the `Once` is poisoned, and future `call_once` calls panic too. The initialization is treated as failed, not retried. `Once` is also usable in a `static`, which is how crate-wide one-time setup is usually written; the `static` form is a reading shape here.
+
+## 9. OnceLock: a shared lazy value
+
+`OnceLock<T>` is `Once` plus a stored value: a cell that is written once and read by everyone afterwards, with no lock on the reads. Program E has three workers initialize the same cell:
+
+```rust
+use std::sync::OnceLock;
+use std::thread;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total = OnceLock::new();
+
+    thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let value = total.get_or_init(|| {
+                    let mut sum = 0.0;
+
+                    for v in &readings {
+                        sum += *v;
+                    }
+
+                    sum
+                });
+
+                println!("total {value}");
+            });
+        }
+    });
+}
+```
+
+Expected output — guaranteed, because `get_or_init` blocks every caller until the value exists, then returns it:
+
+```text
+total 25.5
+total 25.5
+total 25.5
+```
+
+`get_or_init` is the concurrent door: if the cell is empty, the calling thread runs the closure and stores the result; if another thread is already initializing, this thread waits; if the value exists, it returns immediately. Whichever worker arrives first computes 25.5; the rest wait and then read the same value. After initialization, reads are lock-free — `get` returns `Option<&T>` with no mutex at all.
+
+The single-threaded doors are `set` and `get`:
+
+```rust
+use std::sync::OnceLock;
+
+fn main() {
+    let cell: OnceLock<i32> = OnceLock::new();
+    println!("before {:?}", cell.get());
+    println!("first set {:?}", cell.set(7));
+    println!("second set {:?}", cell.set(42));
+    println!("value {:?}", cell.get());
+}
+```
+
+Expected output — guaranteed:
+
+```text
+before None
+first set Ok(())
+second set Err(42)
+value Some(7)
+```
+
+`set` writes once: the first call returns `Ok(())`, the second returns `Err(value)` with the value you tried to write — it never overwrites. `get` returns `None` before initialization and `Some(&value)` after. That is the whole contract: write once, read forever, no lock on the read path.
+
+`OnceLock` is the thread-safe sibling of `OnceCell` (which is not `Sync`), and the modern shape for a lazy global: `static CONFIG: OnceLock<Config> = OnceLock::new();` with `get_or_init` at first use. `get_mut` exists but needs `&mut self`, so it is not the shared-read door; `OnceCell::get_mut` is still stabilizing and is excluded here. For a value that must change after initialization, use `Mutex` or `RwLock` instead — `OnceLock` is one-shot by design.
+
+## 10. Engineering notes
+
+Habits worth keeping:
+
+1. **Always loop on the predicate.** Spurious wakeups are permitted, and with several waiters another thread may take the condition before you re-acquire the lock. `wait_while` is the house form; a hand-written `while` is equivalent. Never a single `if`.
+2. **Keep the predicate in the mutex-protected state.** The `Condvar` carries no data. If the condition is not inside the `Mutex`, the check-and-wait is not atomic and a wakeup can be lost.
+3. **Update the state under the lock, then notify.** Change the predicate while holding the guard, drop the guard (or notify before dropping), then signal. The waiting thread re-checks under the lock, so the order of notify and unlock is flexible — but the state change must be under the lock.
+4. **Choose the signal by the predicate.** `notify_one` when any one waiter can proceed; `notify_all` when every waiter must observe the change. When in doubt, `notify_all` is correct but may waste wakeups.
+5. **Bound waits you cannot prove will end.** `wait_timeout` turns a potential hang into a reported timeout. This is the no-hang discipline for the whole Part.
+6. **`OnceLock` reads are lock-free.** After initialization, `get` is a plain read — cheaper than a mutex for a value that never changes. For a value that changes, use a lock; `OnceLock` is one-shot.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `wait_timeout_while` | Predicate loop with a deadline | Reading shape |
+| 2 | `Once::is_completed` | Query whether the init has run | Reading shape |
+| 3 | `OnceLock::get_mut` | `&mut self` access, no locking | Reading shape |
+| 4 | `OnceLock` in a `static` | Crate-wide lazy initialization | Reading shape |
+| 5 | `Barrier` | Rendezvous for N threads | Hazards page |
+| 6 | `LazyLock` | A `OnceLock` with a stored initializer | Reading shape |
+
+A condition variable pairs with a `Mutex`, not an `RwLock` — the standard `Condvar` is built for the exclusive guard. And channels, later in this Part, are often the better design: if you are hand-building a queue with a mutex and a condvar, a channel already does that, with the waiting built in. Reach for `Condvar` when the condition is genuinely shared state, not a message stream.
+
+## 11. Common misconceptions
+
+:::warning A Condvar stores notifications
+
+It does not. A signal with no waiter is simply lost — there is no token saved for later. That is why the predicate must live in the mutex-protected state and be checked in a loop: the signal is a hint to re-check, not the source of truth.
+
+:::
+
+:::warning wait returns only when the condition is true
+
+`wait` can return spuriously, and with several waiters another thread may take the condition first. A wakeup means re-check the predicate, not that it holds. Always loop — `wait_while` or a hand-written `while`.
+
+:::
+
+:::warning notify_one wakes the thread that waited longest
+
+The choice of which waiter wakes is unspecified. `notify_one` wakes *some* one waiter; do not build fairness assumptions on it. If every waiter must proceed, use `notify_all`.
+
+:::
+
+:::warning Once retries a panicked initializer
+
+It does not. If the closure panics, the `Once` is poisoned and future `call_once` calls panic too. The initialization is treated as failed, not retried. Design the initializer to succeed, or handle the failure before calling.
+
+:::
+
+:::warning OnceLock::set overwrites the value
+
+It does not. The first `set` returns `Ok(())`; every later `set` returns `Err(value)` with the value you tried to write. `OnceLock` is one-shot — for a value that changes, use `Mutex` or `RwLock`.
+
+:::
+
+:::warning OnceLock::get initializes the value
+
+`get` only reads: it returns `None` if the cell is empty. The initializing doors are `get_or_init` and `set`. If you need the value to exist, call `get_or_init`; if you only need to read it if present, call `get`.
+
+:::
+
+## 12. Summary
+
+1. A lock serializes access but cannot express "wait until ready." `Condvar` blocks a thread until another signals, working with a mutex whose state holds the predicate.
+2. `wait` atomically releases the mutex, blocks, and re-acquires it on wakeup, handing the guard back. That atomicity prevents the lost wakeup; checking the predicate outside the lock reopens the window.
+3. A signal is not stored, and wakeups can be spurious or stolen, so every wait must re-check the predicate in a loop. `wait_while` is the house form. `wait_timeout` bounds a wait so no program hangs.
+4. `notify_one` wakes one waiter when any one can proceed; `notify_all` wakes all when every waiter must observe the change. Waking is not running — the lock still serializes the work.
+5. `Once` runs a side effect exactly once across threads; a panicked initializer poisons it. `OnceLock` stores a value written once and read lock-free afterwards; `set` cannot overwrite, `get_or_init` blocks until the value exists.
+
+### Self-check
+
+Why must the predicate live in the mutex-protected state rather than in the Condvar?
+
+:::details Solution
+
+1. The `Condvar` carries no data; it is only a waiting room. The condition ("ready", "non-empty") is a fact about the shared state.
+2. Keeping the predicate under the mutex makes the check-and-wait atomic: the lock is released only inside `wait`, so no signal can slip between the check and the block.
+3. A signal with no waiter is lost, so the predicate — not the signal — is the source of truth the loop re-checks.
+
+:::
+
+What does `wait` do atomically, and why does it return the guard?
+
+:::details Solution
+
+1. It releases the mutex, blocks the thread, and on wakeup re-acquires the mutex — as one atomic step, so no notification is missed between checking and waiting.
+2. It returns the guard because the caller must hold the lock again to re-check the predicate and to use the data.
+3. The guard is passed by value and handed back, which is what keeps the check-and-wait atomic.
+
+:::
+
+Why must every wait re-check its predicate in a loop?
+
+:::details Solution
+
+1. Spurious wakeups are permitted: `wait` can return with no notification.
+2. With several waiters, another thread may take the condition between your wakeup and your re-acquisition of the lock.
+3. A wakeup is a hint to re-check, not a guarantee the condition holds — so loop with `wait_while` or a hand-written `while`, never a single `if`.
+
+:::
+
+When do you choose notify_all over notify_one?
+
+:::details Solution
+
+1. `notify_one` when any single waiter can make progress — one item arrived, one consumer can take it.
+2. `notify_all` when the change affects every waiter — a shutdown flag all must observe, or a condition all wait on.
+3. With `notify_one` in the shutdown case, the other waiters would wait forever; when in doubt, `notify_all` is correct but may waste wakeups.
+
+:::
+
+What happens if a Once initializer panics, and what does that mean for later callers?
+
+:::details Solution
+
+1. The `Once` is poisoned: the initialization is treated as failed, not retried.
+2. Future `call_once` calls panic too, rather than running the closure again.
+3. Design the initializer to succeed, or handle the failure before calling; do not rely on a retry.
+
+:::
+
+How does OnceLock differ from a Mutex for a value computed once and read by many threads?
+
+:::details Solution
+
+1. `OnceLock` is written once and read lock-free afterwards; `get` is a plain read with no mutex.
+2. A `Mutex` would lock on every read forever, and you would have to arrange the "compute once" yourself.
+3. `OnceLock` is one-shot — for a value that changes after initialization, use `Mutex` or `RwLock` instead.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: Condvar](https://doc.rust-lang.org/std/sync/struct.Condvar.html) — the primary source: `wait`, `wait_while`, the timeout doors, and the notify semantics behind sections 3 through 7.
+2. [std: Once](https://doc.rust-lang.org/std/sync/struct.Once.html) — exactly-once execution and the poisoning behavior behind section 8.
+3. [std: OnceLock](https://doc.rust-lang.org/std/sync/struct.OnceLock.html) — the one-shot cell, `get_or_init`, `set`, and `get` behind section 9.
+4. [std: Mutex](https://doc.rust-lang.org/std/sync/struct.Mutex.html) — the guard contract the condition variable builds on.
+5. [The Book, ch. 16.3: Shared-State Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) — tutorial framing for shared state and the message-passing alternative.
