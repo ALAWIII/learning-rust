@@ -1,0 +1,516 @@
+---
+title: "Exercises: Lock Hazards"
+description: Eight exercises on hazard guarantees, lock ordering, try_lock prediction, livelock reading, a deadlock diagnosis, a lost-wakeup fix, a lock hierarchy, and a repeated invariant test.
+page_id: 10.05.01 · exercises
+location: Part 10 · Concurrency → 5 · Hazards
+tier: Intermediate
+Prerequisites: 10.05.01 lesson — Lock Hazards
+time: "~65 min"
+format: Code and prediction — every runnable program is complete; hazards are code to read
+---
+
+# Exercises: Lock Hazards
+
+Eight problems, rising difficulty: guarantees → lock ordering → `try_lock` prediction → livelock reading → a deadlock diagnosis → a lost-wakeup fix → a lock hierarchy → a repeated invariant test.
+
+:::note How to work
+
+Type each runnable program into your own project and run it with `cargo test` — testing concurrent code is the topic, so the test exercises are the point; the plain programs also run as binaries with the usual run command. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. Two exercises show hazard programs as **code to read — do not run**; they are never executed. No runnable program here hangs.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (the safety guarantee, or a design property):
+
+| # | Statement |
+| --- | --- |
+| 1 | Safe Rust prevents deadlock |
+| 2 | A global lock order prevents circular wait |
+| 3 | `try_lock` blocks until the lock is free |
+| 4 | A single passing run proves concurrent code correct |
+| 5 | `RwLock` guarantees a waiting writer eventually proceeds |
+
+:::details Hint
+
+One statement is about what the type system guarantees; four are about design properties the compiler does not check. Re-read sections 1, 4, 7 and 9 of the lesson.
+
+:::
+
+:::details Solution
+
+1. False. Safe Rust prevents data races, not deadlocks. Progress is a design property; a lock-order inversion is data-race-free and can hang.
+2. True. If every thread acquires locks in the same order, no cycle can form in the wait-for graph — circular wait is broken.
+3. False. `try_lock` never blocks; it returns `WouldBlock` immediately on contention. That is what makes it the detection door.
+4. False. Concurrent bugs are interleaving-dependent; one run exercises one schedule. Force overlap, assert invariants, and repeat.
+5. False. Writer starvation under a steady reader stream is possible; fairness is an implementation detail, not a promise.
+
+Why it matters: every exercise below rests on separating the safety guarantee from the design properties.
+
+:::
+
+## Exercise 2 ★ — Order the locks (syntax)
+
+Write a complete program with two `Arc<Mutex<i32>>` accounts starting at 100 each, and a `transfer(from, to, amount)` helper that locks its first argument then its second. Spawn two threads transferring 10 in opposite directions, but pass the locks to `transfer` in the same global order (`a` then `b`) from both. Join both and print the balances. Acceptance — exact output:
+
+```text
+a 100 b 100
+```
+
+:::details Hint
+
+The helper locks `from` then `to`; both call sites pass `a` then `b`, adjusting the sign of the amount so the money flows in opposite directions. No cycle can form.
+
+:::
+
+:::details Solution
+
+Reasoning: a global lock order means both threads acquire `a` before `b`, so no circular wait is possible. The two transfers move 10 in opposite directions and cancel, leaving both balances at 100.
+
+Code:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn transfer(from: &Mutex<i32>, to: &Mutex<i32>, amount: i32) {
+    let mut from = from.lock().unwrap();
+    let mut to = to.lock().unwrap();
+    *from -= amount;
+    *to += amount;
+}
+
+fn main() {
+    let a = Arc::new(Mutex::new(100));
+    let b = Arc::new(Mutex::new(100));
+
+    let a1 = Arc::clone(&a);
+    let b1 = Arc::clone(&b);
+    let t1 = thread::spawn(move || transfer(&a1, &b1, 10));
+
+    let a2 = Arc::clone(&a);
+    let b2 = Arc::clone(&b);
+    let t2 = thread::spawn(move || transfer(&a2, &b2, -10));
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    println!("a {} b {}", *a.lock().unwrap(), *b.lock().unwrap());
+}
+```
+
+Notes:
+
+1. Both call sites pass `a` then `b`; the second uses `-10` so the money flows `b` to `a` while the lock order stays `a` then `b`.
+2. The net effect is zero, so both balances are 100 — the point is that the program finishes, which the inverted order could not guarantee.
+3. The helper locks its first argument then its second; the global order is enforced at the call sites, not inside the helper.
+
+:::
+
+## Exercise 3 ★★ — Predict the try_lock (prediction)
+
+Predict the output of this program, and state when each guard drops:
+
+```rust
+use std::sync::Mutex;
+
+fn main() {
+    let a = Mutex::new(1);
+    let b = Mutex::new(2);
+    let ga = a.lock().unwrap();
+    println!("b blocked: {}", b.try_lock().is_err());
+    println!("a blocked: {}", a.try_lock().is_err());
+    drop(ga);
+    println!("a blocked after drop: {}", a.try_lock().is_err());
+}
+```
+
+:::details Hint
+
+`ga` holds `a`'s lock. `b` is free. `try_lock` reports whether a lock is currently held.
+
+:::
+
+:::details Solution
+
+Reasoning: `ga` holds `a`, so `a.try_lock()` reports contention (`is_err()` true); `b` is free, so `b.try_lock()` succeeds (`is_err()` false). After `drop(ga)`, `a` is free and `try_lock` succeeds.
+
+Expected output — guaranteed:
+
+```text
+b blocked: false
+a blocked: true
+a blocked after drop: false
+```
+
+Notes:
+
+1. `ga` drops at the explicit `drop(ga)`, releasing `a`'s lock; before that, `a` is held.
+2. `b` is never locked, so its `try_lock` always succeeds here.
+3. This is the detection mechanism from the lesson: contention observed as a value, no hang.
+
+:::
+
+## Exercise 4 ★★ — Read the livelock (code reading)
+
+This program is **code to read — do not run**. It may never terminate. Explain why, and name two fixes that break the symmetry.
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let a = Arc::new(Mutex::new(0));
+    let b = Arc::new(Mutex::new(0));
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        let a = Arc::clone(&a);
+        let b = Arc::clone(&b);
+        handles.push(thread::spawn(move || loop {
+            let first = if i == 0 { a.lock().unwrap() } else { b.lock().unwrap() };
+            match (if i == 0 { &b } else { &a }).try_lock() {
+                Ok(mut second) => {
+                    *second += 1;
+                    break;
+                }
+                Err(_) => {
+                    drop(first);
+                    thread::yield_now();
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+```
+
+:::details Hint
+
+Both threads grab their first lock, try the second, and on contention release and yield — in step. What happens if they stay synchronized?
+
+:::
+
+:::details Solution
+
+Reasoning: each thread grabs its first lock, tries the second, and on contention drops the first and yields, then retries. If both threads stay in step, they keep grabbing, colliding, releasing and retrying forever — active work with no progress. No thread is blocked, so a debugger shows them running. That is livelock.
+
+Two fixes that break the symmetry:
+
+1. A global lock order: both threads acquire `a` then `b`, so the collision never happens.
+2. Randomized backoff: the retries desynchronize, so one thread eventually wins. A bounded retry count is a third option, turning the livelock into a reported failure.
+
+Notes: the bounded form is the one you can run safely — after `n` failed attempts, return an error. Never ship an unbounded retry loop without a progress argument.
+
+:::
+
+## Exercise 5 ★★★ — The transfer that hangs (error diagnosis)
+
+This program is **code to read — do not run**; it can hang. Identify the cycle, and give a fixed version that is guaranteed to print `a 100 b 100`.
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let a = Arc::new(Mutex::new(100));
+    let b = Arc::new(Mutex::new(100));
+
+    let a1 = Arc::clone(&a);
+    let b1 = Arc::clone(&b);
+    let t1 = thread::spawn(move || {
+        let mut from = a1.lock().unwrap();
+        let mut to = b1.lock().unwrap();
+        *from -= 10;
+        *to += 10;
+    });
+
+    let a2 = Arc::clone(&a);
+    let b2 = Arc::clone(&b);
+    let t2 = thread::spawn(move || {
+        let mut from = b2.lock().unwrap();
+        let mut to = a2.lock().unwrap();
+        *from -= 10;
+        *to += 10;
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    println!("a {} b {}", *a.lock().unwrap(), *b.lock().unwrap());
+}
+```
+
+:::details Hint
+
+Thread 1 locks `a` then `b`; thread 2 locks `b` then `a`. Draw the wait-for graph if each holds its first lock before taking its second.
+
+:::
+
+:::details Solution
+
+Reasoning: thread 1 holds `a` and waits for `b`; thread 2 holds `b` and waits for `a`. That is a cycle in the wait-for graph — circular wait — so if both hold their first lock before either takes its second, the program hangs. No data race exists; the bug is the opposite lock orders.
+
+Fix — a global order, both threads locking `a` then `b`:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn transfer(from: &Mutex<i32>, to: &Mutex<i32>, amount: i32) {
+    let mut from = from.lock().unwrap();
+    let mut to = to.lock().unwrap();
+    *from -= amount;
+    *to += amount;
+}
+
+fn main() {
+    let a = Arc::new(Mutex::new(100));
+    let b = Arc::new(Mutex::new(100));
+
+    let a1 = Arc::clone(&a);
+    let b1 = Arc::clone(&b);
+    let t1 = thread::spawn(move || transfer(&a1, &b1, 10));
+
+    let a2 = Arc::clone(&a);
+    let b2 = Arc::clone(&b);
+    let t2 = thread::spawn(move || transfer(&a2, &b2, -10));
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    println!("a {} b {}", *a.lock().unwrap(), *b.lock().unwrap());
+}
+```
+
+Expected output — guaranteed:
+
+```text
+a 100 b 100
+```
+
+Notes:
+
+1. Both call sites pass `a` then `b`; the second uses `-10` so the money flows the other way while the lock order is fixed.
+2. No cycle can form: a thread holding `b` already holds `a`, so it never waits for `a`.
+3. The transfers cancel, leaving both balances at 100; the guarantee is that the program finishes.
+
+:::
+
+## Exercise 6 ★★★ — The wakeup that vanishes (debugging)
+
+This program is **code to read — do not run**; it can hang. Find the race, explain why the notification can be lost, and give a fixed version guaranteed to print `worker: ready`.
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_pair = Arc::clone(&pair);
+    let handle = thread::spawn(move || {
+        let (lock, cvar) = &*worker_pair;
+        let ready = lock.lock().unwrap();
+        if !*ready {
+            drop(ready);
+            let ready = lock.lock().unwrap();
+            let _ready = cvar.wait(ready).unwrap();
+        }
+        println!("worker: ready");
+    });
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut ready = lock.lock().unwrap();
+        *ready = true;
+        cvar.notify_one();
+    }
+
+    handle.join().unwrap();
+}
+```
+
+:::details Hint
+
+The worker checks the flag, drops the guard, then re-locks and waits. What can the main thread do between the drop and the wait?
+
+:::
+
+:::details Solution
+
+Reasoning: the worker checks the flag, drops the guard, then re-locks and waits. Between the drop and the wait, the main thread can lock, set the flag, and notify — with no thread waiting, the notification is lost, and the worker waits forever. The check and the wait are no longer atomic.
+
+Fix — hold the guard across the check and the wait with `wait_while`:
+
+```rust
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+fn main() {
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_pair = Arc::clone(&pair);
+    let handle = thread::spawn(move || {
+        let (lock, cvar) = &*worker_pair;
+        let ready = lock.lock().unwrap();
+        let _ready = cvar.wait_while(ready, |r| !*r).unwrap();
+        println!("worker: ready");
+    });
+
+    {
+        let (lock, cvar) = &*pair;
+        let mut ready = lock.lock().unwrap();
+        *ready = true;
+        cvar.notify_one();
+    }
+
+    handle.join().unwrap();
+    println!("main: joined");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+worker: ready
+main: joined
+```
+
+Notes:
+
+1. The mutex is released only inside `wait_while`, atomically with blocking, so no notification slips between the check and the wait.
+2. The predicate is re-checked after every wakeup, so a spurious wakeup cannot let the worker proceed early.
+3. The truth lives in the shared flag, not the signal — a late waiter still sees it.
+
+:::
+
+## Exercise 7 ★★★ — A lock hierarchy (abstraction)
+
+Three resources `a`, `b`, `c` must sometimes be locked together. Design a rule that prevents deadlock regardless of which subset a operation needs, and implement `fn lock_three(a: &Mutex<i32>, b: &Mutex<i32>, c: &Mutex<i32>) -> i32` that locks all three in the global order and returns their sum. Spawn two threads calling it, join, and print the sum from each. Acceptance — exact output:
+
+```text
+sum 6
+sum 6
+```
+
+Assume each resource holds the value 2. Several ranking schemes are valid; document yours.
+
+:::details Hint
+
+Assign a fixed rank to each resource and always acquire in increasing rank. The simplest scheme here: the caller passes them in the agreed order, and the helper locks them in that order.
+
+:::
+
+:::details Solution
+
+Reasoning: a global order means every thread locks `a`, then `b`, then `c`, so no cycle can form regardless of which subset an operation conceptually needs. The helper locks in the passed order, and both call sites pass the same order.
+
+Code:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn lock_three(a: &Mutex<i32>, b: &Mutex<i32>, c: &Mutex<i32>) -> i32 {
+    let ga = a.lock().unwrap();
+    let gb = b.lock().unwrap();
+    let gc = c.lock().unwrap();
+    *ga + *gb + *gc
+}
+
+fn main() {
+    let a = Arc::new(Mutex::new(2));
+    let b = Arc::new(Mutex::new(2));
+    let c = Arc::new(Mutex::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let a = Arc::clone(&a);
+        let b = Arc::clone(&b);
+        let c = Arc::clone(&c);
+        handles.push(thread::spawn(move || lock_three(&a, &b, &c)));
+    }
+    for handle in handles {
+        println!("sum {}", handle.join().unwrap());
+    }
+}
+```
+
+Expected output — guaranteed:
+
+```text
+sum 6
+sum 6
+```
+
+Notes:
+
+1. The ranking scheme here is the argument order, agreed globally; both call sites pass `a`, `b`, `c`. For dynamically chosen subsets, rank by a stable id or address and sort before locking.
+2. Each resource holds 2, so the sum is 6; the order of the two threads' results is fixed by join order.
+3. Valid variants: rank by `Mutex` address and sort the subset before locking; acquire all at once with a single coarser lock. What is not valid: letting each caller lock in its own order — that reintroduces circular wait.
+
+:::
+
+## Exercise 8 ★★★★ — A repeated invariant test (integrated, open-ended)
+
+Write a test that runs a concurrent scenario 100 times and asserts an invariant each time: three workers, synchronized by a barrier, each increment a shared `Arc<Mutex<i32>>` five times; the total must always be 15. Then answer: why repeat 100 times, why a barrier, and why assert the total rather than the order of increments? Name the tool you would reach for when repeated runs are not enough.
+
+:::details Hint
+
+The barrier forces the workers to start incrementing together, maximizing contention. The total is invariant under every schedule; the order is not. Repetition catches rare interleavings.
+
+:::
+
+:::details Solution
+
+Reasoning: the lock guarantees the total is 15 under every schedule, so that is the assertable invariant. The barrier forces contention so a broken locking scheme would be exposed; repetition catches a bug that hides in a rare schedule. The order of increments is scheduler-dependent and must not be asserted.
+
+Code:
+
+```rust
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+#[test]
+fn concurrent_increments_are_exact() {
+    for _ in 0..100 {
+        let counter = Arc::new(Mutex::new(0));
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let counter = Arc::clone(&counter);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..5 {
+                    *counter.lock().unwrap() += 1;
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(*counter.lock().unwrap(), 15);
+    }
+}
+```
+
+Notes:
+
+1. Repeat 100 times because a rare interleaving may not appear on the first run; repetition is cheap insurance against a schedule-dependent bug.
+2. The barrier forces the workers to contend, so a broken locking scheme would lose an increment and fail the assertion; without it the OS might run them serially and pass by luck.
+3. Assert the total (15), not the order: the total holds under every schedule, the order does not. Counts, sums, membership and per-thread order are the assertable invariants.
+4. When repeated runs are not enough, reach for `loom` (exhaustive interleaving exploration) or `Miri` (undefined-behavior detection) — the advanced-testing page. Valid variants: vary the worker count and increment count per run; assert additional invariants such as the counter never exceeding 15 mid-run. What is not valid: asserting a specific interleaving, or running once and calling it proven.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate the data-race-freedom guarantee from the design properties of progress and correctness;
+- [ ] impose a global lock order and explain why it breaks circular wait;
+- [ ] predict `try_lock` outcomes and say when each guard drops;
+- [ ] read a livelock and name two symmetry-breaking fixes;
+- [ ] diagnose a lock-order inversion and repair it with a global order;
+- [ ] debug a lost wakeup down to the non-atomic check-and-wait and fix it with `wait_while`;
+- [ ] design a lock hierarchy for a dynamic subset of resources; and
+- [ ] write a repeated, barrier-synchronized invariant test, and name the exhaustive tools for when it is not enough.

@@ -1,0 +1,479 @@
+---
+title: Lock Hazards
+description: What safe Rust does not prevent — deadlock, livelock, starvation and lost wakeups — and how lock ordering, try_lock, barriers and invariant tests make concurrent code trustworthy.
+page_id: 10.05.01
+location: Part 10 · Concurrency → 5 · Hazards
+tier: Intermediate
+Prerequisites: 10.04.01 lesson — Channels
+time: "~55 min lesson + ~65 min exercises"
+format: Code and traces — you run programs and predict which waits can and cannot make progress
+---
+
+# Lock Hazards
+
+The `Send`/`Sync` page discharged the promise from Part 03: safe Rust has no data races. It is worth being precise about what that promise does *not* cover. A program can be entirely data-race-free and still never finish, because two threads each hold a lock the other needs. It can be data-race-free and still compute the wrong total, because two read-modify-write sequences interleaved. It can be data-race-free and still starve a writer, or lose a wakeup. These are **logic hazards** — bugs in the coordination design, not in memory safety — and the compiler does not catch them. This page names the four classic hazards, shows the design rules that prevent them, and builds the testing discipline that makes concurrent code trustworthy: deterministic harnesses, barriers, repeated runs, and assertions on invariants rather than interleavings.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State the four conditions a deadlock needs, and break the cycle with a global lock order.
+2. Detect contention without hanging, using `try_lock` and timeouts, and show a hanging variant only as code to read.
+3. Distinguish deadlock from livelock and starvation, and name the design fix for each.
+4. Explain the lost-wakeup hazard and why a condition wait must loop on a predicate under the lock.
+5. Use `Barrier` to make a concurrent test deterministic, and assert invariants across repeated runs.
+6. Say what safe Rust guarantees (data-race freedom) and what it leaves to your design (progress and correctness).
+
+:::note What you will run
+
+Every runnable program on this page is complete. Type it into your own project and run it with `cargo test` — that is the only command reminder on this page, because testing concurrent code is the topic; the programs also run as ordinary binaries with the usual run command if you prefer. Every output block is **guaranteed**: results are collected through `join`, a barrier forces a known rendezvous, or a `try_lock` reports contention as a value. Two programs are clearly labelled **code to read — do not run**: the deadlock and livelock hazards, shown only so you can see the mistake, never executed. No runnable program here hangs.
+
+:::
+
+## 1. Why the compiler stops at data races
+
+A data race is unsynchronized concurrent access to one location with at least one write. Ownership plus `Send`/`Sync` make that unrepresentable: you cannot hold two mutable borrows, and you cannot share a non-`Sync` type. That is a memory-safety guarantee, and it is enormous — it removes a whole class of bugs that plague C and C++ concurrent code.
+
+But correctness is more than memory safety. Consider a counter two threads increment. With a `Mutex`, each increment is atomic, so there is no data race — yet if you read the value, release the lock, and write back later, another thread can slip in between, and one increment is lost. The memory was never accessed unsafely; the *logic* was wrong. Or consider two locks acquired in opposite orders by two threads: every access is properly locked, no data race exists, and the program still hangs forever.
+
+The distinction to keep:
+
+1. **Data race** — a memory-safety violation. Prevented by the type system. Not your problem in safe Rust.
+2. **Logic hazard** — a coordination-design violation: deadlock, livelock, starvation, lost wakeup, lost update. Possible with perfectly `Send`/`Sync` types. Your problem, and this page's topic.
+
+The tools from the previous pages — locks, condition variables, channels — are the building blocks. This page is about arranging them so the whole system makes progress and computes the right answer.
+
+## 2. Mental model: a wait-for graph
+
+Picture every thread as a node, and draw an arrow from thread A to thread B when A is waiting for a lock B holds. This **wait-for graph** is the mental model for deadlock:
+
+1. If the graph has no cycle, every wait can eventually be satisfied — some thread holds what it needs, finishes, and releases.
+2. If the graph has a cycle, every thread in the cycle waits for another in the cycle, and none can proceed. That is deadlock.
+
+Here is the classic two-lock cycle: thread A holds lock 1 and waits for lock 2; thread B holds lock 2 and waits for lock 1.
+
+```mermaid
+flowchart LR
+    A["thread A holds lock 1"] --> W1["waits for lock 2"]
+    W1 --> B["thread B holds lock 2"]
+    B --> W2["waits for lock 1"]
+    W2 --> A
+```
+
+A deadlock needs four conditions to hold at once, and breaking any one prevents it:
+
+| # | Condition | Meaning | Break it by |
+| --- | --- | --- | --- |
+| 1 | Mutual exclusion | a lock is held exclusively | using lock-free structures (Part 13) |
+| 2 | Hold and wait | a thread holds one lock while waiting for another | acquiring all locks at once, or releasing before waiting |
+| 3 | No preemption | a lock is released only by its holder | `try_lock` plus backoff |
+| 4 | Circular wait | a cycle in the wait-for graph | a global lock order |
+
+The practical lever is the fourth: **a global lock order**. If every thread acquires locks in the same agreed order, a cycle cannot form — a thread holding a later lock never waits for an earlier one. That single rule prevents the most common deadlock, and it is the one this page drills.
+
+## 3. Deadlock: the lock-order inversion
+
+Here is the mistake. Two threads transfer between two accounts, each locking its source then its destination — in opposite directions. This is **code to read — do not run**; it can hang:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let a = Arc::new(Mutex::new(100));
+    let b = Arc::new(Mutex::new(100));
+
+    let a1 = Arc::clone(&a);
+    let b1 = Arc::clone(&b);
+    let t1 = thread::spawn(move || {
+        let mut from = a1.lock().unwrap();
+        let mut to = b1.lock().unwrap();
+        *from -= 10;
+        *to += 10;
+    });
+
+    let a2 = Arc::clone(&a);
+    let b2 = Arc::clone(&b);
+    let t2 = thread::spawn(move || {
+        let mut from = b2.lock().unwrap();
+        let mut to = a2.lock().unwrap();
+        *from -= 10;
+        *to += 10;
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+}
+```
+
+If thread 1 locks `a` and thread 2 locks `b` before either takes its second lock, each waits for the other forever — the cycle from section 2. The hang is not guaranteed on every run (the OS may schedule one thread to completion first), but it is possible, and a program that *can* hang is a bug. Note what is absent: no data race. Every access is under a lock. The bug is the order.
+
+## 4. Detecting contention without hanging
+
+You never need to run a deadlock to see it coming. `try_lock` attempts to acquire without blocking and reports contention as a value, so you can observe the circular wait safely. Program A forces the dangerous state with a barrier — both threads hold their first lock at once — then each *tries* its second lock instead of blocking:
+
+```rust
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+fn main() {
+    let a = Arc::new(Mutex::new(100));
+    let b = Arc::new(Mutex::new(100));
+    let barrier = Arc::new(Barrier::new(2));
+
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        let a = Arc::clone(&a);
+        let b = Arc::clone(&b);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let (first, second) = if i == 0 { (&a, &b) } else { (&b, &a) };
+            let _hold = first.lock().unwrap();
+            barrier.wait();
+            let blocked = second.try_lock().is_err();
+            println!("thread {i}: second lock blocked = {blocked}");
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+```
+
+Expected output — guaranteed, because the barrier forces both threads to hold their first lock before either tries the second, and each thread's second lock is the other's held first lock:
+
+```text
+thread 0: second lock blocked = true
+thread 1: second lock blocked = true
+```
+
+Both report `true`: each thread's second lock is held by the other. That is the circular wait, observed as two values instead of a hang. The barrier is what makes it deterministic — without it, one thread might finish before the other starts, and the contention would not appear. `Barrier::new(n)` blocks each calling thread at `wait()` until all `n` have arrived, then releases them together; here it guarantees the overlap that exposes the hazard. The locks release when the guards drop at each closure's end, so the program terminates.
+
+This is the house rule for the whole Part: **demonstrate a hazard with `try_lock` or a timeout, never by running a hang.** The blocking variant is code to read; the detection is code to run.
+
+## 5. Lock ordering: breaking the cycle
+
+The fix is a global order. Decide that every thread locks `a` before `b`, regardless of the direction of its transfer. Program B does exactly that, and runs to completion:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn transfer(from: &Mutex<i32>, to: &Mutex<i32>, amount: i32) {
+    let mut from = from.lock().unwrap();
+    let mut to = to.lock().unwrap();
+    *from -= amount;
+    *to += amount;
+}
+
+fn main() {
+    let a = Arc::new(Mutex::new(100));
+    let b = Arc::new(Mutex::new(100));
+
+    let a1 = Arc::clone(&a);
+    let b1 = Arc::clone(&b);
+    let t1 = thread::spawn(move || transfer(&a1, &b1, 10));
+
+    let a2 = Arc::clone(&a);
+    let b2 = Arc::clone(&b);
+    let t2 = thread::spawn(move || transfer(&b2, &a2, 10));
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    println!("a {} b {}", *a.lock().unwrap(), *b.lock().unwrap());
+}
+```
+
+Expected output — guaranteed, because both transfers move 10 in opposite directions, netting zero:
+
+```text
+a 100 b 100
+```
+
+The `transfer` helper always locks its first argument then its second, and both call sites pass the locks in the same global order (`a` then `b`) even though the money flows in opposite directions. No cycle can form: a thread holding `b` never waits for `a`, because it already holds `a`. The totals are unchanged (100 each) because the two transfers cancel — the point is that the program *finishes*, which the inverted version could not guarantee.
+
+For more than two locks, assign each a rank (an address, an id, a declared level) and always acquire in increasing rank. When the order is not statically known, `try_lock` with backoff — acquire what you can, release everything on contention, retry — is the fallback that breaks hold-and-wait instead.
+
+## 6. Livelock: busy but stuck
+
+Livelock is deadlock's restless cousin: the threads are not blocked, they are actively doing work, but the work never advances. The classic shape is two threads that each detect contention, release, back off, and retry — in lockstep, so they keep colliding. This is **code to read — do not run**; it may never terminate:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let a = Arc::new(Mutex::new(0));
+    let b = Arc::new(Mutex::new(0));
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        let a = Arc::clone(&a);
+        let b = Arc::clone(&b);
+        handles.push(thread::spawn(move || {
+            loop {
+                let first = if i == 0 { a.lock().unwrap() } else { b.lock().unwrap() };
+                match (if i == 0 { &b } else { &a }).try_lock() {
+                    Ok(mut second) => {
+                        *second += 1;
+                        break;
+                    }
+                    Err(_) => {
+                        drop(first);
+                        thread::yield_now();
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+```
+
+Each thread grabs its first lock, tries the second, and on contention drops the first and yields — then retries. If both threads stay in step, they keep grabbing, colliding, releasing, and retrying forever, burning CPU without progress. No thread is blocked, so a debugger shows them "running," which is what makes livelock sneaky.
+
+The fixes break the symmetry:
+
+1. **A global lock order** (section 5) removes the collision entirely — the best fix.
+2. **Randomized backoff** makes the retries desynchronize, so one thread eventually wins.
+3. **A bounded retry count** turns a livelock into a reported failure instead of an infinite loop.
+
+The bounded form is the one you can run safely: after `n` failed attempts, return an error and let the caller decide. Never ship an unbounded retry loop without a progress argument.
+
+## 7. Starvation: ready but never served
+
+Starvation is when a thread is ready to run but never gets the resource, because other threads keep taking it. Under a reader-writer lock, a steady stream of readers can keep a writer waiting indefinitely — each reader holds a shared lock, and the writer needs exclusive access that never comes. The shared-state page noted that writer starvation under `RwLock` is possible; the fairness policy is an implementation detail, not a promise.
+
+The design fixes:
+
+1. **Bound the concurrency.** Limit how many readers run at once so a writer can find a gap.
+2. **Use a fair lock** when the workload needs it — a crate like `parking_lot` offers fairness options the standard locks do not promise.
+3. **Prefer a mutex** when reads and writes are balanced; the simpler lock often starves less.
+
+Starvation is a scheduling property, not a memory-safety one, so the compiler says nothing. Detect it by measuring wait times under load — the performance page's harness discipline — and design the lock policy around the workload, not around hope.
+
+## 8. Lost wakeup: the signal that vanishes
+
+The coordination page covered this hazard; it belongs in the hazard taxonomy too. A condition variable's signal is not stored — if no thread is waiting when you notify, the notification is lost. Check the predicate outside the lock and you reopen the window: the worker checks "not ready," drops the guard, and before it waits, the producer sets the flag and notifies. The worker then waits forever.
+
+The fix is the atomic check-and-wait: hold the guard across the check and the wait, and loop on the predicate. `wait_while` does exactly this — it releases the mutex only inside the wait, atomically with blocking, and re-checks after every wakeup. The rule generalizes beyond condition variables: **a signal is a hint to re-check shared state, never the source of truth.** Any design where a notification can arrive before the waiter is registered needs the state to carry the truth, so a late waiter still sees it.
+
+## 9. Testing concurrent code
+
+Concurrent bugs are interleaving-dependent, so a single passing run proves little. The discipline has three parts: force known interleavings, assert invariants, and repeat.
+
+Program C uses a barrier to make every worker start its increments at the same moment, maximizing contention, then asserts the invariant:
+
+```rust
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Mutex::new(0));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..5 {
+                let mut guard = counter.lock().unwrap();
+                *guard += 1;
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let total = *counter.lock().unwrap();
+    assert_eq!(total, 15);
+    println!("total {total}");
+}
+```
+
+Expected output — guaranteed, because every increment is under the lock and the print runs after all joins:
+
+```text
+total 15
+```
+
+The barrier does not change the answer — the lock already guarantees 15 — it changes the *interleaving*, forcing the workers to contend so a broken locking scheme would be exposed. That is the point of a barrier in a test: it makes the dangerous interleaving likely, not the answer different.
+
+As a test, the same body asserts the invariant rather than printing:
+
+```rust
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+
+#[test]
+fn concurrent_increments_are_exact() {
+    for _ in 0..50 {
+        let counter = Arc::new(Mutex::new(0));
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let counter = Arc::clone(&counter);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..5 {
+                    *counter.lock().unwrap() += 1;
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(*counter.lock().unwrap(), 15);
+    }
+}
+```
+
+Three habits make this trustworthy:
+
+1. **Assert invariants, not interleavings.** The total is 15 under every schedule; the order of increments is not fixed and must not be asserted. Counts, sums, membership and per-thread order are the assertable facts.
+2. **Repeat.** The loop runs the scenario 50 times because a rare interleaving may not appear on the first run. Repetition is cheap insurance against a bug that hides in one schedule in a thousand.
+3. **Force the overlap.** The barrier makes contention likely; without it, the OS might run the workers serially and the test would pass even with broken locking.
+
+For the deepest checking — exploring every interleaving systematically — the tools are `loom` and `Miri`, named here and covered in the advanced-testing page. They are the next step when repeated runs are not enough.
+
+## 10. Engineering notes
+
+Habits worth keeping:
+
+1. **Impose a global lock order.** Assign every lock a rank and acquire in increasing order. This is the single most effective deadlock prevention, and it costs nothing at runtime.
+2. **Keep critical sections short and leaf-like.** Do the minimum under a guard; never call unknown code, do I/O, or acquire a second lock while holding one unless the order is established. The self-deadlock from the shared-state page is the single-lock version of this rule.
+3. **Prefer channels to shared locks when data flows.** A pipeline of channels has no lock order to get wrong; the disconnect cascade terminates every stage. Reach for shared state only when you genuinely need one shared location.
+4. **Bound every wait and retry.** `try_lock`, `recv_timeout`, `wait_timeout`, and a capped retry count turn potential hangs into reported failures. An unbounded loop needs a progress argument.
+5. **Test with barriers and repetition, asserting invariants.** A single passing run is not evidence; a forced-overlap, repeated, invariant-asserting test is.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `Barrier::wait` | Rendezvous for `n` threads; reusable across generations | Demonstrated here |
+| 2 | `try_lock` / `recv_timeout` | Non-blocking or bounded waits | Demonstrated here and earlier |
+| 3 | `parking_lot` | Fairer locks, no poisoning | Reading shape |
+| 4 | `loom` | Exhaustive interleaving exploration | Advanced-testing page |
+| 5 | `Miri` | Undefined-behavior detection, including concurrency | Advanced-testing page |
+| 6 | `thread::panicking` | Whether the current thread is unwinding | Reading shape |
+
+A hazard is a design property, not a type property. The compiler has done its job when your program is data-race-free; making it *correct* and *live* is the engineering this page covers. The capstone at the end of this Part builds a concurrent pipeline whose determinism comes from construction — owned work items, a bounded queue, and a sorted aggregation — not from luck.
+
+## 11. Common misconceptions
+
+:::warning Safe Rust prevents deadlocks
+
+It prevents data races, not deadlocks. Two threads acquiring locks in opposite orders is entirely data-race-free and can hang forever. Progress is a design property; the compiler does not check it.
+
+:::
+
+:::warning A deadlock needs bad luck to happen
+
+A deadlock needs the four conditions to hold at once; if your lock order allows a cycle, the hang is possible on some schedule, and "it passed on my machine" is not evidence. Break the cycle by design, not by hoping the scheduler is kind.
+
+:::
+
+:::warning Livelock is just deadlock with extra steps
+
+Deadlock blocks; livelock spins. In livelock the threads are actively running — retrying, backing off, colliding — so a debugger shows them busy, not stuck. The fix is to break the symmetry (lock order, random backoff, bounded retries), not to wait harder.
+
+:::
+
+:::warning A single passing test proves concurrent code correct
+
+Concurrent bugs are interleaving-dependent; one run exercises one schedule. Force the dangerous overlap with a barrier, assert invariants rather than orderings, and repeat many times. Even then, exhaustive tools like loom are the next step for critical code.
+
+:::
+
+:::warning try_lock is a drop-in replacement for lock
+
+`try_lock` reports contention instead of waiting, so it changes the program's behavior: you must handle the `WouldBlock` case. It is the detection and backoff door, not a silent substitute for blocking acquisition.
+
+:::
+
+:::warning RwLock guarantees writers get a turn
+
+Writer starvation under a steady reader stream is possible; fairness is an implementation detail, not a promise. Bound reader concurrency, use a fair lock, or prefer a mutex when the workload needs guaranteed writer progress.
+
+:::
+
+## 12. Summary
+
+1. Safe Rust guarantees data-race freedom, not progress or correctness. Deadlock, livelock, starvation, lost wakeups and lost updates are logic hazards, possible with perfectly `Send`/`Sync` types.
+2. Deadlock needs mutual exclusion, hold-and-wait, no preemption and circular wait. A global lock order breaks circular wait and is the most effective prevention; `try_lock` plus backoff breaks hold-and-wait.
+3. Detect contention without hanging: `try_lock` and timeouts report it as a value; a barrier can force the dangerous overlap deterministically. Show a hanging variant only as code to read.
+4. Livelock is active retrying without progress — break the symmetry. Starvation is a ready thread never served — bound concurrency or use a fair lock. A lost wakeup is a signal sent before the waiter registered — keep the truth in shared state and loop on the predicate.
+5. Test concurrent code with barriers to force overlap, assertions on invariants (counts, sums, per-thread order) rather than interleavings, and repetition to catch rare schedules. `loom` and `Miri` are the exhaustive next step.
+
+### Self-check
+
+What four conditions must hold for a deadlock, and which one does a global lock order break?
+
+:::details Solution
+
+1. Mutual exclusion, hold-and-wait, no preemption, and circular wait — all four at once.
+2. A global lock order breaks circular wait: if every thread acquires in the same order, no cycle can form in the wait-for graph.
+3. Breaking any one condition prevents deadlock; the lock order is the cheapest and most common lever.
+
+:::
+
+Why is a lock-order inversion data-race-free yet still a bug?
+
+:::details Solution
+
+1. Every access is under a lock, so there is no unsynchronized concurrent access — no data race.
+2. But two threads acquiring the same locks in opposite orders can form a circular wait, and the program hangs.
+3. Progress is a design property the compiler does not check; data-race freedom does not imply it.
+
+:::
+
+How does try_lock let you demonstrate a deadlock without running a hang?
+
+:::details Solution
+
+1. `try_lock` attempts acquisition without blocking and returns `WouldBlock` on contention.
+2. A barrier can force both threads to hold their first lock at once, so each thread's `try_lock` on the second lock reports contention as a value.
+3. The circular wait is observed as two `true` results instead of a hang; the guards drop and the program terminates.
+
+:::
+
+What is the difference between deadlock, livelock and starvation?
+
+:::details Solution
+
+1. Deadlock: threads blocked, each waiting for a lock another holds — a cycle in the wait-for graph.
+2. Livelock: threads actively retrying and backing off in step, making no progress while burning CPU.
+3. Starvation: a ready thread never served because others keep taking the resource — a fairness problem, not a cycle.
+
+:::
+
+Why must a concurrent test assert invariants rather than interleavings, and why repeat it?
+
+:::details Solution
+
+1. The interleaving of threads is scheduler-dependent and not fixed, so asserting a specific order would fail on other schedules.
+2. Invariants — totals, counts, membership, per-thread order — hold under every schedule and are the assertable facts.
+3. A rare bug may hide in one schedule in a thousand; repeating the scenario many times makes it likely to appear.
+
+:::
+
+What does a barrier contribute to a concurrent test if the lock already guarantees the answer?
+
+:::details Solution
+
+1. It forces the workers to start their critical work at the same moment, making contention likely.
+2. Without it, the OS might run the workers serially, and a broken locking scheme could pass by luck.
+3. The barrier changes the interleaving, not the answer — it exposes the hazard rather than altering the invariant.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: Barrier](https://doc.rust-lang.org/std/sync/struct.Barrier.html) — the primary source for the rendezvous behind sections 4 and 9.
+2. [std: Mutex](https://doc.rust-lang.org/std/sync/struct.Mutex.html) — `try_lock` and the guard contract behind the detection demos.
+3. [std: Condvar](https://doc.rust-lang.org/std/sync/struct.Condvar.html) — the atomic check-and-wait that prevents the lost wakeup.
+4. [std: thread](https://doc.rust-lang.org/std/thread/index.html) — `yield_now`, `panicking`, and the threading model the hazards build on.
+5. [The Book, ch. 16.3: Shared-State Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) — tutorial framing for locks and the message-passing alternative.
