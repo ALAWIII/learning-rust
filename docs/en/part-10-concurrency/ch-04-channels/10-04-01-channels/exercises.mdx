@@ -1,0 +1,511 @@
+---
+title: "Exercises: Channels"
+description: Eight exercises on channel guarantees, send/recv/disconnect, try_recv states, multi-producer fan-in, the forgotten-sender hang, a SendError diagnosis, a channel worker pool, and a two-stage pipeline.
+page_id: 10.04.01 · exercises
+location: Part 10 · Concurrency → 4 · Channels
+tier: Intermediate
+Prerequisites: 10.04.01 lesson — Channels
+time: "~65 min"
+format: Code and prediction — every runnable program is complete; the hang is code to read
+---
+
+# Exercises: Channels
+
+Eight problems, rising difficulty: guarantees → send/recv/disconnect → `try_recv` states → multi-producer fan-in → the forgotten-sender hang → a `SendError` diagnosis → a channel worker pool → a two-stage pipeline.
+
+:::note How to work
+
+Type each runnable program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. One exercise shows a hanging program as **code to read — do not run**; it is never executed. No runnable program here hangs: every channel is disconnected by dropping its senders, and every worker is joined.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented contract, or the ownership rule):
+
+| # | Statement |
+| --- | --- |
+| 1 | `send` moves the value out of the sender |
+| 2 | An unbounded `channel`'s `send` blocks when the buffer is full |
+| 3 | The channel disconnects when any one sender drops |
+| 4 | `Receiver` is `Clone` |
+| 5 | A single sender's values arrive in the order sent |
+
+:::details Hint
+
+Two statements are about capacity and disconnect; three are about ownership, cloning, and order. Re-read sections 2, 3, 6 and 7 of the lesson.
+
+:::
+
+:::details Solution
+
+1. True. `send` transfers ownership into the channel; the sender cannot use the value afterward.
+2. False. An unbounded `channel` has no capacity limit, so `send` never blocks — it grows the buffer. `sync_channel(n)` is the bounded, blocking form.
+3. False. The channel disconnects only when every sender has dropped; one clone dropping leaves the others open.
+4. False. `Receiver` is not `Clone` and not `Sync` — `mpsc` is single-consumer.
+5. True. A single sender's values arrive in send order; only the interleaving between several senders is unspecified.
+
+Why it matters: every prediction below rests on the disconnect contract and the single-consumer rule.
+
+:::
+
+## Exercise 2 ★ — Send, receive, disconnect (syntax)
+
+Write a complete program: create a channel, spawn one worker that sends `7.0`, `21.5`, `-3.0` in order, receive the three values on the main thread with `recv` and print each, then join the worker. Acceptance — exact output:
+
+```text
+7
+21.5
+-3
+```
+
+:::details Hint
+
+Move the sender into the worker. `recv` returns `Result`; the single sender preserves order. Display prints `7.0` as `7`.
+
+:::
+
+:::details Solution
+
+Reasoning: one sender preserves order, and the receives run in a fixed loop on the main thread, so the output is deterministic. The worker's sender drops when it finishes, disconnecting the channel.
+
+Code:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).expect("receiver gone");
+        }
+    });
+    for _ in 0..3 {
+        let value = rx.recv().expect("sender gone");
+        println!("{value}");
+    }
+    handle.join().expect("worker panicked");
+}
+```
+
+Notes:
+
+1. `send` moves each value; the worker no longer owns it after sending.
+2. Display omits the trailing `.0`, so `7.0` prints as `7` and `-3.0` as `-3`.
+3. The output is guaranteed: one producer, fixed receive order.
+
+:::
+
+## Exercise 3 ★★ — Predict the try_recv states (prediction)
+
+Predict the output of this program, and state which results are temporary and which are permanent:
+
+```rust
+use std::sync::mpsc;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    println!("{:?}", rx.try_recv());
+    tx.send(7).expect("receiver gone");
+    println!("{:?}", rx.try_recv());
+    drop(tx);
+    println!("{:?}", rx.try_recv());
+    println!("{:?}", rx.recv());
+}
+```
+
+:::details Hint
+
+`try_recv` reports `Empty`, `Ok`, or `Disconnected`. Dropping the last sender disconnects the channel.
+
+:::
+
+:::details Solution
+
+Reasoning: the channel starts empty (`Empty`), holds 7 after the send (`Ok(7)`), and disconnects when `tx` drops (`Disconnected`). `recv` after disconnect returns `Err(RecvError)`.
+
+Expected output — guaranteed:
+
+```rust
+Err(Empty)
+Ok(7)
+Err(Disconnected)
+Err(RecvError)
+```
+
+Notes:
+
+1. `Empty` is temporary — a value may arrive later. `Disconnected` is permanent — every sender has dropped.
+2. The `Ok(7)` receive consumes the value; the buffer is then empty and disconnected.
+3. `recv` blocks until a value or disconnect; here it returns `Err(RecvError)` immediately because the channel is already disconnected.
+
+:::
+
+## Exercise 4 ★★ — Fan in and sort (code reading)
+
+Predict the output, then answer: why is `drop(tx)` necessary, and why sort the collected values?
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    let mut handles = Vec::new();
+    for chunk in [vec![7.0, 21.5], vec![-3.0]] {
+        let tx = tx.clone();
+        handles.push(thread::spawn(move || {
+            for value in chunk {
+                tx.send(value).expect("receiver gone");
+            }
+        }));
+    }
+    drop(tx);
+    let mut values = Vec::new();
+    for value in rx {
+        values.push(value);
+    }
+    values.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+    println!("{values:?}");
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+}
+```
+
+:::details Hint
+
+The channel disconnects only when every sender drops. The two workers may send in any interleaving.
+
+:::
+
+:::details Solution
+
+Reasoning: each worker sends its chunk; the arrival interleaving between the two workers is unspecified. Collecting into a vector and sorting with `total_cmp` makes the printed result deterministic. `drop(tx)` drops the original sender so the channel disconnects when the workers finish, letting `for value in rx` terminate.
+
+Expected output — guaranteed:
+
+```text
+[-3.0, 7.0, 21.5]
+```
+
+Notes:
+
+1. Without `drop(tx)`, the original sender would remain alive, the channel would never disconnect, and the loop would hang.
+2. The invariant is the set of values; sorting imposes a deterministic order afterward.
+3. `total_cmp` is the float total-order comparison — `f64` is not `Ord`, so `sort` alone would not compile.
+
+:::
+
+## Exercise 5 ★★★ — The loop that never ends (error diagnosis)
+
+This program is **code to read — do not run**; it hangs. Identify why, and give a fixed version that prints the three values and terminates.
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    let worker_tx = tx.clone();
+    let handle = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            worker_tx.send(value).expect("receiver gone");
+        }
+    });
+    for value in rx {
+        println!("{value}");
+    }
+    handle.join().expect("worker panicked");
+}
+```
+
+:::details Hint
+
+The worker's sender drops when the worker finishes, but the original `tx` is still alive in `main`. When does the channel disconnect?
+
+:::
+
+:::details Solution
+
+Reasoning: `for value in rx` iterates until the channel disconnects, which requires every sender to drop. The worker's clone drops when the worker finishes, but the original `tx` lives in `main` for the whole program. The channel never disconnects, so the loop blocks forever after the three values.
+
+Fix — drop the original sender before the loop:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    let worker_tx = tx.clone();
+    let handle = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            worker_tx.send(value).expect("receiver gone");
+        }
+    });
+    drop(tx);
+    for value in rx {
+        println!("{value}");
+    }
+    handle.join().expect("worker panicked");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+7
+21.5
+-3
+```
+
+Notes:
+
+1. Dropping `tx` leaves only the worker's clone; when the worker finishes, the last sender drops and the channel disconnects, ending the loop.
+2. This is the most common channel hang — always drop the original sender after cloning.
+3. An alternative is `for _ in 0..3 { rx.recv()... }`, receiving a known count instead of iterating to disconnect; both terminate.
+
+:::
+
+## Exercise 6 ★★★ — The send that fails (debugging)
+
+This program prints `send failed` instead of receiving the value. Explain why, and give a fixed version that prints `got 7`.
+
+```rust
+use std::sync::mpsc;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    drop(rx);
+    match tx.send(7) {
+        Ok(()) => println!("sent"),
+        Err(_) => println!("send failed"),
+    }
+}
+```
+
+:::details Hint
+
+The receiver was dropped before the send. What does `send` return when the receiver is gone?
+
+:::
+
+:::details Solution
+
+Reasoning: `drop(rx)` destroys the receiver, so the channel has no consumer. `send` returns `Err(SendError(7))` — the value is handed back because there is nowhere to deliver it. The program prints `send failed`.
+
+Fix — receive before dropping the receiver:
+
+```rust
+use std::sync::mpsc;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    tx.send(7).expect("receiver gone");
+    println!("got {}", rx.recv().expect("sender gone"));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+got 7
+```
+
+Notes:
+
+1. `SendError` carries the value back, so a failed send does not lose it — you can recover it from the error.
+2. The receiver must outlive the sends meant for it; dropping it early is the bug.
+3. In a threaded program, the same failure occurs if the consumer thread exits before the producer finishes — join order and sender lifetimes matter.
+
+:::
+
+## Exercise 7 ★★★ — A channel worker pool (abstraction)
+
+Design `fn parallel_sum(data: Vec<i32>, workers: usize) -> i64` using channels instead of `join` return values. Requirements:
+
+1. Clamp `workers` to at least 1; empty input returns 0 without spawning.
+2. Split the data into chunks; give each worker its own channel and its chunk.
+3. Each worker sums its chunk and sends the partial sum back; the main thread collects the partials in spawn order and folds them.
+
+Acceptance table:
+
+| # | Input | workers | Result |
+| --- | --- | --- | --- |
+| 1 | `1..=100` collected | 4 | 5050 |
+| 2 | empty vec | 4 | 0 |
+| 3 | `vec![7]` | 4 | 7 |
+| 4 | `1..=100` collected | 0 | 5050 |
+
+Several chunking policies are valid; document yours. Then answer: how does this differ from the `join`-based fan-in, and when would you prefer the channel version?
+
+:::details Hint
+
+A channel per worker keeps the single-consumer rule intact — each worker has its own receiver-less send channel back to you. Collect the partials in spawn order for a deterministic fold.
+
+:::
+
+:::details Solution
+
+Reasoning: each worker gets its own channel, so there is no shared receiver to violate the single-consumer rule. The main thread collects the partial sums in spawn order, making the fold deterministic. The edge cases mirror the `join` version: empty input returns before chunking, and the clamp turns 0 workers into 1.
+
+Code:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn parallel_sum(data: Vec<i32>, workers: usize) -> i64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let workers = workers.max(1);
+    let chunk_size = (data.len() + workers - 1) / workers;
+    let mut receivers = Vec::new();
+    let mut handles = Vec::new();
+    for chunk in data.chunks(chunk_size) {
+        let part = chunk.to_vec();
+        let (tx, rx) = mpsc::channel();
+        receivers.push(rx);
+        handles.push(thread::spawn(move || {
+            let mut sum: i64 = 0;
+            for value in part {
+                sum += i64::from(value);
+            }
+            tx.send(sum).expect("receiver gone");
+        }));
+    }
+    let mut total: i64 = 0;
+    for rx in receivers {
+        total += rx.recv().expect("worker gone");
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    total
+}
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    println!("{}", parallel_sum(data.clone(), 4));
+    println!("{}", parallel_sum(Vec::new(), 4));
+    println!("{}", parallel_sum(vec![7], 4));
+    println!("{}", parallel_sum(data, 0));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+5050
+0
+7
+5050
+```
+
+Notes:
+
+1. Each worker has its own channel back to the main thread, so the single-consumer rule is never violated; the partials are collected in spawn order.
+2. The difference from the `join` version: results travel through channels rather than `join` return values. Prefer the channel version when results stream incrementally or feed a further stage; prefer `join` when each worker produces exactly one final value.
+3. Valid variants: one shared channel with all workers sending partials (collect and sort, since arrival order is then unspecified); scoped threads borrowing the chunks instead of `to_vec()`. What is not valid: sharing one `Receiver` across workers.
+
+:::
+
+## Exercise 8 ★★★★ — A two-stage pipeline (integrated, open-ended)
+
+Build a pipeline over the canonical readings with three spawned stages and a final collection on the main thread. Stage 1 produces `7.0`, `21.5`, `-3.0`. Stage 2 doubles each value. Stage 3 keeps only the non-negative values. The main thread collects them, prints the kept vector, and prints their sum. Acceptance — exact output:
+
+```text
+[14.0, 43.0]
+total 57
+```
+
+Explain how each stage terminates, and why the result matches the sequential readings pipeline.
+
+:::details Hint
+
+Three channels connect the stages. Each stage loops over its receiver until it disconnects; when a stage finishes, its outgoing sender drops, disconnecting the next channel.
+
+:::
+
+:::details Solution
+
+Reasoning: each stage owns its receiver and its outgoing sender. When the producer finishes, its sender drops, ending stage 2's loop; stage 2 then finishes and drops its sender, ending stage 3's loop; stage 3 finishes and drops its sender, ending the main collection. The disconnect cascades down, so every loop terminates.
+
+Code:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx1, rx1) = mpsc::channel();
+    let (tx2, rx2) = mpsc::channel();
+    let (tx3, rx3) = mpsc::channel();
+
+    let producer = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            tx1.send(value).expect("stage gone");
+        }
+    });
+
+    let doubler = thread::spawn(move || {
+        for value in rx1 {
+            tx2.send(value * 2.0).expect("stage gone");
+        }
+    });
+
+    let filter = thread::spawn(move || {
+        for value in rx2 {
+            if value >= 0.0 {
+                tx3.send(value).expect("receiver gone");
+            }
+        }
+    });
+
+    let mut kept = Vec::new();
+    for value in rx3 {
+        kept.push(value);
+    }
+    println!("{kept:?}");
+    let total: f64 = kept.iter().sum();
+    println!("total {total}");
+
+    producer.join().expect("producer panicked");
+    doubler.join().expect("doubler panicked");
+    filter.join().expect("filter panicked");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+[14.0, 43.0]
+total 57
+```
+
+Notes:
+
+1. Each stage terminates when its incoming channel disconnects, which happens when the previous stage finishes and drops its sender. The cascade ends every loop without a timeout.
+2. The result matches the sequential readings pipeline — double then drop negatives gives `[14.0, 43.0]`, sum 57 — because each stage preserves order and the transformations are the same. Only the execution shape changed.
+3. Valid variants: a bounded `sync_channel` between stages for backpressure; combining the double and filter into one stage; tagging values with line numbers for a report. What is not valid: forgetting to drop a stage's sender (the next loop would hang), or sharing a receiver across stages.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate the channel's documented contracts from the ownership rules, and name each one's source;
+- [ ] send, receive, and disconnect a channel, and predict the printed values;
+- [ ] predict `try_recv`'s `Empty`, `Ok`, and `Disconnected` states and say which are permanent;
+- [ ] fan in from several producers, drop the original sender, and sort for a deterministic result;
+- [ ] diagnose the forgotten-sender hang and fix it by dropping the original;
+- [ ] debug a `SendError` down to a dropped receiver and recover the value;
+- [ ] build a channel worker pool that respects the single-consumer rule; and
+- [ ] build a two-stage pipeline whose disconnect cascade terminates every stage.

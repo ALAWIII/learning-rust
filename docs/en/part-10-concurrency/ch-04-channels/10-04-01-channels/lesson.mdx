@@ -1,0 +1,472 @@
+---
+title: Channels
+description: Message passing with std mpsc — ownership transfer through a queue, multi-producer fan-in, bounded backpressure, timeouts, and pipelines.
+page_id: 10.04.01
+location: Part 10 · Concurrency → 4 · Channels
+tier: Intermediate
+Prerequisites: 10.03.01 lesson — Send and Sync
+time: "~55 min lesson + ~65 min exercises"
+format: Code and traces — you run programs and predict which receives block, return, or disconnect
+---
+
+# Channels
+
+The shared-state pages gave you `Arc` and locks: many threads owning one value, taking turns to mutate it. That is the right tool when the point is one shared total or cache. But a great deal of concurrency is not sharing at all — it is *handing work along*: a producer reads lines, a worker parses them, a collector writes a report. Each stage owns its data, does its job, and passes the result to the next stage. `std::sync::mpsc` is the channel for that: a queue where sending **moves** a value out of the sender and receiving **moves** it into the receiver. No lock, no shared mutation — the ownership rules you already know, applied to a stream of values crossing threads. This is the message-passing alternative the shared-state page named, and it is often the cleaner design.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain how a channel transfers ownership, and why that avoids shared mutable state.
+2. Use `channel`, `send`, `recv`, and the disconnect-on-drop contract.
+3. Fan in from several producers with `Sender::clone`, and make the collected result deterministic.
+4. Choose among `recv`, `try_recv`, `iter`, and `recv_timeout`, and read their error types.
+5. Use `sync_channel` for backpressure, and say what a rendezvous channel is.
+6. Explain the single-consumer rule, and build a multi-stage pipeline from channels.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. Every output block is **guaranteed**: a single producer preserves order, and multi-producer results are collected and sorted before printing. The timeout demo uses a bounded wait, so nothing blocks forever. No program here hangs; every channel is disconnected by dropping its senders, and every worker is joined.
+
+:::
+
+## 1. Why shared state is not always the answer
+
+A mutex serializes access to one value. That is exactly right for a counter every worker bumps. But consider a pipeline: a reader produces lines, a parser turns them into entries, a reporter aggregates them. Modeling that as shared state means a shared queue behind a mutex, a condition variable to wake the consumer, and careful locking around every push and pop. You would be hand-building a queue — and the coordination page already warned that a channel is the tool that has the waiting built in.
+
+Channels invert the picture. Instead of many threads reaching into one value, each value has exactly one owner at a time, and the channel is the handoff point:
+
+1. **The sender owns the value until it sends.** `send` moves it into the channel; the sender can no longer use it.
+2. **The receiver owns it after it receives.** `recv` moves it out; no other thread ever held a reference to it.
+3. **Nothing is shared.** There is no location two threads write concurrently, so there is no data race to guard against — the ownership transfer *is* the synchronization.
+
+This is the "share memory by communicating" style Go popularized, and Rust's channels give it with ownership enforced: a sent value is gone from the sender, so you cannot accidentally keep using it. The cost is that a channel moves values rather than sharing them — if many threads genuinely need to read one value, `Arc` is still the tool. Channels shine when data flows in one direction through stages.
+
+## 2. Mental model: a queue with two ends
+
+A channel is a queue with a sending end and a receiving end. `std::sync::mpsc` stands for **multi-producer, single-consumer**: many senders, one receiver.
+
+```mermaid
+flowchart LR
+    P1["producer 1"] --> S1["Sender clone"]
+    P2["producer 2"] --> S2["Sender clone"]
+    S1 --> Q["channel queue, FIFO per sender"]
+    S2 --> Q
+    Q --> R["Receiver, single consumer"]
+    R --> C["consumer owns each value"]
+```
+
+Three facts shape the whole API:
+
+1. **Sending moves, receiving moves.** A value crosses the channel by ownership transfer, not by shared reference. The type sent must be `Send` — it travels to another thread.
+2. **The ends have lifetimes.** The channel stays open while at least one `Sender` exists. When every sender drops, the receiver drains any buffered values and then reports disconnect. When the receiver drops, sends fail.
+3. **Order is per-sender.** A single sender's values arrive in the order sent. With several senders, the interleaving between senders is not specified — collect and sort if you need a deterministic result.
+
+Here is the vocabulary, kept distinct from the release `Channel` of the toolchain page:
+
+| # | Term | Meaning |
+| --- | --- | --- |
+| 1 | `channel()` | Unbounded queue; `send` never blocks |
+| 2 | `sync_channel(n)` | Bounded queue of capacity `n`; `send` blocks when full |
+| 3 | `sync_channel(0)` | Rendezvous; `send` blocks until a receiver takes the value |
+| 4 | `Sender` / `SyncSender` | The sending end; cloneable for many producers |
+| 5 | `Receiver` | The receiving end; not cloneable, one consumer |
+
+## 3. Mechanics: send, recv, disconnect
+
+Program A sends the canonical readings one at a time and receives them on the main thread:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).expect("receiver gone");
+        }
+    });
+    for _ in 0..3 {
+        let value = rx.recv().expect("sender gone");
+        println!("{value}");
+    }
+    handle.join().expect("worker panicked");
+}
+```
+
+Expected output — guaranteed, because one sender preserves order and the receives run in a fixed loop on the main thread:
+
+```text
+7
+21.5
+-3
+```
+
+`mpsc::channel()` returns a `(Sender<T>, Receiver<T>)` pair. The `move` closure takes the sender to the worker; each `send` moves a value into the channel. `send` returns `Result<(), SendError<T>>` — the `Err` hands the value back if the receiver is gone. `recv` blocks until a value arrives or the channel disconnects, returning `Result<T, RecvError>`. The type sent here is `f64`, which is `Send`.
+
+The disconnect contract is the part learners miss. The channel stays open while any sender lives. When the worker finishes, its sender drops, and the channel disconnects. Program B shows the receiver's view of that lifecycle with `try_recv`, which never blocks:
+
+```rust
+use std::sync::mpsc;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    println!("empty: {:?}", rx.try_recv());
+    tx.send(7).expect("receiver gone");
+    println!("after send: {:?}", rx.try_recv());
+    drop(tx);
+    println!("after drop: {:?}", rx.try_recv());
+    println!("recv: {:?}", rx.recv());
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+empty: Err(Empty)
+after send: Ok(7)
+after drop: Err(Disconnected)
+recv: Err(RecvError)
+```
+
+`try_recv` reports three states: `Err(TryRecvError::Empty)` when nothing is buffered but the channel is still open, `Ok(value)` when a value is ready, and `Err(TryRecvError::Disconnected)` once every sender has dropped and the buffer is drained. `Empty` is temporary — a value may arrive later; `Disconnected` is permanent. `recv` after disconnect returns `Err(RecvError)`. The rule: **dropping the last sender is how a channel says "no more values."**
+
+## 4. Many producers, one consumer
+
+`Sender` is cloneable; each clone is another producer into the same queue. Program C fans in from two workers, each sending its own readings, and collects the result deterministically:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::channel();
+    let mut handles = Vec::new();
+    for chunk in [vec![7.0, 21.5], vec![-3.0]] {
+        let tx = tx.clone();
+        handles.push(thread::spawn(move || {
+            for value in chunk {
+                tx.send(value).expect("receiver gone");
+            }
+        }));
+    }
+    drop(tx);
+    let mut values = Vec::new();
+    for value in rx {
+        values.push(value);
+    }
+
+    values.sort_by(|a: &f64, b: &f64| a.total_cmp(b));
+    println!("{values:?}");
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+}
+```
+
+Expected output — guaranteed, because the values are collected and sorted before printing:
+
+```text
+[-3.0, 7.0, 21.5]
+```
+
+Two details make this work. First, `drop(tx)` drops the original sender after cloning — without it, one sender would always remain, the channel would never disconnect, and `for value in rx` would block forever. This is the most common channel hang, and Exercise 5 debugs it. Second, the two workers may send in any interleaving, so the raw arrival order is not deterministic; collecting into a vector and sorting with `total_cmp` (the float total-order comparison from the sorting page) makes the printed result deterministic regardless of the timetable. The invariant is the *set* of values; the order is imposed afterward.
+
+`for value in rx` is the receiver's iterator: it yields values until the channel disconnects, then stops. It is the cleanest way to drain a channel whose senders will all drop.
+
+## 5. The receiver's doors
+
+The receiver has four ways to ask for a value, each with a different blocking contract:
+
+| # | Door | Blocks? | Returns |
+| --- | --- | --- | --- |
+| 1 | `recv()` | until a value or disconnect | `Result<T, RecvError>` |
+| 2 | `try_recv()` | never | `Result<T, TryRecvError>` |
+| 3 | `recv_timeout(d)` | up to `d` | `Result<T, RecvTimeoutError>` |
+| 4 | `iter()` | per value, until disconnect | iterator of `T` |
+
+`try_recv` is the non-blocking poll — useful when the receiver has other work to do between checks. `recv_timeout` bounds the wait, reporting `RecvTimeoutError::Timeout` if the deadline passes with no value, or `Disconnected` if the channel closed. Program D waits on a channel no one sends to, so the timeout is guaranteed:
+
+```rust
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn main() {
+    let (_tx, rx) = mpsc::channel::<i32>();
+    match rx.recv_timeout(Duration::from_millis(50)) {
+        Ok(value) => println!("got {value}"),
+        Err(mpsc::RecvTimeoutError::Timeout) => println!("timed out"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => println!("disconnected"),
+    }
+}
+```
+
+Expected output — guaranteed, because nothing sends, so the wait always reaches its deadline:
+
+```text
+timed out
+```
+
+The sender is bound to `_tx` to keep it alive — a plain `_` would drop it immediately and disconnect the channel, giving `Disconnected` instead. Bounded waits are the no-hang door for this Part: a consumer that might wait forever can instead report a timeout and let the caller decide. `recv_timeout` is a ceiling, not a schedule — a value may arrive earlier, and the usual "check the result" discipline applies.
+
+## 6. Bounded channels and backpressure
+
+An unbounded `channel` grows without limit if the producer outruns the consumer — a memory hazard under load. `sync_channel(n)` caps the buffer at `n`: when it is full, `send` blocks until the receiver makes room. That blocking is **backpressure** — the channel slows the producer to the consumer's pace.
+
+Program E uses a capacity of one. The sender is a `SyncSender`, whose `send` blocks when the buffer is full:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).expect("receiver gone");
+        }
+    });
+    let mut values = Vec::new();
+    for value in rx {
+        values.push(value);
+    }
+    println!("{values:?}");
+    handle.join().expect("worker panicked");
+}
+```
+
+Expected output — guaranteed, because one sender preserves order:
+
+```text
+[7.0, 21.5, -3.0]
+```
+
+The worker may send the first value into the buffer, then blocks on the second until the main thread receives. The producer and consumer run in lockstep, bounded by the capacity. `sync_channel(0)` is the extreme: a **rendezvous** channel with no buffer, where `send` blocks until a receiver takes the value directly — a handoff, not a queue. Bounded channels are the default choice when you want the producer throttled; unbounded channels are for when you genuinely cannot block the producer and have bounded the total work some other way.
+
+## 7. The single-consumer rule
+
+`mpsc` is multi-producer, *single*-consumer: `Receiver` is not `Clone`, and it is not `Sync`. You cannot duplicate it, and you cannot share `&Receiver` across threads. This program tries to move it into two workers and is rejected:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (_tx, rx) = mpsc::channel::<i32>();
+    let handle = thread::spawn(move || {
+        println!("{:?}", rx.recv());
+    });
+    let handle2 = thread::spawn(move || {
+        println!("{:?}", rx.recv());
+    });
+    handle.join().expect("worker panicked");
+    handle2.join().expect("worker panicked");
+}
+```
+
+This does not compile. The first `move` closure takes ownership of `rx`, so the second closure's use of `rx` is a use-after-move — the ownership rule you know, not a special channel rule. Even sharing `&rx` across threads would fail, because `Receiver` is not `Sync`. The channel delivers each value to exactly one consumer; duplicating the receiver would let two threads take the same value, which the type system forbids.
+
+If you need several consumers, the standard patterns are: wrap the receiver in `Arc<Mutex<Receiver<T>>>` so workers take turns receiving (the lock serializes the handoff), or give each worker its own channel and distribute work explicitly. The multi-consumer channel is a different tool — crossbeam's MPMC channel, named in section 9 — not `std`'s `mpsc`. The `mpmc_channel` in `std` is still stabilizing and is excluded here.
+
+## 8. Pipelines
+
+Channels compose: a stage receives from one channel, transforms, and sends to the next. Program F is a two-stage pipeline over the canonical readings — double every value, then keep the non-negative ones:
+
+```rust
+use std::sync::mpsc;
+use std::thread;
+
+fn main() {
+    let (tx1, rx1) = mpsc::channel();
+    let (tx2, rx2) = mpsc::channel();
+    let (tx3, rx3) = mpsc::channel();
+
+    let producer = thread::spawn(move || {
+        for value in [7.0, 21.5, -3.0] {
+            tx1.send(value).expect("stage gone");
+        }
+    });
+
+    let doubler = thread::spawn(move || {
+        for value in rx1 {
+            tx2.send(value * 2.0).expect("stage gone");
+        }
+    });
+
+    let filter = thread::spawn(move || {
+        for value in rx2 {
+            if value >= 0.0 {
+                tx3.send(value).expect("receiver gone");
+            }
+        }
+    });
+
+    let mut kept = Vec::new();
+    for value in rx3 {
+        kept.push(value);
+    }
+    println!("{kept:?}");
+    let total: f64 = kept.iter().sum();
+    println!("total {total}");
+
+    producer.join().expect("producer panicked");
+    doubler.join().expect("doubler panicked");
+    filter.join().expect("filter panicked");
+}
+```
+
+Expected output — guaranteed, because each stage has one producer and preserves order:
+
+```text
+[14.0, 43.0]
+total 57
+```
+
+Each stage owns its receiver and its outgoing sender. When the producer finishes, `tx1` drops, so the doubler's `for value in rx1` ends and the doubler finishes, dropping `tx2`; that ends the filter, which drops `tx3`; that ends the main thread's collection. The disconnect cascades down the pipeline, and every loop terminates. This is the P5 readings pipeline's result — count 2, total 57 — rebuilt as concurrent stages instead of sequential plugin calls. The values are the same; only the execution shape changed. Capstone 2 builds exactly this pattern into the log analyzer.
+
+## 9. Engineering notes
+
+Choosing channels versus shared state:
+
+| # | Situation | Reach for | Why |
+| --- | --- | --- | --- |
+| 1 | data flows one way through stages | channel | ownership transfer, no lock |
+| 2 | many threads read one value | `Arc<T>` | shared read, no handoff |
+| 3 | many threads mutate one total | `Arc<Mutex<T>>` | one shared location |
+| 4 | producer must be throttled | `sync_channel(n)` | backpressure |
+| 5 | several consumers | crossbeam MPMC or `Arc<Mutex<Receiver>>` | `mpsc` has one consumer |
+
+Habits worth keeping:
+
+1. **Drop every sender when done.** The channel disconnects only when all senders drop. A forgotten original sender is the classic hang — drop it explicitly after cloning.
+2. **Bound the queue when the producer can outrun the consumer.** An unbounded channel under load grows until memory runs out; `sync_channel` applies backpressure.
+3. **Make multi-producer results deterministic by collecting and sorting**, or by tagging each value with its source and reordering. Never assert an arrival interleaving.
+4. **Send owned values.** A sent value is moved; if the sender still needs it, clone before sending. Channels transfer ownership, they do not lend.
+
+Reading shapes — named here, not demonstrated:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | crossbeam `channel` | Multi-producer multi-consumer channels | Reading shape |
+| 2 | crossbeam `select` | Wait on several channel operations at once | Reading shape |
+| 3 | `Sender::sync_channel` rendezvous | Zero-capacity handoff | Described here |
+| 4 | `recv_timeout` on a bounded channel | Bounded wait with backpressure | Combines sections 5 and 6 |
+
+crossbeam's channel is MPMC — many consumers may receive from one channel — and its `select` lets a thread wait on several channels at once, taking whichever is ready first. Both are reading shapes here; the precise API is verified when a page uses them. `std`'s answer to multiple consumers is the `Arc<Mutex<Receiver>>` pattern or a channel per worker. Async channels, which work across `await` points, belong to the async Part.
+
+## 10. Common misconceptions
+
+:::warning A channel shares a value between threads
+
+It transfers ownership. `send` moves the value out of the sender; `recv` moves it into the receiver. The sender cannot use it afterward. If you need many threads to read one value, that is `Arc`, not a channel.
+
+:::
+
+:::warning An unbounded channel's send blocks when it is full
+
+An unbounded `channel` has no capacity limit, so `send` never blocks — it grows the buffer. That is a memory hazard under load, not backpressure. Use `sync_channel(n)` when you want the producer throttled.
+
+:::
+
+:::warning Dropping one sender clone disconnects the channel
+
+The channel stays open while any sender lives. It disconnects only when every sender — including the original — has dropped. Forgetting to drop the original after cloning is the classic hang.
+
+:::
+
+:::warning try_recv returning Empty means the channel is closed
+
+`Empty` means nothing is buffered right now, but a value may arrive later. `Disconnected` means every sender has dropped and the buffer is drained — permanent. Check which one you got.
+
+:::
+
+:::warning You can clone a Receiver for several consumers
+
+`Receiver` is not `Clone` and not `Sync`: `mpsc` is single-consumer. For several consumers, use `Arc<Mutex<Receiver>>` or a channel per worker, or crossbeam's MPMC channel.
+
+:::
+
+:::warning Messages from several senders arrive in a fixed order
+
+A single sender's values arrive in send order. With several senders, the interleaving between them is unspecified. Collect and sort, or tag and reorder, when you need a deterministic result.
+
+:::
+
+## 11. Summary
+
+1. A channel transfers ownership: `send` moves a value in, `recv` moves it out. No shared location, no lock — the transfer is the synchronization. The sent type must be `Send`.
+2. `mpsc` is multi-producer, single-consumer. `Sender` is cloneable; `Receiver` is not `Clone` and not `Sync`. The channel disconnects when every sender drops; the receiver drains buffered values then reports disconnect.
+3. `recv` blocks; `try_recv` polls (`Empty` vs `Disconnected`); `recv_timeout` bounds the wait; `iter` drains until disconnect. Dropping the last sender is how a channel says "no more values."
+4. `sync_channel(n)` bounds the buffer and applies backpressure; `sync_channel(0)` is a rendezvous handoff. Unbounded channels never block on send and can grow without limit.
+5. Multi-producer arrival order is unspecified; collect and sort for a deterministic result. Pipelines compose channels stage by stage, and the disconnect cascades down to terminate every loop.
+
+### Self-check
+
+What does `send` do to the sender's value, and what does `SendError` give back?
+
+:::details Solution
+
+1. `send` moves the value into the channel; the sender can no longer use it.
+2. If the receiver has dropped, `send` returns `Err(SendError(value))`, handing the value back so it is not lost.
+3. The transfer is ownership, not sharing — that is why no lock is needed.
+
+:::
+
+Why must you drop the original sender after cloning it for several producers?
+
+:::details Solution
+
+1. The channel disconnects only when every sender has dropped.
+2. The original sender is still alive after cloning, so without dropping it the channel never disconnects.
+3. A receiver loop like `for value in rx` would then block forever — the classic channel hang.
+
+:::
+
+What is the difference between try_recv's Empty and Disconnected?
+
+:::details Solution
+
+1. `Empty`: nothing is buffered now, but the channel is still open — a value may arrive later.
+2. `Disconnected`: every sender has dropped and the buffer is drained — permanent, no more values.
+3. `Empty` is a reason to try again later; `Disconnected` is a reason to stop.
+
+:::
+
+What does sync_channel(0) do, and how is it different from sync_channel(1)?
+
+:::details Solution
+
+1. `sync_channel(0)` is a rendezvous: no buffer, so `send` blocks until a receiver takes the value directly.
+2. `sync_channel(1)` buffers one value: the sender can place one value and proceed, blocking only when the buffer is full.
+3. Both apply backpressure; the rendezvous is the strictest handoff.
+
+:::
+
+Why can't two threads receive from the same mpsc Receiver?
+
+:::details Solution
+
+1. `Receiver` is not `Clone`, so you cannot duplicate it, and not `Sync`, so you cannot share `&Receiver` across threads.
+2. Moving it into one thread leaves nothing for a second — a use-after-move.
+3. For several consumers, use `Arc<Mutex<Receiver>>`, a channel per worker, or crossbeam's MPMC channel.
+
+:::
+
+How do you make a multi-producer program's output deterministic?
+
+:::details Solution
+
+1. The arrival interleaving between senders is unspecified, so do not assert it.
+2. Collect the values into a vector and sort before printing, or tag each value with its source and reorder.
+3. The invariant is the set of values; the order is imposed afterward, as in the sorted fan-in example.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: sync::mpsc](https://doc.rust-lang.org/std/sync/mpsc/index.html) — the primary source: the channel constructors, the sending and receiving ends, and the disconnect contract.
+2. [std: Sender](https://doc.rust-lang.org/std/sync/mpsc/struct.Sender.html) — `send`, cloning, and `SendError` behind sections 3 and 4.
+3. [std: Receiver](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html) — `recv`, `try_recv`, `recv_timeout`, `iter`, and the single-consumer rule.
+4. [std: SyncSender](https://doc.rust-lang.org/std/sync/mpsc/struct.SyncSender.html) — the bounded sending end and backpressure behind section 6.
+5. [The Book, ch. 16.2: Message Passing](https://doc.rust-lang.org/book/ch16-02-message-passing.html) — tutorial framing for channels and ownership transfer.
