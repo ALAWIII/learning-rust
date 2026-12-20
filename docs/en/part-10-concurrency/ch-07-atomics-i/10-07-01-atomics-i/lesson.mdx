@@ -1,0 +1,511 @@
+---
+title: Atomics I
+description: Hardware-supported indivisible operations — atomic types, fetch-and-modify, compare-exchange and the CAS loop, and a first look at memory ordering.
+page_id: 10.07.01
+location: Part 10 · Concurrency → 7 · Atomics I
+tier: Intermediate
+Prerequisites: 10.06.01 lesson — Data Parallelism
+time: "~55 min lesson + ~65 min exercises"
+format: Code and traces — you run programs and predict which operations are indivisible
+---
+
+# Atomics I
+
+A mutex protects a value by making threads take turns: one holds the lock, the others wait. That is the right tool when several fields must change together, or when a critical section spans many steps. But for a single counter or a single flag, a lock is heavier than the job. An atomic is the lighter door: a value the hardware can read-modify-write in one indivisible step, with no lock and no waiting. `std::sync::atomic` gives you these types, and the ownership rules you already know still apply — an atomic is interior mutability through `&self`, `Send` and `Sync` because the hardware guarantees the indivisibility. This page is the practical first layer: the types, the fetch-and-modify operations, compare-exchange and the CAS loop, and enough ordering vocabulary to use them correctly. The full memory model — reordering proofs, spinlocks, lock-free structures — is a later, advanced page; here you get the tools and the discipline.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what an atomic operation guarantees (indivisibility per location) and what it does not (whole-algorithm atomicity).
+2. Use `AtomicUsize` and `AtomicBool` with `load`, `store`, `swap`, and the `fetch_*` family, reading their return values correctly.
+3. Order operations with `SeqCst` by default, and explain `Relaxed`, `Acquire`, and `Release` conceptually.
+4. Use `compare_exchange` and `compare_exchange_weak`, and write the CAS loop that retries on contention.
+5. Explain the Release/Acquire pairing and what it guarantees about visibility.
+6. Say when an atomic beats a lock, when it cannot replace one, and name `fence` as the advanced door.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with `cargo run` — the only command reminder on this page. Every output block is **guaranteed**: counters are read after all workers join, and the ordering demos are single-threaded so their prints are fixed. No program here hangs; the CAS loops retry only on contention, and every worker is joined. The full memory-ordering model is deliberately out of scope — this page uses `SeqCst` for the shared counters and explains the weaker orderings conceptually.
+
+:::
+
+## 1. Why a lock is sometimes too much
+
+The shared-state page's counter used `Arc<Mutex<i32>>`: every increment locked, added, and unlocked. Correct, and the right shape when the counter is part of a larger invariant. But consider what the lock costs for a single integer:
+
+1. **A lock acquisition and release** per increment, even when no other thread is contending.
+2. **Blocking under contention** — a thread that cannot take the lock is put to sleep and woken later, an OS round-trip.
+3. **A wrapper type** (`Mutex`) around the value, and a guard to manage.
+
+For one machine word, the hardware already has a cheaper answer: an instruction that reads, modifies, and writes the word as one indivisible step, so no other core can observe a half-done update. That is an atomic operation. `AtomicUsize` exposes it. There is no lock, no guard, no sleeping — just the instruction, and the guarantee that concurrent increments never lose an update.
+
+The trade-off is scope. An atomic protects *one location* for *one operation*. It cannot make two fields change together, and it cannot span a multi-step critical section. When you need that, you are back to a mutex. The engineering note in section 10 draws the line; the rest of this page is the atomic side of it.
+
+## 2. Mental model: indivisible per location, not per algorithm
+
+An atomic operation is one the hardware performs so that no other thread sees an intermediate state of *that location*. Three consequences shape everything:
+
+1. **Indivisibility is per location.** `fetch_add` on one `AtomicUsize` cannot interleave with another `fetch_add` on the same atomic. But two *separate* atomics have no joint atomicity — updating both is not one atomic step.
+2. **It is interior mutability.** Every atomic method takes `&self`, not `&mut self`. You mutate through a shared reference, because the hardware, not the borrow checker, enforces the exclusion. This is the same shape as `Cell` and `Mutex`, with the enforcement moved to the CPU.
+3. **It is `Send` and `Sync`.** The atomic types are safe to share across threads precisely because their operations are indivisible. That is why you can put an `AtomicUsize` in an `Arc` and hand clones to workers, with no `Mutex` around it.
+
+Here is the contrast with the lock-based counter:
+
+| # | Aspect | `Arc<Mutex<i32>>` | `Arc<AtomicUsize>` |
+| --- | --- | --- | --- |
+| 1 | Exclusion | runtime lock, blocks | hardware instruction |
+| 2 | Granularity | any critical section | one location, one op |
+| 3 | Guard | yes, RAII release | none |
+| 4 | Contention | loser sleeps | instruction retries or waits briefly |
+| 5 | Multi-field invariant | yes | no |
+| 6 | `Send`/`Sync` | via the lock | built in |
+
+The last two rows are the decision boundary. If you need several fields to change together, or a read-modify-write that spans more than one hardware operation, use a lock. If it is one word and one operation, an atomic is the lighter tool.
+
+## 3. Mechanics: load, store, swap
+
+Program A is the canonical shared counter, rebuilt with an atomic instead of a mutex:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed, because every increment is indivisible and the print runs after all joins:
+
+```text
+total 15
+```
+
+Compare this with the mutex version: no `lock()`, no guard, no `Mutex` wrapper. `fetch_add(1, Ordering::SeqCst)` adds one and returns the *previous* value, indivisibly. Three workers times five increments is fifteen, exact, because no two increments can interleave. The `Arc` shares ownership; the atomic provides the exclusion.
+
+The basic doors, shown single-threaded so the prints are fixed:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let value = AtomicUsize::new(7);
+    println!("{}", value.load(Ordering::SeqCst));
+    value.store(21, Ordering::SeqCst);
+    println!("{}", value.load(Ordering::SeqCst));
+    let old = value.swap(42, Ordering::SeqCst);
+    println!("old {old}");
+    println!("now {}", value.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+7
+21
+old 21
+now 42
+```
+
+`load` reads, `store` writes, `swap` writes and returns the previous value. Each takes an `Ordering` argument — the memory-ordering parameter section 5 explains. For now, `SeqCst` is the default you use when you do not yet have a reason to weaken it. Note that every method takes `&self`: the `value` binding is not `mut`, yet the atomic mutates. That is interior mutability, enforced by the hardware.
+
+## 4. The fetch-and-modify family
+
+Beyond `fetch_add`, the atomics expose a family of read-modify-write operations, each returning the previous value:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let value = AtomicUsize::new(7);
+    println!("add {}", value.fetch_add(3, Ordering::SeqCst));
+    println!("sub {}", value.fetch_sub(2, Ordering::SeqCst));
+    println!("max {}", value.fetch_max(20, Ordering::SeqCst));
+    println!("min {}", value.fetch_min(5, Ordering::SeqCst));
+    println!("now {}", value.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+add 7
+sub 10
+max 8
+min 20
+now 5
+```
+
+Walk the values: start 7; `fetch_add(3)` returns 7 and leaves 10; `fetch_sub(2)` returns 10 and leaves 8; `fetch_max(20)` returns 8 and leaves 20; `fetch_min(5)` returns 20 and leaves 5. Every `fetch_*` returns the value *before* the operation — a common source of off-by-one confusion. The bitwise variants (`fetch_and`, `fetch_or`, `fetch_xor`) and `fetch_nand` follow the same shape.
+
+One caution: `fetch_add` and `fetch_sub` wrap on overflow — they do not panic, even in debug builds. This is defined two's-complement wrapping, the same as the `wrapping_*` integer methods, not the checked arithmetic from the scalars page. If overflow is a bug in your domain, you must detect it yourself (a CAS loop that checks before committing, section 6).
+
+`AtomicBool` is the flag counterpart, with `load`, `store`, `swap`, and the logical fetch operations:
+
+```rust
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn main() {
+    let ready = AtomicBool::new(false);
+    println!("{}", ready.load(Ordering::SeqCst));
+    ready.store(true, Ordering::SeqCst);
+    println!("{}", ready.load(Ordering::SeqCst));
+    let old = ready.swap(false, Ordering::SeqCst);
+    println!("old {old}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+false
+true
+old true
+```
+
+A flag is the simplest cross-thread signal: one thread stores `true`, another loads it. But a flag alone does not order *other* memory operations — that is what the ordering argument is for, and it is the next section.
+
+## 5. Ordering: the ladder from Relaxed to SeqCst
+
+Every atomic operation takes an `Ordering`. This is the part learners find hardest, and the part this page keeps deliberately shallow: the full model is the advanced atomics page. Here is the working vocabulary:
+
+| # | Ordering | What it guarantees | Use for |
+| --- | --- | --- | --- |
+| 1 | `Relaxed` | atomicity on this location only; no ordering vs other ops | independent counters |
+| 2 | `Acquire` | on a load: later ops cannot move before it | reading a "ready" flag |
+| 3 | `Release` | on a store: earlier ops cannot move after it | publishing data with a flag |
+| 4 | `AcqRel` | both, for read-modify-write | a CAS that both reads and publishes |
+| 5 | `SeqCst` | a single total order across all SeqCst ops | the safe default |
+
+The key idea: atomicity and ordering are *separate*. `Relaxed` still guarantees the operation is indivisible — a `Relaxed` counter never loses an increment — but it says nothing about the order of *other* memory operations relative to it. `Acquire` and `Release` add ordering: a Release store publishes everything written before it, and an Acquire load that reads that stored value sees everything the producer wrote before the store. That pairing is the next section's demo.
+
+`SeqCst` (sequentially consistent) is the strongest and the default: all `SeqCst` operations appear in one global order that every thread agrees on. It is the easiest to reason about and the one to use until measurement or a specific algorithm gives you a reason to weaken it. Weaker orderings can be faster on some architectures, but reasoning about them correctly is the advanced page's job — getting it wrong produces bugs that appear only on some hardware.
+
+The honest summary for this page: use `SeqCst` for shared counters and flags; understand that `Relaxed` is atomic-but-unordered; and know that `Acquire`/`Release` pair to publish data. The proofs, the reordering examples, and the lock-free algorithms come later.
+
+## 6. The Release/Acquire pairing
+
+The classic use of weaker orderings: publish a payload with a ready flag. The producer writes the payload, then stores the flag with `Release`; the consumer loads the flag with `Acquire`, and if it sees `true`, reads the payload. The pairing guarantees the consumer sees the payload.
+
+Program B shows the mechanics single-threaded, so the output is fixed:
+
+```rust
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn main() {
+    let payload = AtomicUsize::new(0);
+    let ready = AtomicBool::new(false);
+
+    payload.store(42, Ordering::Relaxed);
+    ready.store(true, Ordering::Release);
+
+    if ready.load(Ordering::Acquire) {
+        println!("payload {}", payload.load(Ordering::Relaxed));
+    }
+    println!("ready {}", ready.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+payload 42
+ready true
+```
+
+The guarantee, stated precisely: when the consumer's `Acquire` load of `ready` reads the value written by the producer's `Release` store, everything the producer wrote *before* the Release store (the payload) is visible to the consumer *after* the Acquire load. That is why the payload load can be `Relaxed` — the ordering is carried by the flag's Release/Acquire pair, not by the payload itself.
+
+Across threads, the consumer would spin on the Acquire load until it sees `true`. **Bound that spin** — a `for` loop with a maximum iteration count, or a yield per iteration — so the program cannot hang if the producer is delayed. The single-threaded version above avoids the spin entirely while showing the same pairing. The full justification of *why* Release/Acquire suffices, and when you need `SeqCst` instead, is the advanced page; here you have the pattern and the rule that the flag carries the ordering.
+
+## 7. compare_exchange and the CAS loop
+
+`compare_exchange` is the conditional write: "if the value is still what I expect, replace it; otherwise tell me what it actually is." It is the building block of every lock-free algorithm, and the one operation you must loop around:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                loop {
+                    let current = counter.load(Ordering::SeqCst);
+                    match counter.compare_exchange(
+                        current,
+                        current + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed, because each increment commits only when the value is unchanged, and the print runs after all joins:
+
+```text
+total 15
+```
+
+This is the CAS loop — compare-and-swap. Read the current value, compute the new one, and attempt the exchange. If no other thread changed the value in between, the exchange succeeds (`Ok`) and the loop breaks. If another thread did change it, the exchange fails (`Err`) and the loop retries with the fresh value. The result is the same exact counter as `fetch_add`, built from the conditional primitive.
+
+```mermaid
+flowchart TB
+    L["load current value"] --> C["compute new value"]
+    C --> X["compare_exchange current to new"]
+    X --> D{"still current?"}
+    D -->|"yes, Ok"| OK["committed, exit loop"]
+    D -->|"no, Err"| L
+```
+
+`compare_exchange` takes two orderings: one for the success path (the read-modify-write) and one for the failure path (the load that reports the actual value). Here both are `SeqCst`. The `Err` carries the actual current value, so you can retry without a separate load — the loop above re-loads for clarity, but using the `Err` value directly is the tighter form.
+
+Why loop? Because between your load and your exchange, another thread may have changed the value. The exchange detects that and refuses; the loop retries. This is optimistic concurrency: assume no contention, verify, retry on conflict. It is the opposite of a lock's pessimism, and it is why CAS-based code never blocks — but it can retry many times under heavy contention.
+
+## 8. compare_exchange_weak and fences
+
+`compare_exchange_weak` is the variant that may fail *spuriously* — even when the value is unchanged — on some architectures. In exchange, it can be cheaper on those platforms. The rule: **always use it inside a loop**, because a spurious failure is just another retry:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                let mut current = counter.load(Ordering::SeqCst);
+                loop {
+                    match counter.compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 15
+```
+
+This is the tighter CAS loop: on `Err(actual)`, it uses the reported value directly instead of re-loading. The weak variant's spurious failures are absorbed by the loop, so the final count is still exact. Use `compare_exchange` when a single attempt must be definitive (rare); use `compare_exchange_weak` in a loop (the common case).
+
+`fence` is the standalone ordering primitive: it orders memory operations without being attached to a particular atomic. A `Release` fence before a store, paired with an `Acquire` fence after a load, can establish the same visibility as the Release/Acquire flag pairing, when attaching the ordering to the atomic itself is inconvenient. Program C shows the calls single-threaded:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
+
+fn main() {
+    let value = AtomicUsize::new(0);
+    value.store(42, Ordering::Relaxed);
+    fence(Ordering::Release);
+    fence(Ordering::Acquire);
+    println!("{}", value.load(Ordering::Relaxed));
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+42
+```
+
+The fences are no-ops for this single-threaded print; their purpose is cross-thread ordering, and reasoning about them correctly is squarely the advanced page's job. This page names `fence` so you recognize it, demonstrates the call shape, and defers the model. Do not reach for fences before you understand the Release/Acquire pairing they generalize.
+
+## 9. Engineering notes
+
+Choosing atomics versus locks:
+
+| # | Situation | Reach for | Why |
+| --- | --- | --- | --- |
+| 1 | one counter or flag | atomic | one hardware op, no lock |
+| 2 | several fields changing together | `Mutex` | atomics have no joint atomicity |
+| 3 | a multi-step critical section | `Mutex` | one atomic op cannot span it |
+| 4 | a read-modify-write with a check | CAS loop | conditional commit |
+| 5 | a wait-for-condition | `Condvar` or channel | atomics do not wait |
+
+Habits worth keeping:
+
+1. **Default to `SeqCst`.** It is the easiest to reason about and correct by construction. Weaken an ordering only with a specific reason and the advanced model in hand.
+2. **Remember `fetch_*` returns the previous value.** Off-by-one bugs here are common; read the return-value contract before using the result.
+3. **`fetch_add` wraps on overflow.** It does not panic. If overflow is a domain bug, detect it in a CAS loop that checks before committing.
+4. **Bound every CAS loop's contention story.** A CAS loop never blocks, but under heavy contention it can retry many times. If retries become the bottleneck, shard the counter or use a lock.
+5. **Atomics are `Send`/`Sync` and take `&self`.** Share them through `Arc` directly; no `Mutex` wrapper is needed for a single atomic value.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `AtomicIsize`, `AtomicU8`…`AtomicU64`, `AtomicI8`…`AtomicI64` | The other integer widths | Same API as `AtomicUsize` |
+| 2 | `AtomicPtr<T>` | An atomic raw pointer | Part 13 (raw pointers) |
+| 3 | `fetch_update` | A CAS-loop convenience taking a closure | Reading shape |
+| 4 | `Ordering::AcqRel` | Both acquire and release for RMW | Reading shape |
+| 5 | `fence` | Standalone ordering | Introduced here; model at the advanced page |
+| 6 | spinlocks, lock-free structures | Built from CAS | Advanced atomics page |
+
+The advanced atomics page owns the full memory model: the reordering examples, the happens-before proofs, spinlocks built from CAS, and the lock-free data structures. This page gives you the tools and the discipline to use them correctly at the `SeqCst` level; the model that justifies the weaker orderings is deliberately deferred.
+
+## 10. Common misconceptions
+
+:::warning An atomic makes my whole algorithm atomic
+
+It makes one operation on one location indivisible. Two separate atomics have no joint atomicity, and a load-then-store is two operations with a gap between them. For a multi-step invariant, use a lock or a CAS loop that commits conditionally.
+
+:::
+
+:::warning Relaxed means the operation is not atomic
+
+`Relaxed` still guarantees indivisibility on that location — a `Relaxed` counter never loses an increment. What it drops is ordering relative to *other* operations. Atomicity and ordering are separate axes.
+
+:::
+
+:::warning compare_exchange_weak is just a slower compare_exchange
+
+It can fail spuriously even when the value is unchanged, on some architectures, in exchange for being cheaper there. It must be used in a loop, where a spurious failure is just another retry. Used once, it is a bug.
+
+:::
+
+:::warning SeqCst is always required
+
+It is the safe default and the easiest to reason about, but many correct algorithms use weaker orderings. Use `SeqCst` until you have a specific reason and the model to justify weakening it; do not assume it is the only correct choice.
+
+:::
+
+:::warning fetch_add returns the new value
+
+It returns the previous value. Every `fetch_*` operation does. If you need the new value, add it yourself or load afterward — but know which one the API hands you.
+
+:::
+
+:::warning A CAS loop is lock-free, so it cannot be slow
+
+It never blocks, but under heavy contention it can retry many times, burning CPU. "Lock-free" is a progress guarantee, not a speed guarantee. If retries dominate, shard the state or use a lock.
+
+:::
+
+## 11. Summary
+
+1. An atomic operation is indivisible per location, enforced by hardware, taking `&self` — interior mutability that is `Send`/`Sync`. It protects one word for one operation, not a multi-field invariant.
+2. `load`, `store`, `swap` read, write, and exchange; the `fetch_*` family reads-modifies-writes and returns the previous value. `fetch_add`/`fetch_sub` wrap on overflow; they do not panic.
+3. Ordering is separate from atomicity. `Relaxed` is atomic-but-unordered; `Acquire`/`Release` pair to publish data; `SeqCst` gives one global order and is the safe default. The full model is the advanced page.
+4. The Release/Acquire pairing guarantees that a consumer reading the flag sees the payload written before the Release store. The flag carries the ordering; the payload can be `Relaxed`.
+5. `compare_exchange` conditionally writes and reports the actual value on failure; the CAS loop retries on contention. `compare_exchange_weak` may fail spuriously and must be looped. `fence` is the standalone ordering primitive, named here and deferred.
+6. Atomics beat locks for single counters and flags; locks win for multi-field invariants and multi-step sections. A CAS loop never blocks but can retry heavily under contention.
+
+### Self-check
+
+What does an atomic operation guarantee, and what does it leave to you?
+
+:::details Solution
+
+1. Indivisibility on one location: no other thread sees an intermediate state of that word during the operation.
+2. It does not give joint atomicity across two atomics, and it does not span a multi-step critical section.
+3. For a multi-field invariant or a load-then-store gap, use a lock or a conditional CAS loop.
+
+:::
+
+What does fetch_add return, and what happens on overflow?
+
+:::details Solution
+
+1. It returns the value before the addition, not the new value.
+2. On overflow it wraps (two's complement), it does not panic — even in debug builds.
+3. If overflow is a domain bug, detect it yourself, e.g. in a CAS loop that checks before committing.
+
+:::
+
+What is the difference between Relaxed and SeqCst?
+
+:::details Solution
+
+1. Both guarantee the operation is indivisible on its location.
+2. `Relaxed` adds no ordering relative to other memory operations; `SeqCst` places all SeqCst operations in one global order every thread agrees on.
+3. Use `SeqCst` by default; `Relaxed` is for independent counters where ordering does not matter.
+
+:::
+
+What does the Release/Acquire pairing guarantee?
+
+:::details Solution
+
+1. When an Acquire load reads the value written by a Release store, everything written before the Release store is visible after the Acquire load.
+2. The producer writes the payload, then stores the flag with Release; the consumer loads the flag with Acquire, then reads the payload.
+3. The flag carries the ordering, so the payload itself can use Relaxed.
+
+:::
+
+Why must compare_exchange_weak be used in a loop?
+
+:::details Solution
+
+1. It may fail spuriously — even when the value is unchanged — on some architectures.
+2. In a loop, a spurious failure is just another retry, so the algorithm stays correct.
+3. Used once, a spurious failure would be mistaken for contention and the update lost.
+
+:::
+
+When can an atomic not replace a mutex?
+
+:::details Solution
+
+1. When several fields must change together — atomics have no joint atomicity across locations.
+2. When a critical section spans multiple steps — one atomic operation cannot cover it.
+3. When a thread must wait for a condition — atomics do not wait; use a Condvar or a channel.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: sync::atomic](https://doc.rust-lang.org/std/sync/atomic/index.html) — the primary source: the atomic types, the operations, and the ordering documentation.
+2. [std: AtomicUsize](https://doc.rust-lang.org/std/sync/atomic/struct.AtomicUsize.html) — `load`, `store`, `swap`, the `fetch_*` family, and `compare_exchange`.
+3. [std: Ordering](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html) — the ordering variants and their documented guarantees.
+4. [std: fence](https://doc.rust-lang.org/std/sync/atomic/fn.fence.html) — the standalone ordering primitive introduced here.
+5. [The Book, ch. 16.3: Shared-State Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) — tutorial framing for the shared-state tools atomics complement.

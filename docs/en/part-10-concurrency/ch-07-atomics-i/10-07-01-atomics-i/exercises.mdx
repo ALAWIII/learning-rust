@@ -1,0 +1,539 @@
+---
+title: "Exercises: Atomics I"
+description: Eight exercises on atomic guarantees, a fetch_add counter, fetch return values, the Release/Acquire pairing, a lost-update diagnosis, a weak-CAS bug, a counter abstraction, and a CAS-loop accumulator.
+page_id: 10.07.01 · exercises
+location: Part 10 · Concurrency → 7 · Atomics I
+tier: Intermediate
+Prerequisites: 10.07.01 lesson — Atomics I
+time: "~65 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Atomics I
+
+Eight problems, rising difficulty: guarantees → a `fetch_add` counter → fetch return values → the Release/Acquire pairing → a lost-update diagnosis → a weak-CAS bug → a counter abstraction → a CAS-loop accumulator.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. No program here hangs; every CAS loop retries only on contention, and every worker is joined.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented guarantee, or a design property):
+
+| # | Statement |
+| --- | --- |
+| 1 | `fetch_add` on one atomic can lose an increment under contention |
+| 2 | `Relaxed` ordering means the operation is not atomic |
+| 3 | `compare_exchange_weak` can fail even when the value is unchanged |
+| 4 | Two separate atomics can be updated as one atomic step |
+| 5 | `fetch_add` panics on overflow in debug builds |
+
+:::details Hint
+
+Two statements are about what atomicity does and does not cover; three are about ordering, the weak variant, and overflow. Re-read sections 2, 4, 5 and 8 of the lesson.
+
+:::
+
+:::details Solution
+
+1. False. `fetch_add` is indivisible on its location, so concurrent increments never lose an update — that is the atomic guarantee.
+2. False. `Relaxed` still guarantees indivisibility; it drops only ordering relative to other operations. Atomicity and ordering are separate.
+3. True. The weak variant may fail spuriously on some architectures; that is why it must be used in a loop.
+4. False. Atomicity is per location; two separate atomics have no joint atomicity. Updating both is not one atomic step.
+5. False. `fetch_add` wraps on overflow (two's complement); it does not panic, even in debug builds.
+
+Why it matters: every prediction below rests on separating indivisibility from ordering and from whole-algorithm atomicity.
+
+:::
+
+## Exercise 2 ★ — The atomic counter (syntax)
+
+Write a complete program: an `Arc<AtomicUsize>` starting at 0; three spawned threads, each cloning the `Arc` and calling `fetch_add(1, Ordering::SeqCst)` five times; join all three; print the final value. Acceptance — exact output:
+
+```text
+total 15
+```
+
+:::details Hint
+
+No `Mutex` is needed — the atomic is `Send`/`Sync` and takes `&self`. Clone the `Arc` before each `move` closure; read with `load` after the joins.
+
+:::
+
+:::details Solution
+
+Reasoning: the atomic's `fetch_add` is indivisible, so three workers times five increments is exactly fifteen, with no lock. The `Arc` shares ownership; the atomic provides the exclusion.
+
+Code:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Notes:
+
+1. No `lock()`, no guard, no `Mutex` wrapper — the hardware provides the indivisibility.
+2. `fetch_add` returns the previous value, which is discarded here; the final `load` reads the total.
+3. The output is guaranteed: every increment is atomic and the print runs after all joins.
+
+:::
+
+## Exercise 3 ★★ — Predict the fetch returns (prediction)
+
+Predict the output of this program, remembering that every `fetch_*` returns the previous value:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let value = AtomicUsize::new(7);
+    println!("{}", value.fetch_add(3, Ordering::SeqCst));
+    println!("{}", value.fetch_sub(2, Ordering::SeqCst));
+    println!("{}", value.fetch_max(20, Ordering::SeqCst));
+    println!("{}", value.fetch_min(5, Ordering::SeqCst));
+    println!("{}", value.load(Ordering::SeqCst));
+}
+```
+
+:::details Hint
+
+Track the value after each operation, but print the value from before it. Start at 7.
+
+:::
+
+:::details Solution
+
+Reasoning: start 7. `fetch_add(3)` returns 7, leaves 10. `fetch_sub(2)` returns 10, leaves 8. `fetch_max(20)` returns 8, leaves 20. `fetch_min(5)` returns 20, leaves 5. The final load reads 5.
+
+Expected output — guaranteed:
+
+```text
+7
+10
+8
+20
+5
+```
+
+Notes:
+
+1. Every printed value is the value before the operation — the `fetch_*` contract.
+2. `fetch_max` keeps the larger of the current and the argument; `fetch_min` keeps the smaller.
+3. The final value is 5, not any of the returned values; do not confuse the return with the stored result.
+
+:::
+
+## Exercise 4 ★★ — Read the pairing (code reading)
+
+Predict the output, then answer: why can the payload load be `Relaxed` while the flag uses `Release`/`Acquire`?
+
+```rust
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn main() {
+    let payload = AtomicUsize::new(0);
+    let ready = AtomicBool::new(false);
+
+    payload.store(42, Ordering::Relaxed);
+    ready.store(true, Ordering::Release);
+
+    if ready.load(Ordering::Acquire) {
+        println!("payload {}", payload.load(Ordering::Relaxed));
+    }
+    println!("ready {}", ready.load(Ordering::SeqCst));
+}
+```
+
+:::details Hint
+
+The Release store publishes everything written before it; the Acquire load that reads it sees those writes. Which operation carries the ordering?
+
+:::
+
+:::details Solution
+
+Reasoning: the payload is stored (42), then the flag is stored with Release. The Acquire load reads true, so the payload written before the Release store is visible; the payload load reads 42. The final SeqCst load reads true.
+
+Expected output — guaranteed:
+
+```text
+payload 42
+ready true
+```
+
+Notes:
+
+1. The flag's Release/Acquire pair carries the ordering: everything before the Release store is visible after the Acquire load that reads it.
+2. The payload can be `Relaxed` because the ordering is established by the flag, not by the payload operation itself.
+3. Across threads the consumer would spin on the Acquire load; bound that spin so the program cannot hang.
+
+:::
+
+## Exercise 5 ★★★ — The increment that vanishes (error diagnosis)
+
+This program is meant to print `total 15`, but it sometimes prints less. Identify the race, explain why atomicity alone does not fix it, and give two fixes.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                let current = counter.load(Ordering::SeqCst);
+                counter.store(current + 1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+:::details Hint
+
+The load and the store are two separate atomic operations. What can another thread do between them?
+
+:::
+
+:::details Solution
+
+Reasoning: each `load` and each `store` is individually atomic, but the pair is not. Between a thread's load and its store, another thread can load the same value and store its own increment; one of the two increments is then overwritten. This is a lost update — a logic race, not a data race (every access is atomic). Atomicity per operation does not make the read-modify-write sequence atomic.
+
+Fix 1 — use `fetch_add`, which is one indivisible read-modify-write:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Fix 2 — a CAS loop that commits only when the value is unchanged:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                let mut current = counter.load(Ordering::SeqCst);
+                loop {
+                    match counter.compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Expected output — both fixes guaranteed:
+
+```text
+total 15
+```
+
+Notes:
+
+1. The bug is a logic race: two atomic operations with a gap, not a data race. Safe Rust prevents data races, not this.
+2. `fetch_add` is the direct fix; the CAS loop is the general pattern when the update needs a check or a computation.
+3. The buggy program's total is at most 15 and varies by schedule — never assert a specific wrong value, only that it can be less than 15.
+
+:::
+
+## Exercise 6 ★★★ — The weak exchange used once (debugging)
+
+This program is meant to increment a counter once, but on some machines it occasionally leaves the counter at 0. Find the bug and fix it.
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let counter = AtomicUsize::new(0);
+    let current = counter.load(Ordering::SeqCst);
+    let _ = counter.compare_exchange_weak(
+        current,
+        current + 1,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+:::details Hint
+
+`compare_exchange_weak` can fail spuriously. What does the program do with the `Result`?
+
+:::
+
+:::details Solution
+
+Reasoning: `compare_exchange_weak` may fail spuriously even when the value is unchanged, on some architectures. The program discards the `Result` with `let _ =`, so a spurious failure is silently ignored and the counter stays 0. The weak variant must be used in a loop that retries until `Ok`.
+
+Fix — loop until the exchange succeeds:
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let counter = AtomicUsize::new(0);
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+    println!("total {}", counter.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 1
+```
+
+Notes:
+
+1. A spurious failure is just another retry in a loop; used once, it is a silent bug.
+2. `compare_exchange` (non-weak) does not fail spuriously, so a single attempt would be definitive here — but the loop is the idiomatic form for the weak variant.
+3. The `Err(actual)` value lets the loop retry with the fresh value without a separate load.
+
+:::
+
+## Exercise 7 ★★★ — A shared counter abstraction (abstraction)
+
+Design `SharedCounter`, a thread-safe counter built on an atomic. Requirements:
+
+1. `new()` starts at 0; `increment()` adds one; `get()` reads the current value.
+2. It must be shareable across threads by cloning a handle (wrap the atomic in an `Arc`).
+3. Spawn three workers each calling `increment()` five times, join them, and print the total.
+
+Acceptance — exact output:
+
+```text
+total 15
+```
+
+Several internal designs are valid; document yours. Then answer: why is no `Mutex` needed here, and when would you need one instead?
+
+:::details Hint
+
+Store `Arc<AtomicUsize>` inside the struct; derive `Clone` so handles share the same atomic. `increment` is `fetch_add`; `get` is `load`.
+
+:::
+
+:::details Solution
+
+Reasoning: the atomic provides the indivisibility, so no lock is needed for a single counter. The `Arc` shares ownership; deriving `Clone` clones the `Arc`, not the counter, so every handle points at one shared value.
+
+Code:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+#[derive(Clone)]
+struct SharedCounter {
+    inner: Arc<AtomicUsize>,
+}
+
+impl SharedCounter {
+    fn new() -> SharedCounter {
+        SharedCounter { inner: Arc::new(AtomicUsize::new(0)) }
+    }
+    fn increment(&self) {
+        self.inner.fetch_add(1, Ordering::SeqCst);
+    }
+    fn get(&self) -> usize {
+        self.inner.load(Ordering::SeqCst)
+    }
+}
+
+fn main() {
+    let counter = SharedCounter::new();
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = counter.clone();
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                counter.increment();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", counter.get());
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 15
+```
+
+Notes:
+
+1. No `Mutex` is needed because the counter is one location and `increment` is one atomic operation. The hardware provides the exclusion.
+2. `increment` takes `&self` — interior mutability through the atomic, so a shared handle can mutate.
+3. You would need a `Mutex` if the counter were part of a multi-field invariant (e.g. a counter and a sum that must change together), or if an operation spanned several steps.
+
+:::
+
+## Exercise 8 ★★★★ — A CAS-loop accumulator (integrated, open-ended)
+
+Build a CAS-loop accumulator over the canonical readings, scaled to integers: `7`, `21`, `-3`. Store the total in an `Arc<AtomicI64>`; spawn one worker per reading, each adding its value to the total using a `compare_exchange` loop (not `fetch_add`). Join all workers and print the total. Acceptance — exact output:
+
+```text
+total 25
+```
+
+Then answer: why use a CAS loop here when `fetch_add` would also work, and when is the CAS loop the only option?
+
+:::details Hint
+
+Each worker loads the current total, computes `current + value`, and attempts `compare_exchange` in a loop until `Ok`. Use `AtomicI64` because the readings include a negative value.
+
+:::
+
+:::details Solution
+
+Reasoning: each worker reads the current total, adds its value, and commits with `compare_exchange` only if the total is unchanged; on contention it retries with the fresh value. The sum is 7 + 21 + (-3) = 25, exact regardless of the order the workers commit.
+
+Code:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::thread;
+
+fn main() {
+    let total = Arc::new(AtomicI64::new(0));
+    let readings = [7i64, 21, -3];
+    let mut handles = Vec::new();
+    for value in readings {
+        let total = Arc::clone(&total);
+        handles.push(thread::spawn(move || {
+            let mut current = total.load(Ordering::SeqCst);
+            loop {
+                match total.compare_exchange(
+                    current,
+                    current + value,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", total.load(Ordering::SeqCst));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 25
+```
+
+Notes:
+
+1. `fetch_add` would also work for a plain sum; the CAS loop is the exercise's point — it is the general pattern that commits conditionally.
+2. The CAS loop is the only option when the update needs a check or a computation that `fetch_*` cannot express: a saturating add, a checked add that refuses overflow, or a max-with-condition.
+3. `AtomicI64` is used because the readings include a negative value; `AtomicUsize` would wrap the negative into a huge positive.
+4. Valid variants: `compare_exchange_weak` in the loop; `fetch_add` for the plain sum; a `fetch_update` closure. What is not valid: a load-then-store pair (the lost update from Exercise 5), or asserting a specific retry count.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate atomicity per location from ordering and from whole-algorithm atomicity;
+- [ ] build a shared counter with `fetch_add` and explain why no lock is needed;
+- [ ] predict the previous-value returns of the `fetch_*` family;
+- [ ] read a Release/Acquire pairing and say which operation carries the ordering;
+- [ ] diagnose a load-then-store lost update and fix it with `fetch_add` or a CAS loop;
+- [ ] debug a weak `compare_exchange` used once and loop it correctly;
+- [ ] build a counter abstraction on an atomic and say when a lock is required instead; and
+- [ ] build a CAS-loop accumulator and argue when the CAS loop is the only option.
