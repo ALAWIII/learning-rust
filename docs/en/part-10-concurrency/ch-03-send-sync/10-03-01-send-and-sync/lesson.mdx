@@ -1,0 +1,520 @@
+---
+title: Send and Sync
+description: The two auto traits that gate cross-thread safety — what Send and Sync mean, how the compiler derives them structurally, and how they turn data races into compile errors.
+page_id: 10.03.01
+location: Part 10 · Concurrency → 3 · Send/Sync
+tier: Intermediate
+Prerequisites: 10.02.02 lesson — Coordination Primitives
+time: "~55 min lesson + ~65 min exercises"
+format: Code and traces — you run programs and predict which types the compiler lets cross a thread
+---
+
+# Send and Sync
+
+Every rejection you have seen in this Part — `Rc` cannot cross a thread, two writers cannot share a slice, a guard cannot be sent away — is the same two markers doing their job. `Send` and `Sync` are the auto traits that decide what may move between threads and what may be shared across them. They were named where the compiler demanded them on the earlier pages; this page gives them their full model. The payoff is the promise from the memory-strategies page, finally discharged: safe Rust has no data races, not because the runtime checks for them, but because the type system refuses to let the ingredients of a race meet. Nothing here is a runtime mechanism — `Send` and `Sync` are compile-time facts, derived from a type's fields, that the borrow checker and the thread APIs consult.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State precisely what `Send` and `Sync` mean, and the rule connecting `&T: Send` to `T: Sync`.
+2. Explain how auto traits are derived structurally from a type's fields, and what a negative impl does.
+3. Predict whether a standard or custom type is `Send`/`Sync` from its components.
+4. Explain why `Rc` is neither, why `Cell`/`RefCell` are `Send` but not `Sync`, and why `Mutex` is `Sync`.
+5. Explain why `MutexGuard` is not `Send`, and why `Arc<T>` requires `T: Send + Sync`.
+6. Use the `assert_send`/`assert_sync` pattern to pin a type's thread-safety, and add `Send + Sync` to a trait object deliberately.
+
+:::note What you will run
+
+Every runnable program on this page is complete. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. Several programs are compile-time checks: they print a line only because the compiler accepted the bounds, and the print is guaranteed. Programs that the compiler rejects are shown as code with the rejection described in prose — no error code is asserted for a trait-bound failure. No program here hangs; every worker is joined.
+
+:::
+
+## 1. Why the compiler needs two markers
+
+The borrow checker enforces aliasing XOR mutability *within* a thread: many shared borrows or one mutable borrow, never both. That alone does not cover threads. Two new questions arise when a value can be reached from more than one thread:
+
+1. **Can this value be moved to another thread?** A closure passed to `spawn` travels to a new thread. If the value it captures cannot safely be owned there, the move must be rejected.
+2. **Can a reference to this value be shared with another thread?** A scoped thread borrowing `&readings` lets another thread read the same memory. If concurrent reads through that reference are unsafe, the share must be rejected.
+
+These are different questions, and a type can answer yes to one and no to the other. `Send` answers the first; `Sync` answers the second. The thread APIs encode them as bounds: `spawn` requires the closure and its result to be `Send`; a scoped closure borrowing `&T` needs `&T: Send`, which turns out to require `T: Sync`. The markers are how the library tells the compiler "this cross-thread use is only legal for types that opted in."
+
+The deep point: a data race needs two threads reaching the same location with at least one writing, unsynchronized. Ownership already forbids two writers within a thread. `Send`/`Sync` extend that discipline across threads by refusing to let unsafe-to-share types be shared and unsafe-to-move types be moved. The race is not detected at runtime — it is made unrepresentable at compile time.
+
+## 2. Mental model: safe to move, safe to share
+
+Two precise definitions, and one rule that connects them:
+
+1. **`T: Send`** — a value of type `T` can be safely transferred to another thread. Moving ownership across the boundary is sound.
+2. **`T: Sync`** — a shared reference `&T` can be safely used from another thread. Several threads reading through `&T` at once is sound.
+3. **The connecting rule:** `&T` is `Send` exactly when `T` is `Sync`. Sending a shared reference to another thread *is* sharing `T` across threads, so the reference may cross only if the pointee tolerates concurrent reads.
+
+That third rule is the one learners miss. It is why a scoped thread borrowing `&readings` compiles only because `Vec<f64>: Sync` — the closure captures `&Vec<f64>`, and for that capture to be `Send`, the `Vec` must be `Sync`. Similarly `&mut T` is `Send` exactly when `T: Send`, because a mutable reference is exclusive access, so sending it is like sending the value itself.
+
+Here is the matrix for the types you have met. Read it as a contract; the reasons come in the sections below:
+
+| # | Type | `Send` | `Sync` | Why |
+| --- | --- | --- | --- | --- |
+| 1 | `i32`, `f64`, `bool`, `char` | yes | yes | plain data, no sharing hazard |
+| 2 | `String`, `Vec<T>`, `Box<T>` | if `T` is | if `T` is | owned data, inherited from elements |
+| 3 | `&T` | if `T: Sync` | if `T: Sync` | a shared reference shares the pointee |
+| 4 | `&mut T` | if `T: Send` | if `T: Sync` | exclusive access travels like ownership |
+| 5 | `Rc<T>` | no | no | non-atomic count races |
+| 6 | `Arc<T>` | if `T: Send + Sync` | if `T: Send + Sync` | atomic count, shared value |
+| 7 | `Cell<T>`, `RefCell<T>` | if `T: Send` | no | interior mutation without a lock |
+| 8 | `Mutex<T>` | if `T: Send` | if `T: Send` | the lock serializes access |
+| 9 | `MutexGuard` | no | if `T: Sync` | unlock must happen on the locking thread |
+| 10 | `dyn Trait` | only if declared | only if declared | auto traits are not implied by a trait |
+
+The last row is a trap worth naming early: a bare `dyn Trait` carries no auto traits. `Box<dyn Error>` is not `Send` unless you write `Box<dyn Error + Send>`. Section 10 returns to it.
+
+## 3. Auto traits and structural derivation
+
+`Send` and `Sync` are **auto traits**: the compiler implements them for a type automatically, based on its fields. A struct is `Send` if every field is `Send`, and `Sync` if every field is `Sync`. You never write these impls for ordinary types — the compiler derives them. This is the structural derivation from the advanced-traits page, now with its most important instances.
+
+Program A defines a struct and checks its thread-safety at compile time:
+
+```rust
+use std::thread;
+
+struct Readings {
+    values: Vec<f64>,
+    label: String,
+}
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+fn main() {
+    assert_send::<Readings>();
+    assert_sync::<Readings>();
+    let readings = Readings {
+        values: vec![7.0, 21.5, -3.0],
+        label: String::from("canonical"),
+    };
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &readings.values {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+Expected output — guaranteed, because the worker returns the sum through `join`:
+
+```text
+25.5
+```
+
+`Readings` is `Send` and `Sync` because both `Vec<f64>` and `String` are. The `assert_send::<Readings>()` call is a compile-time check: it compiles only if `Readings: Send`, and prints nothing itself. The program runs because the bounds held.
+
+Now change one field to `Rc<i32>` and the derivation flips: the struct is no longer `Send`, because one field is not. The `assert_send` call fails to compile — a trait-bound failure, described in prose rather than quoted as a transcript. This is the structural rule in action: **one non-`Send` field makes the whole type non-`Send`.** The same holds for `Sync`. A type cannot be safer than its least-safe field.
+
+Two escape hatches exist, and both are named rather than used here. A *negative impl* (`impl !Send for T`) opts a type out explicitly — that is how the library marks `Rc`. A *manual impl* (`unsafe impl Send for T`) asserts the property by hand and is `unsafe`, because the compiler cannot verify it; Part 13 owns that door. For every type you write in safe Rust, the derivation is automatic and you do not touch it.
+
+## 4. Why Rc is neither
+
+The canonical rejection: move an `Rc` into a spawned thread and the compiler refuses.
+
+```rust
+use std::rc::Rc;
+use std::thread;
+
+fn main() {
+    let shared = Rc::new(7);
+    let handle = thread::spawn(move || {
+        println!("{}", *shared);
+    });
+    handle.join().expect("worker panicked");
+}
+```
+
+This does not compile. The closure captures an `Rc<i32>`, `spawn` requires the closure to be `Send`, and `Rc<i32>` is not `Send` — a trait-bound failure. The reason is the count. `Rc` increments and decrements a plain integer. If two threads held `Rc` handles to the same allocation and cloned or dropped them concurrently, the count updates would race — a lost update that could free the allocation while a handle still exists, or leak it. So `Rc` is not `Send` (moving it would enable that) and not `Sync` (sharing `&Rc` would let two threads clone it concurrently). The compiler encodes both as negative impls.
+
+The repair is `Arc`, whose count is atomic. Program B shares an `Arc` across two workers, each reading the value:
+
+```rust
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let shared = Arc::new(7);
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let shared = Arc::clone(&shared);
+        handles.push(thread::spawn(move || *shared));
+    }
+    for handle in handles {
+        println!("{}", handle.join().expect("worker panicked"));
+    }
+}
+```
+
+Expected output — guaranteed, because each worker returns through `join` and the prints run in join order:
+
+```text
+7
+7
+```
+
+`Arc<i32>` is `Send` because `i32` is `Send + Sync`. The atomic count makes concurrent clones and drops safe; the shared value is read-only here, so no further synchronization is needed. The cost over `Rc` is exactly those atomic operations — pay them only when ownership actually crosses threads.
+
+## 5. Why Cell and RefCell are Send but not Sync
+
+`Cell<T>` and `RefCell<T>` provide interior mutability: mutation through `&self`. That is sound in a single thread because the borrow rules still hold. Across threads it is not: two threads calling `set` on the same `Cell`, or borrowing the same `RefCell`, would race on the value or the borrow flag — neither is atomic. So both are **not `Sync`**: sharing `&Cell<T>` across threads is rejected.
+
+But they are **`Send` when `T: Send`**: moving the whole cell to one other thread transfers ownership cleanly, with no sharing. Program C moves a `Cell` into a single worker:
+
+```rust
+use std::cell::Cell;
+use std::thread;
+
+fn main() {
+    let cell = Cell::new(7);
+    let handle = thread::spawn(move || {
+        cell.set(cell.get() + 1);
+        cell.get()
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+8
+```
+
+The cell is moved, not shared; one thread owns it for its whole life, so there is no race. Now try to share it instead — two scoped threads each holding `&Cell<i32>` and calling `set`:
+
+```rust
+use std::cell::Cell;
+use std::thread;
+
+fn main() {
+    let cell = Cell::new(0);
+    thread::scope(|s| {
+        s.spawn(|| {
+            cell.set(cell.get() + 1);
+        });
+        s.spawn(|| {
+            cell.set(cell.get() + 1);
+        });
+    });
+    println!("{}", cell.get());
+}
+```
+
+This does not compile. Each closure captures `&Cell<i32>`, and for that capture to be `Send`, `Cell<i32>` must be `Sync` — which it is not. The rejection is the connecting rule from section 2 doing its job: sharing a reference to a non-`Sync` type is exactly the data race the markers exist to prevent. `RefCell` behaves identically: `Send` when `T: Send`, never `Sync`, because its borrow flag is not atomic either.
+
+## 6. Mutex: Sync through runtime serialization
+
+`Mutex<T>` is the type that makes interior mutability thread-safe. It is `Sync` when `T: Send` — note the bound is `Send`, not `Sync`. The lock serializes access, so only one thread touches the inner value at a time; the value only needs to be safe to *move* between threads, not safe to share concurrently, because the mutex never lets it be shared concurrently.
+
+Program D shares a `Mutex<Cell<i32>>` — the inner `Cell` is not `Sync`, yet the mutex makes the whole thing shareable:
+
+```rust
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::thread;
+
+fn main() {
+    let cell = Mutex::new(Cell::new(0));
+    thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let guard = cell.lock().expect("poisoned");
+                guard.set(guard.get() + 1);
+            });
+        }
+    });
+    println!("{}", cell.lock().expect("poisoned").get());
+}
+```
+
+Expected output — guaranteed, because every increment is under the lock and the print runs after the scope joins all workers:
+
+```text
+3
+```
+
+`Mutex<Cell<i32>>` is `Sync` because `Cell<i32>: Send`. Each scoped closure captures `&Mutex<Cell<i32>>`, which is `Send` because the mutex is `Sync`. The lock guarantees exclusive access, so the non-`Sync` inner cell is never actually shared concurrently — the mutex turned a non-shareable type into a shareable one by adding runtime exclusion. This is the precise sense in which `Mutex` "provides `Sync`": it does not make the inner type `Sync`; it makes the *wrapper* `Sync` by enforcing the rule at runtime.
+
+`RwLock<T>` follows the same shape: `Sync` when the inner type permits the access the lock guarantees. The bounds differ slightly between read and write paths; the principle is identical — the lock is what makes sharing sound.
+
+## 7. Why MutexGuard is not Send
+
+A `MutexGuard` is the RAII handle holding the lock. It is **not `Send`**: you cannot move it to another thread. The reason is the underlying OS primitive — on many platforms a mutex must be unlocked by the thread that locked it, so sending the guard (whose drop unlocks) to another thread would break that contract. The guard is `Sync` when `T: Sync`, because sharing `&MutexGuard` only shares read access to the data.
+
+Program E tries to send the guard and is rejected:
+
+```rust
+use std::sync::Mutex;
+use std::thread;
+
+fn main() {
+    let m = Mutex::new(7);
+    let guard = m.lock().expect("poisoned");
+    let handle = thread::spawn(move || {
+        println!("{}", *guard);
+    });
+    handle.join().expect("worker panicked");
+}
+```
+
+This does not compile. The closure captures the `MutexGuard` by move, `spawn` requires `Send`, and `MutexGuard` is not `Send` — a trait-bound failure. The repair is to drop the guard before spawning, so the lock is released on the locking thread:
+
+```rust
+use std::sync::Mutex;
+use std::thread;
+
+fn main() {
+    let m = Mutex::new(7);
+    let value = {
+        let guard = m.lock().expect("poisoned");
+        *guard
+    };
+    let handle = thread::spawn(move || {
+        println!("{value}");
+    });
+    handle.join().expect("worker panicked");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+7
+```
+
+The guard is dropped at the block's end, releasing the lock on the main thread; the copied `i32` (which is `Send`) travels to the worker instead. The rule generalizes: guards stay on their locking thread; send the data, not the guard.
+
+## 8. Arc requires T: Send + Sync
+
+`Arc<T>` is `Send` and `Sync` exactly when `T: Send + Sync`. Both bounds are needed, for two reasons: the shared value is read from multiple threads (so `T: Sync`), and the last owner to drop it may be any thread (so `T: Send`, because dropping transfers the value out to be destroyed there). An `Arc` of a type missing either bound cannot cross threads.
+
+Program F shares an `Arc<Mutex<i32>>` — the canonical thread-safe counter:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            let mut guard = counter.lock().expect("poisoned");
+            *guard += 1;
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("{}", *counter.lock().expect("poisoned"));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+3
+```
+
+`Mutex<i32>` is `Send + Sync` (because `i32: Send`), so `Arc<Mutex<i32>>` is `Send + Sync` and each clone crosses into a worker. Now replace the inner type with `Cell<i32>`: `Arc<Cell<i32>>` is **not** `Send`, because `Cell<i32>` is not `Sync`. Spawning a thread with a clone is rejected — a trait-bound failure. The fix is the same as section 6: wrap the cell in a `Mutex` so the wrapper is `Sync`. The `Arc` bounds are not arbitrary; they encode exactly what sharing the value across threads requires.
+
+## 9. The assert pattern: pinning thread-safety
+
+The API Guidelines' `C-SEND-SYNC` item recommends a cheap test pattern: generic functions that require the bound, called with your type. If the type loses the property, the call stops compiling — a regression caught at compile time, not in a failing concurrent test.
+
+```rust
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+struct Config {
+    name: String,
+    retries: u32,
+}
+
+fn main() {
+    assert_send::<Config>();
+    assert_sync::<Config>();
+    println!("Config is Send + Sync");
+}
+```
+
+Expected output — guaranteed, because the assertions compiled:
+
+```text
+Config is Send + Sync
+```
+
+This is a static assertion: no runtime check, no thread spawned. It is the idiomatic way to promise callers that a public type is thread-safe, and to catch the moment a refactor (adding an `Rc` field, say) silently breaks that promise. The API Guidelines note that `Send`/`Sync` are auto-implemented and that this pattern is the way to verify them; the functions are zero-sized and compile away.
+
+## 10. Trait objects and the error seam
+
+A bare `dyn Trait` does not imply `Send` or `Sync` — auto traits are not part of a trait's interface unless declared. So `Box<dyn Error>` is not `Send`, and cannot cross a thread boundary. To send an error across threads you add the bounds explicitly: `Box<dyn Error + Send + Sync>`. This is why the error-design guidance recommends `Error + Send + Sync + 'static` for trait objects that may travel.
+
+Program G checks the bounded error type at compile time:
+
+```rust
+use std::error::Error;
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+fn main() {
+    assert_send::<Box<dyn Error + Send + Sync>>();
+    assert_sync::<Box<dyn Error + Send + Sync>>();
+    println!("bounded error is Send + Sync");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+bounded error is Send + Sync
+```
+
+The `+ Send + Sync` on the trait object is a deliberate promise: every concrete error stored in the box must itself be `Send + Sync`. A worker returning `Result<T, Box<dyn Error + Send + Sync>>` can send its failure back through `join`; a worker returning `Result<T, Box<dyn Error>>` cannot, because the error type is not `Send`. When you design an error type that may cross threads, either make the concrete enum `Send + Sync` (it usually is, if its fields are) or bound the trait object explicitly. Exercise 8 builds the cross-thread case.
+
+## 11. Engineering notes
+
+Habits worth keeping:
+
+1. **Let the derivation work.** For ordinary structs and enums, `Send`/`Sync` are automatic. Do not reach for `unsafe impl` to "fix" a rejection — the rejection is telling you a field is genuinely unsafe to share. Fix the field (use `Arc` instead of `Rc`, `Mutex` instead of `RefCell`), not the marker.
+2. **Pin public types with the assert pattern.** A public type's thread-safety is part of its API. `assert_send`/`assert_sync` in a test catches a regression the moment a field changes.
+3. **Bound trait objects deliberately.** `Box<dyn Error>` is not `Send`; add `+ Send + Sync` when the error may cross threads. The same applies to any `dyn Trait` you send or share.
+4. **`unsafe impl Send`/`Sync` is a soundness claim.** It asserts the compiler cannot verify the property. It belongs to Part 13, with `# Safety` documentation and a proof obligation. Never write it to silence a borrow error.
+5. **The guarantee is data-race freedom, not race freedom.** Safe Rust eliminates data races (unsynchronized concurrent access). Logic races — two threads incrementing a counter in the wrong order, a check-then-act gap — are still possible and are the hazards page's topic. `Send`/`Sync` remove the memory-unsafe class, not the concurrency-design class.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `impl !Send for T` | Negative impl opting a type out | How the library marks `Rc` |
+| 2 | `unsafe impl Send for T` | Manual assertion of the property | Part 13 |
+| 3 | `PhantomData<T>` and auto traits | A zero-sized field still affects derivation | Reading shape |
+| 4 | `dyn Trait + Send + Sync` | Trait object carrying auto traits | Demonstrated here |
+| 5 | `RwLock` bounds | `Sync` under the lock's access guarantee | Same principle as `Mutex` |
+
+## 12. Common misconceptions
+
+:::warning Send and Sync are the same thing
+
+They answer different questions. `Send` is about moving a value to another thread; `Sync` is about sharing `&T` across threads. A type can be `Send` but not `Sync` (`Cell`, `RefCell`), and the connecting rule is `&T: Send` iff `T: Sync`. Conflating them leads to wrong predictions.
+
+:::
+
+:::warning A type with interior mutability cannot be Sync
+
+`Mutex` and `RwLock` are `Sync` precisely because they serialize the interior mutation. The non-`Sync` types are the *unlocked* interior-mutability cells (`Cell`, `RefCell`). The lock is what makes sharing sound.
+
+:::
+
+:::warning `Mutex<T>` requires `T`: Sync to be Sync
+
+It requires `T: Send`. The lock guarantees exclusive access, so the inner value only needs to be safe to move between threads, not safe to share concurrently. That is why `Mutex<Cell<i32>>` is `Sync` even though `Cell<i32>` is not.
+
+:::
+
+:::warning You can send a MutexGuard to another thread
+
+The guard is not `Send` — the lock must be released on the thread that acquired it. Send the data (a copy or an owned value), not the guard. Drop the guard before spawning.
+
+:::
+
+:::warning `Box<dyn Error>` is Send
+
+A bare trait object carries no auto traits. `Box<dyn Error>` is not `Send` unless you write `Box<dyn Error + Send>`. Add `+ Send + Sync` when the error may cross threads.
+
+:::
+
+:::warning Safe Rust prevents all races
+
+It prevents data races — unsynchronized concurrent access to one location. Logic races (lost updates at the application level, check-then-act gaps) are still possible with `Send`/`Sync` types. The markers remove the memory-unsafe class; designing correct concurrent logic is still your job.
+
+:::
+
+## 13. Summary
+
+1. `Send` means a value can be safely moved to another thread; `Sync` means `&T` can be safely shared across threads. The connecting rule: `&T: Send` iff `T: Sync`; `&mut T: Send` iff `T: Send`.
+2. Both are auto traits, derived structurally: a type is `Send`/`Sync` if all its fields are. One non-`Send` field makes the whole type non-`Send`. Negative impls opt out; manual impls are `unsafe` and belong to Part 13.
+3. `Rc` is neither (non-atomic count); `Arc<T>` is `Send + Sync` iff `T: Send + Sync`. `Cell`/`RefCell` are `Send` when `T: Send` but never `Sync` (unlocked interior mutation). `Mutex<T>` is `Sync` when `T: Send`, because the lock serializes access.
+4. `MutexGuard` is not `Send` (unlock on the locking thread); it is `Sync` when `T: Sync`. Send the data, not the guard.
+5. The `assert_send`/`assert_sync` pattern pins a type's thread-safety at compile time. A bare `dyn Trait` carries no auto traits; add `+ Send + Sync` deliberately.
+6. The guarantee is data-race freedom: safe Rust makes the ingredients of a data race unrepresentable. Logic races remain possible and are the hazards page's topic.
+
+### Self-check
+
+What is the precise difference between `Send` and `Sync`, and what rule connects them?
+
+:::details Solution
+
+1. `T: Send` means a value of `T` can be safely moved to another thread; `T: Sync` means `&T` can be safely shared across threads.
+2. The connecting rule: `&T` is `Send` exactly when `T` is `Sync`, because sending a shared reference *is* sharing the pointee.
+3. `&mut T` is `Send` exactly when `T: Send`, because exclusive access travels like ownership.
+
+:::
+
+Why is `Rc` neither `Send` nor `Sync`, but `Arc` is both (for suitable `T`)?
+
+:::details Solution
+
+1. `Rc`'s count is a plain integer; concurrent clones or drops from two threads would race on it — a lost update that could free the allocation early or leak it.
+2. So `Rc` is not `Send` (moving enables the race) and not `Sync` (sharing `&Rc` enables concurrent clones).
+3. `Arc`'s count is atomic, making concurrent clones and drops safe; it is `Send + Sync` when `T: Send + Sync`.
+
+:::
+
+Why is `Cell<i32>` `Send` but not `Sync`?
+
+:::details Solution
+
+1. `Send`: moving the whole cell to one other thread transfers ownership cleanly, with no sharing — sound when `T: Send`.
+2. Not `Sync`: sharing `&Cell` across threads would let two threads call `set` concurrently, racing on the value (no lock, no atomic).
+3. The connecting rule then rejects sharing `&Cell` across threads, because `&Cell: Send` would require `Cell: Sync`.
+
+:::
+
+Why is `Mutex<Cell<i32>>` `Sync` even though `Cell<i32>` is not?
+
+:::details Solution
+
+1. `Mutex<T>` is `Sync` when `T: Send`, not `T: Sync` — the lock serializes access, so the inner value is never shared concurrently.
+2. `Cell<i32>: Send`, so `Mutex<Cell<i32>>: Sync`.
+3. The mutex makes the *wrapper* shareable by enforcing exclusion at runtime; it does not make the inner `Cell` itself `Sync`.
+
+:::
+
+Why can't you send a `MutexGuard` to another thread, and what do you send instead?
+
+:::details Solution
+
+1. The guard is not `Send`: many platforms require the mutex to be unlocked by the thread that locked it, and the guard's drop unlocks.
+2. Sending it would break that contract, so the compiler rejects the move.
+3. Drop the guard on the locking thread and send the data — a copy or an owned value, which is `Send`.
+
+:::
+
+What does the guarantee "safe Rust has no data races" actually cover, and what does it leave to you?
+
+:::details Solution
+
+1. It covers data races: unsynchronized concurrent access to one location with at least one write. Ownership plus `Send`/`Sync` make those unrepresentable.
+2. It does not cover logic races: lost updates at the application level, check-then-act gaps, deadlocks. Those are possible with `Send`/`Sync` types.
+3. Designing correct concurrent logic — lock ordering, atomicity of multi-step operations — is still your responsibility; the hazards page covers it.
+
+:::
+
+## 14. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: Send](https://doc.rust-lang.org/std/marker/trait.Send.html) — the primary source: the meaning of `Send`, the types that are not `Send`, and the auto-trait behavior.
+2. [std: Sync](https://doc.rust-lang.org/std/marker/trait.Sync.html) — the meaning of `Sync`, the `&T: Send` iff `T: Sync` rule, and the non-`Sync` types.
+3. [Reference: Special types and traits](https://doc.rust-lang.org/reference/special-types-and-traits.html) — the auto-trait and structural-derivation rules behind section 3.
+4. [Rust API Guidelines: C-SEND-SYNC](https://rust-lang.github.io/api-guidelines/interoperability.html) — the `assert_send`/`assert_sync` pattern and the guidance to bound error trait objects.
+5. [The Book, ch. 16.4: Extensible Concurrency with Sync and Send](https://doc.rust-lang.org/book/ch16-04-extensible-concurrency-sync-and-send.html) — tutorial framing for the two markers and manual impls.

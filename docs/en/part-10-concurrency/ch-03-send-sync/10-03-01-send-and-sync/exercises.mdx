@@ -1,0 +1,437 @@
+---
+title: "Exercises: Send and Sync"
+description: Eight exercises on Send/Sync guarantees, the assert pattern, structural derivation, Mutex sharing, the Rc rejection, an Arc<Cell> bug, pinning a generic type, and a cross-thread error seam.
+page_id: 10.03.01 · exercises
+location: Part 10 · Concurrency → 3 · Send/Sync
+tier: Intermediate
+Prerequisites: 10.03.01 lesson — Send and Sync
+time: "~65 min"
+format: Code and prediction — every runnable program is complete; rejected programs are described in prose
+---
+
+# Exercises: Send and Sync
+
+Eight problems, rising difficulty: guarantees → the assert pattern → structural derivation → `Mutex` sharing → the `Rc` rejection → an `Arc<Cell>` bug → pinning a generic type → a cross-thread error seam.
+
+:::note How to work
+
+Type each runnable program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. Programs the compiler rejects are shown as code with the rejection described in prose — no error code is asserted for a trait-bound failure. No runnable program here hangs; every worker is joined.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (the marker's definition, or the structural rule):
+
+| # | Statement |
+| --- | --- |
+| 1 | `Rc<i32>` is `Send` |
+| 2 | `Cell<i32>` is `Sync` |
+| 3 | `Mutex<i32>` is `Sync` |
+| 4 | `&T` is `Send` exactly when `T` is `Sync` |
+| 5 | A bare `Box<dyn Error>` is `Send` |
+
+:::details Hint
+
+Two statements are about the unlocked interior-mutability types; three are about the connecting rule, the lock, and trait objects. Re-read sections 2, 5, 6 and 10 of the lesson.
+
+:::
+
+:::details Solution
+
+1. False. `Rc`'s non-atomic count would race under concurrent clones or drops, so it is neither `Send` nor `Sync` — a negative impl in the library.
+2. False. `Cell` provides unlocked interior mutation; sharing `&Cell` across threads would race on the value. It is `Send` (when `T: Send`) but not `Sync`.
+3. True. `Mutex<i32>` is `Sync` because `i32: Send` and the lock serializes access.
+4. True. The connecting rule: sending a shared reference *is* sharing the pointee, so `&T: Send` iff `T: Sync`.
+5. False. A bare trait object carries no auto traits; `Box<dyn Error>` is not `Send` unless you write `Box<dyn Error + Send>`.
+
+Why it matters: every prediction below rests on these definitions and the structural rule.
+
+:::
+
+## Exercise 2 ★ — Assert the markers (syntax)
+
+Write a complete program defining `assert_send<T: Send>()` and `assert_sync<T: Sync>()`, a struct `Readings { values: Vec<f64>, label: String }`, asserts that it is both `Send` and `Sync`, then prints `Readings is Send + Sync`. Acceptance — exact output:
+
+```text
+Readings is Send + Sync
+```
+
+:::details Hint
+
+The assert functions have empty bodies; calling them with your type is a compile-time check. Both fields are `Send + Sync`, so the struct derives both.
+
+:::
+
+:::details Solution
+
+Reasoning: `Vec<f64>` and `String` are both `Send + Sync`, so the struct derives both by the structural rule. The assert calls compile only if the bounds hold; the print confirms they did.
+
+Code:
+
+```rust
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+struct Readings {
+    values: Vec<f64>,
+    label: String,
+}
+
+fn main() {
+    assert_send::<Readings>();
+    assert_sync::<Readings>();
+    println!("Readings is Send + Sync");
+}
+```
+
+Notes:
+
+1. The assertions are static — no runtime check, no thread spawned. They compile away.
+2. If you changed a field to `Rc<i32>`, `assert_send::<Readings>()` would stop compiling — the regression caught at compile time.
+3. The fields are unused at runtime; the program's point is the compile-time check, not the data.
+
+:::
+
+## Exercise 3 ★★ — Predict the derivation (prediction)
+
+For each struct, predict whether it is `Send`, `Sync`, both, or neither, and explain via the structural rule:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+struct A { values: Vec<i32>, label: String }
+struct B { shared: Rc<i32> }
+struct C { cell: RefCell<i32> }
+struct D { inner: Arc<Mutex<i32>> }
+```
+
+:::details Hint
+
+Apply the rule field by field: a struct is `Send` if all fields are `Send`, `Sync` if all fields are `Sync`. Use the matrix from the lesson.
+
+:::
+
+:::details Solution
+
+Reasoning: derive each from its single field.
+
+1. `A`: both. `Vec<i32>` and `String` are `Send + Sync`.
+2. `B`: neither. `Rc<i32>` is neither `Send` nor `Sync`, so the struct inherits neither.
+3. `C`: `Send` only. `RefCell<i32>` is `Send` (because `i32: Send`) but not `Sync`, so the struct is `Send` but not `Sync`.
+4. `D`: both. `Mutex<i32>` is `Send + Sync` (because `i32: Send`), so `Arc<Mutex<i32>>` is `Send + Sync`, and the struct inherits both.
+
+Notes: the structural rule is mechanical — one non-`Send` field removes `Send` from the whole type, one non-`Sync` field removes `Sync`. There is no way for a struct to be safer than its least-safe field.
+
+:::
+
+## Exercise 4 ★★ — Sharing a non-Sync cell (code reading)
+
+Predict the output, then answer: why does this compile even though `Cell<i32>` is not `Sync`?
+
+```rust
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::thread;
+
+fn main() {
+    let cell = Mutex::new(Cell::new(0));
+    thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let guard = cell.lock().expect("poisoned");
+                guard.set(guard.get() + 1);
+            });
+        }
+    });
+    println!("{}", cell.lock().expect("poisoned").get());
+}
+```
+
+:::details Hint
+
+`Mutex<T>` is `Sync` when `T: Send`. What does the lock guarantee about concurrent access to the inner cell?
+
+:::
+
+:::details Solution
+
+Reasoning: `Mutex<Cell<i32>>` is `Sync` because `Cell<i32>: Send` (the bound is `Send`, not `Sync`). Each scoped closure captures `&Mutex<Cell<i32>>`, which is `Send` because the mutex is `Sync`. The lock guarantees exclusive access, so the non-`Sync` inner cell is never shared concurrently.
+
+Expected output — guaranteed:
+
+```text
+3
+```
+
+Notes:
+
+1. Three workers each increment under the lock; the scope joins them all before the print, so the total is exactly 3.
+2. The mutex makes the *wrapper* `Sync` by enforcing exclusion at runtime; it does not make `Cell<i32>` itself `Sync`.
+3. Without the `Mutex`, sharing `&Cell<i32>` across the scoped threads would be rejected — `Cell` is not `Sync`.
+
+:::
+
+## Exercise 5 ★★ — The count that cannot cross (error diagnosis)
+
+This program does not compile:
+
+```rust
+use std::rc::Rc;
+use std::thread;
+
+fn main() {
+    let shared = Rc::new(7);
+    let handle = thread::spawn(move || {
+        println!("{}", *shared);
+    });
+    handle.join().expect("worker panicked");
+}
+```
+
+1. Name the rule it breaks and explain why `Rc` is rejected where `Arc` is accepted.
+2. Give the repair and state the exact output.
+3. Explain why `Rc` is also not `Sync`, not just not `Send`.
+
+:::details Hint
+
+`spawn` requires the closure to be `Send`. What does `Rc`'s count do that makes it unsafe to move or share across threads?
+
+:::
+
+:::details Solution
+
+1. Rule: `spawn` requires the closure to be `Send`, and the closure captures an `Rc<i32>`, which is not `Send` — a trait-bound failure. `Rc`'s count is a plain integer; moving it to another thread would let two threads clone or drop handles concurrently, racing on the count. `Arc`'s count is atomic, so it is `Send` (when `T: Send + Sync`).
+2. Repair — replace `Rc` with `Arc`:
+
+```rust
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let shared = Arc::new(7);
+    let handle = thread::spawn(move || {
+        println!("{}", *shared);
+    });
+    handle.join().expect("worker panicked");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+7
+```
+
+3. `Rc` is not `Sync` because sharing `&Rc` across threads would let two threads call `clone` concurrently (each incrementing the count through the shared reference) — the same race, reached by sharing instead of moving. Both markers are negative impls for `Rc`.
+
+:::
+
+## Exercise 6 ★★★ — The Arc that will not spawn (debugging)
+
+This program does not compile. Find the bug, explain the rule, and give a fixed version that prints `3`.
+
+```rust
+use std::cell::Cell;
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Cell::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            counter.set(counter.get() + 1);
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("{}", counter.get());
+}
+```
+
+:::details Hint
+
+`Arc<T>` is `Send` only when `T: Send + Sync`. Is `Cell<i32>` `Sync`? What wrapper makes it shareable?
+
+:::
+
+:::details Solution
+
+Reasoning: `Arc<Cell<i32>>` is not `Send`, because `Cell<i32>` is not `Sync` (the `Arc` bound requires both). Each `move` closure captures an `Arc<Cell<i32>>`, so `spawn`'s `Send` requirement fails — a trait-bound failure. The fix is to wrap the cell in a `Mutex`, which is `Sync` when the inner type is `Send`.
+
+Fix:
+
+```rust
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Mutex::new(Cell::new(0)));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            let guard = counter.lock().expect("poisoned");
+            guard.set(guard.get() + 1);
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("{}", counter.lock().expect("poisoned").get());
+}
+```
+
+Expected output — guaranteed:
+
+```text
+3
+```
+
+Notes:
+
+1. `Mutex<Cell<i32>>` is `Send + Sync` (because `Cell<i32>: Send`), so `Arc<Mutex<Cell<i32>>>` is `Send + Sync` and each clone crosses into a worker.
+2. The lock serializes the increments, so the total is exactly 3 regardless of interleaving.
+3. A simpler design drops the `Cell` entirely (`Arc<Mutex<i32>>` with `*guard += 1`); the `Cell` inside is redundant once a `Mutex` is present. Both are valid; the point is that the `Mutex` is what makes sharing sound.
+
+:::
+
+## Exercise 7 ★★★ — Pin a generic type (refactoring)
+
+You maintain a generic cache:
+
+```rust
+struct Cache<T> {
+    items: Vec<T>,
+}
+```
+
+1. Add compile-time assertions that `Cache<String>` is `Send` and `Sync`.
+2. Show that adding a field `stats: Rc<usize>` (with `use std::rc::Rc;`) breaks both assertions, and explain why.
+3. Give the repaired field type that restores `Send + Sync` for `Cache<String>`, and state what it costs.
+
+:::details Hint
+
+The structural rule derives `Cache<T>` from `Vec<T>` and the new field. `Rc` is neither marker; what is its thread-safe sibling?
+
+:::
+
+:::details Solution
+
+Reasoning: `Cache<T>` derives its markers from its fields. `Vec<T>` is `Send`/`Sync` when `T` is; adding an `Rc` field removes both because `Rc` is neither.
+
+1. Assertions:
+
+```rust
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+struct Cache<T> {
+    items: Vec<T>,
+}
+
+fn main() {
+    assert_send::<Cache<String>>();
+    assert_sync::<Cache<String>>();
+    println!("Cache<String> is Send + Sync");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+Cache<String> is Send + Sync
+```
+
+2. Adding `stats: Rc<usize>` makes `Cache<String>` neither `Send` nor `Sync`, because `Rc<usize>` is neither and the structural rule requires every field to have the property. Both assert calls stop compiling — the regression caught at compile time.
+3. Repair: `stats: Arc<usize>` (with `use std::sync::Arc;`). `Arc<usize>` is `Send + Sync` because `usize: Send + Sync`, restoring both for `Cache<String>`. The cost is atomic reference-count operations on clone and drop, versus `Rc`'s plain integer — pay them only because the cache may cross threads.
+
+Notes: this is the `C-SEND-SYNC` pattern in practice — pin the public type's thread-safety so a field change cannot silently break it. If the cache never crosses threads, `Rc` is cheaper and the assertions should not require `Send`/`Sync` at all.
+
+:::
+
+## Exercise 8 ★★★★ — A cross-thread error seam (integrated, open-ended)
+
+Design a worker that parses a reading and returns `Result<f64, Box<dyn Error + Send + Sync>>`, spawn it, and join. The worker parses `"21.5"` successfully; a second worker parses `"abc"` and returns the parse error as a boxed trait object. Print each outcome. Acceptance — exact output:
+
+```text
+ok 21.5
+err not a number
+```
+
+Then answer: why must the error type be `Send + Sync` here, and what would fail if it were `Box<dyn Error>`?
+
+:::details Hint
+
+`join` requires the worker's return type to be `Send`. A `Result<f64, Box<dyn Error + Send + Sync>>` is `Send` because both sides are; `Box<dyn Error>` alone is not. Parse with `str::parse::<f64>()` and map the error into the box.
+
+:::
+
+:::details Solution
+
+Reasoning: the worker's result travels back through `join`, so the whole `Result` must be `Send`. The error side is a boxed trait object; adding `+ Send + Sync` makes it `Send`, so the result can cross the thread boundary. The parse error from `str::parse` implements `Error + Send + Sync`, so it converts into the bounded box.
+
+Code:
+
+```rust
+use std::error::Error;
+use std::thread;
+
+fn parse_reading(text: &str) -> Result<f64, Box<dyn Error + Send + Sync>> {
+    match text.parse::<f64>() {
+        Ok(value) => Ok(value),
+        Err(_) => Err("not a number".into()),
+    }
+}
+
+fn main() {
+    let inputs = ["21.5", "abc"];
+    let mut handles = Vec::new();
+    for input in inputs {
+        handles.push(thread::spawn(move || parse_reading(input)));
+    }
+    for handle in handles {
+        match handle.join().expect("worker panicked") {
+            Ok(value) => println!("ok {value}"),
+            Err(error) => println!("err {error}"),
+        }
+    }
+}
+```
+
+Expected output — guaranteed, because the results print in join order:
+
+```text
+ok 21.5
+err not a number
+```
+
+Notes:
+
+1. The error type must be `Send + Sync` because `join` requires the worker's return type to be `Send`, and a bare `Box<dyn Error>` is not `Send` — the spawn would be rejected. The `+ Send + Sync` bound is the deliberate promise that every concrete error stored is thread-safe.
+2. `"not a number"` is a `&'static str`, which implements `Error + Send + Sync`, so `.into()` boxes it. The message matches the canonical reading-error wording from the error-philosophy page.
+3. Valid variants: return a concrete error enum (which is `Send + Sync` if its fields are) instead of a boxed trait object; use `Box<dyn Error + Send + Sync + 'static>` explicitly. What is not valid: returning `Box<dyn Error>` and expecting it to cross the thread boundary.
+4. This is the error-design guidance made concrete: libraries expose typed errors, applications erase at one seam — and when that seam crosses threads, the erased type must carry `Send + Sync`.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the definitions of `Send` and `Sync` and the connecting rule `&T: Send` iff `T: Sync`;
+- [ ] use the `assert_send`/`assert_sync` pattern to pin a type's thread-safety at compile time;
+- [ ] predict a struct's markers from its fields via the structural rule;
+- [ ] explain why `Mutex<Cell<T>>` is `Sync` even though `Cell<T>` is not;
+- [ ] name the `Rc`-across-threads rejection and repair it with `Arc`, explaining both missing markers;
+- [ ] debug an `Arc<Cell>` spawn failure down to the missing `Sync` bound and the `Mutex` fix;
+- [ ] pin a generic type's thread-safety and repair a field that breaks it; and
+- [ ] build a cross-thread error seam with `Box<dyn Error + Send + Sync>`, explaining why the bounds are required.
