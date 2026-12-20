@@ -1,0 +1,406 @@
+---
+title: Data Parallelism
+description: rayon's work-stealing parallel iterators — par_iter, ordered collect versus unordered for_each, par_iter_mut, join, and when parallelism loses.
+page_id: 10.06.01
+location: Part 10 · Concurrency → 6 · Rayon
+tier: Intermediate
+Prerequisites: 10.05.01 lesson — Lock Hazards
+time: "~50 min lesson + ~60 min exercises"
+format: Code and traces — you run programs and predict which results are order-guaranteed
+---
+
+# Data Parallelism
+
+The fan-out page built a worker crew by hand: split the data, spawn a thread per chunk, join, fold. That works, and it taught the mechanism. But for the common case — apply the same operation to every element of a collection — you should not be writing that crew yourself. rayon is the library that turns a sequential iterator into a parallel one, usually by changing a single method call. It keeps the result identical to the sequential version, and it handles the splitting, the scheduling, and the joining for you. This page is about that practical comfort level: when to reach for it, what it guarantees about order, and when it is the wrong tool. The ownership rules do not change — rayon's parallel closures are gated by `Send` and `Sync` exactly as `spawn`'s are, so the data-race freedom you already have is preserved.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what data parallelism is and how work stealing schedules it.
+2. Convert a sequential iterator to a parallel one with `par_iter`, and read the prelude import.
+3. Distinguish ordered `collect` from unordered `for_each`, and predict which results are deterministic.
+4. Mutate a collection in place with `par_iter_mut`, and split work with `join`.
+5. Explain why rayon preserves the sequential result, and what it does not preserve (side-effect order).
+6. Say when parallelism loses, and name the pool-sizing doors without hardcoding a core count.
+
+:::note What you will run
+
+Every program on this page is complete. Add rayon to your manifest as a snippet — `rayon = "1.12"` under `[dependencies]` — and run with `cargo run`, the only command reminder on this page. Every output block is **guaranteed** unless labelled otherwise: parallel `collect` preserves input order, and sums are order-independent for the data used. The one `for_each` demo is explicitly labelled **one possible interleaving**, with its invariant stated beside it. No program here hangs; rayon joins its work for you.
+
+`Cargo.toml`:
+```toml
+[dependencies]
+rayon = "1.12"
+```
+
+:::
+
+## 1. Why the hand-built crew is not the end
+
+The threads page summed a hundred integers with four workers, each owning a chunk, joined in order. That is the right shape for learning, and the wrong shape for production, for three reasons:
+
+1. **You chose the chunk count.** Four workers on a four-core machine is reasonable; on a sixteen-core machine it leaves cores idle; on a two-core machine it oversubscribes. The right count depends on the machine and the workload, and you hardcoded it.
+2. **You chose the split.** Equal chunks assume equal work per element. If some elements cost more, one worker finishes late and the others idle. A static split cannot adapt.
+3. **You wrote the plumbing.** Spawn, move, join, fold — every parallel pass repeats it, and every repetition is a chance to get a bound or a lifetime wrong.
+
+rayon removes all three. You describe the operation (`map`, `filter`, `sum`), and the library decides how many workers to use, how to split the data, and how to combine the results. The scheduling model that makes this adaptive is **work stealing**, and it is the mental model for the whole page.
+
+## 2. Mental model: work stealing on a shared pool
+
+rayon runs your parallel work on a **thread pool** — by default a global pool sized to the machine's available parallelism. Each worker thread has a queue of tasks. When a worker finishes its own queue, it does not idle: it *steals* tasks from another worker's queue. That is work stealing, and it is what adapts to uneven work:
+
+1. **You split the work into tasks, not threads.** A parallel iterator produces many small tasks; the pool maps them onto its workers.
+2. **Idle workers steal.** A worker that finishes early takes pending work from a busier one, so no core sits idle while work remains.
+3. **The pool is shared.** You do not spawn a thread per element; the same workers process many tasks. Spawning is amortized across the whole computation.
+
+Here is the contrast with the hand-built crew:
+
+| # | Aspect | Hand-built crew | rayon |
+| --- | --- | --- | --- |
+| 1 | Worker count | you choose | pool-sized, adaptive |
+| 2 | Split | static chunks | dynamic tasks, stolen |
+| 3 | Uneven work | one worker lags | idle workers steal |
+| 4 | Plumbing | spawn/join/fold by hand | one method call |
+| 5 | Result | you fold it | library combines it |
+| 6 | Safety | `Send`/`Sync` on captures | same bounds, enforced |
+
+The last row is the important one: rayon does not relax the ownership rules. A parallel closure must be `Send` (it moves between workers) and the shared data must be `Sync` (several workers read it). The same markers from the `Send`/`Sync` page gate rayon, so a data race is just as unrepresentable here as with `spawn`.
+
+## 3. Mechanics: par_iter and the prelude
+
+The entry point is the prelude, which brings the parallel-iterator traits into scope:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total: f64 = readings.par_iter().sum();
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed, because the sum of these values is order-independent:
+
+```text
+25.5
+```
+
+`par_iter()` is the parallel counterpart of `iter()`: it borrows the collection and yields references, but the downstream adaptors run across the pool. `sum()` combines the per-worker partial sums. The canonical readings sum, computed in parallel, identical to the sequential version. The prelude import is what makes `par_iter` available — it is a trait method, and the trait must be in scope, exactly as with any trait method.
+
+The front page's own example is the sum of squares, and it is the cleanest demonstration of the one-call conversion:
+
+```rust
+use rayon::prelude::*;
+
+fn sum_of_squares(input: &[i32]) -> i32 {
+    input.par_iter().map(|&i| i * i).sum()
+}
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    println!("{}", sum_of_squares(&data));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+338350
+```
+
+The body is the sequential body with `iter()` changed to `par_iter()`. `map` squares each element on whatever worker picks it up; `sum` folds the partial results. The adaptors you know from the iterators page — `map`, `filter`, `fold`, `collect` — have parallel counterparts with the same names and the same element-level semantics. What changes is *where* the work runs, not *what* it computes.
+
+## 4. Ordering: collect preserves it, for_each does not
+
+This is the distinction that determines whether your output is deterministic. rayon makes two different promises:
+
+1. **`collect` preserves input order.** The collected vector is in the same order as the source, regardless of which worker processed which element. The library reassembles the results in order.
+2. **`for_each` does not preserve order.** The closure runs on each element, but the order across elements is whatever the scheduling produces.
+
+Program A collects a doubled vector — deterministic:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let doubled: Vec<f64> = readings.par_iter().map(|v| v * 2.0).collect();
+    println!("{doubled:?}");
+}
+```
+
+Expected output — guaranteed, because `collect` preserves input order:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+Program B prints each doubled value with `for_each` — an **observation**, not an acceptance test:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    readings.par_iter().for_each(|v| {
+        println!("{}", v * 2.0);
+    });
+}
+```
+
+One possible interleaving — your run may differ, and that is allowed:
+
+```text
+43
+14
+-6
+```
+
+The guaranteed invariant: all three values print, each exactly once. The order is not guaranteed, because `for_each` makes no ordering promise. This is the same determinism rule as the threads page — an interleaving is an observation, never an assertion. If you need a deterministic result from a parallel pass, `collect` into a vector (ordered) and then print, or collect and sort. Never assert a `for_each` order.
+
+The front page states the general guarantee precisely: parallel iterators produce the same results as their sequential counterparts, with the caveat that side effects (printing, sending on a channel, writing to disk) may occur in a different order. `collect` is a result; `for_each`'s printing is a side effect. That is the whole distinction.
+
+## 5. In-place mutation with par_iter_mut
+
+When you want to mutate the collection rather than produce a new one, `par_iter_mut` yields mutable references to disjoint elements, and the pool processes them in parallel:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.par_iter_mut().for_each(|v| {
+        *v *= 2.0;
+    });
+    println!("{readings:?}");
+}
+```
+
+Expected output — guaranteed, because each element is doubled independently and the vector's order is fixed:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+`par_iter_mut` is the parallel counterpart of `iter_mut`. Each worker gets a disjoint set of elements, so no two workers touch the same location — the disjoint-writers rule from the scoped-threads page, enforced by the iterator's splitting. The result is the canonical doubled readings, mutated in place with no copy and no lock. The `for_each` here has no ordering concern because the mutations are independent and the final vector order is the source order; there is no cross-element side effect to reorder.
+
+This is the parallel form of the scoped-threads `split_at_mut` pattern, without the manual splitting. rayon handles the disjointness; you describe the per-element operation.
+
+## 6. join: divide and conquer
+
+`join` runs two closures, potentially in parallel, and returns both results. It is the divide-and-conquer primitive: split the problem, solve the halves with `join`, combine:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let data: Vec<i32> = (1..=100).collect();
+    let (left, right) = data.split_at(50);
+    let (a, b) = rayon::join(
+        || left.par_iter().sum::<i32>(),
+        || right.par_iter().sum::<i32>(),
+    );
+    println!("{}", a + b);
+}
+```
+
+Expected output — guaranteed:
+
+```text
+5050
+```
+
+`rayon::join` takes two closures and returns a tuple of their results. The pool may run them on two workers, or run one inline if there is no idle worker — `join` is a *hint* that the two pieces could run in parallel, not a guarantee that they will. Either way, both complete before `join` returns, and the sum is 5050. This is different from `thread::spawn`: `join` does not create a thread, it offers work to the existing pool, and it blocks until both halves are done.
+
+`join` is the recursive shape: a divide-and-conquer algorithm calls `join` on the two halves, each half may call `join` again, and the pool's work stealing distributes the resulting task tree. For a flat parallel pass, `par_iter` is simpler; `join` is for when the two pieces are genuinely different computations.
+
+## 7. When parallelism loses
+
+Parallelism is not free, and rayon is not a speedup button. Three cases where the parallel version is slower or no better:
+
+1. **Tiny workloads.** Summing three numbers has less work than the overhead of distributing it. The parallel version computes the same answer, but the scheduling costs more than the arithmetic.
+2. **Cheap per-element work.** If each element costs a few nanoseconds, the task management dominates. Parallelism pays when the per-element work is large enough to amortize the scheduling.
+3. **A large serial fraction.** If most of the computation is inherently sequential — reading input, folding a dependency chain — the parallel part is a small fraction, and the speedup is bounded by it.
+
+Program C makes the first case concrete — the answers agree, but the parallel version is not a win:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let sequential: f64 = readings.iter().sum();
+    let parallel: f64 = readings.par_iter().sum();
+    println!("{sequential} {parallel}");
+}
+```
+
+Expected output — guaranteed, because both compute the same sum:
+
+```text
+25.5 25.5
+```
+
+The point is not the numbers — they are identical — but that for three values the parallel machinery is pure overhead. Measure before and after, on the release profile, with the benchmarking discipline from the performance page: fixtures outside the timer, warm-up, repeated runs. A parallel pass that is slower than the sequential one is a real outcome, and the honest response is to keep the sequential version.
+
+The pool-sizing doors, named rather than hardcoded:
+
+1. `std::thread::available_parallelism()` reports an estimate of the machine's default parallelism. It is the input rayon uses to size the global pool.
+2. rayon's `current_num_threads()` reports the pool's worker count. Neither is a number to assert in a test — both depend on the machine.
+
+Program D reads the estimate as an observation:
+
+```rust
+use std::thread;
+
+fn main() {
+    match thread::available_parallelism() {
+        Ok(n) => println!("parallelism estimate {}", n.get()),
+        Err(_) => println!("parallelism estimate unavailable"),
+    }
+}
+```
+
+The printed number is an **observation** — it depends on your machine and is not a guaranteed value. What is guaranteed: on a typical multicore machine it is at least 1. Never hardcode a core count in an acceptance block; the estimate is for sizing, not for asserting.
+
+## 8. Engineering notes
+
+Habits worth keeping:
+
+1. **Reach for `par_iter` for flat passes, `join` for divide-and-conquer.** The parallel iterator handles the splitting and combining; `join` is for two genuinely different subcomputations.
+2. **Prefer `collect` when you need order.** It preserves input order, so the result is deterministic. Use `for_each` only for side effects whose order does not matter, or collect and sort afterward.
+3. **Measure, do not assume.** The performance page's harness applies unchanged: release profile, warm-up, repeated runs, fixtures outside the timer. Parallelism that loses is a real result.
+4. **Keep the per-element work substantial.** The scheduling overhead is fixed; the per-element work must dwarf it. Batch tiny operations or keep them sequential.
+5. **The bounds are the same.** rayon's parallel closures need `Send` and `Sync` exactly as `spawn`'s do. A rejection is the same data-race-prevention story, not a rayon-specific limitation.
+
+Reading shapes — named here, not demonstrated:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `into_par_iter` | Consuming parallel iteration | Reading shape |
+| 2 | `par_chunks` / `par_chunks_mut` | Parallel over fixed-size chunks | Reading shape |
+| 3 | `par_bridge` | Parallelize a sequential iterator | Reading shape |
+| 4 | `rayon::scope` | Scoped parallel tasks | Reading shape |
+| 5 | `ThreadPoolBuilder` | A custom pool instead of the global one | Reading shape |
+| 6 | `reduce` / `fold` | Parallel combination with an identity | Reading shape |
+
+rayon is for CPU-bound data parallelism. For I/O-bound concurrency — many tasks waiting on network or disk — the async model in the next Part is the right shape, not a thread pool. And for a pipeline of stages with backpressure, the channels page's design is often cleaner than a parallel iterator. rayon shines when the work is "apply this to every element" and the elements are independent.
+
+## 9. Common misconceptions
+
+:::warning par_iter is always faster than iter
+
+It is faster only when the per-element work dwarfs the scheduling overhead and the workload is large enough. For tiny collections or cheap operations, the parallel version is slower. Measure before converting, and keep the sequential version when it wins.
+
+:::
+
+:::warning for_each preserves input order
+
+It does not. `for_each` runs the closure on each element in whatever order the scheduling produces. Only `collect` preserves input order. If you need a deterministic result, collect into a vector, or collect and sort.
+
+:::
+
+:::warning rayon relaxes the Send and Sync bounds
+
+It does not. Parallel closures must be `Send` and shared data must be `Sync`, exactly as with `spawn`. rayon's data-race freedom comes from enforcing the same markers, not from bypassing them.
+
+:::
+
+:::warning join spawns two threads
+
+`join` offers two closures to the existing pool; it may run them on two workers or run one inline. It is a parallelism hint, not a thread spawn, and it blocks until both complete. The pool's work stealing decides the actual execution.
+
+:::
+
+:::warning The parallel result can differ from the sequential one
+
+For the result itself, no — parallel iterators produce the same results as their sequential counterparts. What can differ is the order of side effects (printing, channel sends, disk writes). The result is preserved; the side-effect order is not.
+
+:::
+
+:::warning available_parallelism is a fixed number you can assert
+
+It is an estimate that depends on the machine and the environment. Use it for sizing, never as an expected value in a test. The guaranteed fact is that it is at least 1 on a typical machine, not any specific number.
+
+:::
+
+## 10. Summary
+
+1. Data parallelism applies the same operation to every element of a collection, in parallel. rayon schedules it on a work-stealing pool: idle workers steal tasks from busier ones, adapting to uneven work.
+2. `par_iter` is the parallel counterpart of `iter`; the prelude import brings the traits into scope. The adaptors (`map`, `filter`, `sum`, `collect`) keep their element-level semantics; only the execution location changes.
+3. `collect` preserves input order, so its result is deterministic. `for_each` does not preserve order — its side effects may occur in any sequence. The result is preserved; the side-effect order is not.
+4. `par_iter_mut` mutates disjoint elements in place; `join` runs two closures potentially in parallel and returns both results, a hint rather than a thread spawn.
+5. rayon's closures are gated by `Send`/`Sync` exactly as `spawn`'s, preserving data-race freedom. Parallelism loses on tiny workloads, cheap per-element work, and large serial fractions — measure, do not assume.
+6. `available_parallelism` and `current_num_threads` are sizing doors, not numbers to assert. The pool is sized to the machine; never hardcode a core count.
+
+### Self-check
+
+What is work stealing, and what problem does it solve?
+
+:::details Solution
+
+1. Each worker has a task queue; when a worker finishes its own queue, it steals pending tasks from another worker's queue.
+2. It adapts to uneven work: a worker that finishes early does not idle while work remains elsewhere.
+3. It maps many small tasks onto a fixed pool, so the worker count is pool-sized rather than chosen per computation.
+
+:::
+
+Why is `collect` deterministic but `for_each` not?
+
+:::details Solution
+
+1. `collect` reassembles the results in input order, regardless of which worker processed which element.
+2. `for_each` runs the closure on each element in scheduling order, with no ordering promise.
+3. The result is preserved either way; what differs is the order of side effects, which `for_each` does not guarantee.
+
+:::
+
+What bounds does rayon require on a parallel closure, and why?
+
+:::details Solution
+
+1. The closure must be `Send` (it moves between workers) and the shared data must be `Sync` (several workers read it).
+2. These are the same markers that gate `spawn`, so a data race is just as unrepresentable.
+3. rayon's data-race freedom comes from enforcing these bounds, not from relaxing them.
+
+:::
+
+How is `rayon::join` different from `thread::spawn`?
+
+:::details Solution
+
+1. `join` offers two closures to the existing pool; it may run them on two workers or run one inline.
+2. It does not create a thread, and it blocks until both closures complete, returning both results.
+3. It is a parallelism hint for divide-and-conquer, not a thread spawn; the pool decides the actual execution.
+
+:::
+
+Name three cases where a parallel pass is slower than the sequential one.
+
+:::details Solution
+
+1. Tiny workloads: the scheduling overhead exceeds the work.
+2. Cheap per-element work: task management dominates a few nanoseconds of arithmetic.
+3. A large serial fraction: the parallel part is a small fraction of the total, bounding the speedup.
+
+:::
+
+Why must you never assert a specific value from available_parallelism in a test?
+
+:::details Solution
+
+1. It is an estimate that depends on the machine and the environment, not a fixed constant.
+2. The guaranteed fact is that it is at least 1 on a typical machine, not any specific number.
+3. Use it for sizing the pool; asserting a specific value would fail on other machines.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [rayon crate documentation](https://docs.rs/rayon/latest/rayon/) — the primary source: the prelude, `par_iter`, the result-equivalence guarantee, and the work-stealing model.
+2. [rayon project repository](https://github.com/rayon-rs/rayon) — the source and FAQ behind the scheduling model and the pool.
+3. [std: thread::available_parallelism](https://doc.rust-lang.org/std/thread/fn.available_parallelism.html) — the parallelism estimate rayon uses to size the global pool.
+4. [std: thread module](https://doc.rust-lang.org/std/thread/index.html) — the threading model the pool builds on.
+5. [The Book, ch. 16: Fearless Concurrency](https://doc.rust-lang.org/book/ch16-00-fearless-concurrency.html) — tutorial framing for the concurrency concepts rayon builds on.

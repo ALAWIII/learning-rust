@@ -1,0 +1,454 @@
+---
+title: "Exercises: Data Parallelism"
+description: Eight exercises on rayon guarantees, par_iter sums, collect versus for_each ordering, par_iter_mut, the Send rejection, an unordered-output fix, a parallel map abstraction, and a parallel readings pipeline.
+page_id: 10.06.01 · exercises
+location: Part 10 · Concurrency → 6 · Rayon
+tier: Intermediate
+Prerequisites: 10.06.01 lesson — Data Parallelism
+time: "~60 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Data Parallelism
+
+Eight problems, rising difficulty: guarantees → `par_iter` sums → ordering prediction → `par_iter_mut` reading → the `Send` rejection → an unordered-output fix → a parallel map abstraction → a parallel readings pipeline.
+
+:::note How to work
+
+Add rayon to your manifest as a snippet — `rayon = "1.12"` under `[dependencies]` — and run each program with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly; the one `for_each` block is labelled one possible interleaving, with its invariant stated. No program here hangs; rayon joins its work for you.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented guarantee, or scheduling behavior):
+
+| # | Statement |
+| --- | --- |
+| 1 | `par_iter().collect()` preserves the input order |
+| 2 | `par_iter().for_each()` runs the closure in input order |
+| 3 | rayon's parallel closures must be `Send` |
+| 4 | `rayon::join` always spawns two new threads |
+| 5 | A parallel sum of three numbers is always faster than a sequential sum |
+
+:::details Hint
+
+Two statements are about ordering guarantees; three are about bounds, `join`, and performance. Re-read sections 4, 6 and 7 of the lesson.
+
+:::
+
+:::details Solution
+
+1. True. `collect` reassembles results in input order — a documented guarantee, so the result is deterministic.
+2. False. `for_each` makes no ordering promise; the closure runs in scheduling order. Only `collect` preserves order.
+3. True. Parallel closures move between workers, so they must be `Send`, and shared data must be `Sync` — the same markers as `spawn`.
+4. False. `join` offers two closures to the existing pool; it may run them on two workers or run one inline. It is a hint, not a thread spawn.
+5. False. For three numbers the scheduling overhead exceeds the work; the parallel version is slower. Parallelism pays only when the work dwarfs the overhead.
+
+Why it matters: every prediction below rests on separating the result guarantee from the side-effect-order behavior.
+
+:::
+
+## Exercise 2 ★ — Parallel sums (syntax)
+
+Write a complete program that computes, with rayon, the sum of the canonical readings `vec![7.0, 21.5, -3.0]` and the sum of squares of `1..=100` collected into a `Vec<i32>`. Print the readings sum, then the sum of squares. Acceptance — exact output:
+
+```text
+25.5
+338350
+```
+
+:::details Hint
+
+`use rayon::prelude::*;` brings `par_iter` into scope. `sum()` combines the partial results; `map(|&i| i * i)` squares each element.
+
+:::
+
+:::details Solution
+
+Reasoning: `par_iter` borrows the collection and runs the adaptors across the pool; `sum` folds the partial sums. Both results are order-independent for this data, so they are deterministic.
+
+Code:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let total: f64 = readings.par_iter().sum();
+    println!("{total}");
+
+    let data: Vec<i32> = (1..=100).collect();
+    let squares: i32 = data.par_iter().map(|&i| i * i).sum();
+    println!("{squares}");
+}
+```
+
+Notes:
+
+1. The prelude import is required — `par_iter` is a trait method and the trait must be in scope.
+2. The readings sum is 25.5 and the sum of squares is 338350; both are independent of the scheduling order.
+3. The bodies are the sequential bodies with `iter()` changed to `par_iter()` — the one-call conversion.
+
+:::
+
+## Exercise 3 ★★ — Predict the ordering (prediction)
+
+For each program, state whether the output is guaranteed or one possible interleaving, and give the guaranteed content:
+
+```rust
+use rayon::prelude::*;
+
+fn program_a() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let doubled: Vec<f64> = readings.par_iter().map(|v| v * 2.0).collect();
+    println!("{doubled:?}");
+}
+
+fn program_b() {
+    let readings = vec![7.0, 21.5, -3.0];
+    readings.par_iter().for_each(|v| {
+        println!("{}", v * 2.0);
+    });
+}
+fn main() {
+    program_a();
+    program_b();
+}
+```
+
+:::details Hint
+
+`collect` preserves input order; `for_each` does not. What is the invariant of `for_each`'s output?
+
+:::
+
+:::details Solution
+
+Reasoning: `collect` reassembles results in input order, so program A's output is deterministic. `for_each` runs in scheduling order, so program B's output is one possible interleaving; the invariant is that all three values print, each once.
+
+1. Program A — guaranteed:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+2. Program B — one possible interleaving (the order may differ):
+
+```text
+14
+43
+-6
+```
+
+The guaranteed invariant: the values 14, 43 and -6 each print exactly once, in any order.
+
+Notes: if you need a deterministic result from a parallel pass, `collect` into a vector and then print, or collect and sort. Never assert a `for_each` order.
+
+:::
+
+## Exercise 4 ★★ — In-place doubling (code reading)
+
+Predict the output, then answer: why is this deterministic even though `for_each` is unordered?
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.par_iter_mut().for_each(|v| {
+        *v *= 2.0;
+    });
+    println!("{readings:?}");
+}
+```
+
+:::details Hint
+
+`par_iter_mut` yields disjoint mutable references. Each element is doubled independently; what determines the final vector order?
+
+:::
+
+:::details Solution
+
+Reasoning: `par_iter_mut` gives each worker a disjoint set of elements, so no two workers touch the same location. Each element is doubled independently, and the vector's order is the source order — there is no cross-element side effect to reorder. The final vector is therefore deterministic.
+
+Expected output — guaranteed:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+Notes:
+
+1. The `for_each` order does not matter here because the mutations are independent and the result is the vector itself, whose order is fixed.
+2. This is the parallel form of the scoped-threads `split_at_mut` pattern, without the manual splitting.
+3. Contrast with printing inside `for_each`: that is a side effect whose order is not guaranteed. Mutating disjoint elements is not.
+
+:::
+
+## Exercise 5 ★★ — The count that cannot cross (error diagnosis)
+
+This program does not compile:
+
+```rust
+use rayon::prelude::*;
+use std::rc::Rc;
+
+fn main() {
+    let shared = Rc::new(vec![7.0, 21.5, -3.0]);
+    let total: f64 = shared.par_iter().map(|v| {
+        let _keep = Rc::clone(&shared);
+        *v
+    }).sum();
+    println!("{total}");
+}
+```
+
+1. Name the rule it breaks and explain why rayon rejects it.
+2. Give the repair and state the exact output.
+3. Explain why the repair preserves data-race freedom.
+
+:::details Hint
+
+rayon's parallel closures must be `Send`. What does `Rc`'s count do that makes it unsafe to share across workers?
+
+:::
+
+:::details Solution
+
+1. Rule: the closure captures an `Rc`, which is not `Send`, and rayon's parallel closures must be `Send` because they move between workers. `Rc`'s non-atomic count would race under concurrent clones or drops — the same data race the `Send`/`Sync` page covers. rayon enforces the same markers as `spawn`, so the rejection is a trait-bound failure.
+2. Repair — replace `Rc` with `Arc`:
+
+```rust
+use rayon::prelude::*;
+use std::sync::Arc;
+
+fn main() {
+    let shared = Arc::new(vec![7.0, 21.5, -3.0]);
+    let total: f64 = shared.par_iter().map(|v| {
+        let _keep = Arc::clone(&shared);
+        *v
+    }).sum();
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+3. `Arc`'s count is atomic, so concurrent clones and drops are safe; `Arc<Vec<f64>>` is `Send + Sync` because `Vec<f64>` is. The repair preserves data-race freedom by using a thread-safe count, not by bypassing the bound.
+
+:::
+
+## Exercise 6 ★★★ — The output that shuffles (debugging)
+
+This program is meant to print the doubled readings in order, but the order varies between runs. Explain why, and give two fixes that make the output deterministic.
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    readings.par_iter().for_each(|v| {
+        println!("{}", v * 2.0);
+    });
+}
+```
+
+:::details Hint
+
+`for_each` makes no ordering promise. What if you collect the results first, or collect and sort?
+
+:::
+
+:::details Solution
+
+Reasoning: `for_each` runs the closure in scheduling order, so the printed order varies between runs. The values are all printed, but the order is not guaranteed. To make the output deterministic, impose an order after the parallel pass.
+
+Fix 1 — collect (preserves input order), then print:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let doubled: Vec<f64> = readings.par_iter().map(|v| v * 2.0).collect();
+    for value in doubled {
+        println!("{value}");
+    }
+}
+```
+
+Fix 2 — collect and sort:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut doubled: Vec<f64> = readings.par_iter().map(|v| v * 2.0).collect();
+    doubled.sort_by(|a, b| a.total_cmp(b));
+    for value in doubled {
+        println!("{value}");
+    }
+}
+```
+
+Expected output — fix 1 guaranteed (input order), fix 2 guaranteed (sorted):
+
+```text
+14
+43
+-6
+```
+
+```text
+-6
+14
+43
+```
+
+Notes:
+
+1. `collect` preserves input order, so fix 1 prints in the source order; fix 2 sorts, so it prints in ascending order.
+2. The parallel computation is unchanged; only the ordering of the output is imposed afterward.
+3. The invariant across all runs of the original: the values 14, 43 and -6 each print once. The bug is asserting an order that `for_each` does not promise.
+
+:::
+
+## Exercise 7 ★★★ — A parallel map (abstraction)
+
+Design `fn parallel_map<T, U, F>(data: &[T], f: F) -> Vec<U>` where `T: Sync + Send`, `U: Send`, `F: Fn(&T) -> U + Sync + Send`. It applies `f` to every element in parallel and returns the results in input order. Acceptance — this program:
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let doubled = parallel_map(&readings, |v| v * 2.0);
+    println!("{doubled:?}");
+}
+```
+
+prints exactly:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+Several implementations are valid; document yours. Then answer: why must `F` be `Sync + Send`, and why is the result in input order?
+
+:::details Hint
+
+`par_iter().map(f).collect()` is the whole body. `collect` preserves input order; the closure is shared across workers, so it must be `Sync`, and it moves between workers, so it must be `Send`.
+
+:::
+
+:::details Solution
+
+Reasoning: `par_iter` borrows the slice and runs `map` across the pool; `collect` reassembles the results in input order. The closure is shared by reference across workers (`Sync`) and may move between them (`Send`), so both bounds are required.
+
+Code:
+
+```rust
+use rayon::prelude::*;
+
+fn parallel_map<T, U, F>(data: &[T], f: F) -> Vec<U>
+where
+    T: Sync + Send,
+    U: Send,
+    F: Fn(&T) -> U + Sync + Send,
+{
+    data.par_iter().map(f).collect()
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let doubled = parallel_map(&readings, |v| v * 2.0);
+    println!("{doubled:?}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+[14.0, 43.0, -6.0]
+```
+
+Notes:
+
+1. `F: Sync` because several workers call the closure through a shared reference; `F: Send` because it may move between workers. `T: Sync` because workers read the elements through shared references; `U: Send` because the results move back.
+2. The result is in input order because `collect` preserves it — the scheduling order does not affect the collected vector.
+3. Valid variants: `map(|x| f(x))` instead of `map(f)`; a `where` clause spelling the bounds differently. What is not valid: dropping the `Sync`/`Send` bounds (the closure would not cross workers) or using `for_each` and expecting order.
+
+:::
+
+## Exercise 8 ★★★★ — A parallel readings pipeline (integrated, open-ended)
+
+Build a two-stage parallel pipeline over the canonical readings. Stage 1 doubles every value in place with `par_iter_mut`. Stage 2 sums the non-negative values with a parallel filter and sum. Print the doubled vector, then the sum. Acceptance — exact output:
+
+```text
+[14.0, 43.0, -6.0]
+57
+```
+
+Then answer: why does this produce the same result as the sequential readings pipeline, and when would you keep the sequential version instead?
+
+:::details Hint
+
+Stage 1 mutates disjoint elements; stage 2 filters and sums. Both stages are independent per element, so the results are order-independent. Compare with the sequential pipeline's count 2, total 57.
+
+:::
+
+:::details Solution
+
+Reasoning: stage 1 doubles each element independently, so the vector is the canonical doubled readings. Stage 2 filters the non-negative values (14.0 and 43.0) and sums them (57). Both stages are per-element and order-independent, so the results match the sequential pipeline.
+
+Code:
+
+```rust
+use rayon::prelude::*;
+
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.par_iter_mut().for_each(|v| {
+        *v *= 2.0;
+    });
+    println!("{readings:?}");
+
+    let total: f64 = readings.par_iter().filter(|v| **v >= 0.0).sum();
+    println!("{total}");
+}
+```
+
+Expected output — guaranteed:
+
+```text
+[14.0, 43.0, -6.0]
+57
+```
+
+Notes:
+
+1. The result matches the sequential readings pipeline — double then drop negatives gives `[14.0, 43.0]`, sum 57 — because each stage is per-element and order-independent. Only the execution shape changed.
+2. Keep the sequential version for three values: the parallel machinery is pure overhead at this size. The parallel form pays when the collection is large and the per-element work is substantial.
+3. Valid variants: `filter(|v| *v >= 0.0)` with the right deref depth; a single `map`+`filter`+`sum` chain instead of two stages; `collect` the filtered values if you need them as a vector. What is not valid: asserting a `for_each` print order, or expecting a speedup on three elements.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate rayon's result guarantee from its side-effect-order behavior, and name each one's source;
+- [ ] convert a sequential iterator to a parallel one with `par_iter` and the prelude import;
+- [ ] predict whether a parallel program's output is guaranteed or one possible interleaving;
+- [ ] explain why `par_iter_mut` is deterministic even with unordered `for_each`;
+- [ ] name the `Send` rejection in a rayon closure and repair it with `Arc`;
+- [ ] debug an unordered `for_each` output and impose order with `collect` or sorting;
+- [ ] build a parallel map abstraction with the correct `Sync`/`Send` bounds; and
+- [ ] build a parallel readings pipeline and argue when the sequential version is the better choice.
