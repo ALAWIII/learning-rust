@@ -1,0 +1,488 @@
+---
+title: "Exercises: Arc, Mutex, RwLock"
+description: Eight exercises on shared-ownership guarantees, a shared counter, guard lifetimes, reader-writer prediction, the Rc rejection, a self-deadlock, a shared-total abstraction, and poisoning recovery across a crew.
+page_id: 10.02.01 · exercises
+location: Part 10 · Concurrency → 2 · Shared state
+tier: Intermediate
+Prerequisites: 10.02.01 lesson — Arc, Mutex, RwLock
+time: "~65 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Arc, Mutex, RwLock
+
+Eight problems, rising difficulty: guarantees → a shared counter → guard-lifetime prediction → reader-writer code reading → the `Rc` rejection → a self-deadlock → a shared-total abstraction → poisoning recovery across a crew.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Blocks marked guaranteed must match exactly. No program here may hang, and none does: every worker is joined, and the one hanging variant is clearly labelled code-to-read, never run.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and name the source of the answer (documented guarantee, or implementation behavior):
+
+| # | Statement |
+| --- | --- |
+| 1 | `Arc::clone` clones the inner value |
+| 2 | `Arc<T>` lets you mutate `T` from several threads without a lock |
+| 3 | A `MutexGuard` releases the lock when it is dropped |
+| 4 | Two threads can hold `RwLock` read guards at the same time |
+| 5 | `MutexGuard` is `Send` |
+
+:::details Hint
+
+Two statements are about what `Arc` does and does not provide; three are about the lock and guard contracts. Re-read sections 3, 5 and 8 of the lesson.
+
+:::
+
+:::details Solution
+
+1. False. `Arc::clone` bumps the atomic count; it never clones `T`. Cloning the inner value is a separate, explicit operation.
+2. False. `Arc` gives shared ownership and shared (`&T`) access, not mutation. Mutating a shared value needs `Mutex` or `RwLock` inside.
+3. True. The guard is RAII: dropping it releases the lock — scope end for a named binding, statement end for a temporary.
+4. True. `RwLock` allows any number of concurrent readers, or one exclusive writer — never both.
+5. False. `MutexGuard` is not `Send`; the lock must be released on the thread that acquired it. The `Mutex` is `Sync`, but the guard stays on its locking thread.
+
+Why it matters: every prediction below rests on separating ownership (`Arc`) from exclusion (`Mutex`/`RwLock`) and knowing when the lock is held.
+
+:::
+
+## Exercise 2 ★ — The shared counter (syntax)
+
+Write a complete program: an `Arc<Mutex<i32>>` starting at 0; three spawned threads, each cloning the `Arc` and incrementing the counter five times under the lock; join all three; print the final value. Acceptance — exact output:
+
+```text
+total 15
+```
+
+:::details Hint
+
+Clone the `Arc` before each `move` closure. Inside, `lock()` gives a guard; `*guard += 1` mutates. Read the final value after the joins.
+
+:::
+
+:::details Solution
+
+Reasoning: the `Arc` shares ownership of the mutex; the lock serializes the increments so none is lost. Three workers times five increments is fifteen, exact because every increment is under the lock.
+
+Code:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                let mut guard = counter.lock().expect("lock poisoned");
+                *guard += 1;
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    let total = *counter.lock().expect("lock poisoned");
+    println!("total {total}");
+}
+```
+
+Notes:
+
+1. `Arc::clone` is the explicit house form — it bumps the count, not the value.
+2. The guard drops at the end of each loop iteration, releasing the lock for the next increment.
+3. The output is guaranteed: the print runs after all joins, and the total is the sum of all increments regardless of interleaving.
+
+:::
+
+## Exercise 3 ★★ — When is the lock held? (prediction)
+
+Predict the output of this program, and state when each guard drops:
+
+```rust
+use std::sync::Mutex;
+
+fn main() {
+    let m = Mutex::new(0);
+    *m.lock().unwrap() += 1;
+    println!("{}", m.try_lock().is_err());
+    {
+        let mut g = m.lock().unwrap();
+        *g += 1;
+        println!("{}", m.try_lock().is_err());
+    }
+    println!("{}", m.try_lock().is_err());
+    println!("{}", *m.lock().unwrap());
+}
+```
+
+:::details Hint
+
+A temporary guard drops at statement end; a named guard at scope end. `try_lock` reports whether the lock is currently held.
+
+:::
+
+:::details Solution
+
+Reasoning: the first increment uses a temporary guard, dropped at the end of that statement, so the lock is free and `try_lock` succeeds (`is_err()` is false). The named guard `g` lives to the block's end, so `try_lock` fails while it is held (`is_err()` is true), then succeeds after the block. The final lock reads the value.
+
+Expected output — guaranteed:
+
+```text
+false
+true
+false
+2
+```
+
+Notes:
+
+1. The temporary guard (line 4) drops at statement end; the named guard `g` drops at the block's end.
+2. `try_lock().is_err()` is true exactly while a guard is live — the lock is held.
+3. The value is 2: two increments, each under the lock. The lesson's rule: the lock releases at guard drop, not at the last use of the data.
+
+:::
+
+## Exercise 4 ★★ — Readers and a writer (code reading)
+
+Predict the output, then answer: why does `try_write` report `false` inside the first block, and what would change if the two read guards were dropped before it?
+
+```rust
+use std::sync::RwLock;
+
+fn main() {
+    let config = RwLock::new(7);
+    {
+        let r1 = config.read().unwrap();
+        let r2 = config.read().unwrap();
+        println!("readers {} {}", *r1, *r2);
+        println!("writer can enter: {}", config.try_write().is_ok());
+    }
+    {
+        let mut w = config.write().unwrap();
+        *w = 42;
+    }
+    println!("after write {}", *config.read().unwrap());
+}
+```
+
+:::details Hint
+
+Two read guards coexist. A writer needs exclusive access, which is impossible while any reader holds the lock.
+
+:::
+
+:::details Solution
+
+Reasoning: `r1` and `r2` are both read guards, held simultaneously — `RwLock` permits many readers. While they live, a writer cannot acquire exclusive access, so `try_write` fails (`is_ok()` is false). After the block, the readers drop; the writer then acquires the lock and sets 42.
+
+Expected output — guaranteed:
+
+```text
+readers 7 7
+writer can enter: false
+after write 42
+```
+
+Notes:
+
+1. If the read guards were dropped before the `try_write`, it would succeed (`true`) — no readers would hold the lock.
+2. The rule is aliasing XOR mutability at runtime: many shared readers, or one exclusive writer, never both.
+3. `read()`/`write()` return RAII guards; the lock releases when they drop, exactly as with `Mutex`.
+
+:::
+
+## Exercise 5 ★★ — The count that cannot cross (error diagnosis)
+
+This program does not compile:
+
+```rust
+use std::rc::Rc;
+use std::thread;
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &*readings {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().unwrap());
+}
+```
+
+1. Name the rule it breaks and explain why `Rc` is rejected where `Arc` is accepted.
+2. Give the repair and state the exact output.
+3. Name the cost `Arc` pays over `Rc` and when it is worth paying.
+
+:::details Hint
+
+`spawn` requires the closure to be `Send`. What does `Rc`'s count do that makes it unsafe to share across threads?
+
+:::
+
+:::details Solution
+
+1. Rule: `spawn` requires the closure to be `Send`, and the closure captures an `Rc`, which is not `Send`. `Rc`'s count is a plain integer; concurrent clones or drops from two threads would race on it — a lost update that could free the allocation early or leak it. `Arc`'s count is atomic, so it is `Send` (when `T` is). The compiler turns the runtime race into a compile-time rejection.
+2. Repair — replace `Rc` with `Arc`:
+
+```rust
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let readings = Arc::new(vec![7.0, 21.5, -3.0]);
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &*readings {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+3. `Arc` pays atomic operations on the count instead of `Rc`'s plain integer increments. Pay it only when ownership actually crosses threads; for single-threaded sharing, `Rc` is cheaper.
+
+:::
+
+## Exercise 6 ★★★ — The lock that waits on itself (debugging)
+
+This program hangs. It is **code to read — do not run it**. Find the bug, explain why it hangs, and give a fixed version that runs and prints `total 10`.
+
+```rust
+use std::sync::Mutex;
+
+fn bump(m: &Mutex<i32>) {
+    let mut g = m.lock().unwrap();
+    *g += 1;
+}
+
+fn main() {
+    let m = Mutex::new(0);
+    let mut g = m.lock().unwrap();
+    *g += 5;
+    bump(&m);
+    *g += 4;
+    println!("total {}", *g);
+}
+```
+
+:::details Hint
+
+`main` holds a guard, then calls `bump`, which tries to lock the same mutex. `std` mutexes are not reentrant. What does the second `lock()` do while the first guard is live?
+
+:::
+
+:::details Solution
+
+Reasoning: `main` acquires the guard and holds it across the call to `bump`. Inside `bump`, `m.lock()` tries to acquire the same mutex, which is already locked by the calling thread. `std` mutexes are not reentrant, so the second `lock()` blocks forever waiting for a lock that the same thread holds — a self-deadlock. The program never reaches the print.
+
+Fix — do not call a locking helper while holding the guard; do all the work under one guard:
+
+```rust
+use std::sync::Mutex;
+
+fn main() {
+    let m = Mutex::new(0);
+    let mut g = m.lock().unwrap();
+    *g += 5;
+    *g += 1;
+    *g += 4;
+    println!("total {}", *g);
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 10
+```
+
+Notes:
+
+1. The bug is holding a guard across a call that re-locks the same mutex. Either inline the work under one guard (as here) or drop the guard before calling the helper.
+2. `try_lock` would report `WouldBlock` instead of hanging — the non-blocking door that detects the contention. The hazards page builds the discipline around it.
+3. This is why "keep critical sections short and do not call unknown code under a lock" is a rule: a helper that locks is exactly the unknown code that deadlocks.
+
+:::
+
+## Exercise 7 ★★★ — A shared total (abstraction)
+
+Design `SharedTotal`, a thread-safe accumulator. Requirements:
+
+1. `new()` starts at 0.0; `add(value)` adds under a lock; `total()` reads the current sum.
+2. It must be shareable across threads by cloning a handle (wrap the state in an `Arc`).
+3. Spawn three workers adding the canonical readings `7.0`, `21.5`, `-3.0` (one each), join them, and print the total.
+
+Acceptance — exact output:
+
+```text
+total 25.5
+```
+
+Several internal designs are valid; document yours.
+
+:::details Hint
+
+Store `Arc<Mutex<f64>>` inside the struct; derive `Clone` so handles share the same state. `add` locks and adds; `total` locks and reads.
+
+:::
+
+:::details Solution
+
+Reasoning: the `Arc` lets several threads own the same accumulator; the `Mutex` serializes the additions so none is lost. Deriving `Clone` clones the `Arc` (bumping the count), not the value, so every handle points at one shared total.
+
+Code:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Clone)]
+struct SharedTotal {
+    inner: Arc<Mutex<f64>>,
+}
+
+impl SharedTotal {
+    fn new() -> SharedTotal {
+        SharedTotal { inner: Arc::new(Mutex::new(0.0)) }
+    }
+    fn add(&self, value: f64) {
+        let mut guard = self.inner.lock().expect("poisoned");
+        *guard += value;
+    }
+    fn total(&self) -> f64 {
+        *self.inner.lock().expect("poisoned")
+    }
+}
+
+fn main() {
+    let total = SharedTotal::new();
+    let readings = [7.0, 21.5, -3.0];
+    let mut handles = Vec::new();
+    for value in readings {
+        let total = total.clone();
+        handles.push(thread::spawn(move || {
+            total.add(value);
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    println!("total {}", total.total());
+}
+```
+
+Expected output — guaranteed:
+
+```text
+total 25.5
+```
+
+Notes:
+
+1. `add` takes `&self`, not `&mut self` — interior mutability through the lock, so a shared handle can mutate.
+2. The sum is exact regardless of the order the workers add, because each addition is under the lock and float addition of these values is order-independent here.
+3. Valid variants: expose the `Arc` directly instead of wrapping it; use `RwLock` if reads dominate. What is not valid: mutating without the lock, or cloning the inner value instead of the `Arc`.
+
+:::
+
+## Exercise 8 ★★★★ — Recovery across a crew (integrated, open-ended)
+
+Three workers add the canonical readings to an `Arc<Mutex<f64>>`, one value each, in vector order. The worker handling the negative reading adds its value and then panics with the message `negative reading`, poisoning the mutex. Join all three workers (handling the panic), then recover the final total through `PoisonError::into_inner` and print it. Acceptance — exact stdout:
+
+```text
+poisoned: true
+recovered total 25.5
+```
+
+A panic transcript on stderr is expected; the process must still exit with status 0. Then answer: is panicking on a negative reading the right production design, and what would you change?
+
+:::details Hint
+
+Spawn one worker per value with a `move` closure. Each locks, adds, and the negative one panics after adding. After joining, `lock()` returns `Err`; `into_inner` recovers the guard.
+
+:::
+
+:::details Solution
+
+Reasoning: every worker adds its value under the lock before any panic, so all three contributions land. The negative worker's panic poisons the mutex, but the data is complete. Joining handles the failure as a value; `lock()` then returns `Err(PoisonError)`, and `into_inner` recovers the guard to read the total.
+
+Code:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let total = Arc::new(Mutex::new(0.0));
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut handles = Vec::new();
+    for value in readings {
+        let total = Arc::clone(&total);
+        handles.push(thread::spawn(move || {
+            let mut guard = total.lock().expect("poisoned");
+            *guard += value;
+            if value < 0.0 {
+                panic!("negative reading");
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    println!("poisoned: {}", total.is_poisoned());
+    let recovered = match total.lock() {
+        Ok(guard) => *guard,
+        Err(poisoned) => *poisoned.into_inner(),
+    };
+    println!("recovered total {recovered}");
+}
+```
+
+Expected stdout — guaranteed, as in the acceptance block. Separately on stderr, one trimmed transcript (paraphrased and flagged; the line number depends on your file):
+
+```sh
+thread '<unnamed>' panicked at src/main.rs:
+negative reading
+```
+
+Notes:
+
+1. The total is 25.5: all three values were added before the panic, so the data is complete even though the mutex is poisoned. Recovery reads the intact sum.
+2. The exit status is 0: `main` returned normally. The panic was contained by `join` and the poison handled explicitly.
+3. Production answer: no — a negative reading is an expected input failure, so it belongs in `Result`, not a panic. Workers would return `Result<(), &'static str>` and the coordinator would count failures without poisoning anything. Panic is for bugs; this exercise uses it deliberately to observe the poison-and-recover path.
+4. Valid variants: pre-validate before spawning (no poison at all); reset the total to a known-good state instead of trusting it. The invariant across designs: a poisoned mutex is a signal to decide about the data, not an automatic loss.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate `Arc`'s shared ownership from `Mutex`/`RwLock`'s exclusion, and name each one's guarantee;
+- [ ] build a shared counter with `Arc<Mutex<T>>` and explain why the total is exact;
+- [ ] predict when a guard drops and when `try_lock` reports contention;
+- [ ] read reader-writer code and say why a writer is excluded while readers hold the lock;
+- [ ] name the `Rc`-across-threads rejection and repair it with `Arc`, stating the cost;
+- [ ] debug a self-deadlock down to holding a guard across a re-locking call;
+- [ ] build a thread-safe accumulator abstraction with interior mutability through a lock; and
+- [ ] recover poisoned data through `PoisonError::into_inner` and argue why expected failures belong in `Result`.

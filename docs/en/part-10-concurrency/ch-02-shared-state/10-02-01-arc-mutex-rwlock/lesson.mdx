@@ -1,0 +1,487 @@
+---
+title: Arc, Mutex, RwLock
+description: Shared ownership across threads with Arc, mutual exclusion with Mutex and its RAII guard, reader-writer locks, and what poisoning signals.
+page_id: 10.02.01
+location: Part 10 · Concurrency → 2 · Shared state
+tier: Intermediate
+Prerequisites: 10.01.02 lesson — Scoped Threads
+time: "~55 min lesson + ~65 min exercises"
+format: Code and traces — you run programs and predict who holds the lock and when
+---
+
+# Arc, Mutex, RwLock
+
+Scoped threads let workers borrow your data, but only while every worker finishes before you use it again. Some state does not fit that shape: a counter many threads bump over the program's life, a cache filled on demand, a configuration read by workers and rewritten by a controller. The shared value outlives any one scope, and several threads mutate it. Two tools from the smart-pointer part return in thread-safe form. `Arc` is `Rc`'s sibling with an atomic reference count, so ownership can be shared across threads. `Mutex` is the runtime turnstile that lets one thread at a time mutate the value inside. Nothing about ownership changes — the aliasing-XOR-mutability rule you know is still enforced; the lock enforces it at runtime instead of the borrow checker at compile time.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain when scoped borrowing is not enough and shared ownership plus a lock is.
+2. Use `Arc` for shared ownership across threads, and say why `Rc` cannot cross a thread boundary.
+3. Protect mutation with `Mutex`, read `lock()`'s `LockResult`, and use the guard's RAII release.
+4. Predict guard lifetimes and contention with `try_lock`, and keep a critical section atomic.
+5. Choose between `Mutex` and `RwLock`, and demonstrate concurrent readers under `RwLock`.
+6. Explain what poisoning signals and recover the data through `PoisonError::into_inner`.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. Every output block is **guaranteed**: results are collected through `join` or read after the workers finish, and the contention demos use `try_lock` so nothing blocks indefinitely. No program here hangs. The `Send` and `Sync` bounds appear as named shapes where the compiler demands them; their full model is the next chapter's page.
+
+:::
+
+## 1. Why scoped borrowing is not enough
+
+The previous page's fan-out gave each worker a borrowed slice and joined them all before the caller touched the data again. That works when the sharing is read-only or writes disjoint regions, and when every worker finishes inside one scope. Three situations break that shape:
+
+1. **The state outlives the scope.** A counter or cache lives across many operations, not one bounded pass. There is no single scope whose end joins every user.
+2. **Threads mutate the same location.** Two workers bumping one counter alias the same memory while writing — exactly the data race the borrow checker forbids. Disjoint splits do not help when the point is one shared total.
+3. **The set of users is open.** New threads may start later; you cannot enumerate them at one spawn site.
+
+The answer is shared ownership plus enforced turn-taking. `Arc` lets many threads own the same value; `Mutex` makes mutation take turns. This is the `Rc<RefCell<T>>` pattern from the interior-mutability page, moved to threads: `Rc` becomes `Arc` (atomic count), `RefCell` becomes `Mutex` (runtime exclusion instead of runtime borrow tracking). The cost moves from "impossible across threads" to "an atomic operation and a lock per access" — real, but the only safe way to share mutation.
+
+## 2. Mental model: shared ownership plus a turnstile
+
+Two independent ideas combine. Keep them separate in your head:
+
+1. **`Arc<T>` — shared ownership.** Like `Rc`, it is a counted handle to one heap allocation; the value drops when the last owner goes away. Unlike `Rc`, the count is atomic, so cloning and dropping handles from different threads is safe. `Arc` says nothing about mutating the value — it only makes the *ownership* shareable.
+2. **`Mutex<T>` — mutual exclusion.** A wrapper around a value plus a lock. `lock()` blocks until no other thread holds the lock, then hands you a guard — an RAII value that derefs to the data and releases the lock when dropped. At most one guard exists at a time, so at most one thread touches the data.
+
+Here is the single-thread-to-thread mapping you already know:
+
+| # | Single-threaded | Cross-thread | What changed |
+| --- | --- | --- | --- |
+| 1 | `Rc<T>` | `Arc<T>` | count is atomic; `Send`/`Sync` when `T` is |
+| 2 | `RefCell<T>` | `Mutex<T>` | runtime borrow tracking becomes runtime exclusion |
+| 3 | `Ref`/`RefMut` guard | `MutexGuard` | release unlocks instead of ending a borrow |
+| 4 | conflict panics | contention blocks | a second locker waits, it does not panic |
+| 5 | `Rc<RefCell<T>>` | `Arc<Mutex<T>>` | shared ownership plus shared mutation |
+
+`Mutex` is interior mutability, like `Cell` and `RefCell`: `lock()` takes `&self`, not `&mut self`, so you can mutate through a shared reference. The difference is *when* the rule is checked. `RefCell` tracks borrows at runtime and panics on conflict; `Mutex` serializes access at runtime and blocks on conflict. The borrow checker still does its part — it ensures the guard does not outlive the mutex — but the mutual exclusion itself is a runtime mechanism.
+
+## 3. Arc: shared ownership across threads
+
+Program A shares a read-only vector among three workers. Each clones the `Arc` — bumping the count, never copying the vector — and computes the sum:
+
+```rust
+use std::sync::Arc;
+use std::thread;
+
+fn main() {
+    let readings = Arc::new(vec![7.0, 21.5, -3.0]);
+    println!("owners {}", Arc::strong_count(&readings));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let readings = Arc::clone(&readings);
+        handles.push(thread::spawn(move || {
+            let mut sum = 0.0;
+            for v in &*readings {
+                sum += *v;
+            }
+            sum
+        }));
+    }
+    for handle in handles {
+        println!("{}", handle.join().expect("worker panicked"));
+    }
+    println!("owners after {}", Arc::strong_count(&readings));
+}
+```
+
+Expected output — guaranteed, because the workers print nothing and every line comes from the main thread in a fixed order:
+
+```text
+owners 1
+25.5
+25.5
+25.5
+owners after 1
+```
+
+Read the shape. `Arc::new` allocates the value once. `Arc::clone(&readings)` is the house form — explicit, because it bumps the count rather than cloning the inner value (the same convention as `Rc::clone`). Each worker owns its handle; the `move` closure takes that handle to the new thread. `&*readings` derefs the `Arc` to the `Vec` and borrows it; the deref coercion from the smart-pointer part is what makes `*readings` name the vector. The count is 1 before the clones and 1 after the joins, because each worker's handle dropped when its thread finished. Counts are inspection aids, as with `Rc` — branch on the data, not on a count.
+
+This works because the sharing is read-only. `Arc<T>` is `Send` and `Sync` exactly when `T: Send + Sync`, and `Vec<f64>` qualifies. The moment you want to *mutate* the shared value, `Arc` alone is not enough — you need the turnstile.
+
+## 4. Why Rc cannot cross
+
+The obvious mistake is to reach for `Rc` instead of `Arc`. This does not compile:
+
+```rust
+use std::rc::Rc;
+use std::thread;
+
+fn main() {
+    let readings = Rc::new(vec![7.0, 21.5, -3.0]);
+    let handle = thread::spawn(move || {
+        let mut sum = 0.0;
+        for v in &*readings {
+            sum += *v;
+        }
+        sum
+    });
+    println!("{}", handle.join().expect("worker panicked"));
+}
+```
+
+Expected Output:
+
+```rust
+error[E0277]: `Rc<Vec<f64>>` cannot be sent between threads safely
+   --> src/main.rs:6:32
+    |
+  6 |       let handle = thread::spawn(move || {
+    |                    ------------- ^------
+    |                    |             |
+    |  __________________|_____________within this `{closure@src/main.rs:6:32: 6:39}`
+    | |                  |
+    | |                  required by a bound introduced by this call
+  7 | |         let mut sum = 0.0;
+  8 | |         for v in &*readings {
+  9 | |             sum += *v;
+ 10 | |         }
+ 11 | |         sum
+ 12 | |     });
+    | |_____^ `Rc<Vec<f64>>` cannot be sent between threads safely
+    |
+```
+
+The rejection is a trait-bound failure: `spawn` requires the closure to be `Send`, and the closure captures an `Rc`, which is not `Send`. The reason is the count. `Rc` increments and decrements a plain integer; two threads cloning or dropping handles at once would race on that integer — a lost update on the count, which could free the allocation while a handle still exists, or leak it. That is precisely the data-race class from the memory-strategies page. `Arc` uses atomic operations on the count, so concurrent clones and drops are safe. The compiler encodes this as `Rc: !Send` and `Arc: Send` (when `T` is), turning a runtime race into a compile-time rejection. The cost of `Arc` over `Rc` is exactly those atomic operations — pay them only when ownership actually crosses threads.
+
+## 5. Mutex: the guard and the lock
+
+Program B is the canonical shared counter: three workers each increment five times, and the total is exact because the lock serializes the increments:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let counter = Arc::clone(&counter);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5 {
+                let mut guard = counter.lock().expect("lock poisoned");
+                *guard += 1;
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+    let total = *counter.lock().expect("lock poisoned");
+    println!("total {total}");
+}
+```
+
+Expected output — guaranteed, because every increment happens under the lock and the print runs after all joins:
+
+```text
+total 15
+```
+
+Walk the contract:
+
+1. `Mutex::new(0)` wraps the value. The `Arc` shares ownership of the mutex; each worker clones the `Arc` and moves its handle into the thread.
+2. `lock()` returns `LockResult<MutexGuard<T>>` — a `Result` whose `Err` is poisoning (section 9). It blocks until the lock is free, then yields the guard.
+3. The guard derefs to the data: `*guard += 1` mutates the value through `DerefMut`. The guard borrows the mutex, so the borrow checker keeps it from outliving the mutex.
+4. The guard is RAII: it releases the lock when dropped — here at the end of each loop iteration, so the next worker (or the next iteration) can acquire it. Fifteen increments, each atomic with respect to the others, give exactly 15.
+
+`lock()` takes `&self`, not `&mut self` — interior mutability. That is why a shared `Arc<Mutex<T>>` can mutate: the exclusion is enforced at runtime by the lock, while the borrow checker ensures the guard's borrow is sound. The two mechanisms cooperate; neither replaces the other.
+
+## 6. Guard lifetime and try_lock
+
+The lock is held while the guard lives, and released when it drops — not at the last use of the data. This program makes the release points observable with `try_lock`, which attempts to lock without blocking and reports contention as a value:
+
+```rust
+use std::sync::Mutex;
+
+fn main() {
+    let counter = Mutex::new(0);
+
+    *counter.lock().expect("poisoned") += 1;
+    println!("after temp increment, locked: {}", counter.try_lock().is_err());
+
+    {
+        let mut guard = counter.lock().expect("poisoned");
+        *guard += 1;
+        println!("while guard held, locked: {}", counter.try_lock().is_err());
+    }
+
+    println!("after scope, locked: {}", counter.try_lock().is_err());
+    println!("value {}", *counter.lock().expect("poisoned"));
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+after temp increment, locked: false
+while guard held, locked: true
+after scope, locked: false
+value 2
+```
+
+The first increment uses a temporary guard — `*counter.lock()... += 1` — which drops at the end of that statement, so the lock is immediately free and `try_lock` succeeds. The second binds a named guard inside a block; it lives to the block's end, so `try_lock` fails while it is held, then succeeds after the block. This is the guard rule from the destructor page wearing a lock: a temporary drops at statement end, a named binding at scope end.
+
+The concurrency consequence is the critical section. If a read-modify-write uses a temporary guard, the lock releases between the read and the write, and another thread can interleave — a lost update. Bind one guard and hold it across every step of the operation. And note: `std` mutexes are not reentrant — locking the same mutex twice on one thread deadlocks. `try_lock` is the non-blocking door that reports contention instead of hanging; the hazards page builds the full discipline around it.
+
+## 7. Contention: a lock timeline
+
+When two threads want one mutex, one holds it and the other waits. Here is one possible interleaving of two workers using `try_lock`; the table is an observation, not an asserted schedule:
+
+| # | Step | Thread A | Thread B | Lock state |
+| --- | --- | --- | --- | --- |
+| 1 | A locks | holds guard | — | locked by A |
+| 2 | B tries | holds guard | `try_lock` → `WouldBlock` | locked by A |
+| 3 | A updates | `*guard += 1` | retries later | locked by A |
+| 4 | A drops | guard dropped | — | free |
+| 5 | B locks | — | holds guard | locked by B |
+| 6 | B updates | — | `*guard += 1` | locked by B |
+| 7 | B drops | — | guard dropped | free |
+
+The guaranteed invariants, true under every interleaving:
+
+1. At most one thread holds the lock at any instant — that is mutual exclusion.
+2. A `try_lock` succeeds exactly when the lock is free; while a guard is live it reports `WouldBlock`.
+3. Every increment under the lock is atomic with respect to the others, so the final total is the sum of all increments regardless of order.
+
+What is not guaranteed is the order: which thread acquires first, how long each holds, when the waiter retries. The OS and the lock implementation decide. Assert the total and the exclusion, never the timetable — the same determinism rule as the threads page.
+
+## 8. RwLock: many readers or one writer
+
+A mutex serializes everyone, even readers who only read. When reads dominate, a reader-writer lock lets any number of readers hold the lock simultaneously, or one writer exclusively — never both. Program C demonstrates the reader concurrency directly:
+
+```rust
+use std::sync::RwLock;
+
+fn main() {
+    let config = RwLock::new(7);
+
+    {
+        let r1 = config.read().expect("poisoned");
+        let r2 = config.read().expect("poisoned");
+        println!("readers {} {}", *r1, *r2);
+        println!("writer can enter: {}", config.try_write().is_ok());
+    }
+
+    {
+        let mut w = config.write().expect("poisoned");
+        *w = 42;
+    }
+
+    println!("after write {}", *config.read().expect("poisoned"));
+}
+```
+
+Expected output — guaranteed, single-threaded:
+
+```text
+readers 7 7
+writer can enter: false
+after write 42
+```
+
+Two read guards coexist — `r1` and `r2` both hold the lock — so `try_write` reports the writer cannot enter. After the readers drop at the block's end, the writer acquires the lock exclusively and updates the value. `read()` and `write()` return `RwLockReadGuard` and `RwLockWriteGuard`, both RAII; `try_read` and `try_write` are the non-blocking doors. The rule is the aliasing-XOR-mutability you know, enforced at runtime: many shared readers, or one exclusive writer.
+
+`RwLock` is not automatically better than `Mutex`. It carries more overhead, and writer starvation is possible under a steady stream of readers (the fairness policy is an implementation detail, not a promise). It wins when reads greatly outnumber writes and the read sections are long enough to benefit from parallelism. For balanced or write-heavy work, `Mutex` is simpler and often faster. Measure before choosing — the performance page's discipline applies.
+
+## 9. Poisoning: a panic under the lock
+
+If a thread panics while holding a mutex guard, the lock is released during unwinding, but the mutex is marked **poisoned**: the data may be in an inconsistent state, because the panic interrupted an update. Later `lock()` calls return `Err(PoisonError)` to signal this. Program D poisons a mutex deterministically and recovers:
+
+```rust
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn main() {
+    let counter = Arc::new(Mutex::new(0));
+    let worker = Arc::clone(&counter);
+    let handle = thread::spawn(move || {
+        let mut guard = worker.lock().expect("poisoned");
+        *guard = 7;
+        panic!("worker failed mid-update");
+    });
+    let _ = handle.join();
+    println!("poisoned: {}", counter.is_poisoned());
+    match counter.lock() {
+        Ok(guard) => println!("clean lock, value {}", *guard),
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            println!("recovered value {}", *guard);
+        }
+    }
+}
+```
+
+Expected stdout — guaranteed, because the join precedes every print:
+
+```text
+poisoned: true
+recovered value 7
+```
+
+Separately, the default panic hook writes a transcript to stderr — trimmed and paraphrased, the wording current library behavior rather than a promise, the line number dependent on your file:
+
+```sh
+thread '<unnamed>' panicked at src/main.rs:
+worker failed mid-update
+```
+
+The worker set the value to 7, then panicked before completing whatever invariant it was maintaining. The guard dropped during unwinding (releasing the lock), and the mutex recorded the poison. The main thread joined, observed `is_poisoned`, and found `lock()` returning `Err`. `PoisonError::into_inner` hands back the guard anyway, so you can inspect or repair the data — here it reads 7. Recovery is a deliberate decision: you are accepting that the data may violate an invariant. The alternative is to propagate the failure or reset the state.
+
+`RwLock` poisons on a writer panic the same way. `get_mut` bypasses locking when you have `&mut self` (exclusive access proves no contention); `into_inner` consumes the wrapper and returns the data; `is_poisoned` queries the flag; `clear_poison` clears it (a reading shape — verify its stability before relying on it). This page demonstrates the mechanism, not a recovery policy; deciding when to trust poisoned data is an application design choice.
+
+## 10. Engineering notes
+
+Choosing the wrapper:
+
+| # | Situation | Reach for | Why |
+| --- | --- | --- | --- |
+| 1 | shared, read-only | `Arc<T>` | no lock needed; readers never exclude |
+| 2 | shared mutation, balanced | `Arc<Mutex<T>>` | one turnstile, simple and cheap |
+| 3 | read-heavy, short reads | `Arc<RwLock<T>>` | readers run in parallel |
+| 4 | exclusive access provable | `get_mut` / `into_inner` | no lock at all |
+
+Habits worth keeping:
+
+1. **Keep critical sections short.** Do the minimum under the guard; no I/O, no calling unknown code, no long computation while holding the lock. Every moment held is a moment every other thread waits.
+2. **Granularity is a trade-off.** One coarse lock is simple but serializes everything; finer locks allow more concurrency but multiply the lock-ordering hazards the hazards page covers. Start coarse, split only when measurement shows contention.
+3. **`Arc::clone` is cheap.** It bumps an atomic count; it never clones `T`. Cloning the inner value is a separate, explicit operation. The atomic count costs more than `Rc`'s plain integer — pay it only when ownership crosses threads.
+4. **Poisoning is a signal, not a verdict.** Recover with `into_inner` when you can re-establish the invariant; propagate or reset when you cannot. Do not silently ignore it.
+
+Reading shapes — named here, demonstrated on their owning pages or not at all:
+
+| # | Item | What it does | Status |
+| --- | --- | --- | --- |
+| 1 | `try_lock` / `try_read` / `try_write` | Non-blocking attempt; reports contention as a value | Demonstrated here |
+| 2 | `get_mut` | `&mut self` access without locking | Reading shape |
+| 3 | `into_inner` | Consume the wrapper, return the data | Demonstrated via `PoisonError` |
+| 4 | `is_poisoned` / `clear_poison` | Query / clear the poison flag | `clear_poison` verify stability |
+| 5 | `Arc::downgrade` / `Weak` | Non-owning handles, as with `Rc` | Reading shape |
+| 6 | `Condvar` | Wait for a condition instead of spinning | Next page |
+
+A lock is not a condition variable. If a thread must wait until some condition holds — a queue becomes non-empty, a flag is set — spinning on `try_lock` wastes CPU. `Condvar`, the next page, is the door for waiting on a condition. And channels, later in this Part, move values between threads without shared state at all — often the better design when you do not genuinely need sharing.
+
+## 11. Common misconceptions
+
+:::warning Arc makes the inner value thread-safe
+
+`Arc` makes shared *ownership* safe across threads; it says nothing about mutation. `Arc<T>` is `Send`/`Sync` only when `T: Send + Sync`, and a shared `Arc<Vec<T>>` still cannot mutate the vector — you need `Mutex` or `RwLock` inside for that. `Arc` is the ownership layer, not the exclusion layer.
+
+:::
+
+:::warning Mutex is just the borrow checker at compile time
+
+The mutual exclusion is a runtime mechanism: `lock()` blocks until the lock is free. The borrow checker ensures the guard does not outlive the mutex, but the turn-taking happens at runtime. `Mutex` is interior mutability — `lock()` takes `&self` — enforced by the lock, not by a compile-time exclusive borrow.
+
+:::
+
+:::warning Locking is free
+
+Contention serializes threads: every moment one holds the lock, others wait. Atomic count operations and lock acquisition cost real time. `RwLock` only beats `Mutex` when reads dominate; for balanced work it can be slower. Measure, do not assume parallelism means speedup.
+
+:::
+
+:::warning The guard releases at the last use of the data
+
+It releases when the guard is dropped — scope end for a named binding, statement end for a temporary — not at the last read or write. A temporary guard frees the lock immediately, opening a window between steps of an operation. Bind the guard and hold it across the whole critical section.
+
+:::
+
+:::warning A poisoned mutex is broken forever
+
+Poisoning is a signal that a panic interrupted an update, so the data may be inconsistent. You can recover the guard through `PoisonError::into_inner` and inspect or repair the data. Whether to trust it is your decision; the mechanism gives you the choice, not a dead end.
+
+:::
+
+:::warning RwLock is always better than Mutex
+
+It carries more overhead and can starve writers under a steady reader stream. It wins only when reads greatly outnumber writes and the read sections benefit from parallelism. For write-heavy or balanced work, `Mutex` is simpler and often faster.
+
+:::
+
+:::warning You can send a MutexGuard to another thread
+
+`MutexGuard` is not `Send` — the lock must be released on the thread that acquired it. You can share the `Mutex` (it is `Sync`), but the guard stays on its locking thread. Spawn a thread with a guard and the compiler rejects it.
+
+:::
+
+## 12. Summary
+
+1. `Arc<T>` is `Rc` with an atomic count: shared ownership across threads, `Send`/`Sync` when `T: Send + Sync`. `Arc::clone` bumps the count, never clones `T`. `Rc` cannot cross threads because its plain count would race.
+2. `Mutex<T>` provides mutual exclusion: `lock()` blocks and returns `LockResult<MutexGuard<T>>`; the guard derefs to the data and releases the lock on drop. `lock()` takes `&self` — interior mutability enforced at runtime.
+3. `Arc<Mutex<T>>` is the cross-thread `Rc<RefCell<T>>`: shared ownership plus shared mutation. The canonical counter is exact because every increment happens under the lock.
+4. The lock is held while the guard lives; a temporary releases at statement end, a named binding at scope end. Hold one guard across a whole critical section. `std` mutexes are not reentrant; `try_lock` reports contention without blocking.
+5. `RwLock<T>` allows many concurrent readers or one exclusive writer; it wins only when reads dominate. Poisoning marks a mutex whose holder panicked; `PoisonError::into_inner` recovers the data, and trusting it is a deliberate decision.
+
+### Self-check
+
+Why does `Arc<T>` require `T: Send + Sync` to be shared across threads, while `Arc` alone does not let you mutate `T`?
+
+:::details Solution
+
+1. The `Arc` handle crosses threads, so the count and the value must be safe to share: `T: Send + Sync` guarantees the value can be referenced from multiple threads safely.
+2. `Arc` only manages ownership; it gives shared (`&T`) access, not exclusive access. Mutation needs interior mutability — `Mutex` or `RwLock` inside — to enforce turn-taking.
+3. `Arc<Mutex<T>>` combines the two: `Arc` for shared ownership, `Mutex` for exclusive mutation.
+
+:::
+
+What does `lock()` return, when does the lock release, and why is the guard not `Send`?
+
+:::details Solution
+
+1. `lock()` returns `LockResult<MutexGuard<T>>` — `Ok(guard)` normally, `Err(PoisonError)` if the mutex is poisoned. It blocks until the lock is free.
+2. The guard releases the lock when dropped: scope end for a named binding, statement end for a temporary.
+3. The guard is not `Send` because the lock must be released on the thread that acquired it; sending the guard elsewhere would break that contract.
+
+:::
+
+Why is `Rc` rejected across a thread boundary but `Arc` accepted?
+
+:::details Solution
+
+1. `Rc`'s count is a plain integer; concurrent clones or drops from two threads would race on it — a lost update that could free the allocation early or leak it.
+2. `Arc`'s count is atomic, so concurrent clones and drops are safe.
+3. The compiler encodes this as `Rc: !Send` and `Arc: Send` (when `T` is), turning the runtime race into a compile-time rejection.
+
+:::
+
+A worker panics while holding a `Mutex` guard. What happens to the lock and the data, and how do you recover?
+
+:::details Solution
+
+1. The guard drops during unwinding, releasing the lock, and the mutex is marked poisoned because the panic interrupted an update.
+2. Later `lock()` calls return `Err(PoisonError)`; `is_poisoned()` reports the flag.
+3. `PoisonError::into_inner` returns the guard anyway, so you can inspect or repair the data. Trusting it is a deliberate decision — the invariant may be broken.
+
+:::
+
+When does `RwLock` beat `Mutex`, and when does it lose?
+
+:::details Solution
+
+1. `RwLock` wins when reads greatly outnumber writes and read sections are long enough to benefit from running in parallel — many readers hold the lock at once.
+2. It loses for balanced or write-heavy work because of its extra overhead, and writers can starve under a steady reader stream.
+3. Measure before choosing; `Mutex` is simpler and often faster outside the read-heavy case.
+
+:::
+
+Why must one guard cover a whole read-modify-write, and what goes wrong with a temporary guard?
+
+:::details Solution
+
+1. A temporary guard drops at statement end, releasing the lock between the read and the write.
+2. Another thread can acquire the lock and modify the value in that window, so the first thread's write overwrites it — a lost update.
+3. Binding one guard and holding it across every step keeps the operation atomic with respect to other threads.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: Arc](https://doc.rust-lang.org/std/sync/struct.Arc.html) — the primary source: atomic shared ownership, the `Send`/`Sync` conditions, and the count semantics behind sections 3 and 4.
+2. [std: Mutex](https://doc.rust-lang.org/std/sync/struct.Mutex.html) — `lock`, `try_lock`, poisoning and the guard contract behind sections 5, 6 and 9.
+3. [std: RwLock](https://doc.rust-lang.org/std/sync/struct.RwLock.html) — reader-writer semantics and the guard types behind section 8.
+4. [std: MutexGuard](https://doc.rust-lang.org/std/sync/struct.MutexGuard.html) — the RAII guard, its deref, and why it is not `Send`.
+5. [The Book, ch. 16.3: Shared-State Concurrency](https://doc.rust-lang.org/book/ch16-03-shared-state.html) — tutorial framing for `Arc<Mutex<T>>` and the message-passing alternative.
