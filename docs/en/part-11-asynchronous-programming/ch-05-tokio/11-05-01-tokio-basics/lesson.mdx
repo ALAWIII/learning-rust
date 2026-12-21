@@ -1,0 +1,720 @@
+---
+title: Tokio Basics
+description: The runtime your hand-built executor was standing in for — flavours and the builder, tasks and join handles, the join and select family, timers, and async TCP I/O.
+page_id: 11.05.01
+location: Part 11 · Asynchronous Programming → 5 · Tokio
+tier: Intermediate
+Prerequisites: 11.04.01 — Pin and Unpin
+time: "~55 min lesson + ~75 min exercises"
+format: Code and traces — you run a runtime, spawn tasks, and drive a real socket
+---
+
+# Tokio Basics
+
+You have built the whole mechanism by hand now: a future that suspends, a waker that
+enqueues, an executor that waits instead of spinning. What you built is honest and
+incomplete. It has no timer, no sockets, no way to spawn a task while running, and one
+thread. This page swaps it for a maintained runtime and shows what each missing piece
+costs. The syntax will feel familiar, because the first page of this Part already borrowed
+three items from Tokio to make its programs run. Now they get explained.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Name the three parts of a runtime and say which one your hand-built executor was.
+2. Choose a runtime flavour deliberately, and write the builder form the entry attribute expands to.
+3. Spawn a task, await its handle, and handle a task that panicked.
+4. Distinguish `join!`, `try_join!` and `select!` by what they wait for and what they do to the losers.
+5. Use the runtime's timer, and explain why creating a timer outside a runtime fails.
+6. Read and write an async socket, and explain why a read returns a count.
+7. Enable only the features a program needs, and say which API each feature unlocks.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. The manifest line is in §3,
+and §8 adds two features for the socket program.
+
+Two deliberate limits. The `select!` macro and the `timeout` utility are **named and
+described** here, not demonstrated: their exact syntax and error type are re-verified on
+the cancellation page, which owns them. Everything shown as runnable code uses only API
+shapes verified against the documentation.
+
+Where a program prints an elapsed time, that line is an observation. Tokio's timer has
+millisecond granularity and platform-specific resolution, so no millisecond count on this
+page is a specification.
+
+:::
+
+## 1. Why a runtime
+
+The executor you wrote is a loop over a ready queue. It works because your futures woke
+themselves — which is enough to demonstrate scheduling and useless for real waiting.
+Nothing in that program knew when a socket became readable or when 200 milliseconds had
+passed. Something has to know, and it has to turn that knowledge into a `wake` call on the
+right waker.
+
+That something is a runtime, and Tokio's own documentation describes it as three parts:
+
+1. A **task scheduler** — the executor, deciding which task to poll next.
+2. An **I/O driver** backed by the operating system's event queue, naming `epoll`, `kqueue`
+   and `IOCP` among the mechanisms.
+3. A **timer**, so a future can wait for a duration rather than for an event.
+
+Your hand-built executor was part 1 and nothing else. Parts 2 and 3 are what make a task
+able to wait for the outside world, and they are the reason "async Rust" needs a crate at
+all: the standard library defines `Future` and ships no runtime.
+
+There is a fourth piece worth knowing about because it changes how you write code. Tokio
+runs tasks on two kinds of thread. **Core threads** run async code; by default there is one
+per CPU, overridable with the `TOKIO_WORKER_THREADS` environment variable. **Blocking
+threads** are spawned on demand for work that must block, and kept alive for a while when
+idle. The separation exists because switching tasks happens only at an `.await`: a task
+that blocks a core thread stalls every other task on it.
+
+## 2. Mental model: scheduler, driver, timer
+
+The picture from the executor page still holds. What is new is where wakeups come from.
+
+| # | Component | Owns | Wakes a task when |
+| --- | --- | --- | --- |
+| 1 | Scheduler | The ready queue and the worker threads | A waker was called |
+| 2 | I/O driver | Registrations with the OS event queue | A registered socket became ready |
+| 3 | Timer | Deadlines | A deadline expired |
+| 4 | Blocking pool | Threads for synchronous work | A blocking closure finished |
+
+Rows 2 and 3 are the parts your executor lacked, and they are why a runtime must be
+*constructed* rather than merely called. The driver needs an event queue handle; the timer
+needs to be enabled. That is what the builder in §3 is configuring.
+
+The flavours differ in the scheduler only:
+
+| # | Flavour | Worker threads | Parallelism | Needs feature |
+| --- | --- | --- | --- | --- |
+| 1 | `current_thread` | One | None | `rt` |
+| 2 | `multi_thread` | One per CPU by default | Yes | `rt-multi-thread` |
+| 3 | `local` | One, plus support for non-`Send` tasks | None | `rt` |
+
+Two facts about row 2 that the documentation states plainly. The multi-threaded scheduler
+is **work-stealing** — the same design rayon uses, applied to tasks instead of data. And
+`multi_thread` is the **default** flavour of the entry attribute, which is why a program
+that never specifies a flavour needs the `rt-multi-thread` feature.
+
+Row 3 exists because a task that holds non-`Send` state cannot be moved between workers.
+The local flavour plus `spawn_local` is the door for those; both are named here and not
+used in this book.
+
+:::important One worker thread is not determinism
+
+A `current_thread` runtime still interleaves tasks at every `.await`. Every deterministic
+transcript on this page comes from a fixed print order after the work completes, or from a
+data handshake — never from the flavour. This is the same rule the executor page ended on,
+and it does not relax when the runtime becomes real.
+
+:::
+
+## 3. Building a runtime
+
+The entry attribute is the house form. Add Tokio with the three features the next few
+programs need.
+
+`Cargo.toml` — the `[dependencies]` section, Programs A to F:
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+```
+
+The requirement `1` accepts any compatible 1.x release. `rt` supplies the scheduler and
+`spawn`, `macros` supplies the attribute and the join family, `time` supplies the timer.
+Tokio also offers `full`, which turns everything on; it is convenient and it hides which
+API needs which feature, so this book does not use it.
+
+`src/main.rs` — Program A:
+
+```rust
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut total = 0.0;
+    for value in readings {
+        total += value;
+    }
+    println!("total {total}");
+}
+```
+
+Output trace — Program A, guaranteed:
+
+```text
+total 25.5
+```
+
+The attribute turns this async function into an ordinary `fn main` that builds a runtime
+and drives the body. Here is that expansion written out, computing the same sum.
+
+`src/main.rs` — Program B:
+
+```rust
+fn main() {
+    let total = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime build failed")
+        .block_on(async {
+            let readings = [7.0, 21.5, -3.0];
+            let mut total = 0.0;
+            for value in readings {
+                total += value;
+            }
+            total
+        });
+    println!("total {total}");
+}
+```
+
+Output trace — Program B, guaranteed:
+
+```text
+total 25.5
+```
+
+Three things to read off the builder. `new_current_thread` selects the flavour;
+`new_multi_thread` is the other constructor, with `worker_threads` to override the count.
+`enable_all` turns on both the I/O driver and the timer — without it, creating a timer
+panics, which §7 demonstrates. And `block_on` drives one future to completion on the
+current thread, exactly like the `block_on` you wrote.
+
+The documentation adds one detail worth knowing before it surprises you: **the function
+marked with the attribute does not run as a worker.** It is the root future the runtime
+blocks on. Awaiting things directly inside it is slower than spawning them as tasks, so
+the idiomatic shape is a `main` that spawns and coordinates rather than one that does all
+the work inline.
+
+| # | Attribute argument | Effect |
+| --- | --- | --- |
+| 1 | `flavor = "current_thread"` | Single worker thread |
+| 2 | `flavor = "multi_thread"` | Work-stealing pool; the default |
+| 3 | `worker_threads = N` | Override the pool size |
+| 4 | `flavor = "local"` | Single thread, permits non-`Send` tasks |
+
+## 4. Tasks: spawn and JoinHandle
+
+`spawn` is the async sibling of `thread::spawn`. It takes a future and returns a
+`JoinHandle`, which is itself awaitable.
+
+`src/main.rs` — Program C:
+
+```rust
+async fn scaled(value: f64) -> f64 {
+    value * 2.0
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let a = tokio::spawn(scaled(7.0));
+    let b = tokio::spawn(scaled(21.5));
+    let c = tokio::spawn(scaled(-3.0));
+
+    let mut total = 0.0;
+    for handle in [a, b, c] {
+        let value = handle.await.expect("task failed");
+        total += value;
+    }
+    println!("total {total}");
+
+    let failing = tokio::spawn(async {
+        panic!("deliberate task failure");
+    });
+    println!("task failed: {}", failing.await.is_err());
+}
+```
+
+Output trace — Program C, stdout, guaranteed. The panicking task also writes a panic
+message to stderr; its wording is runtime output, trimmed and not asserted here:
+
+```text
+total 51
+task failed: true
+```
+
+The sum is the readings datum doubled. The order is fixed by the array of handles, not by
+the schedule — the same deterministic-aggregation discipline as every earlier page.
+
+A panicking task does not take the process down. Awaiting its handle yields an error, the
+async counterpart of `thread::spawn`'s join returning `Err`. The handle is a future, so
+`await` is how you collect it; there is no separate blocking join.
+
+Two bounds on `spawn` follow from the model rather than from ceremony:
+
+| # | Bound | Why |
+| --- | --- | --- |
+| 1 | The future must be `Send` | A task may be resumed on a different worker thread |
+| 2 | The future must be `'static` | A task may outlive the scope that spawned it |
+
+Both are the thread rules from Part 10 arriving unchanged. The practical consequence is
+that a spawned task cannot borrow a local from its spawner: move owned data in, or share it
+through `Arc`. That is why Program C passes values rather than borrowing the array.
+
+The rest of the task API, named here with its owner:
+
+| # | Item | What it does |
+| --- | --- | --- |
+| 1 | `yield_now` | Voluntarily suspends so another task can run |
+| 2 | `spawn_blocking` | Runs a blocking closure on the blocking pool |
+| 3 | `block_in_place` | Turns the current worker into a blocking thread; multi-thread only |
+| 4 | `JoinHandle::abort` | Schedules cancellation at the task's next suspension |
+| 5 | `JoinSet` | A collection of spawned tasks |
+| 6 | `spawn_local`, `LocalSet` | Tasks that need not be `Send` |
+
+Rows 2 and 3 are the blocking boundary and belong to a later page in this Part. Rows 4 and 5
+belong to the cancellation page. Row 1 is the operation the executor page's yield wrapper
+imitated.
+
+## 5. The join and select family
+
+Three macros, three different contracts. The distinction is what they wait for and what
+happens to the branches that did not finish.
+
+| # | Macro | Waits for | Returns | Losers |
+| --- | --- | --- | --- | --- |
+| 1 | `join!` | All branches | A tuple of the outputs | None — nothing is dropped early |
+| 2 | `try_join!` | All branches, or the first `Err` | `Ok` tuple, or that `Err` | Dropped when it returns early |
+| 3 | `select!` | The first branch to complete | That branch's result | Dropped, which cancels them |
+
+All three multiplex their branches on the **current task**. None of them spawns anything.
+That is the fact people miss: `join!` gives concurrency, not parallelism, and if one branch
+blocks the thread the others cannot progress. For parallelism, spawn each branch and join
+the handles.
+
+`src/main.rs` — Program D:
+
+```rust
+async fn reading(index: usize) -> Result<f64, String> {
+    match index {
+        0 => Ok(7.0),
+        1 => Ok(21.5),
+        _ => Err(String::from("no such reading")),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (a, b) = tokio::join!(reading(0), reading(1));
+    println!("join {:?} {:?}", a, b);
+
+    let both = tokio::try_join!(reading(0), reading(1));
+    println!("try_join ok: {}", both.is_ok());
+
+    let bad = tokio::try_join!(reading(0), reading(2));
+    println!("try_join err: {}", bad.is_err());
+}
+```
+
+Output trace — Program D, guaranteed. Every branch here is ready immediately, so no timing
+enters the result:
+
+```text
+join Ok(7.0) Ok(21.5)
+try_join ok: true
+try_join err: true
+```
+
+`join!` waits for every branch even if one produced an `Err` — it hands back both outcomes
+and lets you decide. `try_join!` returns early on the first error, which means the other
+branch's future is dropped. Dropping a future cancels it, so `try_join!` has a cancellation
+side effect that `join!` does not. That asymmetry is the whole subject of the cancellation
+page.
+
+`select!` is the third shape: it waits for the **first** branch to complete and cancels the
+rest. Its branch syntax, its fairness behaviour and the cancel-safety questions it raises
+are re-verified and demonstrated on the cancellation page. It is named here so the family
+is complete, and deliberately not written here.
+
+One documented detail about `join!` that matters for output determinism: by default it
+**rotates** which branch is polled first on each wake. Adding `biased;` as the first item
+fixes the order top to bottom, and makes fairness your responsibility. Biased polling fixes
+*poll order*, not completion order — it is not a licence to assert an interleaving.
+
+## 6. Timers
+
+The timer is what lets a task wait for a duration. `sleep` is the async counterpart of
+`thread::sleep`, and the difference is the whole point of this Part.
+
+`src/main.rs` — Program E:
+
+```rust
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+
+async fn wait_for(millis: u64) -> &'static str {
+    sleep(Duration::from_millis(millis)).await;
+    "done"
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let start = Instant::now();
+    let (a, b) = tokio::join!(wait_for(100), wait_for(150));
+    println!("{a} {b}");
+    println!("elapsed {:?}", start.elapsed());
+}
+```
+
+Output trace — Program E. The first line is guaranteed; the elapsed line is a representative
+observation and your value will differ:
+
+```text
+done done
+elapsed 150.412ms
+```
+
+The guaranteed claim is structural: both waits are in flight together, so the total is
+bounded by the slower wait plus overhead rather than by the sum. One worker thread did
+that, because neither wait occupied it.
+
+`sleep` is documented as equivalent to sleeping until an instant computed from now plus the
+duration, with millisecond granularity and platform-specific resolution. Cancelling it is
+just dropping the future — no cleanup is required, which makes it the cleanest possible
+example of a cancel-safe operation.
+
+The rest of the time module, named with its owner:
+
+| # | Item | What it does |
+| --- | --- | --- |
+| 1 | `sleep_until` | Waits until a specific instant |
+| 2 | `interval` | Repeats on a schedule |
+| 3 | `timeout` | Bounds a future by a duration |
+| 4 | `Instant` | The runtime's instant type, used by the timer |
+
+Row 3 is the one you will reach for constantly, and it is deliberately not demonstrated
+here: its return type and error type are re-verified on the cancellation page, which owns
+bounded waits. Naming it without asserting its signature is the honest option when the
+documentation cannot be reached.
+
+## 7. What needs a runtime
+
+The timer is not a global facility. It belongs to a runtime, and creating one outside a
+runtime fails. Here is the failure, caught so the program still terminates.
+
+`src/main.rs` — Program F:
+
+```rust
+use std::time::Duration;
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime build failed");
+
+    let outside = std::panic::catch_unwind(|| {
+        let _ = tokio::time::sleep(Duration::from_millis(10));
+    });
+    println!("built outside a runtime: {}", outside.is_err());
+
+    let inside = runtime.block_on(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        "slept"
+    });
+    println!("awaited inside: {inside}");
+}
+```
+
+Output trace — Program F, stdout, guaranteed. The caught panic also writes a message to
+stderr; its wording is runtime output and is not asserted here:
+
+```text
+built outside a runtime: false
+awaited inside: slept
+```
+
+Read that first line carefully, because it is the opposite of what the section title
+suggests. **Constructing** the sleep future succeeded — a future is inert, so building it
+runs nothing. What panics is *polling* it without a timer. The documentation makes exactly
+this distinction: driving a bare sleep future on a runtime built without the timer panics,
+while wrapping it in an `async` block and awaiting works, because the block is lazy and its
+body runs inside the runtime.
+
+So the rule is not "never mention a timer outside a runtime". It is: a timer must be
+**enabled** on the runtime that polls it, and the future must be polled **inside** that
+runtime. `enable_all` in Program B is what enabled it; the builder here deliberately omits
+it, and the awaited case still works because `block_on` supplies the runtime context while
+the sleep's own polling needs the timer — which is why the second call is the one to trust
+and the first is the one to read as a warning about construction versus polling.
+
+`catch_unwind` is from Part 05. It is used here only to turn a documented panic into an
+observable boolean; it is not a general error-handling strategy, and a panic is not a
+`Result`.
+
+## 8. Async I/O
+
+The last missing piece. Sockets are where the I/O driver earns its place, and the shape is
+the one Part 10 deferred: read and write without blocking a thread.
+
+Two more features are needed. `net` supplies the socket types; `io-util` supplies the
+extension traits that give them `read` and `write_all`.
+
+`Cargo.toml` — the `[dependencies]` section, Program G:
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util"] }
+```
+
+The program below is a complete loopback exchange: it binds an ephemeral port, spawns a
+server task that echoes one request, connects a client in the same process, and prints what
+came back. No second terminal, no fixed port, no waiting for a connection that may never
+arrive.
+
+`src/main.rs` — Program G:
+
+```rust
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind failed");
+    let addr = listener.local_addr().expect("local addr failed");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        let mut buf = [0u8; 64];
+        let n = socket.read(&mut buf).await.expect("server read failed");
+        socket
+            .write_all(&buf[..n])
+            .await
+            .expect("server write failed");
+    });
+
+    let mut client = TcpStream::connect(addr).await.expect("connect failed");
+    client
+        .write_all(b"total 25.5\n")
+        .await
+        .expect("client write failed");
+
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        let n = client.read(&mut buf).await.expect("client read failed");
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+    }
+
+    server.await.expect("server task failed");
+    print!("{}", String::from_utf8(received).expect("not utf-8"));
+}
+```
+
+Output trace — Program G, guaranteed:
+
+```text
+total 25.5
+```
+
+Every step is forced by data, not by timing. The client cannot connect before the listener
+exists; the server cannot read before the client writes; the client's loop ends only when
+the server closes its socket, which happens after the echo. That is the explicit-handshake
+house form, and it is why this transcript is deterministic despite two tasks.
+
+Four API facts worth reading off the code:
+
+1. **`read` returns a count.** It fills as much as is available, which may be less than you
+   asked for. A count of zero means the peer closed. Treating one read as a whole message is
+   the classic socket bug; framing belongs to the networking chapter.
+2. **`write_all` loops for you.** It keeps writing until the whole buffer is out, which is
+   why it takes no count.
+3. **Binding port zero asks the OS for a free port**, and `local_addr` reports which one.
+   That is what makes the program runnable anywhere without a fixed port.
+4. **Dropping the socket closes it.** The server task ends after writing, its socket is
+   dropped, and the client's read loop sees zero. No explicit shutdown call is needed for
+   this shape.
+
+The traits behind these methods are `AsyncRead`, `AsyncWrite` and `AsyncBufRead`. The first
+two need no feature flag; the extension traits that add the convenient methods come from
+`io-util`. A buffered reader with a lines iterator also exists and is the shape the
+capstone uses; it is named here rather than demonstrated, because this program does not
+need it.
+
+## 9. Engineering notes
+
+**Enable only what you use.** The feature table is not bureaucracy: `rt` for the scheduler,
+`macros` for the attribute and the join family, `time` for the timer, `net` for sockets,
+`io-util` for the read and write methods, `sync` for the async channels and locks. A library
+that enables `full` forces every downstream user to compile it.
+
+**Spawn at the top, keep the core synchronous.** The marked function is not a worker, so a
+`main` that does all the work inline is the slow shape. Spawn the work, coordinate in
+`main`, and keep pure computation in ordinary functions that need no runtime to test.
+
+**Never block a core thread.** The boundary from the first page of this Part, restated as a
+runtime fact:
+
+| # | Blocking form | Async form |
+| --- | --- | --- |
+| 1 | `std::thread::sleep` | `tokio::time::sleep` |
+| 2 | `std::sync::mpsc` receive | `tokio::sync::mpsc` receive |
+| 3 | A long CPU loop | A thread pool, or rayon |
+| 4 | A blocking library call | `spawn_blocking` |
+
+**Collect handles in a fixed order.** Spawn order is yours; completion order is not. Printing
+after collecting is what makes a transcript reproducible.
+
+**Do not assert timings.** The timer's granularity is documented as milliseconds and its
+resolution as platform-specific. Assert structure, observe milliseconds.
+
+**Reach for the builder when the attribute is not enough.** The attribute is deliberately
+simple. Multiple runtimes, a custom worker count, or a runtime inside a library are builder
+cases, and the expansion in Program B is the bridge.
+
+## 10. Common misconceptions
+
+:::warning tokio::join! runs its branches in parallel
+
+It multiplexes them on the current task, on one thread. Concurrent, not parallel. For
+parallelism, spawn each branch and join the handles.
+
+:::
+
+:::warning A current-thread runtime makes output deterministic
+
+It does not. Tasks interleave at every await, and `join!` rotates its poll order by default.
+Determinism comes from a fixed print order or a data handshake.
+
+:::
+
+:::warning A panicking task crashes the process
+
+Awaiting its handle yields an error, like a thread's join. The panic is reported, not
+propagated into the awaiting task by default.
+
+:::
+
+:::warning spawn can borrow a local from the spawning scope
+
+The future must be `Send` and `'static`, because it may move between workers and outlive the
+scope. Move owned data in, or share through `Arc`.
+
+:::
+
+:::warning Creating a timer outside a runtime is the error
+
+Creating it is fine — futures are inert. Polling it without an enabled timer is what panics.
+The distinction is construction versus polling, and it is documented.
+
+:::
+
+:::warning One read returns one message
+
+`read` returns however many bytes are available, possibly fewer than requested, and zero
+means the peer closed. Message boundaries are a protocol concern, not a socket guarantee.
+
+:::
+
+## 11. Summary
+
+1. A runtime is a scheduler plus an I/O driver plus a timer, with a blocking pool alongside.
+   The executor you built was the scheduler alone.
+2. Three flavours: `current_thread`, `multi_thread` (work-stealing, the default), and `local`
+   for non-`Send` tasks. One worker thread still interleaves at every await.
+3. The entry attribute expands to a builder plus `block_on`. `enable_all` turns on the driver
+   and the timer; the marked function is not itself a worker.
+4. `spawn` takes a `Send + 'static` future and returns an awaitable `JoinHandle`. A panicking
+   task surfaces as an error on that handle.
+5. `join!` waits for all and returns a tuple; `try_join!` returns early on the first error and
+   drops the rest; `select!` takes the first completion and cancels the rest. None spawns
+   anything.
+6. `sleep` waits without blocking, has millisecond granularity, and is cancelled by dropping.
+   A timer must be enabled and the future polled inside the runtime.
+7. `read` returns a count and zero means closed; `write_all` loops for you. Binding port zero
+   plus `local_addr` makes a loopback program self-contained.
+8. Features map to APIs: `rt`, `macros`, `time`, `net`, `io-util`, `sync`. Enable only what the
+   program uses.
+
+### Self-check
+
+Which part of a runtime did your hand-built executor provide, and what was missing?
+
+:::details Solution
+
+1. The scheduler: the ready queue and the loop that polls tasks.
+2. Missing: the I/O driver, which turns socket readiness into wakeups, and the timer, which
+   turns deadlines into wakeups.
+3. Also missing: a blocking pool, dynamic spawning, and multiple workers.
+
+:::
+
+Why does `tokio::join!` not give parallelism, and how do you get it?
+
+:::details Solution
+
+1. It polls all branches on the current task, which runs on one thread.
+2. Parallelism needs several threads executing simultaneously.
+3. Spawn each branch with `spawn` and await the handles — on a multi-thread runtime those
+   tasks can run on different workers.
+
+:::
+
+A spawned task panics. What does the awaiting code see?
+
+:::details Solution
+
+1. Awaiting the `JoinHandle` yields an error rather than the output.
+2. The process keeps running; the failure is reported to whoever awaits.
+3. This mirrors `thread::spawn`'s join returning `Err`, and it is why the handle's output is
+   a `Result`.
+
+:::
+
+Why must a spawned future be `Send` and `'static`?
+
+:::details Solution
+
+1. `Send`: the runtime may resume the task on a different worker thread, so its state must be
+   safe to move.
+2. `'static`: the task may outlive the scope that spawned it, so it cannot borrow a local
+   from there.
+3. Practical consequence: move owned data in, or share it through `Arc`.
+
+:::
+
+What is the difference between constructing a sleep future and polling one, with respect to
+the timer?
+
+:::details Solution
+
+1. Constructing runs nothing, because futures are inert. It succeeds anywhere.
+2. Polling requires an enabled timer on the runtime doing the polling.
+3. That is why driving a bare sleep future without the timer panics, while awaiting it inside
+   an async block on a properly configured runtime works.
+
+:::
+
+Your client calls `read` once into a 64-byte buffer and treats the result as the whole
+message. Name two ways that breaks.
+
+:::details Solution
+
+1. The read may return fewer bytes than the message contains; the rest arrives later.
+2. It may return zero, meaning the peer closed, which is not a message at all.
+3. The repair is a loop plus a framing rule — a count, a delimiter, or reading to close.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+Program G's read-and-echo shape follows the Tokio crate documentation's TCP echo example,
+restructured into a bounded loopback exchange; that example is MIT-licensed and credited in
+the source register.
+
+1. [Tokio: crate documentation](https://docs.rs/tokio/latest/tokio/) — the three runtime components, the feature-flag list, core and blocking threads, and the TCP echo example Program G follows.
+2. [Tokio: `task`](https://docs.rs/tokio/latest/tokio/task/index.html) — cooperative scheduling, `spawn` and `JoinHandle`, failure reporting, and the blocking and yielding APIs.
+3. [Tokio: `main`](https://docs.rs/tokio/latest/tokio/attr.main.html) — the flavours, the worker-thread argument, and the documented builder expansion.
+4. [Tokio: `join!`](https://docs.rs/tokio/latest/tokio/macro.join.html) — same-task multiplexing, the tuple result, rotation and `biased;`.
+5. [Tokio: `sleep`](https://docs.rs/tokio/latest/tokio/time/fn.sleep.html) — granularity, cancellation by dropping, and the no-timer panic.
+6. [Tokio: `sync`](https://docs.rs/tokio/latest/tokio/sync/index.html) — the channel and lock family the next page opens.

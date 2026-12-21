@@ -1,0 +1,631 @@
+---
+title: "Exercises: Tokio Basics"
+description: Eight exercises on runtime flavours, spawning and handle order, try_join semantics, the timer panic, a blocking sleep bug, the async boundary, and a loopback socket exchange.
+page_id: 11.05.01 · exercises
+location: Part 11 · Asynchronous Programming → 5 · Tokio
+tier: Intermediate
+Prerequisites: 11.05.01 lesson — Tokio Basics
+time: "~75 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Tokio Basics
+
+Eight problems, rising difficulty: the runtime vocabulary → writing async items with the
+attribute → predicting handle order → reading `try_join!` → diagnosing the timer panic →
+finding a blocking sleep → moving the async boundary → a loopback request and response.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. Exercises 1 to 7 need Tokio with the `rt`,
+`macros` and `time` features; Exercise 8 adds `net` and `io-util`. Where a value is an
+observation rather than a guarantee, the exercise says so.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Runtime vocabulary (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | The standard library provides a runtime |
+| 2 | `#[tokio::main]` with no arguments selects the multi-threaded flavour |
+| 3 | `tokio::join!` spawns a task per branch |
+| 4 | A panicking task makes awaiting its handle yield an error |
+| 5 | `AsyncReadExt` and `AsyncWriteExt` require the `io-util` feature |
+
+:::details Hint
+
+Two of these are about which crate or feature supplies a thing. One is about what a macro
+does versus what a function does.
+
+:::
+
+:::details Solution
+
+1. **False.** The standard library defines `Future` and the polling vocabulary and ships no
+   runtime. Runtimes are community crates.
+2. **True.** `multi_thread` is the documented default, which is why an unqualified use of
+   the attribute needs the `rt-multi-thread` feature.
+3. **False.** The join family multiplexes branches on the **current task**. Nothing is
+   spawned; that is why it gives concurrency without parallelism.
+4. **True.** The handle's output is a `Result`; a panicked task surfaces as an error, like a
+   thread's join.
+5. **True.** The traits `AsyncRead` and `AsyncWrite` need no feature; the extension traits
+   carrying the convenient methods come from `io-util`.
+
+Why it matters: the debugging exercise below is a blocking call where an async one belonged,
+and the feature question is what makes a socket program compile at all.
+
+:::
+
+## Exercise 2 ★ — Async items under the attribute (syntax)
+
+Write a complete program using the current-thread flavour that defines
+`async fn scaled(value: f64) -> f64` doubling its argument, uses `tokio::join!` to run it on
+`7.0`, `21.5` and `-3.0`, prints the three results on one line separated by spaces, then
+prints their sum.
+
+Acceptance — exact output:
+
+```text
+14 43 -6
+51
+```
+
+:::details Hint
+
+`join!` returns a tuple in the order the branches were written. `Display` for `f64` omits a
+trailing zero fraction.
+
+:::
+
+:::details Solution
+
+Reasoning: three branches on one task, results bound in written order, printing afterwards.
+Nothing about the schedule reaches the output.
+
+Code:
+
+`src/main.rs` — Exercise 2 solution:
+
+```rust
+async fn scaled(value: f64) -> f64 {
+    value * 2.0
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (a, b, c) = tokio::join!(scaled(7.0), scaled(21.5), scaled(-3.0));
+    println!("{a} {b} {c}");
+    println!("{}", a + b + c);
+}
+```
+
+Notes:
+
+1. The three values are the canonical doubled readings; the sum is `25.5` doubled.
+2. `scaled` never awaits, so in real code it should be a plain function. It is async here to
+   practise the syntax; the boundary question is Exercise 7.
+3. A valid variant spawns three tasks and awaits the handles in a fixed array. That also
+   works and buys parallelism on a multi-thread runtime; `join!` is the cheaper shape when
+   the branches are trivial.
+
+:::
+
+## Exercise 3 ★★ — Predict the handle order (prediction)
+
+Here is a program with two spawned tasks.
+
+`src/main.rs` — Exercise 3 program:
+
+```rust
+async fn scaled(value: f64) -> f64 {
+    value * 2.0
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let a = tokio::spawn(scaled(7.0));
+    let b = tokio::spawn(scaled(21.5));
+    let c = tokio::spawn(scaled(-3.0));
+
+    let mut total = 0.0;
+    for handle in [a, b, c] {
+        total += handle.await.expect("task failed");
+    }
+    println!("total {total}");
+}
+```
+
+1. Predict the printed line.
+2. Is the order in which the three tasks *run* guaranteed? Explain.
+3. Would your answer to question 1 change on a multi-thread runtime?
+
+:::details Hint
+
+Separate three orders: spawn order, execution order, and printing order. Only one of them
+is under this program's direct control.
+
+:::
+
+:::details Solution
+
+Reasoning: the handles are collected in array order, and the sum is accumulated after each
+await. Addition of these three values is exact in binary floating point, so the total is
+fixed regardless of the order the tasks completed in.
+
+1. Expected output:
+
+```text
+total 51
+```
+
+2. **No.** Spawn order is fixed, but when each task is polled is the scheduler's decision.
+   On a current-thread runtime they interleave at await points; these futures have none, so
+   each runs to completion in one poll — but which goes first is a scheduler property, not a
+   language guarantee.
+3. No. The printed line depends only on the collected values, not on the schedule. That is
+   exactly why collecting-then-printing is the house form.
+
+Notes: had the program printed *inside* each task, the transcript would be one possible
+interleaving and would have to be labelled as such.
+
+:::
+
+## Exercise 4 ★★ — Read try_join (code reading)
+
+Here are two async functions and three calls.
+
+`src/main.rs` — Exercise 4 program:
+
+```rust
+async fn reading(index: usize) -> Result<f64, String> {
+    match index {
+        0 => Ok(7.0),
+        1 => Ok(21.5),
+        _ => Err(String::from("no such reading")),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (a, b) = tokio::join!(reading(0), reading(2));
+    println!("join {:?} {:?}", a, b);
+
+    let bad = tokio::try_join!(reading(0), reading(2));
+    println!("try_join err: {}", bad.is_err());
+
+    let good = tokio::try_join!(reading(0), reading(1));
+    println!("try_join ok: {}", good.is_ok());
+}
+```
+
+1. Predict the output.
+2. Which call drops a future before it completes, and what does dropping do?
+3. Why does `join!` not have that side effect?
+
+:::details Hint
+
+Every branch here is ready immediately, so no timing enters the answer. Compare what the
+two macros do when one branch produces an error.
+
+:::
+
+:::details Solution
+
+Reasoning: `join!` waits for all branches and hands back both outcomes. `try_join!` returns
+early on the first `Err`, dropping the remaining branch futures.
+
+1. Expected output:
+
+```text
+join Ok(7.0) Err("no such reading")
+try_join err: true
+try_join ok: true
+```
+
+2. `try_join!(reading(0), reading(2))`. Whichever branch has not completed when the error is
+   observed has its future dropped. Dropping a future cancels it — it stops making progress.
+   Here both branches are immediately ready, so nothing observable is lost; with a real
+   waiting branch, work in flight would be abandoned.
+3. Because `join!` waits for **every** branch regardless of errors. It never returns early,
+   so it never drops an unfinished branch.
+
+Notes: this asymmetry is why cancel safety becomes a question the moment you reach for
+`try_join!` or `select!`, and why the cancellation page owns them. The `Debug` rendering of
+the error string includes its quotes.
+
+:::
+
+## Exercise 5 ★★ — Name the panic (error diagnosis)
+
+This program compiles and then panics.
+
+`src/main.rs` — Exercise 5 program:
+
+```rust
+use std::time::Duration;
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime build failed");
+
+    let total = runtime.block_on(tokio::time::sleep(Duration::from_millis(10)));
+    println!("{total:?}");
+}
+```
+
+1. State the rule it breaks, in prose. Do not quote a panic message.
+2. Give the repair, and its exact output.
+3. Explain why wrapping the sleep in an `async` block changes the outcome.
+
+:::details Hint
+
+Two separate things are wrong: what the runtime was configured with, and where the future
+was created. The documentation distinguishes them explicitly.
+
+:::
+
+:::details Solution
+
+1. **Rule.** A timer must be enabled on the runtime, and the sleep future must be polled
+   inside that runtime. Here `enable_all` was never called, so there is no timer; and the
+   sleep future is *constructed* on the line calling `block_on`, which evaluates its
+   arguments before entering the runtime context. The documented panic is "no current timer
+   set".
+2. **Repair.** Enable the timer and construct the future inside the driven block.
+
+`src/main.rs` — Exercise 5 solution:
+
+```rust
+use std::time::Duration;
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime build failed");
+
+    let total = runtime.block_on(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        25.5
+    });
+    println!("{total}");
+}
+```
+
+Expected output:
+
+```text
+25.5
+```
+
+3. An `async` block is lazy: constructing it runs nothing, so the sleep inside it is created
+   only when the block is polled — which happens inside the runtime, where the timer is
+   available. Passing a bare sleep future to `block_on` creates it outside first. This is
+   the documented contrast between the two forms, and it is the same inertness rule from the
+   futures page showing up as a practical trap.
+
+:::
+
+## Exercise 6 ★★★ — The sleep that does not overlap (debugging)
+
+This program is meant to overlap two 100 ms waits. It prints the right line and takes about
+200 ms.
+
+`src/main.rs` — Exercise 6 program:
+
+```rust
+use std::time::{Duration, Instant};
+
+async fn wait_for(millis: u64) -> &'static str {
+    std::thread::sleep(Duration::from_millis(millis));
+    "done"
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let start = Instant::now();
+    let (a, b) = tokio::join!(wait_for(100), wait_for(100));
+    println!("{a} {b}");
+    println!("elapsed {:?}", start.elapsed());
+}
+```
+
+1. Find the bug and explain why the waits do not overlap.
+2. Give the repair as a fragment.
+3. State what is guaranteed about the elapsed time after the repair, and what is only an
+   observation.
+
+:::details Hint
+
+There is no `.await` anywhere in `wait_for`. What does that mean for when the task can hand
+control back?
+
+:::
+
+:::details Solution
+
+Reasoning: `std::thread::sleep` blocks the calling thread, and that thread is the runtime's
+only worker. `wait_for` has no await point, so each branch runs its whole body inside one
+poll. The first branch blocks the worker for 100 ms; only then can the second be polled, and
+it blocks for another 100 ms. `join!` cannot help: it multiplexes on the current task, and
+the current task never yielded.
+
+1. Expected output before the repair — the first line is guaranteed, the elapsed line is an
+   observation:
+
+```text
+done done
+elapsed 200.318ms
+```
+
+2. **Repair.** Use the runtime's timer, which yields.
+
+`src/main.rs` — replace `wait_for` in Exercise 6's program, and add the import:
+
+```rust
+use tokio::time::sleep;
+
+async fn wait_for(millis: u64) -> &'static str {
+    sleep(Duration::from_millis(millis)).await;
+    "done"
+}
+```
+
+3. **Guaranteed:** both waits are in flight together, so the total is bounded by the slower
+   wait plus overhead rather than the sum. **Observation:** the actual milliseconds. The
+   timer's granularity is documented as milliseconds with platform-specific resolution.
+
+Notes: the standard library's own documentation for `thread::sleep` says it is blocking and
+should not be used in async functions. A second valid repair is `spawn_blocking`, which
+moves the blocking call to the blocking pool — named on this page, owned by a later one.
+
+:::
+
+## Exercise 7 ★★★ — Move the async boundary (refactoring)
+
+Here is a program that builds a runtime by hand and does its computation inside the driven
+block.
+
+`src/main.rs` — Exercise 7 program:
+
+```rust
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime build failed");
+
+    let total = runtime.block_on(async {
+        let readings = [7.0, 21.5, -3.0];
+        let mut sum = 0.0;
+        for value in readings {
+            sum += value;
+        }
+        sum
+    });
+    println!("total {total}");
+}
+```
+
+Refactor so that:
+
+1. the runtime is built by the entry attribute rather than by hand;
+2. the pure computation lives in an ordinary synchronous function;
+3. the waiting, if any, stays at the edge — here there is none, so say what that implies.
+
+Acceptance — exact output, before and after:
+
+```text
+total 25.5
+```
+
+Then answer: does this program need to be async at all?
+
+:::details Hint
+
+If nothing waits, nothing needs a runtime. Follow that thought to its conclusion before
+adding machinery.
+
+:::
+
+:::details Solution
+
+Reasoning: the sum is pure computation. It never waits, so it belongs in a plain function
+that any caller can use and test without a runtime. The honest refactor removes the async
+machinery entirely.
+
+Code — the version the requirements ask for:
+
+`src/main.rs` — Exercise 7 solution, attribute form:
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total {}", total(&readings));
+}
+```
+
+Code — the version the analysis actually recommends:
+
+`src/main.rs` — Exercise 7 solution, no runtime:
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total {}", total(&readings));
+}
+```
+
+Both print:
+
+```text
+total 25.5
+```
+
+Notes:
+
+1. **No, it does not need to be async.** Nothing waits. Adding a runtime buys nothing and
+   costs a dependency, a larger binary and an async boundary that propagates to callers.
+2. The refactor that matters is extracting `total` as a synchronous function. Once that is
+   done, whether `main` is async is a decision about the *rest* of the program, not about
+   this computation.
+3. This is the sync-core, async-shell discipline in its purest case: the core is everything,
+   so the shell is empty. Capstone 3 will have a real shell, and its core will look exactly
+   like this function.
+
+:::
+
+## Exercise 8 ★★★★ — Request and response over a socket (integrated, open-ended)
+
+Build a complete loopback exchange that serves the readings sum.
+
+Requirements:
+
+1. Bind an ephemeral port and report it with `local_addr`; spawn a server task.
+2. The server accepts one connection, reads whatever the client sends, and replies with the
+   sum of the canonical readings datum formatted as `total 25.5` followed by a newline.
+3. The client connects, sends a request line, reads until the peer closes, and prints what
+   came back.
+4. Nothing may hang, and no fixed port may be used.
+
+Acceptance — exact output:
+
+```text
+total 25.5
+```
+
+Then answer: why is this transcript deterministic despite two tasks, and what would you add
+if the server had to serve many requests on one connection? Several designs are valid.
+
+:::details Hint
+
+Every step can be forced by data: the listener exists before the client connects, and the
+client's read loop ends only when the server closes. Read until zero rather than assuming
+one read is one message.
+
+:::
+
+:::details Solution
+
+Reasoning: the ordering comes from the socket, not from the scheduler. The client cannot
+connect before the bind; the server cannot reply before the request arrives; the client's
+loop ends at close, which happens after the reply. That is an explicit handshake, so the
+transcript is deterministic.
+
+Code:
+
+`src/main.rs` — Exercise 8 solution:
+
+```rust
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind failed");
+    let addr = listener.local_addr().expect("local addr failed");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept failed");
+        let mut buf = [0u8; 64];
+        let n = socket.read(&mut buf).await.expect("server read failed");
+        if n == 0 {
+            return;
+        }
+        let readings = [7.0, 21.5, -3.0];
+        let reply = format!("total {}\n", total(&readings));
+        socket
+            .write_all(reply.as_bytes())
+            .await
+            .expect("server write failed");
+    });
+
+    let mut client = TcpStream::connect(addr).await.expect("connect failed");
+    client
+        .write_all(b"sum\n")
+        .await
+        .expect("client write failed");
+
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        let n = client.read(&mut buf).await.expect("client read failed");
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+    }
+
+    server.await.expect("server task failed");
+    print!("{}", String::from_utf8(received).expect("not utf-8"));
+}
+```
+
+Notes:
+
+1. **Deterministic because of the handshake**, not because of the flavour. A current-thread
+   runtime still interleaves at every await; what fixes the output is that each step waits
+   for data the previous step produced.
+2. For many requests on one connection you need **framing**: a length prefix, a delimiter, or
+   a counted block, plus a loop on both sides. Without it, a reader cannot tell where one
+   response ends and the next begins. The capstone uses a counted-line protocol for exactly
+   this reason, and framing in depth belongs to the networking chapter.
+3. `total` stayed synchronous — the same boundary decision as Exercise 7. The server's async
+   part is the waiting; the arithmetic is an ordinary function.
+4. Valid variants: splitting the socket so reading and writing can happen concurrently;
+   a buffered reader with a lines iterator; a bounded accept loop with a connection budget.
+   What is not valid is assuming one `read` returns one message, or leaving the accept loop
+   unbounded so the program never exits.
+5. The server guards `n == 0` because a client that connects and immediately closes is a
+   real possibility. Returning early drops the socket, which closes it, and the client's
+   loop then ends — the program still terminates.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the three runtime components and the feature that supplies each API;
+- [ ] write async items under the entry attribute and collect a `join!` tuple in written order;
+- [ ] separate spawn order, execution order and printing order;
+- [ ] read `try_join!` and say which futures it drops and what dropping means;
+- [ ] diagnose a timer panic as a configuration-and-construction problem, not a syntax one;
+- [ ] find a blocking call inside async code and replace it with the yielding form;
+- [ ] move the async boundary to the waiting edge, including removing it when nothing waits; and
+- [ ] build a bounded loopback exchange whose determinism comes from a data handshake.
