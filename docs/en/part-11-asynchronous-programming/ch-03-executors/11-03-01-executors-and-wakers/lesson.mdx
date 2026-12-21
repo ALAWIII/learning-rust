@@ -1,0 +1,706 @@
+---
+title: Executors and Wakers
+description: Building the missing half of async — the Wake trait, a safe waker, a block_on that waits instead of spinning, and a small multi-task executor with a ready queue.
+page_id: 11.03.01
+location: Part 11 · Asynchronous Programming → 3 · Executors
+tier: Advanced
+Prerequisites: 11.02.01 — Futures and Polling
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you build an executor and predict which task runs when
+---
+
+# Executors and Wakers
+
+The previous page ended with a future that did everything right and still never finished.
+It returned `Pending`, it called `wake_by_ref` on the waker it was handed, and the program
+stopped — because that waker was a no-op and nobody was listening. This page builds the
+listener. By the end you will have a `block_on` that waits instead of spinning, and a small
+executor that runs several tasks on one thread and hands back their results in a fixed
+order. None of it needs `unsafe`, and none of it needs a crate.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what an executor owes a future, and what the future owes the executor.
+2. Build a `Waker` safely from `std::task::Wake`, and state the bounds that conversion requires.
+3. Explain why `Wake` is not dyn compatible and what `Waker` does about it.
+4. Write a `block_on` that blocks on a wakeup rather than polling in a loop.
+5. Build a multi-task executor with a ready queue, and explain why it cannot hang.
+6. State the wakeup contract: happens-before, coalescing, the latest waker, and stale wakeups.
+7. Name what a production runtime adds, and where the `unsafe` door is that this page does not open.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. There are no dependencies;
+everything here is the standard library.
+
+One program in the exercises is deliberately broken and would block forever. It is
+labelled code to read, with the reason stated beside it. Do not run it. Every program on
+this page terminates, and §5 explains why that is a property of the design rather than
+good luck.
+
+The `unsafe` door exists and is named in §3. It is never opened here.
+
+:::
+
+## 1. Why a future cannot drive itself
+
+A future is a value with one method. It has no thread, no timer, no socket, and no idea
+what else exists. When it returns `Pending` it is making a promise and a request: *I have
+arranged to notify you; please call me again when I do.* Somebody has to be on the other
+end of that arrangement.
+
+That somebody is the executor, and its job description is short:
+
+1. Keep the futures that are not finished.
+2. Know which of them are worth polling right now.
+3. Poll those, and only those.
+4. When nothing is worth polling, wait — actually wait, giving the thread back to the OS.
+5. When a notification arrives, go back to step 2.
+
+Step 4 is the one a naive implementation gets wrong. The obvious loop is "poll everything,
+repeat", and it is explicitly discouraged: the `Future` documentation says `poll` should
+not be called repeatedly in a tight loop, but only when the future indicates it is ready
+to make progress. A spin loop burns a core to discover that nothing has changed. Part 10's
+condition variables had the same shape — a predicate, a wait, and a signal — and the same
+failure mode when the signal is dropped on the floor.
+
+Step 2 is what a **waker** is for. It is the bridge from "something happened somewhere" to
+"this particular future should be polled". The rest of the page is that bridge, built twice:
+once for a single future, once for many.
+
+## 2. Mental model: a ready queue and a waker
+
+An executor keeps two collections. The **task set** owns every unfinished future. The
+**ready queue** holds the identities of the tasks that are worth polling. A task is in the
+ready queue because either it has never been polled, or something woke it.
+
+```mermaid
+flowchart TB
+    Q["ready queue: task ids worth polling"]
+    E["executor takes an id"]
+    P["poll the task with a Context carrying its Waker"]
+    R["Ready: deliver the value, retire the task"]
+    N["Pending: the future kept a clone of the Waker"]
+    W["wake is called: by a timer, an I/O driver, or another task"]
+    S["self-wake: the future can already make progress"]
+    Q --> E
+    E --> P
+    P --> R
+    P --> N
+    N --> W
+    N --> S
+    W --> Q
+    S --> Q
+```
+
+Two paths lead back to the queue, and the second is easy to miss. An external event — a
+timer expiring, a socket becoming readable, another task sending a message — calls `wake`
+on a stored waker. But a future can also wake **itself** during its own poll, meaning "I
+returned `Pending`, and I already know there is more to do". That is not a hack; it is how
+a future yields control fairly, and every hand-written future on the previous page did it.
+
+Notice what the picture does not contain: a thread per task. All of this runs on one
+thread. The executor is a loop, the tasks are values, and the only thing that blocks is
+the executor's own wait when there is genuinely nothing to do.
+
+## 3. Wake: the safe way to build a waker
+
+A `Waker` is a handle whose behaviour is defined by whoever made it. The standard library
+offers two ways to make one, and they differ in exactly one respect: whether you write
+`unsafe`.
+
+Here is the safe way, as the standard library declares it.
+
+Declaration — `std::task::Wake`, quoted from the standard library documentation:
+
+```rust
+pub trait Wake {
+    fn wake(self: Arc<Self>);
+
+    fn wake_by_ref(self: &Arc<Self>) { ... }
+}
+```
+
+One required method, one provided method. The receiver is an `Arc`, which is the whole
+design: the data needed to wake a task lives in a shared allocation, the waker holds a
+count on it, and waking clones or consumes that count. The documentation calls this "a
+memory-safe and ergonomic alternative to constructing a `RawWaker`", supporting the common
+executor design where the waking data is stored in an `Arc`.
+
+The conversion is a `From` impl, and its bounds are worth reading carefully:
+
+| # | Requirement | Why |
+| --- | --- | --- |
+| 1 | `W: Wake` | It has to know what waking means |
+| 2 | `W: Send + Sync` | A `Waker` is `Send + Sync`; it may be invoked from any thread |
+| 3 | `W: 'static` | The waker may outlive the poll that created it |
+| 4 | Wrapped in `Arc<W>` | Shared ownership of the waking data |
+
+Given those, `Waker::from(arc)` produces a `Waker`, and the documentation notes that the
+conversion itself performs no heap allocation and no atomic operations — the `Arc` you
+already built is reused.
+
+Two properties to keep straight. `Wake` is **not dyn compatible**: `wake` takes
+`self: Arc<Self>`, which cannot be dispatched through a vtable. So you cannot write
+`Arc<dyn Wake>`. `Waker` is the library's own type-erased handle, and it does the erasure
+for you — that is precisely why it exists. And `Wake` is gated on the target having
+pointer-width atomics, which is every platform this book targets.
+
+:::important The unsafe door, named and not opened
+
+`RawWaker` and `RawWakerVTable` are the low-level pair: a data pointer plus a table of
+function pointers for clone, wake, wake-by-reference and drop. `Waker::new` and
+`Waker::from_raw` build a `Waker` from them, and both are `unsafe` because the caller must
+uphold the vtable's contract. The documentation says `Wake` exists as the safe alternative
+"at the cost of a required heap allocation", and that some executors — notably embedded
+ones — cannot use it. Those types belong to Part 13. This page never writes them.
+
+:::
+
+## 4. Building a waker and watching it fire
+
+Before building an executor, prove the bridge works. The waker below sets a flag; the
+future is the staged one from the previous page, reprinted so this program stands alone.
+
+`src/main.rs` — Program A:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+
+struct Signal {
+    fired: Mutex<bool>,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        *self.fired.lock().expect("signal lock poisoned") = true;
+    }
+}
+
+struct Staged {
+    left: usize,
+    value: f64,
+}
+
+impl Future for Staged {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.left == 0 {
+            return Poll::Ready(self.value);
+        }
+        self.left -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+fn main() {
+    let signal = Arc::new(Signal { fired: Mutex::new(false) });
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(Staged { left: 2, value: 25.5 });
+
+    let state = fut.as_mut().poll(&mut cx);
+    println!("first poll: {state:?}");
+    println!("wake fired: {}", *signal.fired.lock().expect("signal lock poisoned"));
+}
+```
+
+Output trace — deterministic, one poll, no concurrency:
+
+```text
+first poll: Pending
+wake fired: true
+```
+
+Read the chain. `Staged::poll` called `cx.waker().wake_by_ref()`. The context's waker was
+built from our `Arc<Signal>`, so `wake_by_ref` reached our impl — the provided method
+clones the `Arc` and calls `wake`, which took the lock and set the flag. The future never
+knew what a `Signal` was. It only knew it had a waker.
+
+That is the entire mechanism. Everything else on this page is bookkeeping around it.
+
+One detail worth noticing: `Waker::from` consumed an `Arc` clone, and `signal` still holds
+its own. That is why the flag is readable afterwards. A waker is a shareable handle, not a
+unique permission — unlike Part 10's `JoinHandle`.
+
+## 5. A single-future block_on
+
+A flag is not enough to wait on. Checking it in a loop is the spin the documentation warns
+against. What we want is a notification the thread can block on, and Part 10 already built
+one: a channel.
+
+The waker sends a message; the executor blocks on `recv`. Replace the flag with a sender.
+
+`src/main.rs` — add `QueueWaker`, `block_on` and `pipeline` to Program A; replace `main`.
+`Staged` is unchanged:
+
+```rust
+use std::sync::mpsc::{self, Sender};
+
+struct QueueWaker {
+    tx: Sender<()>,
+}
+
+impl Wake for QueueWaker {
+    fn wake(self: Arc<Self>) {
+        let _ = self.tx.send(());
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let (tx, rx) = mpsc::channel();
+    let waker = Waker::from(Arc::new(QueueWaker { tx }));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        rx.recv().expect("waker sender dropped");
+    }
+}
+
+async fn pipeline(readings: [f64; 3]) -> f64 {
+    let sum = Staged { left: 2, value: 25.5 }.await;
+    Staged { left: 2, value: sum + sum + readings[2] * 0.0 }.await
+}
+
+fn main() {
+    let total = block_on(pipeline([7.0, 21.5, -3.0]));
+    println!("{total}");
+}
+```
+
+Output trace — guaranteed:
+
+```text
+51
+```
+
+Four things make this correct rather than merely working:
+
+1. **The wait is a real wait.** `rx.recv()` blocks the thread until a message arrives. The
+   OS parks it; no CPU is burned. This is the same discipline as a condition variable,
+   with the channel playing the part of the signal.
+2. **The wakeup cannot be lost.** A channel buffers. If the future wakes itself during
+   `poll`, the message is already queued when `recv` runs, and `recv` returns immediately.
+   Compare Part 10's lost-wakeup hazard, where a signal sent with nobody waiting vanished;
+   here it does not.
+3. **The sender outlives every wait.** `QueueWaker` holds it, the `Waker` holds the `Arc`,
+   and the context borrows the waker for the whole loop. So `recv` never reports
+   disconnect while the future is unfinished.
+4. **It stops on `Ready`.** The `return` is inside the `if let`, so a completed future is
+   never polled again.
+
+The `let _ =` on `send` is deliberate. A send fails only if the receiver is gone, which
+here means `block_on` has already returned. A wake arriving after completion is harmless
+and must not panic — §6 returns to this.
+
+Walk the trace if the poll count surprises you. `pipeline` awaits two staged futures, each
+needing three polls, and a poll that finishes one continues into the next. Six polls, five
+waits, one printed value. The arithmetic is the readings datum doubled: `25.5 + 25.5`.
+
+## 6. A multi-task executor
+
+One future is a special case. Several futures need identities, storage, and a queue.
+
+The design below is deliberately plain. A `Vec` of slots owns the tasks; a `VecDeque` of
+indices is the ready queue; a channel carries wakeups. Each task's waker knows its own
+index and shares the sender.
+
+`src/main.rs` — add `TaskSignal`, `Task` and `Executor` to Program A; replace `main`.
+`Staged` is unchanged. Imports needed in addition to Program A's:
+`std::collections::VecDeque` and `std::sync::mpsc::{self, Receiver, Sender}`,
+
+`Program D`:
+```rust
+struct TaskSignal {
+    id: usize,
+    tx: Sender<usize>,
+}
+
+impl Wake for TaskSignal {
+    fn wake(self: Arc<Self>) {
+        let _ = self.tx.send(self.id);
+    }
+}
+
+struct Task {
+    future: Pin<Box<dyn Future<Output = f64>>>,
+    waker: Waker,
+}
+
+struct Executor {
+    tasks: Vec<Option<Task>>,
+    ready: VecDeque<usize>,
+    tx: Sender<usize>,
+    rx: Receiver<usize>,
+}
+
+impl Executor {
+    fn new() -> Executor {
+        let (tx, rx) = mpsc::channel();
+        Executor { tasks: Vec::new(), ready: VecDeque::new(), tx, rx }
+    }
+
+    fn spawn(&mut self, future: impl Future<Output = f64> + 'static) -> usize {
+        let id = self.tasks.len();
+        let waker = Waker::from(Arc::new(TaskSignal { id, tx: self.tx.clone() }));
+        self.tasks.push(Some(Task { future: Box::pin(future), waker }));
+        self.ready.push_back(id);
+        id
+    }
+
+    fn run(&mut self) -> Vec<f64> {
+        let mut results: Vec<Option<f64>> = Vec::new();
+        for _ in 0..self.tasks.len() {
+            results.push(None);
+        }
+        let mut remaining = self.tasks.len();
+
+        while remaining > 0 {
+            let id = match self.ready.pop_front() {
+                Some(id) => id,
+                None => self.rx.recv().expect("a live task must have a pending wake"),
+            };
+            self.ready.push_back(id);
+
+            let slot = match self.tasks.get_mut(id) {
+                Some(slot) => slot,
+                None => continue,
+            };
+            let task = match slot.as_mut() {
+                Some(task) => task,
+                None => continue,
+            };
+
+            let mut cx = Context::from_waker(&task.waker);
+            match task.future.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => {
+                    results[id] = Some(value);
+                    *slot = None;
+                    remaining -= 1;
+                }
+                Poll::Pending => {}
+            }
+        }
+
+        let mut out = Vec::new();
+        for value in results {
+            out.push(value.expect("every task finished"));
+        }
+        out
+    }
+}
+
+fn main() {
+    let mut ex = Executor::new();
+    ex.spawn(Staged { left: 2, value: 325.0 });
+    ex.spawn(Staged { left: 2, value: 950.0 });
+    ex.spawn(Staged { left: 2, value: 1575.0 });
+    ex.spawn(Staged { left: 2, value: 2200.0 });
+
+    let results = ex.run();
+    let mut total = 0.0;
+    for (id, value) in results.iter().enumerate() {
+        println!("task {id}: {value}");
+        total += *value;
+    }
+    println!("total {total}");
+}
+```
+
+Output trace — deterministic, because results are collected by id and printed after every
+task has finished:
+
+```text
+task 0: 325
+task 1: 950
+task 2: 1575
+task 3: 2200
+total 5050
+```
+
+The values are Part 10's fan-out datum: the four quarters of `1..=100`. Nothing about the
+arithmetic changed; only the machinery running it did.
+
+Three design points carry the weight:
+
+1. **The waker carries an identity.** `TaskSignal` holds `id` and a sender clone, so a wake
+   says *which* task is ready. Without the id you would know something happened but not
+   what to poll.
+2. **The queue is rotated, not drained.** Each popped id is pushed straight back before
+   polling. If the task finishes, its slot becomes `None` and the stale id is skipped on
+   its next turn. If it does not finish, it is already queued for another turn — which is
+   what makes this executor round-robin.
+3. **Results are indexed, not appended.** `results[id]` fixes the output order at spawn
+   time. The schedule can be anything; the report cannot. This is the deterministic
+   aggregation habit from Capstone 2, applied to a scheduler.
+
+Why can this not hang? Because of an invariant you can state in one sentence: *every live
+task has either an id in the ready queue or a wake notification in the channel.* A task
+starts with its id queued. A poll that returns `Pending` must have arranged a wake, and
+with these futures that wake is a send. A poll that returns `Ready` retires the task and
+decrements the count. So while `remaining > 0`, one of the two collections is non-empty,
+and `recv` cannot block forever.
+
+That argument is only as strong as its premise. A future that returns `Pending` without
+arranging a wakeup breaks it, and the executor hangs — which is exactly the bug Exercise 5
+asks you to find.
+
+## 7. The wakeup contract
+
+The rules below are documented, not conventions. They are what lets an executor and a
+future cooperate without knowing each other's types.
+
+| # | Guarantee or rule | What it forces |
+| --- | --- | --- |
+| 1 | Each `wake` is followed by at least one `poll`, and the wake happens-before that poll | Writes made before waking are visible to the poll |
+| 2 | Several wakes may coalesce into one poll | Re-check state on every poll; never count wakeups |
+| 3 | Poll only when the future says it is ready | No tight polling loops |
+| 4 | Only the waker from the most recent `Context` should be scheduled | Refresh any stored waker each poll |
+| 5 | A `Waker` is `Clone + Send + Sync` and may be woken from any thread | The waking data must be thread-safe |
+| 6 | Do not poll after `Ready` | Retire the task; expect stale wakeups afterwards |
+| 7 | `poll` should return quickly and must not block | Long work goes to a thread pool |
+
+Rules 1 and 2 together are the async form of Part 10's condition-variable rule. A signal is
+a hint to re-examine a predicate, not a message saying which event occurred. Here the
+"predicate" is the future's own state, and re-examining it is what `poll` does.
+
+Rule 4 matters more than it looks. A task may be polled with a different waker on a later
+turn — a real executor might move it between workers. A future that stored the first waker
+and kept waking it would notify the wrong place. The house form is to refresh the stored
+waker on every poll, and the standard library provides `Waker::clone_from` for exactly
+that, avoiding a clone when the two wakers would wake the same task.
+
+Rule 6 is why §6 checks for an empty slot instead of indexing blindly. Retirement and
+notification are not synchronized: a waker can outlive its task.
+
+Excerpt — the stale-id guard inside `Executor::run`, from Program D:
+
+```rust
+let slot = match self.tasks.get_mut(id) {
+    Some(slot) => slot,
+    None => continue,
+};
+let task = match slot.as_mut() {
+    Some(task) => task,
+    None => continue,
+};
+```
+
+A stale id is not an error. It is the ordinary consequence of a waker being a shareable
+handle, and the correct response is to ignore it.
+
+## 8. What a real executor adds
+
+Everything above is a teaching executor: fixed task set, one thread, no I/O, no timers.
+Here is what a production runtime adds, and where each piece is taught.
+
+| # | Our executor | A production runtime |
+| --- | --- | --- |
+| 1 | Tasks known before `run` | Spawn from anywhere, including inside a poll |
+| 2 | One thread | A worker pool, with tasks movable between workers |
+| 3 | Round-robin by rotation | Fairness budgets and cooperative yielding |
+| 4 | Wakeups only from the futures themselves | An I/O driver and a timer wheel producing wakeups |
+| 5 | No notion of task failure | A join handle reporting a panic or a cancellation |
+| 6 | Values returned in a vector | Owned handles awaited as futures |
+| 7 | Blocking work stalls everything | A dedicated pool for blocking closures |
+
+Rows 2 and 3 are why `Send` appears in a runtime's spawn bound: a task may be resumed on a
+different worker, so its state must be safe to move. That is Part 10's auto trait doing
+exactly the job it was taught for, and it is the reason a later page in this Part can show
+a future that a runtime refuses to spawn.
+
+Row 4 is the largest missing piece. Our futures wake themselves, which is enough to
+demonstrate scheduling and useless for real waiting. A runtime's I/O driver registers
+interest with the operating system's event queue, and its timer track knows when to fire;
+both hold wakers and call them from outside your future. That is the machinery the next
+pages open.
+
+Row 7 is the boundary from the first page of this Part, restated as a scheduler fact: a
+`poll` that computes for a second occupies its worker for a second, and no queue policy
+can fix that. The repair is to move the work, not to reschedule it.
+
+## 9. Engineering notes
+
+**Never spin.** If your executor polls without waiting, it is converting idle time into
+CPU time. Block on a channel, a park, or an event queue. The documentation's advice against
+tight polling loops is a performance rule with a correctness flavour: a spinning executor
+also starves the very threads that would produce its wakeups.
+
+**Treat a wake as a hint, not an event.** Coalescing is permitted. Write futures that
+re-examine their own state, and executors that re-poll rather than counting notifications.
+
+**Expect stale wakeups and ignore them.** Retiring a task does not recall its wakers. Guard
+the lookup, skip the empty slot, and never panic on an id you no longer know.
+
+**Make the no-hang argument explicitly.** State the invariant — every live task is queued
+or has a wake in flight — and check that every future you write preserves it. A future
+that returns `Pending` without arranging a wakeup is the async lost-wakeup bug, and it is
+not caught by the compiler.
+
+**Collect results by identity, print in a fixed order.** The schedule is an implementation
+detail of your executor. Any output that depends on it is an observation, not a contract.
+
+**Keep the executor boring.** Ours is a vector, a deque and a channel. Reach for that
+before reaching for a crate when you need to understand a scheduling problem — and reach
+for a maintained runtime when you need to ship one.
+
+## 10. Common misconceptions
+
+:::warning Returning Pending is enough to be polled again
+
+It is half the protocol. The future must also arrange a wakeup through the context's
+waker. Without it a correct executor waits forever, and the compiler says nothing.
+
+:::
+
+:::warning One wake means one poll
+
+Wakeups may coalesce. Several wakes can produce a single poll, and what is guaranteed is
+at least one poll after a wake, with the wake happening-before it. Never count.
+
+:::
+
+:::warning You can store a trait object of Wake
+
+`Wake` is not dyn compatible — `wake` takes `self: Arc<Self>`. `Waker` is the library's
+type-erased handle and does the erasure for you; that is its purpose.
+
+:::
+
+:::warning Building a Waker requires unsafe
+
+Not with `Wake`. Implement the trait, wrap in an `Arc`, convert with `Waker::from`. The
+`unsafe` route is `RawWaker` plus a vtable, and it exists for executors that cannot afford
+the allocation.
+
+:::
+
+:::warning A waker belongs to one task forever
+
+A `Waker` is `Clone + Send + Sync` and may be invoked from any thread, including after its
+task has finished. Executors must tolerate stale ids, and futures must refresh the waker
+they store.
+
+:::
+
+:::warning An executor makes tasks run in parallel
+
+Ours runs every task on one thread. Concurrency comes from interleaving at suspension
+points; parallelism needs several workers and state that is safe to move between them.
+
+:::
+
+## 11. Summary
+
+1. A future is inert and cannot drive itself. The executor owns unfinished futures, knows
+   which are worth polling, polls those, and waits when there are none.
+2. `std::task::Wake` is the safe way to define waking: `fn wake(self: Arc<Self>)`, with a
+   provided `wake_by_ref`. `Waker::from(Arc<W>)` needs `W: Wake + Send + Sync + 'static`.
+3. `Wake` is not dyn compatible; `Waker` is the type-erased handle. `RawWaker`,
+   `RawWakerVTable`, `Waker::new` and `Waker::from_raw` are the `unsafe` door, named here
+   and owned by Part 13.
+4. A `block_on` polls, and on `Pending` blocks on a wakeup. A channel buffers the
+   notification, so a self-wake during `poll` cannot be lost.
+5. A multi-task executor needs identities, storage, a ready queue and a per-task waker.
+   Rotating the queue gives round-robin; indexing results gives a fixed output order.
+6. The no-hang invariant: every live task is either queued or has a wake in flight.
+7. Wakeups coalesce, happen-before the following poll, and may arrive after retirement.
+   Only the latest waker should be scheduled; never poll a completed future.
+8. A production runtime adds dynamic spawning, several workers, an I/O driver, a timer,
+   failure reporting and a blocking pool. The scheduling core is what you just wrote.
+
+### Self-check
+
+What does an executor owe a future, and what does the future owe the executor?
+
+:::details Solution
+
+1. The executor polls when the future says it is ready, passes a context carrying a waker,
+   stops polling after `Ready`, and waits rather than spinning when nothing is ready.
+2. The future returns quickly, does not block, and arranges a wakeup before returning
+   `Pending`.
+3. Neither knows the other's type. The waker is the whole interface.
+
+:::
+
+Why can you not write `Arc<dyn Wake>`, and what do you use instead?
+
+:::details Solution
+
+1. `Wake` is not dyn compatible: its required method takes `self: Arc<Self>`, which cannot
+   be dispatched through a vtable.
+2. Use a concrete type implementing `Wake`, wrap it in an `Arc`, and convert with
+   `Waker::from`.
+3. `Waker` is the library's own erased handle — it provides the dynamic behaviour you
+   wanted, without a trait object of `Wake`.
+
+:::
+
+Why does `block_on` block on a channel receive rather than checking a flag in a loop?
+
+:::details Solution
+
+1. A flag loop is the tight polling the documentation discourages; it burns CPU to
+   discover nothing changed.
+2. `recv` gives the thread back to the OS until a notification arrives.
+3. A channel also buffers, so a wake sent during `poll` is still there when `recv` runs —
+   the lost-wakeup hazard from Part 10 cannot occur.
+
+:::
+
+State the invariant that makes the multi-task executor unable to hang.
+
+:::details Solution
+
+1. Every live task has either an id in the ready queue or a wake notification in the
+   channel.
+2. It holds at the start because every spawned id is queued; it is preserved because a
+   `Pending` poll must have arranged a wake, and a `Ready` poll retires the task.
+3. A future that returns `Pending` without waking breaks the premise, and then `recv`
+   blocks forever.
+
+:::
+
+A task finishes, and a waker for it is still held somewhere and fired. What should happen?
+
+:::details Solution
+
+1. The id arrives in the queue and the executor looks it up.
+2. The slot is empty, so the executor skips it. That is not an error.
+3. Panicking or indexing blindly would be the bug: retirement and notification are not
+   synchronized, because a `Waker` is a shareable handle.
+
+:::
+
+Three wakes arrive for one task before it is polled. How many polls are guaranteed?
+
+:::details Solution
+
+1. At least one. Wakeups may be coalesced into a single poll.
+2. The guarantee is that each wake is followed by at least one poll and happens-before it,
+   not that the counts match.
+3. So the future must re-examine its own state on each poll rather than assuming one wake
+   means one event.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: `Wake`](https://doc.rust-lang.org/std/task/trait.Wake.html) — the primary source for the trait declaration, the `Arc`-based design, the memory-safe alternative framing, and the conversion to `Waker`.
+2. [std: `Waker`](https://doc.rust-lang.org/std/task/struct.Waker.html) — `wake`, `wake_by_ref`, `will_wake`, `clone_from`, the happens-before and coalescing guarantees, and the `unsafe` constructors named in §3.
+3. [std: `Future`](https://doc.rust-lang.org/std/future/trait.Future.html) — the advice against tight polling loops, the latest-waker rule, and the do-not-poll-after-completion rule.
+4. [std: the `task` module](https://doc.rust-lang.org/std/task/index.html) — `Context`, `Poll`, `Waker`, `Wake` and the raw pair in one place.
+5. [std: `Arc`](https://doc.rust-lang.org/std/sync/struct.Arc.html) — the shared-ownership handle the waking data lives in, and its thread-safety bounds.
+6. [std: `VecDeque`](https://doc.rust-lang.org/std/collections/struct.VecDeque.html) — the ready queue's double-ended operations.
