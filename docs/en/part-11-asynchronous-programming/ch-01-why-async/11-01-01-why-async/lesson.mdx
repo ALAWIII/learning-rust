@@ -1,0 +1,693 @@
+---
+title: Why Async
+description: Why async exists — what a waiting thread costs, the four I/O models, tasks versus threads, inert futures, and overlapping waits without extra threads.
+page_id: 11.01.01
+location: Part 11 · Asynchronous Programming → 1 · Why async
+tier: Intermediate
+Prerequisites: 10.08.01 — Capstone 2
+time: "~50 min lesson + ~70 min exercises"
+format: Code and traces — you run programs and predict what runs before observing it
+---
+
+# Why Async
+
+Part 10 gave you threads, and they were the right tool. Capstone 2 split a document across
+four workers, each doing real computation, and `join` handed the partials back in a fixed
+order. Nothing about that design was a compromise. But Capstone 2 also left a seam
+deliberately open: the `Fetch` trait stood in for a network client, because a real client
+does something a worker thread does badly — it *waits*. This page is about that difference.
+Asynchronous programming is not faster threads. It is a different way to spend the time
+when nothing can happen yet.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain the problem async solves, what it costs, and when threads remain the better choice.
+2. Name the four I/O models and say which of them a Rust runtime builds on.
+3. Explain why calling an `async fn` runs nothing at all until its result is polled.
+4. Write an `async fn`, await it, and use an `async` block.
+5. Overlap two waits with `tokio::join!`, and state precisely what it guarantees and what it does not.
+6. Recognise a blocking call inside async code, and place the boundary between async and data parallelism.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. The manifest line you need is
+in §5, next to the first program.
+
+One deliberate forward reference. Rust ships no runtime, so `async fn main` cannot run on
+its own. This page borrows the smallest possible piece of Tokio: the entry-point attribute,
+`tokio::time::sleep` as a stand-in for a real wait, and `tokio::join!`. Treat them as
+boilerplate for now. What a future actually is comes next, executors after that, and the
+runtime itself later in this Part.
+
+Where a program prints an elapsed time, that line is an observation, never an assertion.
+The page marks which lines are guaranteed and which depend on your machine and your
+timer's granularity.
+
+:::
+
+## 1. Why waiting is the problem
+
+A thread that calls a blocking operation stops. The operating system parks it and runs
+something else; when the data arrives, the OS wakes it. This is a good arrangement: the
+code reads top to bottom, and the waiting costs your program nothing but the thread.
+
+The cost is the thread itself. Each one carries its own stack, and the OS scheduler must
+track it whether it is busy or idle. For four workers that is nothing. Now change the
+shape of the work:
+
+1. A service holds ten thousand open connections.
+2. Each connection is idle almost all the time — a request arrives, a response goes out,
+   then nothing for seconds.
+3. Handling one connection means reading a little, computing a little, writing a little,
+   and waiting a lot.
+
+One thread per connection is now ten thousand stacks for ten thousand things that are
+mostly not happening. On the Tier-1 platforms Part 10 measured, the default stack is
+currently 2 MiB, so ten thousand threads reserve roughly 20 GB of address space. Read that
+number carefully: it is *reserved*, not resident — stack pages are committed as they are
+touched — and it is arithmetic on a platform-dependent observation, not a measurement.
+Most systems hit a thread-count limit long before they hit that one. The point survives
+the caveat: you are paying a per-thread cost for a per-connection problem, and the
+connections are cheap while the threads are not.
+
+The traditional alternatives all trade something away. Blocking I/O with a thread pool
+bounds the thread count but also bounds how many connections you can serve at once.
+Callback-driven event loops handle many connections on one thread, and then your control
+flow is scattered across handlers, with error propagation and data flow becoming hard to
+follow. Coroutines hide the switching, which is convenient until you need to control it.
+
+Rust's answer keeps the top-to-bottom code and moves the switching into a library. An
+`async fn` is a function that can *suspend* at marked points, handing control back to a
+scheduler instead of blocking the thread. The scheduler is ordinary Rust code — a crate,
+not the kernel. Ten thousand suspended functions are ten thousand small values, not ten
+thousand stacks.
+
+:::important Async is different, not better
+
+The Async Book states this plainly: asynchronous programming is not better than threads,
+it is different, and if you do not need it for performance reasons threads are often the
+simpler alternative. Capstone 2's four compute-bound workers were exactly that case.
+Migrating a codebase between the two models is real refactoring work, so choose from the
+shape of the work, not from fashion.
+
+:::
+
+## 2. Mental model: yielding instead of blocking
+
+Hold two pictures side by side.
+
+A **thread** is preempted. The OS can stop it between any two machine instructions, save
+its registers and stack, and run another. Your code has no say in when this happens,
+which is why Part 10 needed locks, atomics and `Send`.
+
+A **task** yields. It runs until it reaches an `.await` that cannot complete yet, and at
+that point it *returns* to the scheduler. Nothing interrupts it between await points. The
+scheduler then picks another task to run on the same thread.
+
+Three consequences follow directly, and every one of them shows up later in this Part:
+
+1. **The state has to live somewhere.** A thread's local variables live on its stack,
+   which stays alive while the thread is parked. A task returns to its scheduler, so its
+   stack frame is gone. Whatever it needs after the next await must be stored in a value
+   instead. That value is a **future**, and the compiler builds it from your function
+   body. Its exact layout is unspecified; the model is "one variant per await point,
+   holding the locals that survive that point". The next page opens it up.
+2. **Nothing runs until someone drives it.** A future is inert. Calling an `async fn`
+   builds the value and returns; not one line of the body has executed. Something must
+   poll it. This is the single most surprising fact for programmers arriving from
+   languages where calling an async function starts the work, and §5 demonstrates it.
+3. **Fairness is your responsibility.** Because switching only happens at await points, a
+   task that computes for two seconds without awaiting occupies its worker thread for two
+   seconds. No timer fires, no socket is read, no other task on that thread moves. The OS
+   still preempts the *thread* — but the runtime cannot switch *tasks*, because the
+   running one never handed control back. §7 shows this concretely.
+
+The vocabulary is worth pinning down now, because the words are overloaded elsewhere.
+A **task** is a unit of work the runtime schedules. A **worker thread** is a real OS
+thread the runtime runs tasks on. An **executor** is the part of the runtime that decides
+which task to poll next. A **runtime** bundles the executor with an I/O driver and a
+timer. All four are library concepts except the thread.
+
+## 3. The I/O models
+
+Async is a way to write a suspendable function. It is not an I/O mechanism, and it does
+not make a socket non-blocking by itself. To see where the waiting actually goes, it helps
+to lay out the four models a program can use.
+
+| # | Model | What the call does | While waiting | What it costs |
+| --- | --- | --- | --- | --- |
+| 1 | Blocking I/O | Returns only when the operation is finished | The calling thread is parked by the OS | One thread per concurrent wait; simplest code |
+| 2 | Non-blocking plus busy polling | Returns immediately, reporting "not ready" | The program asks again in a loop | No parked thread, but CPU burned on asking |
+| 3 | Readiness notification | One call waits for many sources and reports which are ready | The thread waits on the event queue, not on one source | One thread serves many sources; the program still performs each read |
+| 4 | Completion-based I/O | Submit a buffer; the OS reports when it has been filled | The thread waits for completion events | Fewer copies and syscalls; the buffer must stay valid and untouched until completion |
+
+Models 3 and 4 are what make one thread serve ten thousand connections possible. The
+difference between them is who does the work: a readiness system tells you "you may read
+now", a completion system tells you "I have read into your buffer". That difference is
+why the two have different API contracts, and why a portable runtime abstracts over them.
+
+Tokio's own documentation describes its I/O driver as backed by the operating system's
+event queue, naming `epoll`, `kqueue` and `IOCP`. Which mechanism is used is a platform
+and implementation detail; the contract your code sees is the async one.
+
+Two separations to keep straight, because conflating them causes real confusion later:
+
+1. **The language** provides `async fn`, `async` blocks and `.await`. That is a mechanism
+   for writing a function that can suspend, plus the `Future` trait in the standard
+   library that describes the resulting value.
+2. **The library** provides everything that actually waits: the executor, the timer, the
+   sockets. The standard library ships no runtime. The Async Book lists this as one of the
+   defining differences between Rust's async and other languages' — runtimes are
+   community-maintained crates.
+
+So "async Rust" is really two decisions: a language feature you cannot swap, and a
+runtime you can. This book uses Tokio, and §5 introduces the smallest slice of it.
+
+## 4. Threads versus tasks
+
+Here is the structural difference in one picture. On the left, the OS owns the switching
+and every unit of work owns a stack. On the right, a library owns the switching, the units
+of work are values, and the stacks belong to a small fixed crew of worker threads.
+
+```mermaid
+flowchart TB
+    subgraph P10["Threads (Part 10)"]
+        OS["OS scheduler, preemptive"]
+        S1["thread 1: own stack"]
+        S2["thread 2: own stack"]
+        S3["thread 3: own stack"]
+        OS --> S1
+        OS --> S2
+        OS --> S3
+    end
+    subgraph P11["Tasks (this Part)"]
+        EX["executor, cooperative"]
+        F1["task 1: state in a value"]
+        F2["task 2: state in a value"]
+        F3["task 3: state in a value"]
+        WK["one worker thread: one stack"]
+        EX --> F1
+        EX --> F2
+        EX --> F3
+        F1 --> WK
+        F2 --> WK
+        F3 --> WK
+    end
+```
+
+| # | Property | Thread | Task |
+| --- | --- | --- | --- |
+| 1 | Who schedules it | The operating system | The runtime, a library |
+| 2 | Where switching can happen | Anywhere, preemptively | Only at an `.await` that cannot complete |
+| 3 | Memory per unit | A stack, reserved up front | The task's stored state, no per-task stack |
+| 4 | Ten thousand of them | Heavy; often impossible | Ordinary for an I/O-bound service |
+| 5 | A blocking call inside | Parks that thread; others unaffected | Stalls the whole worker thread |
+| 6 | Parallelism across cores | Yes | Only if the runtime runs several worker threads |
+
+Row 6 is the one people miss. Concurrency and parallelism are still the two different
+properties Part 10 defined: concurrency is about structure, parallelism is about
+execution. A single-threaded runtime gives you concurrency with no parallelism at all,
+and that is a legitimate, useful configuration — it is the one this page uses.
+
+The costs are real too. The generated state machines make binaries larger, the runtime is
+linked into your executable, and the ergonomics are rougher than threads in places the
+Async Book names openly: async iterators, some uses of async in traits, and async
+cleanup. You also lose preemption, which means a badly behaved task can starve its
+neighbours. None of that is a reason to avoid async; it is the price of the model.
+
+## 5. Your first async program
+
+Add Tokio to your manifest. Only three features are needed here: the runtime, the macros,
+and the timer.
+
+`Cargo.toml` — the `[dependencies]` section of your own project:
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+```
+
+The requirement `1` accepts any compatible 1.x release. `rt` supplies the scheduler,
+`macros` supplies the entry-point attribute and `join!`, and `time` supplies `sleep`.
+Enabling only what you use is the habit worth keeping; Tokio also offers a `full` feature
+that turns everything on, which is convenient and hides which API needs what.
+
+Program A is the whole lesson in six lines. Predict the output before you run it.
+
+`src/main.rs` — Program A:
+
+```rust
+async fn greet() {
+    println!("greet ran");
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let f = greet();
+    println!("after calling greet");
+    f.await;
+    println!("after awaiting");
+}
+```
+
+Output trace — deterministic, one task, no concurrency:
+
+```text
+after calling greet
+greet ran
+after awaiting
+```
+
+Calling `greet()` executed nothing. It produced a value — a future — and printed nothing.
+The body ran at `f.await`. The standard library's `Future` documentation states the rule
+directly: futures are inert and must be actively polled to make progress. The Async Book
+puts it the same way: futures are inert in Rust and make progress only when polled.
+
+This is not a curiosity. It is why a future can be created, stored, passed to a function,
+combined with another future, or dropped without ever running. Dropping one cancels it —
+a property threads do not have, and the subject of a later page in this Part.
+
+Two syntaxes produce futures. An `async fn` names one; an `async` block writes one inline.
+Both are ordinary values you can bind, move and return.
+
+`src/main.rs` — Program B:
+
+```rust
+async fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let t = total(&readings).await;
+    println!("{t}");
+
+    let doubled = async { 21.5 * 2.0 };
+    println!("{}", doubled.await);
+}
+```
+
+Output trace — guaranteed:
+
+```text
+25.5
+43
+```
+
+Three things to notice. The canonical readings datum still sums to `25.5`; nothing about
+the arithmetic changed. The `async` block is an expression whose value is a future, and
+`.await` extracts its result — `43`, because `Display` omits a trailing zero fraction, as
+it has since Part 02. And `total` takes `&[f64]`: an async function's future can hold
+borrows from its caller, exactly as the returned value here borrows `readings`. That is
+ordinary borrowing, and it is also the seed of a difficulty we will meet when async
+functions appear in traits.
+
+The attribute on `main` is the boilerplate. It turns the async function into an ordinary
+`fn main` that builds a runtime and drives the body to completion. `flavor =
+"current_thread"` selects the single-threaded scheduler. Its expansion, the multi-threaded
+flavour, and what the scheduler actually does are later pages; here it is the door that
+lets the program run at all.
+
+:::warning A current-thread runtime is not a deterministic one
+
+One worker thread does not mean one thing at a time in a fixed order. Tasks still
+interleave at every `.await`. Every program on this page is deterministic because it has
+a single task, or because it prints in a fixed order after the work completes — never
+because the runtime happens to be single-threaded.
+
+:::
+
+## 6. Overlapping waits
+
+Now the payoff. Two operations that each spend 200 ms waiting, written the obvious way.
+
+`src/main.rs` — Program C:
+
+```rust
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+
+async fn fetch(name: &str, delay: Duration) -> String {
+    sleep(delay).await;
+    format!("{name}: done")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let start = Instant::now();
+    let a = fetch("auth", Duration::from_millis(200)).await;
+    let b = fetch("cache", Duration::from_millis(200)).await;
+    println!("{a}");
+    println!("{b}");
+    println!("elapsed {:?}", start.elapsed());
+}
+```
+
+Output trace — the first two lines are guaranteed; the elapsed line is a representative
+observation and your value will differ:
+
+```text
+auth: done
+cache: done
+elapsed 400.216ms
+```
+
+Two waits, one after the other, because `.await` waits for *this* future before the next
+statement starts. The thread was never blocked — other tasks could have run — but this
+task made no use of that.
+
+`tokio::join!` waits for several futures at once. Replace `main` in Program C; the imports
+and `fetch` stay exactly as they are.
+
+`src/main.rs` — replace `main` in Program C:
+
+```rust
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let start = Instant::now();
+    let (a, b) = tokio::join!(
+        fetch("auth", Duration::from_millis(200)),
+        fetch("cache", Duration::from_millis(200)),
+    );
+    println!("{a}");
+    println!("{b}");
+    println!("elapsed {:?}", start.elapsed());
+}
+```
+
+Output trace — same guarantee, same caveat:
+
+```text
+auth: done
+cache: done
+elapsed 200.31ms
+```
+
+The guaranteed claim is structural, not numeric: both waits are in flight at the same
+time, so the total is bounded by the slower wait plus overhead rather than by the sum.
+The measured milliseconds are an observation. Tokio's `sleep` documents millisecond
+granularity and platform-specific resolution, so treat every timing on this page as
+evidence of a shape, never as a specification.
+
+What `join!` does, precisely, from its own documentation:
+
+| # | Property | Behaviour |
+| --- | --- | --- |
+| 1 | Where the branches run | Multiplexed on the **current task** — concurrent, not parallel |
+| 2 | What it returns | A tuple of the branch results, in the order written |
+| 3 | When it returns | When **all** branches have completed |
+| 4 | If one branch blocks the thread | The others cannot progress; there is no second thread to run them |
+| 5 | Default poll order | Rotates which branch is polled first on each wake |
+| 6 | `biased;` as the first item | Polls top to bottom instead, making fairness your responsibility |
+| 7 | Allocation | The futures are stored inline; no `Vec` is built |
+
+Row 2 is what makes the output above deterministic even though the completion order is
+not fixed: the tuple is assembled in written order, and the printing happens afterwards.
+Row 4 is the one that bites in production, and §7 is about it.
+
+`join!` does not spawn anything. If you want the branches on different threads, you spawn
+tasks and join their handles — the next pages own that API. Concurrency without
+parallelism is not a consolation prize; for a workload that is almost entirely waiting,
+one thread is often the right amount of thread.
+
+## 7. What async does not buy you
+
+Async overlaps waiting. It does nothing for computation. Here is a program that makes
+both halves visible at once.
+
+`src/main.rs` — Program D:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+fn sum_of_squares(n: u64) -> u64 {
+    let mut total = 0u64;
+    for i in 1..=n {
+        total += i * i;
+    }
+    total
+}
+
+async fn waits() {
+    println!("waits: start");
+    sleep(Duration::from_millis(50)).await;
+    println!("waits: end");
+}
+
+async fn computes() {
+    println!("computes: start");
+    let total = sum_of_squares(100);
+    println!("computes: {total}");
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    tokio::join!(
+        biased;
+        waits(),
+        computes(),
+    );
+}
+```
+
+Output trace — deterministic by construction: `biased;` fixes the poll order top to
+bottom, and `computes` has no await point, so it finishes inside its first poll.
+
+```text
+waits: start
+computes: start
+computes: 338350
+waits: end
+```
+
+Read the trace as a schedule. `waits` ran to its await and handed control back. The
+executor then polled `computes`, which ran its whole body — the canonical sum of squares
+over `1..=100`, `338350` — and finished. Only when the timer fired did `waits` resume.
+
+Now scale the computation in your head. Replace `100` with a number that takes two seconds
+of arithmetic. During those two seconds this worker thread runs nothing else: no timer
+callback, no socket read, no other task. The runtime is not being unfair; it was never
+given control back. That is the whole content of "cooperative", and it is why the rule
+below is not a style preference.
+
+:::important Never block the worker
+
+A blocking call inside async code stalls every task sharing that worker thread. The
+standard library says so about `thread::sleep` in as many words: it is blocking and should
+not be used in async functions. The same applies to a synchronous channel receive, a
+synchronous file read, a long CPU loop, and a lock held while another thread takes its
+time.
+
+:::
+
+The replacements are mechanical once you know the shape:
+
+| # | Blocking form | Async form | Where |
+| --- | --- | --- | --- |
+| 1 | `std::thread::sleep` | `tokio::time::sleep` | This page |
+| 2 | `std::sync::mpsc` receive | `tokio::sync::mpsc` receive | Later in this Part |
+| 3 | `std::fs` reads | `tokio::fs`, feature `fs` | Named here |
+| 4 | A long CPU-bound loop | A thread pool, or rayon | Part 10's data-parallelism page |
+
+Row 4 is the boundary worth memorising: **async is for waiting, rayon is for computing.**
+They compose rather than compete — Tokio's own documentation recommends a separate pool
+for CPU-bound work and points at rayon by name. There is also a runtime API for handing a
+blocking closure to a dedicated thread pool; it is named here and owned by a later page,
+along with the related hazard of holding a lock across an await point.
+
+## 8. Engineering notes
+
+**Choose from the shape of the work.** Many mostly-idle I/O-bound units: async. A handful
+of long-lived compute-bound workers: threads, or a data-parallel pool. Mixed: both, with
+an explicit seam. Capstone 2 was the second case and stays correct; Capstone 3 will be
+the first.
+
+**Keep the core synchronous.** The most maintainable async codebases put async at the
+edges and keep the computation ordinary. `parse_entry`, `render_text` and `total` do not
+wait for anything, so they should not be async — they take values and return values, and
+they stay testable without a runtime. Only the functions that actually wait become
+`async fn`. Program D already has this shape: `sum_of_squares` is a plain function, and
+`computes` is the thin async wrapper the executor can schedule.
+
+**An async function that never awaits is a design signal.** It is legal, and Program D
+uses one deliberately as a wrapper. But if a function does no waiting and nothing calls
+it as a future, the `async` is noise: it forces every caller into an async context to get
+a value that was available synchronously.
+
+**Async is contagious at the API boundary.** A caller of an `async fn` must await it
+inside an async context or hand it to a runtime. That propagates outward through your
+call graph, which is why the boundary decision belongs at design time. The Async Book
+warns that migrating between the models later is major refactoring, including for a
+library's public interfaces.
+
+**Cancellation is a genuine difference, not a detail.** Dropping a future stops it making
+progress; you cannot stop a thread from outside. That is a feature — timeouts and racing
+two operations become ordinary code — and a hazard, because a future can be dropped
+halfway through something you wanted to finish. A later page in this Part is devoted to
+it.
+
+## 9. Common misconceptions
+
+:::warning Async makes code run faster
+
+It overlaps waiting. A computation takes exactly as long as it took; an async wrapper
+around it adds a state machine and a poll. Programs get faster when they were spending
+time idle with nothing else to do — and slower when the work was already CPU-bound.
+
+:::
+
+:::warning Calling an async function starts the work
+
+It does not. The call builds a future and returns; the body has not run a single
+statement. Program A prints `after calling greet` first for exactly this reason. Work
+starts when something polls the future.
+
+:::
+
+:::warning join! runs its branches in parallel
+
+`tokio::join!` multiplexes its branches on the current task, on one thread. That is
+concurrency, not parallelism. If one branch blocks the thread, the others stop too.
+Parallelism needs spawned tasks on a multi-threaded runtime, or actual threads.
+
+:::
+
+:::warning A current-thread runtime makes the output deterministic
+
+It does not. Tasks still interleave at every await point, and the default `join!` even
+rotates which branch it polls first. Deterministic transcripts come from a single task,
+a fixed print order after completion, or an explicit handshake — never from the flavour
+of the scheduler.
+
+:::
+
+:::warning Async replaces threads
+
+The runtime runs *on* threads. Async changes how many threads you need and who decides
+what runs on them; it does not remove them, and it does not replace a data-parallel pool
+for computation. Both models can live in one application.
+
+:::
+
+:::warning A short blocking call is harmless
+
+"Short" is a budget, not a licence. Every blocking call stalls all tasks on that worker
+for its duration, and the durations add up across requests. Use the async form, or move
+the blocking work off the worker deliberately.
+
+:::
+
+## 10. Summary
+
+1. Threads are the right tool for a few busy workers and the wrong tool for many idle
+   connections: the cost is per-thread, and the problem is per-connection.
+2. A thread is preempted by the OS anywhere; a task yields to a library scheduler only at
+   an `.await`. Between await points, nothing else on that worker runs.
+3. The four I/O models are blocking, non-blocking with busy polling, readiness
+   notification and completion. Runtimes build on the last two; the language builds on
+   none of them.
+4. `async` and `.await` are language features; the executor, timer and sockets are a
+   runtime crate. The standard library defines `Future` and ships no runtime.
+5. Futures are inert. Calling an `async fn` produces a value and runs nothing; dropping
+   that value cancels it.
+6. `tokio::join!` waits for several futures on one task and returns their results as a
+   tuple in written order. Concurrent, not parallel; allocation-free; `biased;` fixes the
+   poll order.
+7. Blocking inside async stalls the whole worker. Async is for waiting, rayon is for
+   computing, and the pure core should stay synchronous.
+
+### Self-check
+
+What does calling an `async fn` produce, and when does its body run?
+
+:::details Solution
+
+1. It produces a value implementing `Future`, capturing the arguments and the state the
+   body will need. No statement of the body has executed.
+2. The body runs when something polls that value — `.await` inside a running task, or an
+   executor driving it.
+3. This is documented, not incidental: the standard library calls futures inert, and the
+   Async Book lists it as a defining property of Rust's async.
+
+:::
+
+Why does `tokio::join!` not make anything parallel?
+
+:::details Solution
+
+1. It polls all its branches on the **current task**, which runs on one thread.
+2. Concurrency is overlap in structure; parallelism needs simultaneous execution on
+   different cores. One thread cannot provide the second.
+3. To get parallelism you spawn tasks onto a multi-threaded runtime and await their
+   handles, or use threads. Both are later pages.
+
+:::
+
+Two waits of 200 ms each. What is guaranteed about the sequential and the `join!`
+versions, and what is only an observation?
+
+:::details Solution
+
+1. Guaranteed: sequentially awaiting them cannot overlap, so the total is at least the
+   sum of the two waits.
+2. Guaranteed: with `join!` both waits are in flight together, so the total is bounded by
+   the slower wait plus overhead, not the sum.
+3. Observation: the actual elapsed numbers. Timer granularity is platform-specific, and
+   scheduling adds noise. Never assert a millisecond count.
+
+:::
+
+Why must `std::thread::sleep` not appear inside an async function?
+
+:::details Solution
+
+1. It blocks the calling thread, and that thread is a worker running other tasks.
+2. While it sleeps, no other task on that worker progresses — including timers and I/O.
+3. The standard library's own documentation states that the function is blocking and
+   should not be used in async functions. Use the runtime's async sleep, which yields.
+
+:::
+
+Sort these into language and library: `async fn`, the scheduler, the `Future` trait, the
+timer.
+
+:::details Solution
+
+1. Language: `async fn`, `async` blocks and `.await`.
+2. Standard library: the `Future` trait and the polling vocabulary — a library contract,
+   not an implementation of waiting.
+3. Runtime crate: the scheduler and the timer. Rust provides no built-in runtime, which
+   is why the entry-point attribute comes from Tokio.
+
+:::
+
+Your service runs eight long-lived CPU-bound workers. Threads or async? Justify it.
+
+:::details Solution
+
+1. Threads, or a data-parallel pool. There is no waiting to overlap, so async's benefit
+   does not apply.
+2. A compute-heavy task that never awaits would occupy its worker and starve everything
+   else scheduled there — the cooperative model's cost with none of its benefit.
+3. Eight is a small, fixed crew: exactly the case where the per-thread cost is
+   irrelevant and the simpler model wins. Capstone 2 made this call correctly.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Async Book: Why Async?](https://rust-lang.github.io/async-book/01_getting_started/02_why_async.html) — the comparison against threads, callbacks, coroutines and actors; the source of the "different, not better" framing and of the four Rust-specific properties.
+2. [Async Book: async/await Primer](https://rust-lang.github.io/async-book/01_getting_started/04_async_await_primer.html) — the same laziness demonstration with a minimal executor, and the concurrent-versus-sequential singing-and-dancing example.
+3. [std: `Future`](https://doc.rust-lang.org/std/future/trait.Future.html) — the primary source for inertness, for who must poll, and for the rule that a future's progress depends on being driven.
+4. [The Reference: async blocks](https://doc.rust-lang.org/reference/expressions/block-expr.html) — the precise language rules: an async block evaluates to a future, captures like a closure, and establishes an async context.
+5. [Tokio: crate documentation](https://docs.rs/tokio/latest/tokio/) — the feature flags used on this page, the I/O driver's description, and the recommendation to keep CPU-bound work on a separate pool.
+6. [std: `thread::sleep`](https://doc.rust-lang.org/std/thread/fn.sleep.html) — the documented statement that this function is blocking and should not be used in async functions.

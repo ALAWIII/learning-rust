@@ -1,0 +1,624 @@
+---
+title: "Exercises: Why Async"
+description: Eight exercises on inert futures, async syntax, join semantics, the await-context rule, a serialised-concurrency bug, and moving the async boundary to the edge.
+page_id: 11.01.01 · exercises
+location: Part 11 · Asynchronous Programming → 1 · Why async
+tier: Intermediate
+Prerequisites: 11.01.01 lesson — Why Async
+time: "~70 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Why Async
+
+Eight problems, rising difficulty: vocabulary → writing async items → predicting laziness
+→ reading `join!` semantics → diagnosing the await-context rule → debugging concurrency
+that is not concurrent → moving the async boundary → a small fan-out with absence
+handling.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. Every program needs the same manifest line the
+lesson used — Tokio with the `rt`, `macros` and `time` features. Where a value is an
+observation rather than a guarantee, the exercise says so.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or choice (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | Calling an `async fn` runs its body up to the first `.await` |
+| 2 | `tokio::join!` polls its branches on the current task |
+| 3 | While one task runs a long loop with no `.await`, the runtime can switch to another task on the same worker thread |
+| 4 | The `async` and `.await` syntax performs I/O |
+| 5 | A current-thread runtime cannot interleave tasks |
+
+:::details Hint
+
+Two of these are about who is in control at a given moment; two are about what the
+language provides versus what a crate provides. Re-read §2 and §3 of the lesson.
+
+:::
+
+:::details Solution
+
+1. **False.** The call runs nothing at all — not even the first statement. It builds a
+   future and returns. Futures are inert.
+2. **True.** The macro's documentation says the branches are multiplexed on the current
+   task: concurrent, not parallel.
+3. **False.** Switching tasks happens only when the running task yields at an await
+   point. The OS can still preempt the *thread*, but the runtime never gets control back
+   to choose another task.
+4. **False.** `async` and `.await` are a mechanism for writing a suspendable function.
+   Sockets, timers and the executor come from a runtime crate.
+5. **False.** One worker thread still interleaves tasks at every await point. Fewer
+   threads means less parallelism, not more determinism.
+
+Why it matters: every prediction below rests on knowing who is running and when.
+
+:::
+
+## Exercise 2 ★ — Async items and async blocks (syntax)
+
+Write a complete program that defines `async fn double(value: f64) -> f64`, awaits it on
+`7.0` and `21.5`, builds an `async` block computing `-3.0 * 2.0` and awaits it, then prints
+the three results on one line separated by spaces and their sum on the next line.
+
+Acceptance — exact output:
+
+```text
+14 43 -6
+51
+```
+
+:::details Hint
+
+An `async` block is an expression whose value is a future; bind it and `.await` it. The
+three results are the canonical doubled readings datum. `Display` for `f64` omits a
+trailing zero fraction.
+
+:::
+
+:::details Solution
+
+Reasoning: both syntaxes produce futures, and `.await` extracts the value. Nothing runs
+before the await, but here every future is awaited immediately, so the order is the
+written order.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+async fn double(value: f64) -> f64 {
+    value * 2.0
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let a = double(7.0).await;
+    let b = double(21.5).await;
+    let c = async { -3.0 * 2.0 }.await;
+    println!("{a} {b} {c}");
+    println!("{}", a + b + c);
+}
+```
+
+Notes:
+
+1. `14`, `43` and `-6` rather than `14.0`, `43.0`, `-6.0`: `Display` prints the shortest
+   form that reads back to the same value, and these are whole numbers.
+2. The sum is `51`, which is `25.5` doubled — the readings datum again.
+3. `double` never awaits, so in real code it should be a plain `fn`. It is async here to
+   practise the syntax; the lesson's §8 explains why that is usually a design smell.
+
+:::
+
+## Exercise 3 ★★ — Predict the laziness (prediction)
+
+Predict the exact output before running it.
+
+`src/main.rs`:
+
+```rust
+async fn step(name: &str) {
+    println!("{name} run");
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let a = step("a");
+    let b = step("b");
+    println!("created");
+    b.await;
+    a.await;
+    println!("done");
+}
+```
+
+Then answer: what would change if the two `let` lines were swapped?
+
+:::details Hint
+
+Creating a future is not running it. The only thing that decides execution order here is
+the order of the awaits.
+
+:::
+
+:::details Solution
+
+Reasoning: both calls build futures and print nothing. `created` prints first. Then `b`
+is awaited, so `b` runs; then `a`.
+
+Expected output:
+
+```text
+created
+b run
+a run
+done
+```
+
+Notes:
+
+1. Swapping the two `let` lines changes nothing. Creation order is irrelevant; await
+   order is everything.
+2. This is the practical face of inertness: you can build a batch of futures, decide
+   later which to run, and drop the rest without any of them executing.
+3. Dropping an unawaited future is not a leak or an error — it simply never ran.
+
+:::
+
+## Exercise 4 ★★ — Tuple order versus completion order (code reading)
+
+Predict the output, then answer the three questions below.
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+async fn fetch(name: &str, delay: Duration) -> String {
+    sleep(delay).await;
+    format!("{name}: done")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (a, b) = tokio::join!(
+        fetch("auth", Duration::from_millis(200)),
+        fetch("cache", Duration::from_millis(50)),
+    );
+    println!("{a}");
+    println!("{b}");
+}
+```
+
+1. Which branch finishes first?
+2. Which line prints first, and why?
+3. Does `join!` return as soon as the first branch finishes?
+
+:::details Hint
+
+Separate three orders: poll order, completion order, and printing order. Only the last
+one is under this program's direct control.
+
+:::
+
+:::details Solution
+
+Reasoning: `cache` waits 50 ms and `auth` waits 200 ms, so `cache` completes first. But
+`join!` waits for **all** branches and hands back a tuple in the order the branches were
+written. The printing happens after that, in statement order.
+
+Expected output:
+
+```text
+auth: done
+cache: done
+```
+
+Answers:
+
+1. `cache` finishes first.
+2. `auth: done` prints first, because it is bound to `a`, the first tuple element, and
+   its `println!` comes first. Completion order does not reach the output.
+3. No. `join!` returns when every branch has completed. Returning early on the first
+   completion is a different combinator, introduced later in this Part.
+
+This is the house pattern for a deterministic transcript: let the work race, then print
+in a fixed order.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile.
+
+`src/main.rs`:
+
+```rust
+async fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let t = total(&readings).await;
+    println!("{t}");
+}
+```
+
+1. State the rule it breaks, in prose. Do not guess an error code.
+2. Give the repair, and its exact output.
+3. If you deleted the `.await` instead, what would `t` be, and would the program compile?
+
+:::details Hint
+
+`.await` is only legal inside an async context. Ask what establishes one, and what this
+program's `main` is.
+
+:::
+
+:::details Solution
+
+1. **Rule.** `.await` may only appear inside an async context — the body of an `async fn`,
+   an `async` block, or an async closure. A plain `fn main` establishes none, so the
+   expression is rejected where it stands. Separately, even in an async context this
+   program would need a runtime to drive it, which is what the entry-point attribute
+   supplies.
+2. **Repair.** Make `main` async and let the attribute build the runtime.
+
+`src/main.rs`:
+
+```rust
+async fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let t = total(&readings).await;
+    println!("{t}");
+}
+```
+
+Expected output:
+
+```text
+25.5
+```
+
+3. Deleting `.await` leaves `t` bound to the **future**, not to an `f64`. The program
+   still would not compile: `println!("{t}")` requires `Display`, which the generated
+   future type does not implement. Removing an await does not make the work happen; it
+   changes the type of the binding.
+
+:::
+
+## Exercise 6 ★★★ — Concurrency that is not concurrent (debugging)
+
+This program is meant to overlap two 200 ms waits. It prints the right line and takes
+about 400 ms. Find the bug, explain it, and fix it without changing the printed output.
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+async fn fetch(name: &str, delay: Duration) -> String {
+    sleep(delay).await;
+    format!("{name}: done")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let a = fetch("auth", Duration::from_millis(200));
+    let b = fetch("cache", Duration::from_millis(200));
+    let ra = a.await;
+    let rb = b.await;
+    println!("{ra} {rb}");
+}
+```
+
+Acceptance: the printed line is unchanged; the elapsed time drops to roughly one wait.
+Treat the timing as an observation, not an assertion.
+
+:::details Hint
+
+Creating both futures before awaiting either feels like starting both. It is not. What
+does the first `.await` do to the second future?
+
+:::
+
+:::details Solution
+
+Reasoning: creating a future starts nothing. `a.await` drives `a` to completion while `b`
+sits untouched; only then does `b.await` start `b`. The two waits are sequential, exactly
+as if the futures had been created inline. Building both first changes nothing.
+
+Fix — one combinator drives both on the current task:
+
+`src/main.rs` — replace `main` in the program above:
+
+```rust
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (ra, rb) = tokio::join!(
+        fetch("auth", Duration::from_millis(200)),
+        fetch("cache", Duration::from_millis(200)),
+    );
+    println!("{ra} {rb}");
+}
+```
+
+Expected output — unchanged:
+
+```text
+auth: done cache: done
+```
+
+Notes:
+
+1. The elapsed time roughly halves. That is an observation on your machine; the
+   guaranteed claim is that both waits are now in flight together.
+2. A second valid fix is to spawn both as tasks and await their handles, which also buys
+   parallelism on a multi-threaded runtime. Spawning is the next pages' API; `join!` is
+   the one available today.
+3. The general lesson: in async Rust, *scheduling* is an explicit act. Nothing happens
+   because a value exists.
+
+:::
+
+## Exercise 7 ★★★ — Move the async boundary (refactoring)
+
+Here is a synchronous program with a blocking wait standing in for a fetch.
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+
+fn score(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn load(name: &str) -> Vec<f64> {
+    std::thread::sleep(Duration::from_millis(100));
+    if name == "auth" {
+        vec![7.0, 21.5]
+    } else {
+        vec![-3.0]
+    }
+}
+
+fn main() {
+    let a = load("auth");
+    let b = load("other");
+    println!("{} {}", score(&a), score(&b));
+}
+```
+
+1. Refactor so the two loads overlap, without changing the printed output.
+2. Say which function stays synchronous and why.
+3. Name what would still be wrong if you had made `score` async too.
+
+Acceptance — exact output, before and after:
+
+```text
+28.5 -3
+```
+
+:::details Hint
+
+Only one of these two functions waits. Make that one async, swap the blocking sleep for
+the runtime's sleep, and drive the two calls with `join!`.
+
+:::
+
+:::details Solution
+
+Reasoning: `load` waits, `score` computes. The async boundary belongs at the waiting
+edge, so `load` becomes `async fn` and `score` stays a plain function that any caller —
+async or not — can use and test without a runtime.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+fn score(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+async fn load(name: &str) -> Vec<f64> {
+    sleep(Duration::from_millis(100)).await;
+    if name == "auth" {
+        vec![7.0, 21.5]
+    } else {
+        vec![-3.0]
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (a, b) = tokio::join!(load("auth"), load("other"));
+    println!("{} {}", score(&a), score(&b));
+}
+```
+
+Expected output — identical:
+
+```text
+28.5 -3
+```
+
+Notes:
+
+1. `28.5` is `7.0 + 21.5`. The refactor changed when the work happens, not what it
+   computes — the same discipline as every earlier upgrade in this book.
+2. `score` stays synchronous because it never waits. Keeping it plain means its unit
+   tests need no runtime, and a future caller in a threaded program can reuse it unchanged.
+3. Making `score` async would force every caller into an async context to obtain a value
+   that was already available, add a state machine for nothing, and spread the async
+   boundary into the pure core. That is the contagion the lesson warns about.
+4. `std::thread::sleep` inside the async version would have compiled and run — and
+   stalled the worker for the full duration, defeating the overlap entirely.
+
+:::
+
+## Exercise 8 ★★★★ — Fan out, handle absence, keep the order (integrated, open-ended)
+
+Build a small fetch-and-report program.
+
+Requirements:
+
+1. `async fn load(name: &str) -> Option<Vec<f64>>` waits briefly, then returns readings
+   for `"auth"` and `"cache"`, and `None` for anything else.
+2. A synchronous `total(readings: &[f64]) -> f64` sums a batch.
+3. Load all three targets — `"auth"`, `"cache"`, `"missing"` — **concurrently**.
+4. Print one line per target in that fixed order: the batch total, or the word `absent`.
+5. Print a final grand total over the batches that existed.
+
+Acceptance — exact output:
+
+```text
+auth 28.5
+cache -3
+missing absent
+total 25.5
+```
+
+Then answer: why does `join!` not scale to a list of targets whose length is only known at
+runtime, and what is the alternative? Several designs are valid.
+
+:::details Hint
+
+`join!` gives you a tuple in written order, which is exactly what requirement 4 needs.
+Absence is an `Option`, so decide how a missing batch contributes to the grand total
+before you write the loop.
+
+:::
+
+:::details Solution
+
+Reasoning: three independent waits, one combinator, results bound in written order. The
+reporting loop walks a fixed array of name-and-batch pairs, so the printed order is a
+property of the code rather than of the schedule — the deterministic-aggregation habit
+from Capstone 2, in async form. A missing batch contributes nothing to the grand total.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+async fn load(name: &str) -> Option<Vec<f64>> {
+    sleep(Duration::from_millis(50)).await;
+    match name {
+        "auth" => Some(vec![7.0, 21.5]),
+        "cache" => Some(vec![-3.0]),
+        _ => None,
+    }
+}
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (auth, cache, missing) = tokio::join!(
+        load("auth"),
+        load("cache"),
+        load("missing"),
+    );
+
+    let mut grand = 0.0;
+    for (name, batch) in [("auth", auth), ("cache", cache), ("missing", missing)] {
+        match batch {
+            Some(readings) => {
+                let t = total(&readings);
+                println!("{name} {t}");
+                grand += t;
+            }
+            None => println!("{name} absent"),
+        }
+    }
+    println!("total {grand}");
+}
+```
+
+Expected output:
+
+```text
+auth 28.5
+cache -3
+missing absent
+total 25.5
+```
+
+Notes:
+
+1. The grand total is the canonical `25.5`: `28.5` from `auth` plus `-3.0` from `cache`.
+   Absence contributes nothing, which is a policy decision — report it, do not let it
+   silently become zero.
+2. `join!` is a macro over a fixed list of expressions, so its arity is fixed at compile
+   time. A runtime-length list of targets cannot be written as one `join!`. The
+   alternative is to spawn one task per target and collect the handles — the task API
+   the next pages introduce, and the shape Capstone 3 uses for connections.
+3. Valid variants: awaiting the three loads sequentially would satisfy the output but
+   not requirement 3; returning `Vec<f64>` and using an empty vector for absence would
+   lose the distinction between "no data" and "empty data"; collecting into a `Vec` of
+   pairs and sorting by name would also fix the order, at the cost of an allocation.
+4. `total` stayed synchronous for the same reason as Exercise 7: it does not wait, so it
+   belongs to the core, not to the edge.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate what the async language features provide from what a runtime crate provides;
+- [ ] predict that calling an `async fn` runs nothing, and order execution by await order;
+- [ ] write an `async fn` and an `async` block and await both;
+- [ ] explain why `join!` output order is fixed while completion order is not;
+- [ ] state the async-context rule for `.await` and repair a plain `main`;
+- [ ] debug futures that were created but never scheduled concurrently;
+- [ ] move the async boundary to the waiting edge and keep the pure core synchronous; and
+- [ ] fan out a fixed set of loads, handle absence as a value, and print in a fixed order.
