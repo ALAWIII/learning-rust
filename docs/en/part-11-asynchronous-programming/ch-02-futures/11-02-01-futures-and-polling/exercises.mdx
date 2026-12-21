@@ -1,0 +1,767 @@
+---
+title: "Exercises: Futures and Polling"
+description: Eight exercises on the polling contract, hand-written futures, poll counting across await chains, the ready! macro, the pinned receiver rule, and a combinator built without unsafe.
+page_id: 11.02.01 · exercises
+location: Part 11 · Asynchronous Programming → 2 · Futures
+tier: Advanced
+Prerequisites: 11.02.01 lesson — Futures and Polling
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Futures and Polling
+
+Eight problems, rising difficulty: the contract → polling by hand → counting polls across
+a chain → reading `ready!` → diagnosing the pinned receiver → a reusable future type →
+an incremental algorithm spread across polls → a two-future combinator.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. No dependencies are needed — every exercise here
+is standard library only. Bound every polling loop and stop on `Ready`, as the lesson
+does; a loop that polls a never-ready future will not terminate.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The contract (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | Calling `poll` runs the future's body to completion |
+| 2 | A future returning `Pending` must arrange for a wakeup |
+| 3 | Polling a future again after it returned `Ready` is undefined behaviour |
+| 4 | The language specifies the layout of the type an `async fn` returns |
+| 5 | `poll` may block the calling thread while it waits for its result |
+
+:::details Hint
+
+Two of these confuse "unspecified" with "unsound", and one confuses a description of the
+generated code with a promise about it. Re-read §3 and §5 of the lesson.
+
+:::
+
+:::details Solution
+
+1. **False.** It runs until the next suspension point or the end. A chain of awaits
+   generally needs several polls.
+2. **True.** The documented contract: on `Pending`, the future stores or wakes the waker
+   from the `Context` so it will be polled again. Without that, a correct executor never
+   resumes it.
+3. **False.** It is *unspecified*: it may panic, block forever or misbehave. Because
+   `poll` is a safe method, it must never cause undefined behaviour.
+4. **False.** The Reference states the data format is unspecified, and describes it as
+   roughly an enum with one variant per await point. That is a model, not a layout
+   guarantee.
+5. **False.** The documentation says `poll` should strive to return quickly and should not
+   block; long work belongs on a thread pool.
+
+Why it matters: every prediction below depends on knowing what one poll does and does not
+do.
+
+:::
+
+## Exercise 2 ★ — Poll two futures by hand (syntax)
+
+Write a complete program that, using a no-op waker:
+
+1. builds a future that is immediately ready with `21.5`, polls it once, and prints
+   `ready 21.5` using `Display`;
+2. builds a future that is never ready, polls it **once**, and prints `pending Pending`
+   using `Debug`.
+
+Acceptance — exact output:
+
+```text
+ready 21.5
+pending Pending
+```
+
+:::details Hint
+
+`std::future::ready` and `std::future::pending` are the two constructors. Box-pin both and
+use `as_mut()` to poll. Never loop on the second one.
+
+:::
+
+:::details Solution
+
+Reasoning: one future finishes on its first poll, the other never finishes. Polling each
+exactly once is safe and terminates; looping on the second would not.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::future::{self, Future};
+use std::task::{Context, Poll, Waker};
+
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let mut value_fut = Box::pin(future::ready(21.5));
+    match value_fut.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => println!("ready {v}"),
+        Poll::Pending => println!("ready pending"),
+    }
+
+    let mut never = Box::pin(future::pending::<f64>());
+    println!("pending {:?}", never.as_mut().poll(&mut cx));
+}
+```
+
+Notes:
+
+1. `21.5` prints identically under `Display` and `Debug` because it has a fractional part.
+   A whole number would differ: `Display` omits the trailing zero fraction, `Debug` keeps it.
+2. `future::pending::<f64>()` needs the turbofish because nothing else fixes the output
+   type — the future never produces a value for inference to work from.
+3. The `Future` import is required: `poll` is a trait method, and trait methods are only
+   callable with the trait in scope.
+
+:::
+
+## Exercise 3 ★★ — Count the polls (prediction)
+
+Predict the exact output before running it, then answer: why four polls rather than six?
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Twice {
+    value: f64,
+    polled: bool,
+}
+
+impl Future for Twice {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.polled {
+            Poll::Ready(self.value)
+        } else {
+            self.polled = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+async fn three() -> f64 {
+    let a = Twice { value: 7.0, polled: false }.await;
+    let b = Twice { value: 7.0, polled: false }.await;
+    let c = Twice { value: 7.0, polled: false }.await;
+    a + b + c
+}
+
+fn main() {
+    let mut fut = Box::pin(three());
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=6 {
+        let state = fut.as_mut().poll(&mut cx);
+        println!("poll {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+}
+```
+
+:::details Hint
+
+Walk one poll at a time. When an inner future returns `Ready`, what does the enclosing
+`async fn` do next — stop, or keep going?
+
+:::
+
+:::details Solution
+
+Reasoning: each `Twice` returns `Pending` on its first poll and `Ready` on its second. A
+poll that completes an inner future continues into the next await in the same call.
+
+1. Poll 1: first `Twice` polled once, `Pending`; the outer future returns `Pending`.
+2. Poll 2: first `Twice` completes; the second is created and polled once, `Pending`.
+3. Poll 3: second completes; third created and polled once, `Pending`.
+4. Poll 4: third completes; the sum is returned.
+
+Expected output:
+
+```text
+poll 1: Pending
+poll 2: Pending
+poll 3: Pending
+poll 4: Ready(21.0)
+```
+
+Notes:
+
+1. Four, not six, because completing an inner future does not end the outer poll. Six
+   would be the answer only if each `.await` returned `Pending` even on success.
+2. `Ready(21.0)` keeps the trailing zero fraction: this is `Debug`, not `Display`.
+3. The loop bound of six is a safety margin; the `break` is what actually stops it.
+
+:::
+
+## Exercise 4 ★★ — Why this never finishes (code reading)
+
+This program runs and terminates, but the computation never completes. Predict its output,
+explain the bug, and give a repair.
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{ready, Context, Poll, Waker};
+
+struct Once {
+    value: f64,
+    polled: bool,
+}
+
+impl Future for Once {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.polled {
+            Poll::Ready(self.value)
+        } else {
+            self.polled = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+fn poll_sum(cx: &mut Context<'_>) -> Poll<f64> {
+    let mut a = Once { value: 7.0, polled: false };
+    let mut b = Once { value: 21.5, polled: false };
+    let x = ready!(Pin::new(&mut a).poll(cx));
+    let y = ready!(Pin::new(&mut b).poll(cx));
+    Poll::Ready(x + y - 3.0)
+}
+
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+    for call in 1..=3 {
+        println!("call {call}: {:?}", poll_sum(&mut cx));
+    }
+}
+```
+
+:::details Hint
+
+Where does the state of `a` live, and how long does it live? Compare with the struct in
+the lesson's Program C.
+
+:::
+
+:::details Solution
+
+Reasoning: `a` and `b` are locals of `poll_sum`, created fresh on **every** call. Each call
+therefore polls a brand-new `Once`, which returns `Pending`, and `ready!` returns
+`Poll::Pending` from `poll_sum` immediately. The state that would let the second call
+succeed is thrown away when the function returns.
+
+Expected output:
+
+```text
+call 1: Pending
+call 2: Pending
+call 3: Pending
+```
+
+Repair — keep the state across calls. The simplest version uses futures that are ready
+immediately, so no state is needed:
+
+`src/main.rs` — replace `poll_sum` in the program above:
+
+```rust
+fn poll_sum(cx: &mut Context<'_>) -> Poll<f64> {
+    let mut a = std::future::ready(7.0);
+    let mut b = std::future::ready(21.5);
+    let x = ready!(Pin::new(&mut a).poll(cx));
+    let y = ready!(Pin::new(&mut b).poll(cx));
+    Poll::Ready(x + y - 3.0)
+}
+```
+
+Expected output after the repair:
+
+```text
+call 1: Ready(25.5)
+call 2: Ready(25.5)
+call 3: Ready(25.5)
+```
+
+Notes:
+
+1. The general repair is to store the inner futures in a value that outlives the poll —
+   a struct field, which is exactly what the compiler generates for an `async fn`. This
+   bug is what you get when you write the state machine by hand and forget the state.
+2. `ready!` is behaving correctly. It returns `Pending` early because the inner future
+   did; the defect is above it.
+3. Building a future inside a poll is not always wrong — the lesson's `pipeline` does it
+   after the first await completes. What is wrong is rebuilding one that had already
+   made progress.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile.
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
+fn main() {
+    let mut fut = async { 25.5 };
+    let mut cx = Context::from_waker(Waker::noop());
+    let state = fut.poll(&mut cx);
+    println!("{state:?}");
+}
+```
+
+1. State the rule it breaks, in prose. Do not guess an error code.
+2. Give two different repairs and their output.
+3. Say which repair you would choose for a future produced by an `async fn`, and why.
+
+:::details Hint
+
+Look at the receiver in the trait declaration. What type does `poll` expect, and what
+type does a plain `let mut` binding give you?
+
+:::
+
+:::details Solution
+
+1. **Rule.** `Future::poll` is declared with the receiver `self: Pin<&mut Self>`. A plain
+   binding gives you the future itself; method call syntax can insert a borrow, but it
+   cannot wrap that borrow in `Pin`. You must construct the pinned pointer explicitly.
+2. **Repairs.** Box-pin it, or pin it in place:
+
+`src/main.rs` — repair 1:
+
+```rust
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
+fn main() {
+    let mut fut = Box::pin(async { 25.5 });
+    let mut cx = Context::from_waker(Waker::noop());
+    let state = fut.as_mut().poll(&mut cx);
+    println!("{state:?}");
+}
+```
+
+`src/main.rs` — repair 2:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+fn main() {
+    let mut fut = async { 25.5 };
+    let mut cx = Context::from_waker(Waker::noop());
+    let state = Pin::new(&mut fut).poll(&mut cx);
+    println!("{state:?}");
+}
+```
+
+Both print:
+
+```text
+Ready(25.5)
+```
+
+3. For a future produced by an `async fn`, prefer `Box::pin`. Whether a generated future
+   is happy to move depends on what it holds across its awaits, and the language does not
+   promise the layout — so `Pin::new` may or may not apply. `Box::pin` always applies, at
+   the cost of one allocation. Repair 2 happens to work here because this block captures
+   nothing and holds nothing across an await.
+
+:::
+
+## Exercise 6 ★★★ — A reusable countdown future (abstraction)
+
+Design `Countdown`, a future that returns `Pending` a fixed number of times and then
+produces a stored value.
+
+Requirements:
+
+1. `Countdown::new(pending_polls, value)` is the constructor.
+2. It returns `Pending` exactly `pending_polls` times, then `Ready(value)`.
+3. It registers a wakeup before every `Pending`, as the contract requires.
+4. Drive it with a bounded loop that stops on `Ready`.
+
+Acceptance for `Countdown::new(3, 21.5)` — exact output:
+
+```text
+poll 1: Pending
+poll 2: Pending
+poll 3: Pending
+poll 4: Ready(21.5)
+```
+
+Then name one alternative representation for the value field and the trade-off it buys.
+Several designs are valid.
+
+:::details Hint
+
+A decrementing counter is the state. The poll that finds the counter at zero is the one
+that produces the value — so `new(3, ..)` needs four polls, not three.
+
+:::
+
+:::details Solution
+
+Reasoning: the counter is the whole state, and it lives in the struct so it survives
+between polls. Every field is move-happy, so `Pin::new` is available and no allocation is
+needed.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Countdown {
+    left: usize,
+    value: f64,
+}
+
+impl Countdown {
+    fn new(pending_polls: usize, value: f64) -> Countdown {
+        Countdown { left: pending_polls, value }
+    }
+}
+
+impl Future for Countdown {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.left == 0 {
+            Poll::Ready(self.value)
+        } else {
+            self.left -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+fn main() {
+    let mut fut = Countdown::new(3, 21.5);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=6 {
+        let state = Pin::new(&mut fut).poll(&mut cx);
+        println!("poll {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+}
+```
+
+Notes:
+
+1. Alternative representation: store `Option<f64>` and `take` it when finishing, which is
+   what `std::future::Ready` does. It lets the value be a non-`Copy` type such as `String`,
+   at the cost of an unwrap-shaped decision if the future is polled after completion.
+2. A second valid design returns `Ready` on the poll that consumes the last pending slot,
+   giving three polls instead of four. Both are correct; the acceptance table above pins
+   the four-poll convention so the exercise is checkable.
+3. The `break` matters independently of the loop bound: polling a completed future is
+   unspecified, and this one would happily return `Ready` again — which is permitted, but
+   not something to rely on.
+
+:::
+
+## Exercise 7 ★★★★ — Spread an algorithm across polls (algorithmic)
+
+Implement `IncrementalSum`, a future that adds **one** element of the readings datum per
+poll and then produces the total. It must do no work beyond one addition per poll.
+
+Requirements:
+
+1. Fields hold the readings, the next index and the running accumulator.
+2. Each poll consumes exactly one element, registers a wakeup, and returns `Pending`.
+3. The poll that finds the index past the end returns `Ready(total)`.
+
+Acceptance for `[7.0, 21.5, -3.0]` — exact output:
+
+```text
+poll 1: Pending
+poll 2: Pending
+poll 3: Pending
+poll 4: Ready(25.5)
+```
+
+Then answer: could it finish in three polls instead, and what would change?
+
+:::details Hint
+
+Two pieces of state: where you are, and what you have so far. The completion check must
+come before the work, or you will read past the end.
+
+:::
+
+:::details Solution
+
+Reasoning: this is a state machine written explicitly — the accumulator and the cursor
+are exactly the locals a compiler-generated future would store across an await. Checking
+for completion first keeps the indexing provably in range.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct IncrementalSum {
+    readings: [f64; 3],
+    next: usize,
+    acc: f64,
+}
+
+impl Future for IncrementalSum {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.next >= self.readings.len() {
+            return Poll::Ready(self.acc);
+        }
+        self.acc += self.readings[self.next];
+        self.next += 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+fn main() {
+    let mut fut = IncrementalSum {
+        readings: [7.0, 21.5, -3.0],
+        next: 0,
+        acc: 0.0,
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=6 {
+        let state = Pin::new(&mut fut).poll(&mut cx);
+        println!("poll {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+}
+```
+
+Notes:
+
+1. Yes, three polls are possible: after consuming the last element, return
+   `Poll::Ready(self.acc)` instead of `Pending`. That saves one round trip through the
+   executor. The four-poll version is chosen here because it makes the "one unit of work
+   per poll" rule uniform, which is the point of the exercise.
+2. Indexing is safe because the completion check runs first — the same discipline as
+   `0..len` in a loop. Using `get` and matching would also be valid and removes the
+   reasoning burden.
+3. This is deliberately a poor way to sum three numbers. It is a good way to see that a
+   future is a resumable computation: replace the addition with a real step — parse a
+   chunk, read a buffer — and the shape is a genuine streaming worker.
+4. The accumulator lives in the future, not on a stack frame. That is precisely why an
+   `async fn` holding a local across an await produces a larger future.
+
+:::
+
+## Exercise 8 ★★★★ — Join two futures by hand (integrated, open-ended)
+
+Build `Join2`, a future that drives two inner futures to completion and returns the sum of
+their outputs. No `unsafe`, and no pin projection.
+
+Requirements:
+
+1. Each inner future is stored as `Option<Pin<Box<dyn Future<Output = f64>>>>`.
+2. Each poll advances whichever inner futures are still unfinished, once each.
+3. A finished inner future is removed and its value recorded, so it is never polled again.
+4. When both values exist, return `Ready(sum)`; otherwise register a wakeup and return
+   `Pending`.
+
+Acceptance — with `future::ready(7.0)` and `Countdown::new(2, 21.5)` from Exercise 6:
+
+```text
+poll 1: Pending
+poll 2: Pending
+poll 3: Ready(28.5)
+```
+
+Then answer: why is `Pin<Box<...>>` in the fields what makes this possible without
+`unsafe`, and what does the runtime's own join macro do differently?
+
+:::details Hint
+
+`Pin<Box<T>>` can itself be moved even when `T` cannot. That makes the whole struct
+move-happy, so you can take the inner futures out with `Option::take`, poll them, and put
+them back if they are still pending.
+
+:::
+
+:::details Solution
+
+Reasoning: the obstacle in a hand-written combinator is reaching the inner futures through
+a pinned receiver. Boxing solves it: a pinned box is itself always movable, so the
+containing struct is move-happy, so `Pin::new` gives ordinary mutable access to the fields.
+`Option::take` then moves each inner future out for the duration of its poll, which also
+guarantees a finished one is never polled again.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::future::{self, Future};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Countdown {
+    left: usize,
+    value: f64,
+}
+
+impl Countdown {
+    fn new(pending_polls: usize, value: f64) -> Countdown {
+        Countdown { left: pending_polls, value }
+    }
+}
+
+impl Future for Countdown {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.left == 0 {
+            Poll::Ready(self.value)
+        } else {
+            self.left -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+type Boxed = Pin<Box<dyn Future<Output = f64>>>;
+
+struct Join2 {
+    a: Option<Boxed>,
+    b: Option<Boxed>,
+    va: Option<f64>,
+    vb: Option<f64>,
+}
+
+impl Future for Join2 {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        let this = &mut *self;
+
+        if this.va.is_none() {
+            if let Some(mut fut) = this.a.take() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(v) => this.va = Some(v),
+                    Poll::Pending => this.a = Some(fut),
+                }
+            }
+        }
+
+        if this.vb.is_none() {
+            if let Some(mut fut) = this.b.take() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(v) => this.vb = Some(v),
+                    Poll::Pending => this.b = Some(fut),
+                }
+            }
+        }
+
+        match (this.va, this.vb) {
+            (Some(x), Some(y)) => Poll::Ready(x + y),
+            _ => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+}
+
+fn main() {
+    let joined = Join2 {
+        a: Some(Box::pin(future::ready(7.0))),
+        b: Some(Box::pin(Countdown::new(2, 21.5))),
+        va: None,
+        vb: None,
+    };
+    let mut fut = Box::pin(joined);
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=5 {
+        let state = fut.as_mut().poll(&mut cx);
+        println!("poll {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+}
+```
+
+Notes:
+
+1. `Pin<Box<T>>` is itself always movable, whatever `T` is — the box can be moved without
+   moving the pointee. That is what makes `Join2` move-happy and lets `&mut *self` produce
+   an ordinary mutable reference. Storing the inner futures *inline* instead would need
+   pin projection, which is a later page's subject and normally needs `unsafe` or a crate.
+2. `Option::take` does double duty: it moves the future out so it can be polled without
+   borrowing the struct, and leaving `None` behind on completion is what stops a
+   completed future from being polled again.
+3. `dyn Future<Output = f64>` is a valid trait object because `Future` is dyn compatible;
+   its one method has a dispatchable receiver. A generic `Join2<A, B>` would also work and
+   would avoid the dynamic dispatch, at the cost of a larger type.
+4. The runtime's own join macro stores its branches **inline** and requires no allocation,
+   which is exactly the trade this design gives up for simplicity. It also waits for all
+   branches and returns a tuple; this one folds two `f64`s into a sum.
+5. Valid variants: keeping a `bool` per branch instead of an `Option` value; polling `b`
+   first; returning `Ready` from the poll that completes the second branch without the
+   final match. What is not valid is polling a branch after it returned `Ready`, or
+   returning `Pending` without registering a wakeup.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the polling contract, including what is unspecified rather than unsound;
+- [ ] poll a future by hand with a boxed pin or an in-place pin and a no-op waker;
+- [ ] count polls across a chain of awaits and explain why completion continues in-call;
+- [ ] read `ready!` as ordinary early return and place state where it survives a poll;
+- [ ] name the pinned-receiver rule and repair an unpinned poll two ways;
+- [ ] build a reusable future type with a constructor and a wakeup registration;
+- [ ] spread an algorithm across polls with a cursor and an accumulator; and
+- [ ] compose two futures without `unsafe`, removing each one when it completes.

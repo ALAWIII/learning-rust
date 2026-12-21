@@ -1,0 +1,679 @@
+---
+title: Futures and Polling
+description: The Future trait and its polling contract — Poll, Context, hand-written futures, what an async block compiles into, and why a future cannot drive itself.
+page_id: 11.02.01
+location: Part 11 · Asynchronous Programming → 2 · Futures
+tier: Advanced
+Prerequisites: 11.01.01 — Why Async
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you poll futures by hand and predict each state before observing it
+---
+
+# Futures and Polling
+
+The previous page established one fact and then walked past it: calling an `async fn`
+produces a value and runs nothing. That value is a future, and "runs nothing" is not a
+quirk of the syntax — it is the entire design. A future is a computation you can hold,
+move, store in a `Vec`, hand to someone else, or throw away, and none of those actions
+execute a single statement of its body. Something has to *ask* it to make progress. This
+page is about the asking: the one method every future implements, the two answers it can
+give, and what the compiler builds out of your `async` code so that those answers are
+possible at all.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State the `Future` trait's contract: what `poll` promises, what it forbids, and what it leaves unspecified.
+2. Read and write `Poll::Pending` and `Poll::Ready`, and explain why a future never blocks.
+3. Explain what a `Context` carries and what a returning `Pending` obliges you to do with it.
+4. Implement `Future` for your own type and drive it by hand.
+5. Describe what an `async fn` compiles into, and predict how many polls a chain of awaits needs.
+6. Use `ready!`, `poll_fn`, `future::ready` and `future::pending` for the shapes they exist for.
+7. Explain precisely why a no-op waker is enough to poll once and not enough to finish.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page.
+
+There are no dependencies here, and no runtime. Everything on this page is the standard
+library. That is deliberate: the polling vocabulary belongs to the language and to `std`,
+and you can drive a future by hand without any executor at all. Building the executor is
+the next page's job, and it will look much less mysterious once you have polled by hand.
+
+One deliberate forward reference. The `poll` method takes a *pinned* receiver. This page
+uses the two doors that work without understanding pinning — `Box::pin` with `as_mut`,
+and `Pin::new` for a value that is happy to move — and says which is which. What pinning
+means, and how the compiler decides which door applies, is two pages away.
+
+:::
+
+## 1. Why a future is inert
+
+Start with the consequence that surprises people most. You do not need an async context
+to *create* a future, and you do not need a runtime to *drop* one.
+
+`src/main.rs` — Program A:
+
+```rust
+async fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let a = total(&readings);
+    let b = total(&readings);
+    let futures = vec![a, b];
+    println!("built {}", futures.len());
+    for fut in futures {
+        drop(fut);
+    }
+    println!("nothing ran");
+}
+```
+
+Output trace — deterministic, no concurrency:
+
+```text
+built 2
+nothing ran
+```
+
+Three ordinary things happened. Two futures were built by calling the same `async fn`
+twice; they have the same type, so a `Vec` holds both. The vector was consumed by a `for`
+loop. Each future was dropped. At no point did `total`'s body execute — no sum was
+computed, and dropping the futures discarded work that had never started.
+
+Why design it this way? Because a value you can build without running is a value you can
+*compose*. You can decide which of two computations to run after seeing a third result.
+You can put a timeout around one. You can drop one because something else finished first.
+None of that is available if calling a function starts it, which is why languages with
+eager async functions need a separate cancellation mechanism bolted on. In Rust,
+cancellation is dropping, and it falls out of the ownership rules you already know.
+
+The standard library states the property directly: futures are inert and must be actively
+polled for the underlying computation to make progress. The Async Book lists it as one of
+the defining differences between Rust's async and other languages'.
+
+## 2. Mental model: poll, Pending, Ready, and a waker
+
+A future is a state machine with one door. You call `poll`, and it runs until it either
+finishes or reaches a point where it cannot continue. Then it returns one of two answers.
+
+1. **`Poll::Ready(value)`** — the computation is finished; here is its output.
+2. **`Poll::Pending`** — not finished; I have arranged to tell you when to try again.
+
+That second answer carries an obligation, and it is the whole reason async works. Before
+returning `Pending`, the future takes a clone of the **waker** from the `Context` it was
+handed. A waker is a handle meaning "the task that owns this future". When progress becomes
+possible — a socket became readable, a timer expired, another task sent a message —
+somebody calls `wake` on that handle. The executor then knows to poll this future again.
+
+```mermaid
+flowchart TB
+    E["executor picks a ready task"]
+    P["poll with a Context carrying a Waker"]
+    R["Ready: the value is delivered, task done"]
+    N["Pending: the future kept a clone of the Waker"]
+    W["wake is called when progress is possible"]
+    Q["the task returns to the ready queue"]
+    E --> P
+    P --> R
+    P --> N
+    N --> W
+    W --> Q
+    Q --> E
+```
+
+Notice what is *not* in that picture: blocking. `poll` never waits. If the answer is not
+available it returns immediately, and the thread goes on to run something else. The
+documentation is explicit that an implementation of `poll` should strive to return quickly
+and should not block, and that work known to take a while belongs on a thread pool.
+
+This is also why the previous page's warning is true. A future that computes for two
+seconds inside one `poll` has not blocked in the OS sense — it has simply refused to
+return, and nothing else on that worker can run until it does.
+
+## 3. The Future trait and Poll
+
+Here is the whole trait, as the standard library declares it.
+
+Declaration — `std::future::Future`, quoted from the standard library documentation:
+
+```rust
+pub trait Future {
+    type Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>;
+}
+```
+
+One associated type and one method. `Output` is the type the computation produces — an
+output fixed by the implementation, exactly like `Iterator::Item`. `poll` takes the future
+by pinned mutable reference and a context, and returns `Poll` of the output.
+
+The receiver is the part that needs a reading shape rather than an explanation today.
+`Pin<&mut Self>` is a mutable reference with an extra promise attached: the value it points
+at will not be moved. Two doors let you obtain one without understanding the promise:
+
+| # | Door | Works for | Cost |
+| --- | --- | --- | --- |
+| 1 | `Box::pin(value)` then `fut.as_mut()` | Every future, without asking any question | One heap allocation |
+| 2 | `Pin::new(&mut value)` | Only a value whose type is happy to be moved | None |
+
+Door 1 is the default in this page's programs where the future came from `async` code,
+because whether a generated future is happy to move is not something the language
+promises. Door 2 is used for the hand-written struct in §4, whose fields are all ordinary
+move-happy values. The rule that decides, and what the promise protects, is two pages away.
+
+Now poll something. The smallest complete example uses an `async` block, a boxed pin, and
+a waker that does nothing.
+
+`src/main.rs` — Program B:
+
+```rust
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
+
+fn main() {
+    let mut fut = Box::pin(async { 7.0 + 21.5 - 3.0 });
+    let mut cx = Context::from_waker(Waker::noop());
+
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => println!("ready {value}"),
+        Poll::Pending => println!("pending"),
+    }
+}
+```
+
+Output trace — guaranteed:
+
+```text
+ready 25.5
+```
+
+Four things to read off this. `Context::from_waker` builds the context from a waker
+reference; that is the only thing a context carries for our purposes. `Waker::noop()`
+returns a shared waker whose `wake` does nothing — it exists for exactly this kind of
+manual polling. `as_mut` reborrows the pinned box so you can poll more than once without
+consuming it. And this particular future finishes in one poll, because an `async` block
+with no `.await` inside has nothing to wait for.
+
+The contract around `poll` has three parts worth memorising, all documented:
+
+1. **Do not poll after `Ready`.** The trait places no requirement on what happens: it may
+   panic, block forever, or misbehave. But `poll` is a safe method, so whatever happens
+   must never be undefined behaviour. "Unspecified" and "unsound" are different words.
+2. **Only the latest waker counts.** Across several calls, only the waker from the most
+   recent `Context` should be scheduled to receive a wakeup. A future that keeps an old
+   waker and wakes it is a bug.
+3. **Wakeups may be coalesced.** Several `wake` calls can result in a single `poll`. What
+   is guaranteed is that each `wake` is followed by at least one `poll`, and that the
+   `wake` happens-before that `poll` begins.
+
+Point 3 is the same shape as the condition-variable rule from Part 10: a notification is a
+hint to re-check, not a count of events. Write polling code that re-examines its state, not
+code that assumes one wake means one thing happened.
+
+## 4. Writing a future by hand
+
+Nothing about `Future` is magic. Here is a type that needs three polls to produce the
+readings sum, so you can watch the states go by.
+
+`src/main.rs` — Program C:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct SumLater {
+    readings: [f64; 3],
+    polls: usize,
+}
+
+impl Future for SumLater {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        self.polls += 1;
+        if self.polls < 3 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let mut sum = 0.0;
+        for value in self.readings {
+            sum += value;
+        }
+        Poll::Ready(sum)
+    }
+}
+
+fn main() {
+    let mut fut = SumLater { readings: [7.0, 21.5, -3.0], polls: 0 };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=4 {
+        let state = Pin::new(&mut fut).poll(&mut cx);
+        println!("attempt {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+}
+```
+
+Output trace — deterministic:
+
+```text
+attempt 1: Pending
+attempt 2: Pending
+attempt 3: Ready(25.5)
+```
+
+Read the implementation against the contract:
+
+1. The state lives in the struct — `readings` and a poll counter. That is the whole trick:
+   a future is a value that remembers where it got to.
+2. `mut self: Pin<&mut Self>` lets the body write `self.polls += 1`. That works because
+   every field of `SumLater` is happy to move, which makes the struct happy to move, which
+   makes the pinned reference behave like an ordinary `&mut`. This is door 2.
+3. Before returning `Pending` it calls `cx.waker().wake_by_ref()` — it registers the
+   wakeup, as the contract requires. With a no-op waker that call goes nowhere, which is
+   why `main` drives the loop itself.
+4. The loop is bounded and breaks on `Ready`, so it never polls a completed future and
+   never spins forever. Both habits are deliberate; keep them in your own polling code.
+
+`Debug` on `Poll` prints the variant and its payload, which is why the last line reads
+`Ready(25.5)`. When the payload is a whole number, `Debug` keeps the trailing zero fraction
+that `Display` omits — the distinction from Part 02 still applies.
+
+## 5. Async blocks are state machines
+
+You just wrote by hand what the compiler writes for you. The Reference describes an
+`async` block as evaluating to a future whose type is anonymous, produced the way calling
+a closure produces an anonymous type. Its data format is **unspecified**; the Reference's
+own note says the generated type is roughly an enum with one variant per await point, each
+variant holding the data needed to resume from that point.
+
+That is a description, not a promise about layout. What you can rely on is the behaviour:
+each `.await` is a place the computation can stop and later resume, and everything the
+body still needs after that point has to be stored in the future.
+
+Here is a two-stage chain built from `SumLater`. The second stage adds the sum to itself,
+so the canonical doubled total falls out.
+
+`src/main.rs` — add `pipeline` to Program C and replace `main`; `SumLater` is unchanged:
+
+```rust
+async fn pipeline(readings: [f64; 3]) -> f64 {
+    let sum = SumLater { readings, polls: 0 }.await;
+    SumLater { readings: [sum, sum, 0.0], polls: 0 }.await
+}
+
+fn main() {
+    let mut fut = Box::pin(pipeline([7.0, 21.5, -3.0]));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=6 {
+        let state = fut.as_mut().poll(&mut cx);
+        println!("poll {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+}
+```
+
+Output trace — deterministic:
+
+```text
+poll 1: Pending
+poll 2: Pending
+poll 3: Pending
+poll 4: Pending
+poll 5: Ready(51.0)
+```
+
+Five polls, not six. Each `SumLater` needs three, and the poll that finishes the first
+stage does not stop there — it continues into the second stage within the same call. That
+is what `.await` does: it polls the inner future, returns `Pending` if the inner one did,
+and otherwise carries on with the value.
+
+The generated states, described rather than asserted as layout:
+
+| # | State | What must survive the suspension | Polls that observe it |
+| --- | --- | --- | --- |
+| 1 | Entered, before the first await | `readings` | 1 |
+| 2 | Suspended at the first await | the first `SumLater` | 1, 2, 3 |
+| 3 | Suspended at the second await | `sum`, the second `SumLater` | 3, 4, 5 |
+| 4 | Finished | nothing | 5 |
+
+Two consequences you will feel later. A future's size grows with what it holds across
+awaits, which is why a large local kept alive across a suspension is worth noticing. And a
+future that holds a reference into itself cannot be moved once it has started — that is
+the pinning problem, and it is why the receiver in §3 was pinned at all.
+
+One more language rule from the Reference, worth knowing before it surprises you: inside
+an `async` block, `return` and `?` affect the **future's** output, not the enclosing
+function. An `async` block is a function boundary. `break` and `continue` cannot jump out
+of one at all.
+
+## 6. Combinators: ready!, poll_fn, ready, pending
+
+Four small tools cover most hand-written polling.
+
+| # | Tool | What it is for |
+| --- | --- | --- |
+| 1 | `std::task::ready!` | Inside a function returning `Poll`, unwrap a `Ready` or return `Pending` early |
+| 2 | `std::future::poll_fn` | Turn a closure returning `Poll` into a future, without declaring a type |
+| 3 | `std::future::ready` | A future that is immediately `Ready` with a value |
+| 4 | `std::future::pending` | A future that is never `Ready` |
+
+`ready!` is the one you will use most. Its expansion is documented and is exactly what you
+would write by hand.
+
+Expansion — what `ready!(expr)` produces, from the standard library documentation:
+
+```rust
+match expr {
+    Poll::Ready(t) => t,
+    Poll::Pending => return Poll::Pending,
+}
+```
+
+Note the `return`. That is why `ready!` only works in a function whose return type is
+`Poll` of something — including the closure you pass to `poll_fn`.
+
+`src/main.rs` — Program D:
+
+```rust
+use std::future::{self, Future};
+use std::pin::Pin;
+use std::task::{ready, Context, Poll, Waker};
+
+fn poll_sum(cx: &mut Context<'_>) -> Poll<f64> {
+    let mut a = future::ready(7.0);
+    let mut b = future::ready(21.5);
+    let x = ready!(Pin::new(&mut a).poll(cx));
+    let y = ready!(Pin::new(&mut b).poll(cx));
+    Poll::Ready(x + y - 3.0)
+}
+
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let mut polls = 0;
+    let mut counter = Box::pin(future::poll_fn(move |cx| {
+        polls += 1;
+        if polls < 3 {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(polls)
+        }
+    }));
+    for attempt in 1..=4 {
+        let state = counter.as_mut().poll(&mut cx);
+        println!("counter {attempt}: {state:?}");
+        if matches!(state, Poll::Ready(_)) {
+            break;
+        }
+    }
+
+    println!("sum {:?}", poll_sum(&mut cx));
+
+    let mut never = Box::pin(future::pending::<f64>());
+    println!("pending {:?}", never.as_mut().poll(&mut cx));
+}
+```
+
+Output trace — deterministic:
+
+```text
+counter 1: Pending
+counter 2: Pending
+counter 3: Ready(3)
+sum Ready(25.5)
+pending Pending
+```
+
+`poll_fn` takes a closure that is called on each poll; the closure's captured state is the
+future's state, so `polls` survives between calls exactly as a struct field would. It is
+the quickest way to write a one-off future, and it is how you will prototype the shapes
+that later deserve a named type.
+
+`future::pending` is polled exactly once here, and the program ends. Never loop on it: a
+future that is never `Ready` is precisely the one that would spin forever. Its use is as a
+placeholder branch — "this side never completes" — in a combinator that also watches
+something else, which is a later page's subject.
+
+One more piece of vocabulary. `.await` does not require a `Future` directly; it accepts
+anything convertible into one through `IntoFuture`. That is why an owned handle from a
+runtime can be awaited even though the handle itself is not the computation. You will meet
+the concrete case when tasks arrive.
+
+## 7. The waker gap
+
+Everything above polled by hand. Here is what happens if you do not.
+
+`src/main.rs` — add to Program C's `pipeline` and replace `main` again:
+
+```rust
+fn main() {
+    let mut fut = Box::pin(pipeline([7.0, 21.5, -3.0]));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let state = fut.as_mut().poll(&mut cx);
+    println!("after one poll: {state:?}");
+    println!("unfinished, and nothing will poll it again");
+}
+```
+
+Output trace — deterministic:
+
+```text
+after one poll: Pending
+unfinished, and nothing will poll it again
+```
+
+The future did everything right. It returned `Pending` and called `wake_by_ref` on the
+waker it was given. But that waker was `Waker::noop()`, whose wake discards the
+notification — the standard library says so explicitly, and warns that using it means
+giving up the notification of when to poll again. The work is unfinished and nothing in
+the program will ever resume it.
+
+That is the gap an executor fills. Nothing about it is mysterious now:
+
+| # | The executor must | Why |
+| --- | --- | --- |
+| 1 | Own a waker whose `wake` means "put this task back on the ready queue" | So the notification lands somewhere |
+| 2 | Poll a task when it is ready, never in a tight loop | Polling without a wake burns CPU and is explicitly discouraged |
+| 3 | Stop polling a task once it returns `Ready` | The contract permits anything after completion |
+| 4 | Wait when no task is ready, and wake when one is | Otherwise the executor spins or sleeps through a wakeup |
+| 5 | Pass a fresh `Context` each poll and honour the latest-waker rule | A task may have moved between polls |
+
+The next page builds exactly that, on a standard-library trait that constructs a waker
+safely — no `unsafe`, no raw vtables. The unsafe door exists and is named there; it belongs
+to Part 13.
+
+## 8. Engineering notes
+
+**Return quickly, always.** `poll` is called on a worker thread that other tasks share. A
+`poll` that computes for a second is a one-second stall for everything on that worker. The
+documented advice is to offload work known to take a while to a thread pool.
+
+**Register before you return Pending.** The order matters: store or wake the waker, then
+return. A future that returns `Pending` without arranging a wakeup will simply never be
+polled again by a correct executor. This is the async form of the lost-wakeup hazard from
+Part 10, and the same discipline fixes it.
+
+**Never poll a completed future.** Wrap it in an `Option` and take it out when it finishes,
+or keep a flag. The trait does not promise a friendly error; some futures panic, some
+block, some return nonsense. Exercise 8 uses the `Option` shape.
+
+**Re-check state on every poll.** Wakeups coalesce. Treat a wake as "something may have
+changed", exactly as you treated a condition-variable signal.
+
+**Prefer a named struct once the state is real.** `poll_fn` is excellent for a one-off, but
+a closure with three captured variables and a branch is a struct asking to be written. A
+named type gets a name in diagnostics, a place for documentation, and unit tests.
+
+**Keep the pure core synchronous.** Nothing in `SumLater`'s arithmetic needed to be async.
+The async part was the *waiting*; the sum is an ordinary function's work. That boundary is
+the one the previous page drew, and it is still the right one.
+
+## 9. Common misconceptions
+
+:::warning poll runs the future to completion
+
+It runs until the next suspension point or the end, whichever comes first. A future that
+awaits three things will usually need several polls. Program C's chain needed five.
+
+:::
+
+:::warning A future that returns Pending will be polled again automatically
+
+Only if it arranged a wakeup. Returning `Pending` is half a protocol; registering the
+waker is the other half. With a no-op waker the notification is discarded and nothing
+resumes.
+
+:::
+
+:::warning Polling after Ready is undefined behaviour
+
+It is unspecified, which is different. The documentation says it may panic, block forever
+or cause other problems — and because `poll` is a safe method, it must never cause
+undefined behaviour. Do not rely on any particular outcome.
+
+:::
+
+:::warning The generated future's layout is part of the language
+
+The Reference says the data format is unspecified, and describes it as roughly an enum
+with one variant per await point. That is a mental model. Sizes, field order and the
+number of variants are compiler choices.
+
+:::
+
+:::warning An async block is just a closure
+
+It captures like a closure, but it produces a `Future`, not an `Fn` type, and it is a
+control-flow boundary: `return` and `?` inside it affect the future's output, and `break`
+and `continue` cannot escape it.
+
+:::
+
+:::warning ready! is a general-purpose unwrap
+
+It expands to a `match` with `return Poll::Pending` in one arm. It only compiles where
+returning a `Poll` makes sense — a function or closure whose return type is `Poll`.
+
+:::
+
+## 10. Summary
+
+1. A future is an ordinary value. Building one runs nothing; dropping one cancels work
+   that may never have started.
+2. `Future` has one associated type, `Output`, and one method,
+   `poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output>`.
+3. `poll` returns `Ready(value)` or `Pending`. It never blocks, and it should return
+   quickly.
+4. Returning `Pending` obliges the future to arrange a wakeup through the context's waker.
+   Only the most recent waker should be scheduled; wakeups may coalesce; each wake is
+   followed by at least one poll.
+5. Do not poll after `Ready`. The outcome is unspecified but never undefined behaviour.
+6. An `async fn` or `async` block compiles to an anonymous state machine holding what
+   survives each await. Its layout is unspecified; its behaviour is not.
+7. `Box::pin` plus `as_mut` works for every future; `Pin::new` works for a move-happy one.
+   The rule behind the distinction is two pages away.
+8. `ready!`, `poll_fn`, `future::ready` and `future::pending` are the hand-written polling
+   toolkit. A no-op waker lets you poll once; finishing needs an executor.
+
+### Self-check
+
+What are the two answers `poll` can give, and what must accompany the second one?
+
+:::details Solution
+
+1. `Poll::Ready(value)` — finished, with the output.
+2. `Poll::Pending` — not finished, and the future must have arranged for a wakeup, usually
+   by cloning or waking the waker from the `Context`.
+3. Without that arrangement a correct executor will never poll the future again.
+
+:::
+
+Why must `poll` not block, when blocking would be simpler to write?
+
+:::details Solution
+
+1. `poll` runs on a worker thread shared with other tasks. Blocking it stalls all of them.
+2. The documented contract says `poll` should return quickly and should not block.
+3. Long work belongs on a thread pool; the future then waits for a signal from that pool
+   and returns `Pending` in the meantime.
+
+:::
+
+A chain of three awaits, where each inner future needs two polls. How many polls does the
+outer future need, and why not six?
+
+:::details Solution
+
+1. Four. Poll 1 suspends at the first await; poll 2 finishes it and starts the second;
+   poll 3 finishes the second and starts the third; poll 4 finishes the third and returns.
+2. Not six, because a poll that completes an inner future continues into the next one
+   within the same call rather than returning immediately.
+3. `.await` returns `Pending` only when the inner future did.
+
+:::
+
+What does `ready!(expr)` expand to, and where may you use it?
+
+:::details Solution
+
+1. A `match` on `expr`: the `Ready` arm yields the payload, the `Pending` arm executes
+   `return Poll::Pending`.
+2. Therefore only inside a function or closure whose return type is a `Poll`.
+3. It is ordinary early return, not a special language construct.
+
+:::
+
+Which of these are guaranteed: the generated future's size, that it holds what survives
+each await, that `poll` after `Ready` panics?
+
+:::details Solution
+
+1. The size — not guaranteed. The Reference says the data format is unspecified.
+2. That it holds what survives each await — that is the behaviour the desugaring
+   describes, and what makes resumption possible.
+3. That polling after `Ready` panics — not guaranteed. It may panic, block or misbehave;
+   the trait places no requirement on it.
+
+:::
+
+Why did the last program print `Pending` and stop, even though the future called
+`wake_by_ref`?
+
+:::details Solution
+
+1. The waker was `Waker::noop()`, whose wake discards the notification.
+2. The future fulfilled its half of the protocol; nobody was listening.
+3. An executor supplies a waker whose wake enqueues the task, and then polls it again —
+   which is what the next page builds.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: `Future`](https://doc.rust-lang.org/std/future/trait.Future.html) — the primary source for the trait declaration, inertness, the do-not-poll-after-completion rule, the latest-waker rule and the advice not to block.
+2. [std: `Poll`](https://doc.rust-lang.org/std/task/enum.Poll.html) — the two variants and the combinators on them.
+3. [std: `Waker`](https://doc.rust-lang.org/std/task/struct.Waker.html) — `wake`, `wake_by_ref`, the happens-before and coalescing guarantees, and `noop` with its documented caveat.
+4. [std: `ready!`](https://doc.rust-lang.org/std/task/macro.ready.html) — the documented expansion quoted in §6.
+5. [std: the `future` module](https://doc.rust-lang.org/std/future/index.html) — `poll_fn`, `ready`, `pending` and `IntoFuture` in one place.
+6. [The Reference: async blocks](https://doc.rust-lang.org/reference/expressions/block-expr.html) — the language rules: an anonymous type implementing `Future`, unspecified data format, closure capture modes, and the async context's control-flow boundary.
