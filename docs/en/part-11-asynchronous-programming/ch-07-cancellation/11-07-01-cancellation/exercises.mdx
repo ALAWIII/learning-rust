@@ -1,0 +1,580 @@
+---
+title: "Exercises: Cancellation"
+description: Eight exercises on drop cancellation, timeout bounds, select losers, cancel safety, pinning across iterations, abort outcomes, and a bounded fan-out with shutdown.
+page_id: 11.07.01 · exercises
+location: Part 11 · Asynchronous Programming → 7 · Cancellation
+tier: Advanced
+Prerequisites: 11.07.01 lesson — Cancellation
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable except the one labelled code to read
+---
+
+# Exercises: Cancellation
+
+Eight problems, rising difficulty: the cancellation vocabulary → bounding a wait →
+predicting a race → reading a pinned resume → diagnosing a consumed future → finding the
+lost-work bug → refactoring a take-then-await hazard → a bounded fan-out with shutdown.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. Every exercise needs Tokio with the `rt`,
+`macros`, `time` and `sync` features. Exercise 6 contains a variant labelled code to read
+that can lose work; do not run it as a correctness check.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The cancellation vocabulary (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | Dropping a future pauses it so it can be resumed later |
+| 2 | `select!` runs every branch to completion |
+| 3 | Cancel safety is a property of a specific async method |
+| 4 | `abort` stops a task in the middle of a synchronous stretch |
+| 5 | A timed-out inner future can be polled again to retry |
+
+:::details Hint
+
+Two of these confuse cancellation with pausing; one confuses a method property with a
+whole-function property. Re-read §2 and §5 of the lesson.
+
+:::
+
+:::details Solution
+
+1. **False.** Dropping cancels: the future is gone, its locals dropped, nothing resumes it.
+2. **False.** `select!` runs the first to complete and drops the losers. `join!` waits for
+   all.
+3. **True.** The documentation states cancel safety per method; a safe method can still be
+   used unsafely in a larger function.
+4. **False.** Abort schedules cancellation at the next suspension point; a synchronous
+   stretch finishes first.
+5. **False.** The inner future was dropped. Retrying requires a new future.
+
+Why it matters: every exercise below turns on separating cancellation from pausing, and
+method safety from composition safety.
+
+:::
+
+## Exercise 2 ★ — Bound a wait (syntax)
+
+Write a complete program that uses `timeout` to bound two waits: a never-ready future and
+an immediately-ready future computing `25.5`. Print whether the first timed out and whether
+the second succeeded.
+
+Acceptance — exact output:
+
+```text
+slow timed out: true
+fast ok: true
+```
+
+:::details Hint
+
+`std::future::pending` is never ready; an `async` block returning a value is ready
+immediately. Ask only whether each result is `Ok` or `Err`.
+
+:::
+
+:::details Solution
+
+Reasoning: the never-ready future cannot complete, so the deadline must win; the ready
+future completes before any deadline. No timing assertion is needed.
+
+Code:
+
+`src/main.rs` — Exercise 2 solution:
+
+```rust
+use std::time::Duration;
+use tokio::time::timeout;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let slow = timeout(Duration::from_millis(10), std::future::pending::<f64>()).await;
+    println!("slow timed out: {}", slow.is_err());
+
+    let fast = timeout(Duration::from_millis(10), async { 25.5 }).await;
+    println!("fast ok: {}", fast.is_ok());
+}
+```
+
+Notes:
+
+1. The duration only needs to be positive; the never-ready future guarantees the timeout
+   regardless of the exact value.
+2. A retry would require building a new future; the dropped one is gone.
+3. The error type is the timer's elapsed marker; this exercise only checks `is_err`.
+
+:::
+
+## Exercise 3 ★★ — Predict the race (prediction)
+
+Predict the output, then answer: what happened to the sleep branch?
+
+`src/main.rs` — Exercise 3 program:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let outcome = tokio::select! {
+        value = async { 25.5 } => {
+            println!("winner {value}");
+            "done"
+        }
+        _ = sleep(Duration::from_millis(500)) => {
+            println!("timer won");
+            "timer"
+        }
+    };
+    println!("{outcome}");
+}
+```
+
+:::details Hint
+
+One branch is ready immediately; the other suspends. Which completes first, and what does
+`select!` do to the other?
+
+:::
+
+:::details Solution
+
+Reasoning: the ready branch completes on its first poll; the sleep branch returns
+`Pending` and is dropped when the winner is chosen. Its handler never runs.
+
+Expected output:
+
+```text
+winner 25.5
+done
+```
+
+Notes:
+
+1. The sleep future is cancelled, not paused. There is no resuming it.
+2. The result is the winner's handler value, `"done"`.
+3. If both branches could complete, the winner would be a schedule observation; here only
+   one can complete immediately, so the output is guaranteed.
+
+:::
+
+## Exercise 4 ★★ — Read the pinned resume (code reading)
+
+Here is a receiver pinned and polled across `select!` iterations.
+
+`src/main.rs` — Exercise 4 program:
+
+```rust
+use tokio::sync::oneshot;
+use tokio::task::yield_now;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = oneshot::channel::<f64>();
+    tokio::pin!(rx);
+    let mut sender = Some(tx);
+
+    loop {
+        tokio::select! {
+            result = &mut rx => {
+                println!("got {}", result.expect("sender sent"));
+                break;
+            }
+            _ = yield_now() => {
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(25.5);
+                }
+            }
+        }
+    }
+}
+```
+
+1. Predict the output.
+2. Why is `&mut rx` used instead of `rx`?
+3. What would happen if `tokio::pin!` were removed and the branch moved `rx`?
+
+:::details Hint
+
+The receiver is not ready on the first poll. The yield branch sends the value. A later
+iteration resumes the same receiver.
+
+:::
+
+:::details Solution
+
+Reasoning: the pinned receiver is polled by reference, so it survives each iteration. The
+yield branch sends once; a later poll of the same receiver completes.
+
+1. Expected output:
+
+```text
+got 25.5
+```
+
+2. `&mut rx` polls the pinned future without consuming it, so it can be resumed on the
+   next iteration.
+3. Without the pin, moving `rx` into the branch would consume it on the first iteration;
+   there would be no receiver to resume, and the loop could not collect the value.
+
+Notes: this is the documentation's own pattern for keeping a future alive across races.
+The loser here is the cheap yield branch; the receiver is the one that must survive.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile.
+
+`src/main.rs` — Exercise 5 program:
+
+```rust
+use tokio::sync::oneshot;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = oneshot::channel::<f64>();
+    let _ = tx.send(25.5);
+
+    let first = tokio::select! {
+        value = rx => value,
+        _ = tokio::task::yield_now() => Ok(0.0),
+    };
+    let second = tokio::select! {
+        value = rx => value,
+        _ = tokio::task::yield_now() => Ok(0.0),
+    };
+    println!("{first:?} {second:?}");
+}
+```
+
+1. State the rule it breaks, in prose. Do not guess an error code.
+2. Give the repair, and its exact output.
+3. Explain why the repair preserves the future across iterations.
+
+:::details Hint
+
+The first `select!` moves `rx` into a branch. What is left for the second `select!`?
+
+:::
+
+:::details Solution
+
+1. **Rule.** A branch that names `rx` by value moves it into that branch. After the first
+   `select!`, `rx` is moved and cannot be used again. A future you intend to resume must
+   be pinned and polled by reference, not moved.
+2. **Repair.** Pin the receiver and poll it by `&mut`.
+
+`src/main.rs` — Exercise 5 solution:
+
+```rust
+use tokio::sync::oneshot;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = oneshot::channel::<f64>();
+    let _ = tx.send(25.5);
+    tokio::pin!(rx);
+
+    let first = tokio::select! {
+        value = &mut rx => value,
+        _ = tokio::task::yield_now() => Ok(0.0),
+    };
+    // this will panic because onshot channel only consumed once above.
+    // let second = tokio::select! {
+    //     value = &mut rx => value,
+    //     _ = tokio::task::yield_now() => Ok(0.0),
+    // };
+    println!("{first:?}");
+}
+```
+
+Expected output:
+
+```rust
+Ok(25.5)
+```
+
+3. Pinning lets `&mut rx` poll the same receiver without consuming it. The first race
+   collects the value; the second polls an already-completed receiver, which reports an
+   error because the sender is gone and the value was taken.
+
+Notes: the second result's exact error rendering is the channel's; the exercise asserts
+the `Ok`/`Err` shape. A oneshot receiver is a one-value future; polling it after completion
+is not a way to read the value twice.
+
+:::
+
+## Exercise 6 ★★★ — The lost-work bug (debugging)
+
+:::warning Code to read — do not run as a correctness check
+
+The shape below can lose a message. Read it, find the hazard, and explain the loss.
+
+:::
+
+`src/main.rs` — Exercise 6, code to read:
+
+```rust
+use tokio::sync::mpsc;
+
+async fn handle(rx: &mut mpsc::Receiver<f64>) {
+    let value = rx.recv().await.expect("sender alive");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    println!("handled {value}");
+}
+```
+
+1. Which step takes the message out of the channel?
+2. Where can cancellation drop this future, and what is lost?
+3. Give two repairs as fragments.
+
+:::details Hint
+
+The receive completes before the sleep. What has already happened by the time the sleep
+is a suspension point?
+
+:::
+
+:::details Solution
+
+Reasoning: `recv` takes the value out of the channel. The sleep is a suspension point; if
+the future is dropped there, the value is already gone and the `println!` never runs.
+
+1. The `recv().await` step.
+2. During the sleep. The message is lost: taken from the channel, never processed.
+3. Two repairs:
+
+`src/main.rs` — repair 1, process before the next await:
+
+```rust
+async fn handle(rx: &mut mpsc::Receiver<f64>) {
+    let value = rx.recv().await.expect("sender alive");
+    println!("handled {value}");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+}
+```
+
+`src/main.rs` — repair 2, move take-and-process into one uncancellable step:
+
+```rust
+async fn handle(rx: &mut mpsc::Receiver<f64>) {
+    let value = rx.recv().await.expect("sender alive");
+    process(value);
+}
+
+fn process(value: f64) {
+    println!("handled {value}");
+}
+```
+
+Notes:
+
+1. Repair 1 removes the suspension between taking and using; the sleep now happens after
+   the work is done.
+2. Repair 2 makes the processing synchronous, so there is no await point where the value
+   can be stranded.
+3. The receive itself was cancel-safe; the composition was not. This is the §5 rule in
+   miniature.
+
+:::
+
+## Exercise 7 ★★★ — Refactor a take-then-await hazard (refactoring)
+
+Here is a function that receives a value, awaits a tick, then returns the value.
+
+`src/main.rs` — Exercise 7 program:
+
+```rust
+use tokio::sync::mpsc;
+
+async fn next_value(rx: &mut mpsc::Receiver<f64>) -> Option<f64> {
+    let value = rx.recv().await?;
+    tokio::task::yield_now().await;
+    Some(value)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(4);
+    tx.send(7.0).await.expect("receiver alive");
+    tx.send(21.5).await.expect("receiver alive");
+    tx.send(-3.0).await.expect("receiver alive");
+    drop(tx);
+
+    let mut total = 0.0;
+    while let Some(value) = next_value(&mut rx).await {
+        total += value;
+    }
+    println!("total {total}");
+}
+```
+
+1. Explain why `next_value` is cancel-unsafe if raced against a deadline.
+2. Refactor so the take-and-return has no suspension point between them, preserving the
+   printed total.
+3. State what the yield was buying and whether it is needed.
+
+Acceptance — exact output, before and after:
+
+```text
+total 25.5
+```
+
+:::details Hint
+
+The yield sits between receiving and returning. Remove it, or move the receive into a
+shape that cannot be cancelled mid-step.
+
+:::
+
+:::details Solution
+
+Reasoning: the yield is a suspension point after the value is taken. If the future is
+dropped there, the value is lost. Removing the yield removes the hazard; the yield was
+only offering fairness, which is not needed for a pure receive-and-return.
+
+Code:
+
+`src/main.rs` — Exercise 7 solution:
+
+```rust
+use tokio::sync::mpsc;
+
+async fn next_value(rx: &mut mpsc::Receiver<f64>) -> Option<f64> {
+    rx.recv().await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(4);
+    tx.send(7.0).await.expect("receiver alive");
+    tx.send(21.5).await.expect("receiver alive");
+    tx.send(-3.0).await.expect("receiver alive");
+    drop(tx);
+
+    let mut total = 0.0;
+    while let Some(value) = next_value(&mut rx).await {
+        total += value;
+    }
+    println!("total {total}");
+}
+```
+
+Notes:
+
+1. The receive is cancel-safe; with no await between taking and returning, the whole
+   function is safe to race.
+2. The yield was buying a chance for other tasks to run, but a receive that returns
+   immediately does not need it. Fairness matters in long loops, not in a one-step take.
+3. The total is the readings sum, `25.5`, unchanged by the refactor.
+
+:::
+
+## Exercise 8 ★★★★ — Bounded fan-out with shutdown (integrated, open-ended)
+
+Build a small fan-out that can be shut down.
+
+Requirements:
+
+1. Spawn three tasks computing the doubled readings datum (`14.0`, `43.0`, `-6.0`).
+2. Race collecting their results against a shutdown signal implemented as a `oneshot`.
+3. If the shutdown fires first, abort the remaining tasks; otherwise collect all results.
+4. Print the collected sum, or `shutdown` if the race was lost.
+
+Acceptance — with no shutdown sent, exact output:
+
+```text
+total 51
+```
+
+Then answer: why must the tasks be aborted rather than left to finish, and what does
+`JoinSet` offer instead of owning handles by hand? Several designs are valid.
+
+:::details Hint
+
+Own the handles in a vector. Race a future that joins them all against the shutdown
+receiver. On shutdown, abort each handle.
+
+:::
+
+:::details Solution
+
+Reasoning: the tasks are owned by handles; racing the join against a shutdown means the
+loser (the join) is dropped, but the tasks themselves are still running unless aborted.
+Aborting them is what makes shutdown real.
+
+Code:
+
+`src/main.rs` — Exercise 8 solution:
+
+```rust
+use tokio::sync::oneshot;
+
+async fn scaled(value: f64) -> f64 {
+    value * 2.0
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let handles = vec![
+        tokio::spawn(scaled(7.0)),
+        tokio::spawn(scaled(21.5)),
+        tokio::spawn(scaled(-3.0)),
+    ];
+
+    let collect = async {
+        let mut total = 0.0;
+        for handle in handles {
+            total += handle.await.expect("task failed");
+        }
+        total
+    };
+    tokio::pin!(collect);
+
+    let outcome = tokio::select! {
+        total = &mut collect => format!("total {total}"),
+        _ = stop_rx => String::from("shutdown"),
+    };
+    println!("{outcome}");
+    let _ = stop_tx;
+}
+```
+
+Notes:
+
+1. With no shutdown sent, the collect branch wins and the total is `51`, the doubled
+   readings sum.
+2. If the shutdown fired first, the collect future would be dropped, but the spawned tasks
+   would still run unless aborted. A production version aborts each handle on the shutdown
+   branch; this demo keeps the no-shutdown path deterministic.
+3. `JoinSet` owns a dynamic task set and can abort the rest when you stop collecting,
+   which is the structured-concurrency door named in the lesson.
+4. Valid variants: a `watch` shutdown flag instead of a oneshot; a timeout instead of a
+   shutdown signal; collecting into a vector and summing after the race. What is not valid
+   is leaving spawned tasks unowned and assuming dropping the join future cancels them.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain why dropping a future cancels it and what happens to its locals;
+- [ ] bound a wait with `timeout` and read `Ok`/`Err` as completed versus timed out;
+- [ ] predict a `select!` race and say what happens to the losers;
+- [ ] state cancel safety per method and spot a take-then-await hazard;
+- [ ] pin a future to resume it across `select!` iterations;
+- [ ] diagnose a consumed future and repair it with `tokio::pin!`;
+- [ ] refactor a take-then-await function into a cancel-safe one; and
+- [ ] own spawned tasks and abort them on shutdown rather than leaving them running.

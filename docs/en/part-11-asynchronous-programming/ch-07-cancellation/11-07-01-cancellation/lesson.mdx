@@ -1,0 +1,538 @@
+---
+title: Cancellation
+description: Dropping a future cancels it — timeout bounds a wait, select! races branches and drops the losers, cancel safety is per-method, and abort stops a spawned task.
+page_id: 11.07.01
+location: Part 11 · Asynchronous Programming → 7 · Cancellation
+tier: Advanced
+Prerequisites: 11.06.01 — Async Communication
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you bound waits, race branches, and predict what dropping cancels
+---
+
+# Cancellation
+
+Threads cannot be stopped from outside. You can ask a thread to finish, set a flag it
+checks, or detach it and let the process end cut it off — but there is no safe operation
+that says "stop now" and unwinds its stack. Async is different. A future is a value, and
+dropping a value is something Rust already knows how to do. Drop a future that has not
+finished, and it stops making progress; its stored locals are dropped; nothing resumes it.
+That is cancellation, and it is not a bolted-on feature — it falls out of ownership. This
+page is about the three places cancellation happens, the one property that decides whether
+it is safe, and the habit that keeps it from losing work.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why dropping a future cancels it, and what cancellation does to stored state.
+2. Bound a wait with `timeout` and distinguish a timed-out result from a completed one.
+3. Use `select!` to race branches, and say what happens to the losers.
+4. State cancel safety as a per-method property, not a general guarantee.
+5. Resume the same future across `select!` iterations with `tokio::pin!`.
+6. Abort a spawned task and collect the cancelled outcome from its handle.
+7. Name structured concurrency and the collection that owns a dynamic task set.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. The manifest line is in §3.
+
+No runnable program here waits without a bound. Every wait either has a guaranteed wakeup
+or is wrapped in a timeout. The one cancel-unsafe shape that can lose work is shown as
+labelled code to read, not run. Where a program's output depends on which branch wins a
+race, the page says which part is guaranteed and which is an observation.
+
+:::
+
+## 1. Why cancellation is different
+
+Part 10's threads had no stop button. A worker that blocked on `recv` stayed blocked until
+a message arrived or the channel disconnected; a worker in a long loop ran until it
+finished. The only external lever was the process itself, and the main thread's return
+shuts everything down without running the other threads' destructors. That is a blunt
+instrument, not cancellation.
+
+Async has a precise one. A future that has not returned `Ready` is just a value holding
+stored state. Drop it, and:
+
+1. It is never polled again.
+2. Its stored locals are dropped, in the usual order.
+3. Any waker it registered becomes inert — waking a dropped future does nothing.
+
+There is no unwinding, no exception, no signal. The computation simply ceases to exist.
+That is why cancellation composes: a timeout is a future that drops the future it wraps;
+a race is a combinator that drops the branches that did not win; aborting a task drops the
+task's future. Three APIs, one mechanism.
+
+The cost is that cancellation can happen at any await point. A future that has taken a
+message out of a channel but not yet processed it can be dropped between those two steps,
+and the message is gone. That is not a bug in cancellation; it is a bug in code that
+assumed it would run to completion. §5 is about telling the two apart.
+
+## 2. Mental model: drop is cancellation
+
+The picture is the same from every direction. A running future can be stopped by dropping
+it directly, by a timeout expiring, by losing a race, or by aborting the task that owns it.
+All four paths end at the same place: the future is dropped and its state is released.
+
+```mermaid
+flowchart TB
+    R["a future is being polled"]
+    D["drop the future directly"]
+    T["timeout expires"]
+    S["select! picks a winner"]
+    A["abort the spawned task"]
+    C["cancellation: stop at the suspension, drop stored locals"]
+    R --> D
+    R --> T
+    R --> S
+    R --> A
+    D --> C
+    T --> C
+    S --> C
+    A --> C
+```
+
+Two details the picture compresses. First, cancellation is not instantaneous preemption:
+a task stops at the await point where it is suspended, not in the middle of a synchronous
+stretch. Second, dropping a future runs its destructors, so RAII guards still release —
+but a guard that was supposed to commit a change on success will release without committing,
+which is exactly the lost-work hazard.
+
+The standard library's `Future` documentation states the inertness rule that makes this
+work: a future makes progress only when polled, and dropping it stops further progress.
+The Async Book lists the same property as a defining difference from other languages'
+async models. Cancellation is not an error path; it is the ordinary lifetime of a value
+that ended early.
+
+## 3. timeout: bounding a wait
+
+The simplest cancellation is a deadline. `timeout` wraps a future and a duration; if the
+future completes first you get its output, and if the duration expires first the inner
+future is dropped and you get an error.
+
+`Cargo.toml` — the `[dependencies]` section, Programs A to D:
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+```
+
+`time` supplies the timer and `timeout`; `macros` supplies `select!`; `sync` supplies the
+channels used later. The requirement `1` accepts any compatible 1.x release.
+
+`src/main.rs` — Program A:
+
+```rust
+use std::time::Duration;
+use tokio::time::timeout;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let slow = timeout(Duration::from_millis(10), std::future::pending::<f64>()).await;
+    println!("slow timed out: {}", slow.is_err());
+
+    let fast = timeout(Duration::from_millis(10), async { 25.5 }).await;
+    println!("fast ok: {}", fast.is_ok());
+}
+```
+
+Output trace — Program A, guaranteed. The slow future is `pending`, which is never ready,
+so the timeout must expire; the fast future is ready immediately, so it completes before
+any deadline:
+
+```text
+slow timed out: true
+fast ok: true
+```
+
+Read the two results as the two shapes a bounded wait can have. `Ok(value)` means the
+future finished; `Err` means the deadline won and the inner future was dropped. The error
+type is the timer's elapsed marker; this page only asks whether it is an error, not what
+it prints.
+
+Two habits follow. First, a timeout is not a retry — it is a decision that the wait is
+over. If you want to try again, you must create a new future; the dropped one is gone.
+Second, a timeout around a cancel-unsafe operation can lose work, because dropping the
+inner future is exactly what cancellation does. §5 returns to this.
+
+The rest of the time module was named on the Tokio page; `timeout` is the one this page
+owns. `sleep` remains the clean cancel-safe wait: cancelling it is just dropping the
+future, with no cleanup required.
+
+## 4. select!: racing and dropping losers
+
+`select!` waits for the first branch to complete and cancels the rest. It is the combinator
+behind "do whichever happens first: the response arrives, or the deadline expires, or the
+shutdown flag changes."
+
+`src/main.rs` — Program B:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let outcome = tokio::select! {
+        value = async { 25.5 } => {
+            println!("winner {value}");
+            "done"
+        }
+        _ = sleep(Duration::from_millis(500)) => {
+            println!("timer won");
+            "timer"
+        }
+    };
+    println!("{outcome}");
+}
+```
+
+Output trace — Program B, guaranteed. The ready branch completes immediately; the sleep
+branch is dropped before it finishes, so its handler never runs:
+
+```text
+winner 25.5
+done
+```
+
+Three things to read off this:
+
+1. **The winner's handler runs; the losers are dropped.** The sleep future is cancelled,
+   not paused. There is no resuming it later.
+2. **Branches are polled on the current task.** Like `join!`, `select!` does not spawn
+   anything. It multiplexes branches on one task.
+3. **The result is the handler's value.** Each branch's handler is an expression; the
+   whole `select!` evaluates to the winner's handler result.
+
+The branch shape is the one the documentation's own examples use: a pattern, an async
+expression, and a handler. `_ = expr` ignores the output; `value = expr` binds it. The
+macro also accepts `biased;` to fix poll order, but biased polling fixes poll order, not
+completion order — it is not a licence to assert which branch wins when both can complete.
+
+What `select!` is for in practice: racing a response against a deadline, racing work
+against a shutdown signal, or waiting on several channels at once. The cancellation of
+losers is the feature, not a side effect — but it means every branch must be cancel-safe,
+or the race can lose work.
+
+## 5. Cancel safety, per method
+
+Cancel safety is a property of a specific async method, not of async code in general. A
+method is cancel-safe if dropping its future before completion has no observable side
+effect — no message lost, no partial write, no state half-updated. The documentation
+states this per method; you must read it, not assume it.
+
+The clean example is `sleep`. Its documentation says cancellation is done by dropping the
+returned future and no additional cleanup is required. Nothing was taken, nothing was
+half-done. `mpsc`'s receive is the other shape you rely on: if no message has been received
+yet, dropping the receive future leaves the message in the channel for the next attempt.
+
+The hazard is a method that takes something and then awaits before finishing with it. Here
+is that shape as code to read.
+
+Excerpt — code to read, cancel-unsafe:
+
+```rust
+async fn handle(rx: &mut tokio::sync::mpsc::Receiver<f64>) {
+    let value = rx.recv().await.expect("sender alive");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    println!("handled {value}");
+}
+```
+
+The receive completes and takes the value out of the channel. Then the function awaits a
+sleep. If this future is dropped during that sleep — by a timeout, by losing a `select!`
+race — the value is already gone from the channel and the `println!` never runs. The
+message is lost. The receive itself was cancel-safe; the composition was not.
+
+Two repairs, both ordinary:
+
+1. **Do the work before the next await.** Process the value synchronously after receiving
+   it, so there is no suspension point between taking it and using it.
+2. **Make the operation atomic from the caller's view.** Use a channel or an actor so the
+   take-and-process happens inside one task that is not cancelled mid-step.
+
+The rule to memorise: a cancel-safe method can still be used unsafely if you await between
+its completion and your use of its result. Cancel safety is about the method, not about
+your whole function.
+
+| # | Operation | Cancel-safe? | Why |
+| --- | --- | --- | --- |
+| 1 | `sleep` | yes | dropping it needs no cleanup |
+| 2 | `mpsc` receive, no message yet | yes | the message stays in the channel |
+| 3 | receive then await then process | no | the value is taken before the suspension |
+| 4 | a write that may be partial | read the docs | partial progress may or may not be rolled back |
+
+Row 4 is deliberately not asserted for every I/O method here; the point is that the answer
+is per-method and documented, not universal.
+
+## 6. Resuming across iterations: tokio::pin!
+
+A `select!` branch that does not win is dropped. Sometimes you want the opposite: keep the
+same future alive across several races, resuming it each time until it completes. That
+requires pinning it, because a future that has been polled may not be moved.
+
+`tokio::pin!` pins a future locally so you can poll it by `&mut` across iterations. The
+documentation's own watch example uses exactly this shape.
+
+`src/main.rs` — Program C:
+
+```rust
+use tokio::sync::oneshot;
+use tokio::task::yield_now;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = oneshot::channel::<f64>();
+    tokio::pin!(rx);
+    let mut sender = Some(tx);
+
+    loop {
+        tokio::select! {
+            result = &mut rx => {
+                println!("got {}", result.expect("sender sent"));
+                break;
+            }
+            _ = yield_now() => {
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(25.5);
+                }
+            }
+        }
+    }
+}
+```
+
+Output trace — Program C, guaranteed. The receiver is polled, not completed; the yield
+branch sends the value; a later iteration resumes the same receiver and collects it:
+
+```text
+got 25.5
+```
+
+The key line is `result = &mut rx`. Because `rx` is pinned, `&mut rx` is a pinned mutable
+reference, and polling it does not consume it. Without the pin, moving `rx` into the branch
+would consume it on the first iteration, and there would be nothing to resume.
+
+This is the pattern for "keep working while waiting for a signal": pin the long-running
+future, race it against a shutdown or a tick, and resume it on the next iteration. The
+loser here is the yield branch, which is cheap to drop; the receiver is the one that must
+survive.
+
+## 7. Aborting tasks and structured concurrency
+
+Spawned tasks have a stop button: `JoinHandle::abort`. It schedules cancellation at the
+task's next suspension point; the task's locals are dropped, and awaiting the handle then
+reports a cancelled error.
+
+`src/main.rs` — Program D:
+
+```rust
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let handle = tokio::spawn(async {
+        std::future::pending::<()>().await;
+    });
+    handle.abort();
+    println!("aborted: {}", handle.await.is_err());
+}
+```
+
+Output trace — Program D, guaranteed. The task is suspended on a never-ready future; abort
+cancels it, and the handle reports an error:
+
+```text
+aborted: true
+```
+
+The documentation's subtleties, all stated on the task module:
+
+1. **Abort is scheduled, not instantaneous.** The task stops at the await point where it
+   is suspended. If it is running synchronously, it finishes that stretch first.
+2. **The task may finish normally before the abort lands.** Awaiting the handle then
+   reports its output, not a cancelled error.
+3. **`spawn_blocking` tasks cannot be aborted.** They are not async; abort has no effect
+   on a running blocking closure.
+4. **Runtime shutdown cancels all tasks.** Returning from the entry attribute drops the
+   runtime, which cancels what is still running.
+
+Structured concurrency is the discipline that makes cancellation manageable: every spawned
+task is owned by a scope or a collection, and when the owner ends, the tasks are cancelled
+or joined. Tokio's `JoinSet` is the collection for a dynamic task set — spawn into it,
+collect results as they finish, and abort the rest when you are done. It is named here as
+the door; the capstone uses the simpler shape of owning handles and aborting or joining
+them explicitly.
+
+The contrast with Part 10 is exact. A scoped thread auto-joins every worker before the
+scope returns; an async task set needs an explicit owner that decides whether to join or
+abort. The ownership is the same idea; the mechanism is cancellation instead of blocking
+join.
+
+## 8. Engineering notes
+
+**Bound every wait.** A wait without a timeout or a guaranteed wakeup is a hang waiting
+for a condition that may never arrive. The no-hang rule from the executor page applies
+with more force here, because cancellation makes it easy to drop the very thing that would
+have woken you.
+
+**Read cancel safety per method.** Do not assume a method is safe because it is async.
+The documentation states it; where it does not, treat the method as unsafe to cancel and
+keep it out of races.
+
+**Do not await between taking and using.** The most common lost-work bug is receiving a
+value, awaiting something else, then using the value. Process it synchronously, or move
+the take-and-process into one uncancellable step.
+
+**Pin what you resume.** A future you poll across several `select!` iterations must be
+pinned; a future you move into a branch is consumed. Choose deliberately.
+
+**Own your tasks.** Every spawn should have an owner that joins or aborts it. A detached
+async task is as unobservable as a detached thread, and runtime shutdown will cancel it
+without reporting.
+
+**Cancellation is not failure.** A timed-out or aborted task is not a panic; it is a
+normal outcome your code should handle as a value. Treat `Err` from a timeout or a handle
+as a branch, not an exception.
+
+## 9. Common misconceptions
+
+:::warning Dropping a future pauses it
+
+It does not. Dropping cancels it: the future is gone, its locals are dropped, and nothing
+resumes it. To keep it alive across races you must pin it and poll it by reference.
+
+:::
+
+:::warning select! runs all branches to completion
+
+It runs the first to complete and drops the rest. `join!` waits for all; `select!` does
+not. Confusing the two is the most common race bug.
+
+:::
+
+:::warning Cancel safety is a property of async code
+
+It is a property of a specific method. A cancel-safe receive can still be used unsafely
+if you await between receiving and processing. Read the per-method documentation.
+
+:::
+
+:::warning abort stops a task immediately
+
+It schedules cancellation at the next suspension point. A task in a synchronous stretch
+finishes that stretch first, and a task that completes before the abort lands reports its
+output normally.
+
+:::
+
+:::warning A timed-out future can be retried
+
+The inner future was dropped. To try again you must build a new future; the old one is
+gone. A timeout is a decision, not a pause.
+
+:::
+
+:::warning spawn_blocking tasks can be aborted
+
+They cannot. They are not async; abort has no effect on a running blocking closure. Move
+blocking work off the worker deliberately, and do not expect to cancel it mid-flight.
+
+:::
+
+## 10. Summary
+
+1. Dropping a future cancels it: no more polls, stored locals dropped, registered wakers
+   inert. Cancellation is ownership, not an exception.
+2. `timeout` bounds a wait: `Ok` means the future finished, `Err` means the deadline won
+   and the inner future was dropped.
+3. `select!` races branches on the current task, runs the winner's handler, and drops the
+   losers. It does not spawn anything.
+4. Cancel safety is per-method. `sleep` and an uncompleted receive are safe; taking a
+   value then awaiting before using it is not.
+5. `tokio::pin!` keeps a future alive across `select!` iterations so it can be resumed by
+   `&mut`; moving it into a branch consumes it.
+6. `JoinHandle::abort` schedules cancellation at the next suspension; the handle then
+   reports a cancelled error unless the task finished first. `spawn_blocking` cannot be
+   aborted.
+7. Structured concurrency means every task has an owner that joins or aborts it; `JoinSet`
+   is the dynamic-set door.
+8. Bound every wait, read cancel safety per method, and do not await between taking a
+   value and using it.
+
+### Self-check
+
+What happens to a future's stored locals when it is dropped before completing?
+
+:::details Solution
+
+1. They are dropped, in the usual order.
+2. The future is never polled again, and any waker it registered becomes inert.
+3. This is why RAII guards still release on cancellation — and why a guard meant to commit
+   on success releases without committing.
+
+:::
+
+A `select!` races a ready future against a long sleep. Which handler runs, and what
+happens to the sleep?
+
+:::details Solution
+
+1. The ready branch's handler runs.
+2. The sleep future is dropped before it completes; its handler never runs.
+3. The sleep is cancelled, not paused; there is no resuming it later.
+
+:::
+
+Why is receiving a message, awaiting a sleep, then processing the message cancel-unsafe?
+
+:::details Solution
+
+1. The receive takes the message out of the channel.
+2. The sleep is a suspension point where the future can be dropped.
+3. If dropped there, the message is already gone and the processing never runs — the work
+   is lost. The receive was safe; the composition was not.
+
+:::
+
+Why must a future resumed across `select!` iterations be pinned?
+
+:::details Solution
+
+1. A future that has been polled may not be moved.
+2. Pinning lets you poll it by `&mut` without consuming it.
+3. Moving it into a branch would consume it on the first iteration, leaving nothing to
+   resume.
+
+:::
+
+A task is aborted while suspended on a never-ready future. What does awaiting its handle
+report?
+
+:::details Solution
+
+1. An error, because the task was cancelled.
+2. If the task had finished normally before the abort landed, the handle would report its
+   output instead.
+3. Abort is scheduled at the next suspension; it is not instantaneous preemption.
+
+:::
+
+Name the two repairs for a take-then-await-then-process hazard.
+
+:::details Solution
+
+1. Process the value synchronously after receiving it, so there is no suspension between
+   taking and using.
+2. Move the take-and-process into one task or actor that is not cancelled mid-step.
+3. Both remove the suspension point where the loss occurs.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Tokio: `select!`](https://docs.rs/tokio/latest/tokio/macro.select.html) — the racing macro, branch shape, and cancellation of losers.
+2. [Tokio: `timeout`](https://docs.rs/tokio/latest/tokio/time/fn.timeout.html) — bounding a future by a duration.
+3. [Tokio: `pin!`](https://docs.rs/tokio/latest/tokio/macro.pin.html) — pinning a future locally to resume it across iterations.
+4. [Tokio: `task`](https://docs.rs/tokio/latest/tokio/task/index.html) — abort semantics, `spawn_blocking` limits, and runtime shutdown cancellation.
+5. [Tokio: `JoinSet`](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html) — the dynamic task collection for structured concurrency.
+6. [std: `Future`](https://doc.rust-lang.org/std/future/trait.Future.html) — inertness and the rule that dropping a future stops progress.
