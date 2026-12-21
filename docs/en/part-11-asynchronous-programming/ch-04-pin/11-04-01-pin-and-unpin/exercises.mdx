@@ -1,0 +1,692 @@
+---
+title: "Exercises: Pin and Unpin"
+description: Eight exercises on mechanical moves, the Unpin opt-out, the pinning doors, projection choices, the drop guarantee, and an API that actually prevents moving.
+page_id: 11.04.01 · exercises
+location: Part 11 · Asynchronous Programming → 4 · Pin
+tier: Advanced
+Prerequisites: 11.04.01 lesson — Pin and Unpin
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Pin and Unpin
+
+Eight problems, rising difficulty: the contract → asserting `Unpin` → forcing a relocation
+→ reading the projection escape → diagnosing a mutable deref → finding the marker that
+prevents nothing → designing an API that does prevent it → a wrapper that survives
+completion.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. No dependencies are needed. Two exercises show
+code that does not compile — those are labelled, and the rule is stated in prose rather
+than as an error code.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The contract (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | `Unpin` is an auto trait derived from a type's fields |
+| 2 | `Pin<Box<T>>` pins the box, not the `T` |
+| 3 | Constructing a `Pin` changes how the compiler treats the inner value |
+| 4 | A self-referential future may be moved freely before its first poll |
+| 5 | The pinning guarantee ends when the value's destructor is called |
+
+:::details Hint
+
+One of these confuses the pointer with the pointee, and one confuses a library contract
+with a codegen switch. Re-read §2 and §3 of the lesson.
+
+:::
+
+:::details Solution
+
+1. **True.** A type is `Unpin` when all its fields are; `PhantomPinned` is how an author
+   opts out.
+2. **False.** A `Pin` pins the pointer's **pointee**. The box itself is always movable,
+   which is why a constructor can return a `Pin<Box<T>>`.
+3. **False.** Pinning is a library contract. It changes no codegen; it restricts the safe
+   API so the operations that would move the pointee are unavailable.
+4. **True.** The address-sensitive state is created by the first poll. Before that, the
+   value is freely moveable — which is exactly why `Box::pin` is safe.
+5. **True.** The documented invariant is that the value stays valid at its address until
+   its drop handler is called; storage must not be reused before then.
+
+Why it matters: every exercise below turns on separating the pointer from the pointee, and
+the marker from the enforcement.
+
+:::
+
+## Exercise 2 ★ — Assert Unpin (syntax)
+
+Write a complete program with a generic `assert_unpin` helper and use it to pin the
+`Unpin`-ness of five types at compile time: `i32`, `String`, `Vec<f64>`,
+`Box<Vec<f64>>`, and `Pin<Box<Record>>` where `Record` has a `Vec<f64>` field and a
+`PhantomPinned` field. Print one line confirming the assertions compiled, then print the
+sum of the canonical readings datum.
+
+Acceptance — exact output:
+
+```text
+five types are Unpin
+total 25.5
+```
+
+Then answer: which single extra assertion call would make the program fail to compile, and
+why?
+
+:::details Hint
+
+The fifth type is a pinning pointer, not the record. Ask which of the two the auto trait is
+about.
+
+:::
+
+:::details Solution
+
+Reasoning: there is no stable runtime "does this type implement this trait" query, so the
+assertion is a generic bound checked at compile time — the same pattern Part 10 used for
+`Send` and `Sync`. The fifth call passes because a pinning pointer is itself always
+movable.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::marker::PhantomPinned;
+use std::pin::Pin;
+
+fn assert_unpin<T: Unpin + ?Sized>() {}
+
+struct Record {
+    readings: Vec<f64>,
+    _pin: PhantomPinned,
+}
+
+fn main() {
+    assert_unpin::<i32>();
+    assert_unpin::<String>();
+    assert_unpin::<Vec<f64>>();
+    assert_unpin::<Box<Vec<f64>>>();
+    assert_unpin::<Pin<Box<Record>>>();
+    println!("five types are Unpin");
+
+    let readings = vec![7.0, 21.5, -3.0];
+    let mut total = 0.0;
+    for value in &readings {
+        total += *value;
+    }
+    println!("total {total}");
+}
+```
+
+Notes:
+
+1. `assert_unpin::<Record>()` fails. `PhantomPinned` is not `Unpin`, structural derivation
+   propagates that to `Record`, and the bound is unsatisfied. The rule in prose: a generic
+   bound the concrete type does not meet.
+2. `Pin<Box<Record>>` passes even though `Record` does not. Moving the pointer does not move
+   the pointee, so the pointer type has no address-sensitive state.
+3. The `?Sized` relaxation lets the helper accept unsized types too; it is not needed for
+   these five, and costs nothing.
+
+:::
+
+## Exercise 3 ★★ — Force a relocation (prediction)
+
+Predict the output, then answer the two questions below.
+
+`src/main.rs`:
+
+```rust
+fn address_of(value: &Vec<f64>) -> usize {
+    value as *const Vec<f64> as usize
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let before = address_of(&readings);
+
+    let moved = readings;
+    let after_local = address_of(&moved);
+
+    let boxed = Box::new(moved);
+    let after_heap = address_of(&boxed);
+
+    println!("local move changed address: {}", before != after_local);
+    println!("heap move changed address: {}", before != after_heap);
+    println!("contents unchanged: {:?}", &*boxed);
+}
+```
+
+1. Which of the two boolean lines is guaranteed, and which is an observation?
+2. If the vector held a reference into its own header, which move would break it?
+
+:::details Hint
+
+The language permits a move at either point. Only one of these destinations is a genuinely
+different allocation.
+
+:::
+
+:::details Solution
+
+Reasoning: `Box::new` allocates fresh heap storage, so the header's address must differ from
+the stack slot. A plain `let` move *may* relocate the bytes, but the compiler is also free
+to keep them where they are — the language permits both.
+
+Expected output — line 2 and line 3 are guaranteed; line 1 is an observation and may read
+either value on your toolchain:
+
+```text
+local move changed address: true
+heap move changed address: true
+contents unchanged: [7.0, 21.5, -3.0]
+```
+
+Answers:
+
+1. Line 2 (`heap move`) is guaranteed: a different allocation is a different address. Line 1
+   is an observation about this compilation, not a contract. Do not assert it in a test.
+2. Either would break it. That is the point of the documented rule — the compiler may move
+   a value without notifying it, so a self-referential value cannot rely on *any* move being
+   harmless.
+
+Notes: casting a reference to a raw pointer and then to `usize` is safe; only dereferencing
+a raw pointer needs `unsafe`. The bytes are copied faithfully in both cases, which is why
+the contents line is unchanged.
+
+:::
+
+## Exercise 4 ★★ — Read the projection escape (code reading)
+
+Here is a wrapper future that holds another future.
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Twice {
+    inner: Pin<Box<dyn Future<Output = f64>>>,
+}
+
+impl Future for Twice {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        match self.inner.as_mut().poll(cx) {
+            Poll::Ready(v) => Poll::Ready(v * 2.0),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn main() {
+    let mut fut = Box::pin(Twice { inner: Box::pin(async { 21.5 }) });
+    let mut cx = Context::from_waker(Waker::noop());
+    println!("{:?}", fut.as_mut().poll(&mut cx));
+}
+```
+
+1. Why does `self.inner` work here without any pin projection?
+2. What would change if the field were declared `inner: F` for a generic `F: Future`?
+3. Name the cost this design pays and the crate that removes it.
+
+:::details Hint
+
+Ask whether `Twice` is `Unpin`, and what decides that.
+
+:::
+
+:::details Solution
+
+Reasoning: `Pin<Box<T>>` is itself always `Unpin`, whatever `T` is. So every field of
+`Twice` is `Unpin`, so `Twice` is `Unpin`, so `Pin<&mut Twice>` behaves like
+`&mut Twice` — and ordinary field access reaches `self.inner`.
+
+Expected output:
+
+```text
+Ready(43.0)
+```
+
+Answers:
+
+1. Because the wrapper is move-happy, courtesy of the pinned box. No projection is needed,
+   and no `unsafe` is written.
+2. With an inline generic `F`, `Twice<F>` would be `Unpin` only when `F` is. For an `F` that
+   is not — a generated future holding a borrow across an await — reaching the field
+   mutably would require projecting the pin, which needs `unsafe` or a generating crate.
+3. One heap allocation per inner future. `pin-project` generates the projection so the
+   inner future can live inline; it is named in this book and never used.
+
+Notes: `43.0` keeps its trailing zero fraction because this is `Debug`. The inner future is
+a trait object here for brevity; a generic `Pin<Box<F>>` field works identically and avoids
+the dynamic dispatch.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile.
+
+`src/main.rs`:
+
+```rust
+use std::marker::PhantomPinned;
+use std::pin::Pin;
+
+struct Record {
+    readings: Vec<f64>,
+    _pin: PhantomPinned,
+}
+
+fn main() {
+    let mut pinned = Box::pin(Record {
+        readings: vec![7.0, 21.5, -3.0],
+        _pin: PhantomPinned,
+    });
+    let plain: &mut Record = &mut *pinned;
+    plain.readings.push(12.0);
+    println!("{:?}", plain.readings);
+}
+```
+
+1. State the rule it breaks, in prose. Do not guess an error code.
+2. Give two different repairs that compile, and their output.
+3. Say which repair preserves the pinning guarantee and which gives it up.
+
+:::details Hint
+
+Mutable dereference of a pinning pointer is conditional. What is the condition, and does
+`Record` meet it?
+
+:::
+
+:::details Solution
+
+1. **Rule.** `DerefMut` for `Pin<P>` yields `&mut Target` only when `Target: Unpin`.
+   `Record` contains `PhantomPinned`, so it is not `Unpin`, so the mutable dereference
+   cannot produce a plain `&mut Record`. Through such a reference you could move the value
+   out with `mem::replace`, which is exactly what pinning forbids.
+2. **Repairs.** Drop the opt-out, or mutate without a plain mutable reference.
+
+`src/main.rs` — repair 1, remove `PhantomPinned`:
+
+```rust
+use std::pin::Pin;
+
+struct Record {
+    readings: Vec<f64>,
+}
+
+fn main() {
+    let mut pinned = Box::pin(Record { readings: vec![7.0, 21.5, -3.0] });
+    let plain: &mut Record = &mut *pinned;
+    plain.readings.push(12.0);
+    println!("{:?}", plain.readings);
+}
+```
+
+`src/main.rs` — repair 2, interior mutability on a non-structural field:
+
+```rust
+use std::cell::RefCell;
+use std::marker::PhantomPinned;
+use std::pin::Pin;
+
+struct Record {
+    readings: RefCell<Vec<f64>>,
+    _pin: PhantomPinned,
+}
+
+fn main() {
+    let pinned = Box::pin(Record {
+        readings: RefCell::new(vec![7.0, 21.5, -3.0]),
+        _pin: PhantomPinned,
+    });
+    pinned.readings.borrow_mut().push(12.0);
+    println!("{:?}", pinned.readings.borrow());
+}
+```
+
+Both print:
+
+```text
+[7.0, 21.5, -3.0, 12.0]
+```
+
+3. Repair 2 preserves the guarantee: `Record` stays `!Unpin`, no plain `&mut Record` is ever
+   produced, and the field is mutated through a shared reference. Repair 1 gives the
+   guarantee up — legitimately, because this `Record` has no address-sensitive state and
+   never needed pinning in the first place.
+
+Notes: repair 2 is the structural-pinning choice made concrete. The `readings` field is
+declared *not* structural, so mutating it through `&Record` is consistent. What would be
+inconsistent is offering both this and a `Pin<&mut Vec<f64>>` projection to the same field.
+
+:::
+
+## Exercise 6 ★★★ — The marker that prevents nothing (debugging)
+
+This program compiles, runs, and swaps two values of a type that was supposed to be
+immovable.
+
+`src/main.rs`:
+
+```rust
+use std::marker::PhantomPinned;
+
+struct Record {
+    readings: Vec<f64>,
+    _pin: PhantomPinned,
+}
+
+fn main() {
+    let mut a = Record { readings: vec![7.0], _pin: PhantomPinned };
+    let mut b = Record { readings: vec![21.5, -3.0], _pin: PhantomPinned };
+
+    std::mem::swap(&mut a, &mut b);
+
+    println!("a {:?}", a.readings);
+    println!("b {:?}", b.readings);
+}
+```
+
+1. Predict the output.
+2. Explain why `PhantomPinned` did not prevent the swap.
+3. State what would actually prevent it, and why this particular type does not need it.
+
+:::details Hint
+
+`PhantomPinned` changes what a `Pin` allows. These values are not behind a `Pin`.
+
+:::
+
+:::details Solution
+
+Reasoning: `mem::swap` needs two plain `&mut` references. Both values are held by value in
+`main`, so those references are freely available. `PhantomPinned` removed `Unpin`, which
+restricts what you can do *through a pinning pointer* — and there is no pinning pointer
+here.
+
+1. Expected output:
+
+```text
+a [21.5, -3.0]
+b [7.0]
+```
+
+2. `PhantomPinned` is a marker, not a fence. It opts the type out of `Unpin` so that `Pin`
+   refuses to hand out `&mut Record`. Safe code that owns two `Record` values outright never
+   goes through `Pin`, so nothing stops it.
+3. What prevents it is an **API**: keep the fields private, hand out only pinning pointers,
+   and expose only methods with pinned receivers. Then a caller has no `&mut Record` to
+   swap. Exercise 7 builds exactly that.
+
+Notes: this type does not need protection at all. Its `Vec` points at a separate heap
+buffer, so moving the header is harmless — there is no self-reference to invalidate. The
+`PhantomPinned` field was speculative, and the lesson's engineering note says not to add
+one speculatively. A marker is a claim that your implementation relies on address
+stability; if it does not, the marker is noise that makes the type harder to use.
+
+:::
+
+## Exercise 7 ★★★ — An API that actually prevents moving (refactoring)
+
+Refactor the type from Exercise 6 so that a caller cannot move a value it has been given.
+
+Requirements:
+
+1. Fields are private to a module; the type is constructible only through a function
+   returning `Pin<Box<Record>>`.
+2. Reading the payload takes a pinned receiver.
+3. A mutation counter is incremented through a shared receiver, so the type stays `!Unpin`
+   while still being usable.
+4. Print the payload length, the first reading, and the counter after two bumps.
+
+Acceptance — exact output:
+
+```text
+len 3
+first 7
+bumps 2
+```
+
+Then answer: which field did you declare non-structural, and what obligation does that
+choice create?
+
+:::details Hint
+
+Privacy is module-based, so the type needs a module. `Cell` gives mutation through `&self`
+and is `Unpin`, so it does not undo the opt-out.
+
+:::
+
+:::details Solution
+
+Reasoning: the enforcement is the absence of operations, so remove the operations. Private
+fields mean a caller cannot construct or destructure a `Record`; a constructor returning
+`Pin<Box<Record>>` means the only handle a caller ever holds is a pinning pointer; pinned
+receivers mean no method hands out `&mut Record`. The counter uses `Cell` so mutation does
+not require mutable access to the whole value.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+mod record {
+    use std::cell::Cell;
+    use std::marker::PhantomPinned;
+    use std::pin::Pin;
+
+    pub struct Record {
+        readings: Vec<f64>,
+        bumps: Cell<usize>,
+        _pin: PhantomPinned,
+    }
+
+    pub fn make(readings: Vec<f64>) -> Pin<Box<Record>> {
+        Box::pin(Record { readings, bumps: Cell::new(0), _pin: PhantomPinned })
+    }
+
+    impl Record {
+        pub fn len(self: Pin<&Self>) -> usize {
+            self.readings.len()
+        }
+
+        pub fn first(self: Pin<&Self>) -> f64 {
+            self.readings[0]
+        }
+
+        pub fn bump(self: Pin<&Self>) {
+            self.bumps.set(self.bumps.get() + 1);
+        }
+
+        pub fn bumps(self: Pin<&Self>) -> usize {
+            self.bumps.get()
+        }
+    }
+}
+
+fn main() {
+    let record = record::make(vec![7.0, 21.5, -3.0]);
+    println!("len {}", record.as_ref().len());
+    println!("first {}", record.as_ref().first());
+
+    record.as_ref().bump();
+    record.as_ref().bump();
+    println!("bumps {}", record.as_ref().bumps());
+}
+```
+
+Notes:
+
+1. **Non-structural field:** `bumps`. It is mutated through a shared receiver, which is only
+   consistent because no pin is ever projected to it. The obligation is never to write code
+   assuming `bumps` is pinned — and never to offer a `Pin<&mut Cell<usize>>` projection
+   alongside this API.
+2. `readings` is treated as structural in spirit: it is never exposed as `&mut`, and no
+   method moves it out. A `take`-shaped method returning the `Vec` would break the guarantee
+   and must not exist.
+3. `Cell<usize>` is `Unpin`, so it does not undo the opt-out; `PhantomPinned` still makes
+   `Record` not `Unpin`, which is what blocks `&mut *record` in caller code.
+4. Valid variants: `RefCell<Vec<f64>>` for the payload if in-place mutation is needed;
+   a `&self` receiver instead of `Pin<&Self>` for the readers, which is equally sound and
+   slightly less explicit about the contract. What is not valid is a public field, a
+   constructor returning `Record` by value, or any method yielding `&mut Record`.
+5. A genuinely self-referential `Record` — one holding a pointer into its own payload —
+   cannot be built in safe Rust at all. That construction needs `unsafe` and belongs to
+   Part 13; this exercise builds the *API discipline* that such a type would require.
+
+:::
+
+## Exercise 8 ★★★★ — A wrapper that survives completion (integrated, open-ended)
+
+The polling contract says a future must not be polled after it returns `Ready`, and that
+the outcome if you do is unspecified. Build `Fuse<F>`, a wrapper that makes that safe.
+
+Requirements:
+
+1. `Fuse::new(inner)` stores the inner future so the wrapper is move-happy.
+2. `Output` is `Option<F::Output>`: the first completion yields `Some(value)`.
+3. Every later poll yields `Ready(None)` **without polling the inner future again`.
+4. The inner future is released when it completes.
+
+Acceptance — with an inner future that returns `Pending` once and then `Ready(25.5)`:
+
+```text
+poll 1: Pending
+poll 2: Ready(Some(25.5))
+poll 3: Ready(None)
+```
+
+Then answer: why must the fused state return `Ready(None)` rather than `Pending`, and what
+does taking the inner future buy besides compliance? Several designs are valid.
+
+:::details Hint
+
+`Option::take` moves the inner future out and leaves `None`. A `Pin<Box<F>>` field is
+always movable, so the wrapper needs no projection.
+
+:::
+
+:::details Solution
+
+Reasoning: the wrapper's state is "still running" or "finished", and `Option` encodes it
+without a separate flag. Taking the box on completion both prevents a second poll and
+drops the inner future's state promptly. Because the field is a pinned box, the wrapper is
+move-happy and ordinary field access suffices.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Pause {
+    polled: bool,
+    value: f64,
+}
+
+impl Future for Pause {
+    type Output = f64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<f64> {
+        if self.polled {
+            return Poll::Ready(self.value);
+        }
+        self.polled = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+struct Fuse<F> {
+    inner: Option<Pin<Box<F>>>,
+}
+
+impl<F> Fuse<F> {
+    fn new(inner: F) -> Fuse<F> {
+        Fuse { inner: Some(Box::pin(inner)) }
+    }
+}
+
+impl<F: Future> Future for Fuse<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<F::Output>> {
+        let slot = match self.inner.take() {
+            Some(slot) => slot,
+            None => return Poll::Ready(None),
+        };
+        let mut slot = slot;
+        match slot.as_mut().poll(cx) {
+            Poll::Ready(value) => Poll::Ready(Some(value)),
+            Poll::Pending => {
+                self.inner = Some(slot);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut fut = Box::pin(Fuse::new(Pause { polled: false, value: 25.5 }));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for attempt in 1..=3 {
+        println!("poll {attempt}: {:?}", fut.as_mut().poll(&mut cx));
+    }
+}
+```
+
+Notes:
+
+1. **`Ready(None)`, not `Pending`.** Returning `Pending` would oblige the wrapper to arrange
+   a wakeup, and there is nothing left to wake it. An executor following the contract would
+   wait forever. A fused future is *finished*, and finished means `Ready`.
+2. Taking the box buys prompt release: the inner future's stored locals — possibly a large
+   buffer held across an await — are dropped at completion rather than when the wrapper
+   is dropped.
+3. The `Option::take` shape is the same one the earlier combinator used, and for the same
+   two reasons: it moves the value out so it can be polled without borrowing the struct,
+   and leaving `None` behind is what records completion.
+4. Valid variants: a `bool` flag plus an `Option<F::Output>` holding the result for repeat
+   delivery; storing `Pin<Box<dyn Future<Output = ...>>>` to erase the type; a generic
+   `Fuse<F>` as written, which avoids dynamic dispatch. What is not valid is polling the
+   inner future after it returned `Ready`, or returning `Pending` from the fused state
+   without a wakeup.
+5. This is the shape the standard library's own fused adapters take, and the reason
+   `FusedIterator` exists as a named concept for iterators — a completed thing that stays
+   safely queryable. The async version is a wrapper, not a trait promise.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate a semantic move from a mechanical one and say which breaks a self-reference;
+- [ ] assert `Unpin` at compile time and explain why a pinning pointer always passes;
+- [ ] force a relocation and distinguish the guaranteed comparison from the observed one;
+- [ ] read a boxed-inner wrapper and explain why it needs no projection;
+- [ ] name the `DerefMut` condition and repair a rejected mutable deref two ways;
+- [ ] explain why `PhantomPinned` alone prevents nothing;
+- [ ] design an API whose privacy and pinned receivers actually prevent moving; and
+- [ ] build a wrapper that stays safe to poll after its inner future completes.

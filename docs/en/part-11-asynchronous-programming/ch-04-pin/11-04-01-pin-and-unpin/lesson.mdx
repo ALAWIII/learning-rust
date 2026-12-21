@@ -1,0 +1,759 @@
+---
+title: Pin and Unpin
+description: Why a started future cannot move — address-sensitive state, the Unpin opt-out, the three pinning doors, structural pinning, and the drop guarantee.
+page_id: 11.04.01
+location: Part 11 · Asynchronous Programming → 4 · Pin
+tier: Advanced
+Prerequisites: 11.03.01 — Executors and Wakers
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — you observe a relocation, then watch the type system forbid one
+---
+
+# Pin and Unpin
+
+Two pages ago you met a receiver you were told to take on faith: `poll` takes
+`self: Pin<&mut Self>`, and the polite thing to do was box the future and call `as_mut`.
+This is the page that pays that debt. The reason is not ceremony. An `async fn` that holds
+a reference across an await point compiles into a value that points into itself, and a
+value that points into itself breaks if you copy its bytes somewhere else. Rust's answer
+is not a garbage collector or a runtime check — it is a pointer wrapper that removes the
+operations that would move the value, plus an auto trait that says which types never
+needed the restriction in the first place.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a mechanical move is and why a self-referential value cannot survive one.
+2. State what pinning guarantees, when the guarantee starts, and when it ends.
+3. Explain `Unpin` as an auto trait evaluated on the pointee, and opt out with `PhantomPinned`.
+4. Choose between `pin!`, `Box::pin` and `Pin::new`, and justify the choice.
+5. Describe what an async function's future stores across an await, and why polling starts the hazard.
+6. Explain structural pinning and the three obligations a structurally pinned field brings.
+7. State the drop guarantee and name the operations that would violate it.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. No dependencies; everything
+here is the standard library.
+
+One deliberate restriction. Building a genuinely self-referential value requires `unsafe`,
+and so do the unchecked `Pin` constructors. Those belong to Part 13 and are named here,
+never written. Every program below is safe Rust: they demonstrate the move hazard with a
+value whose relocation is guaranteed, and they demonstrate the *prevention* through the
+type system, which is where safe code meets it.
+
+Where a program prints an address comparison, the page says which part is a guarantee and
+which part is an observation about your compiler.
+
+:::
+
+## 1. Why moving a future can break it
+
+The word "move" has been doing double duty since Part 03. A move transfers ownership, and
+the source binding stops being usable. That is the semantic half. The `pin` module's
+documentation names the other half explicitly: when it writes *move* in italics, it means
+the value has been copied **byte for byte to a new location in memory**. Mechanically that
+is the same operation as a copy; what makes it a move is the ownership transfer.
+
+Two documented facts make that dangerous:
+
+1. **All values in Rust are trivially moveable.** The address a value lives at is not
+   necessarily stable between borrows.
+2. **The compiler may move a value without running any code to notify it.** Assignment,
+   passing into a function, returning — any of these may relocate the bytes.
+
+Now put a pointer inside the value, aimed at another part of the same value. Copy the
+bytes elsewhere and the pointer still holds the old address. Nothing updated it, because
+nothing was told. That is a dangling pointer, and it is the use-after-free class from the
+very first page of the book — except the target was not freed, it was *moved*, which is
+just as fatal.
+
+Here is a relocation you can force in safe code, so the mechanical half stops being
+abstract.
+
+`src/main.rs` — Program A:
+
+```rust
+fn address_of(value: &Vec<f64>) -> usize {
+    value as *const Vec<f64> as usize
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let before = address_of(&readings);
+
+    let boxed = Box::new(readings);
+    let after = address_of(&boxed);
+
+    println!("relocated: {}", before != after);
+    println!("contents: {boxed:?}");
+}
+```
+
+Output trace — the first line is guaranteed, the second is guaranteed:
+
+```text
+relocated: true
+contents: [7.0, 21.5, -3.0]
+```
+
+`Box::new` puts the value in a fresh heap allocation, so the header's address must differ
+from the stack slot it came from. The contents are unchanged: the bytes were copied
+faithfully. If one of those bytes had been a pointer aimed at the old stack slot, it would
+now be aimed at a slot that no longer holds the value.
+
+Casting a reference to a raw pointer and then to `usize` is safe — you are only reading an
+address, never dereferencing a raw pointer. That is the one raw-pointer operation this
+page uses, and it is the same one Part 08 used to observe layouts.
+
+The standard library names the motivating case directly: a key example of self-referential
+types is **the state machines the compiler generates to implement `Future` for async
+functions**. Which is why `poll`'s receiver is pinned, and why the rest of this page exists.
+
+## 2. Mental model: address-sensitive state
+
+Most values have no address-sensitive state at all. A `Vec<f64>` is happy anywhere: its
+pointer aims at a separate heap buffer, and copying the header does not disturb that
+buffer. A future is different, and only *sometimes* — which is the subtlety.
+
+The documentation describes a lifecycle, and it is worth memorising as four stages:
+
+1. A value is created that can be freely moved around. Calling an async function returns
+   its state machine; nothing has run.
+2. An operation causes the value to depend on its own address not changing. For a future,
+   that operation is **the first `poll`**.
+3. Later uses of the safe interface rely on that stability. Subsequent polls resume through
+   references the value holds into itself.
+4. Before the value is invalidated, it is dropped, so anything relying on the address can
+   be told.
+
+```mermaid
+flowchart TB
+    A["async fn called: a future value exists, nothing has run"]
+    B["the value may still be moved freely"]
+    C["first poll: a local is borrowed across an await"]
+    D["the future now holds a reference into itself"]
+    E["later polls resume through that reference"]
+    F["a byte-for-byte move leaves the reference aimed at the old address"]
+    G["Pin removes the safe operations that could move it"]
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    D --> F
+    E --> G
+```
+
+import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx';
+
+<AnimatedSvg
+  src="/img/part-11/pin-001-move-hazard.svg"
+  alt="A future's storage is copied from address A to address B. Its internal reference is copied unchanged and still points into address A, which no longer holds the value. A pinning pointer blocks the copy."
+  duration={12}
+/>
+
+Two things about this picture are easy to get wrong, and the documentation is blunt about
+both.
+
+**Pinning is a library contract, not compiler magic.** Constructing a `Pin` does not change
+how the compiler treats the inner value. Rust still considers every value fundamentally
+moveable through assignment or `mem::replace`. What `Pin` does is *restrict the safe API*:
+you cannot get the wrapped `&mut T` out of a `Pin<&mut T>` in safe code, because through
+that reference you could move the value out. The guarantee is upheld by the absence of
+operations, not by a codegen switch.
+
+**The promise starts at pinning and ends at drop.** From the moment a pinning pointer is
+constructed, the value must remain valid at that address until its destructor is called.
+That second half is a real obligation with teeth, and §7 is about it.
+
+## 3. Unpin: the opt-out that makes Pin free
+
+If every value needed pinning, the ergonomics would be unbearable — and unnecessary,
+because most types have no address-sensitive state. `Unpin` is the auto trait that says so.
+
+The rule has one detail that trips everybody: **`Unpin` is consulted through the pointee
+type, not the pointer type.** Whether `Box` is `Unpin` has no effect on the behaviour of
+`Pin<Box<T>>`; what matters is whether `T` is `Unpin`. When the pointee is `Unpin`,
+`Pin<&mut T>` imposes no restriction beyond an ordinary `&mut T`, and `Pin<Box<T>>` behaves
+like `Box<T>`.
+
+`Unpin` is derived structurally, exactly as `Send` and `Sync` are: a type is `Unpin` when
+all of its fields are. The compiler takes the conservative stance of marking a type `Unpin`
+whenever it can, and the documentation states the consequence plainly — if a type is
+`Unpin`, it is unsound for that type's implementation to rely on pinning guarantees, *even
+when viewed through a pinning pointer*. Opting out is the implementor's job, and the tool
+is a field of type `PhantomPinned`.
+
+Here is the probe. It is the `Unpin` sibling of the `Send`/`Sync` assertion pattern from
+Part 10, written as a value-returning report so one program can show several types.
+
+`src/main.rs` — Program B:
+
+```rust
+use std::marker::{PhantomData, PhantomPinned};
+use std::pin::Pin;
+
+fn report<T>(name: &str, _witness: PhantomData<T>)
+where
+    T: Unpin + ?Sized,
+{
+    println!("{name}: Unpin {}", is_unpin::<T>());
+}
+
+fn is_unpin<T: Unpin + ?Sized>() -> bool {
+    true
+}
+struct Moveable {
+    readings: Vec<f64>,
+}
+
+struct Pinned {
+    readings: Vec<f64>,
+    _pin: PhantomPinned,
+}
+
+fn main() {
+    report::<i32>("i32", PhantomData);
+    report::<String>("String", PhantomData);
+    report::<Vec<f64>>("Vec of f64", PhantomData);
+    report::<Box<Vec<f64>>>("Box of Vec of f64", PhantomData);
+    report::<Pin<Box<Vec<f64>>>>("Pin of Box of Vec of f64", PhantomData);
+    report::<Moveable>("Moveable", PhantomData);
+    report::<Pinned>("Pinned", PhantomData);
+}
+```
+
+That program does not compile, and the reason is worth stating rather than hiding: there is
+no way on stable Rust to ask "does this type implement this trait?" as a runtime boolean.
+Specialisation is not available, so a generic function cannot branch on a bound. The
+honest probe asserts the bound at compile time, one call per type.
+
+`src/main.rs` — Program B, the version that works:
+
+```rust
+use std::marker::PhantomPinned;
+use std::pin::Pin;
+
+fn assert_unpin<T: Unpin + ?Sized>() {}
+
+struct Moveable {
+    readings: Vec<f64>,
+}
+
+struct Pinned {
+    readings: Vec<f64>,
+    _pin: PhantomPinned,
+}
+
+fn main() {
+    assert_unpin::<i32>();
+    assert_unpin::<String>();
+    assert_unpin::<Vec<f64>>();
+    assert_unpin::<Box<Vec<f64>>>();
+    assert_unpin::<Pin<Box<Vec<f64>>>>();
+    assert_unpin::<Moveable>();
+    println!("all six are Unpin");
+
+    let readings = vec![7.0, 21.5, -3.0];
+    let total: f64 = readings.iter().sum();
+    let _ = Moveable { readings };
+    let _ = Pinned { readings: vec![7.0, 21.5, -3.0], _pin: PhantomPinned };
+    println!("total {total}");
+}
+```
+
+Output trace — guaranteed:
+
+```text
+all six are Unpin
+total 25.5
+```
+
+Six calls compile, which is the assertion. Add `assert_unpin::<Pinned>()` and the program
+is rejected: `PhantomPinned` does not implement `Unpin`, structural derivation propagates
+that to `Pinned`, and the bound fails. The rule in prose, with no error code asserted: a
+generic bound the concrete type does not satisfy.
+
+Notice the fifth call. `Pin<Box<Vec<f64>>>` is itself `Unpin` — and so is `Pin<Box<T>>` for
+*any* `T`, including a `T` that is not `Unpin`. The documentation says why: the contents are
+pinned, but the pointer can be moved without moving the pinned data. That single fact is
+what made the previous page's hand-written combinator possible without `unsafe`, and it
+returns in §6.
+
+## 4. The pinning doors
+
+Three ways to obtain a pinning pointer, with different costs and different limits.
+
+| # | Door | Works for | Allocation | Can be returned |
+| --- | --- | --- | --- | --- |
+| 1 | `pin!(value)` | Any value, pinned in place locally | None | No |
+| 2 | `Box::pin(value)` | Any value, moved to the heap then pinned | One | Yes |
+| 3 | `Pin::new(&mut value)` | Only a value whose type is `Unpin` | None | Not usefully |
+
+Door 3 is what the earlier pages used for hand-written futures whose fields were all
+move-happy. It is free, and it is available precisely because the restriction would be a
+no-op for those types anyway.
+
+Door 1 is the `pin!` macro. Its documentation is precise about two things. It performs
+**local** pinning — no new heap allocation — and the accurate term is "local" rather than
+"stack", because inside an async context any local crossing an await lives in the future's
+own storage, which may be on the heap. And the resulting `Pin<&mut T>` borrows a local tied
+to that block, so **it cannot escape it**.
+
+Door 2 moves the value into a fresh allocation and pins it there. That move is safe because
+it happens *before* the value is pinned — stage 1 of the lifecycle, when moving is still
+allowed.
+
+`src/main.rs` — Program C:
+
+```rust
+use std::marker::PhantomPinned;
+use std::pin::{pin, Pin};
+
+struct Record {
+    readings: Vec<f64>,
+    _pin: PhantomPinned,
+}
+
+fn make() -> Pin<Box<Record>> {
+    Box::pin(Record { readings: vec![7.0, 21.5, -3.0], _pin: PhantomPinned })
+}
+
+fn main() {
+    let local = pin!(Record { readings: vec![7.0], _pin: PhantomPinned });
+    println!("local len {}", local.readings.len());
+    println!("local len again {}", local.readings.len());
+
+    let owned = make();
+    let moved = owned;
+    println!("after moving the box, len {}", moved.readings.len());
+    println!("first {}", moved.readings[0]);
+}
+```
+
+Output trace — guaranteed:
+
+```text
+local len 1
+local len again 1
+after moving the box, len 3
+first 7
+```
+
+Read the last two lines carefully, because they contain the distinction the whole page
+turns on. `let moved = owned;` **moved the pinning pointer**, not the pointee. The box's
+pointer was copied; the heap allocation did not budge; `Record` stayed exactly where it was
+pinned. The documentation makes this explicit: the data is pinned, but the `Pin<Box<Self>>`
+pinning it can itself still be moved — which is what lets a constructor return it.
+
+Reading through a pinning pointer needs no special method: `Deref` gives `&Record`, so
+field reads and `&self` methods work normally. It is *mutable* access that splits, and §6
+is about that.
+
+Here is door 1's limit, as code to read.
+
+Excerpt — code to read, does not compile:
+
+```rust
+fn make_local() -> Pin<&'static mut Record> {
+    let local = pin!(Record { readings: vec![7.0], _pin: PhantomPinned });
+    local
+}
+```
+
+The macro's own documentation shows this shape and its rejection: the pinned value is a
+temporary belonging to the function's block, and returning the reference would leave it
+aimed at a dropped value. The documented error code for that class is **E0716**, "temporary
+value dropped while borrowed" — quoted from the `pin!` page, not run here. The docs' advice
+is exactly the table's: pass the value around unpinned until the point of use, pin it
+locally there, and reach for `Box::pin` when you genuinely need to return a pinned value.
+
+There is a fourth door, `Box::into_pin`, which converts an existing `Box<T>` into
+`Pin<Box<T>>` **without moving the pointee**. That matters when you have already built the
+value in its final allocation and want to pin it there. It is named here as a reading
+shape; the constructor pattern above covers every case in this book.
+
+## 5. A self-referential future, concretely
+
+Now the payoff for the promise Part 03 made and Part 08 half-discharged: what a
+self-referential type actually looks like, and why the compiler generates them.
+
+Consider an async function that keeps a reference to one of its own locals across an await.
+
+Excerpt — the shape that creates a self-reference:
+
+```rust
+async fn first_total() -> f64 {
+    let readings = vec![7.0, 21.5, -3.0];
+    let first = &readings[0];
+    Pause::new().await;
+    *first + readings[1] + readings[2]
+}
+```
+
+`first` borrows from `readings`, and it is still needed after the await. Both must therefore
+live in the future's own storage. The generated value holds a vector *and a reference into
+that vector*. That is a self-referential struct — the one Part 03 said you cannot build in
+safe code by hand, and the one the compiler builds for you routinely.
+
+What the state machine holds, described rather than asserted as layout:
+
+| # | State | Stored across the suspension | Points into the future itself |
+| --- | --- | --- | --- |
+| 1 | Entered, before the first await | `readings`, `first` | Yes — `first` aims at `readings` |
+| 2 | Finished | nothing | No |
+
+The Reference states the shape and its limits together: the generated type is roughly an
+enum with one variant per await point, each holding the data needed to resume, and **the
+actual data format is unspecified**. So the table describes what must be true for
+resumption to work, not a memory layout you may rely on.
+
+Here is the whole thing running, driven by hand exactly as the previous pages did.
+
+`src/main.rs` — Program D:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+struct Pause {
+    polled: bool,
+}
+
+impl Pause {
+    fn new() -> Pause {
+        Pause { polled: false }
+    }
+}
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.polled {
+            return Poll::Ready(());
+        }
+        self.polled = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+async fn first_total() -> f64 {
+    let readings = vec![7.0, 21.5, -3.0];
+    let first = &readings[0];
+    Pause::new().await;
+    *first + readings[1] + readings[2]
+}
+
+fn main() {
+    let mut fut = Box::pin(first_total());
+    let mut cx = Context::from_waker(Waker::noop());
+
+    println!("first poll: {:?}", fut.as_mut().poll(&mut cx));
+    println!("second poll: {:?}", fut.as_mut().poll(&mut cx));
+}
+```
+
+Output trace — deterministic, one task, no concurrency:
+
+```text
+first poll: Pending
+second poll: Ready(25.5)
+```
+
+Between those two lines the future is holding a reference into itself. `Box::pin` put it in
+one allocation before it ever ran, and it stays there. That is the entire reason the second
+poll can read `*first` safely.
+
+And here is what the type system refuses, as code to read.
+
+Excerpt — code to read, does not compile:
+
+```rust
+let started = fut;
+let other = Box::new(Default::default());
+std::mem::swap(&mut *started, &mut *other);
+```
+
+The rule in prose: `mem::swap` needs `&mut` to both values, and obtaining `&mut Record` —
+or `&mut` to a generated future — from a pinning pointer is only possible when the pointee
+is `Unpin`. This one is not, so the dereference cannot produce a mutable reference and the
+call is rejected. No error code is asserted for the generated future's case, because
+whether a particular async block is `Unpin` depends on what it holds across its awaits, and
+the language does not promise the analysis.
+
+What you can rely on is the direction: `Box::pin` works for every future, `Pin::new` works
+only for a move-happy one, and the compiler is the one deciding which async futures are
+move-happy. That is why the earlier pages' house form was `Box::pin` plus `as_mut`.
+
+:::important Pinning is not a freeze on the pointer
+
+Moving a `Pin<Box<T>>` is always allowed and always safe. Moving the `T` out of it is what
+the API forbids. Every confusion about "but I thought pinned values could not move" resolves
+into that one distinction.
+
+:::
+
+## 6. Projection and structural pinning
+
+Suppose you write a future that wraps another future — a combinator. You have
+`Pin<&mut Wrapper>` and you need `Pin<&mut Inner>` to call the inner `poll`. Turning a pin
+on a struct into a pin on a field is called **projection**, and deciding which fields it
+should apply to is called **structural pinning**.
+
+The choice belongs to the type's author, and the documentation stresses that it must be
+*consistent*: if a pin is projected to a field in one place, it should very likely not be
+exposed unpinned elsewhere.
+
+Choose **not** structural, and the field is ordinary: you may hand out `&mut Field`, and
+you may implement `Unpin` for the wrapper even if the field's type is not `Unpin`. The
+obligation is that you must never write code assuming that field is pinned.
+
+Choose structural, and four obligations arrive:
+
+1. **Structural `Unpin`.** The struct may be `Unpin` only if all its structurally pinned
+   fields are. That is the default derivation; overriding it while offering a structural
+   projection is unsound.
+2. **Pinned destruction.** `Drop::drop` takes `&mut self`, but the value may have been
+   pinned, so the destructor must be written as if it took `self: Pin<&mut Self>`.
+3. **Structural notice of destruction.** The drop guarantee extends to those fields: the
+   struct's storage cannot be reused without their destructors running.
+4. **No moving out.** No operation may move data out of a structural field while the struct
+   is pinned — a `take`-shaped method returning the field's value would do exactly that.
+
+All of that is real work, and every projection operation requires `unsafe` to write. Which
+is why this book's combinators take the escape hatch instead: **store the inner future in a
+`Pin<Box<...>>`**. A pinned box is itself always `Unpin`, so the wrapper is move-happy, so
+`Pin::new` reaches its fields as ordinary mutable references, so no projection is needed.
+The previous page's two-future combinator did exactly this, and the cost was one allocation
+per inner future.
+
+The pointer types in the standard library take the same non-structural stance, which is why
+`Box<T>: Unpin` holds for every `T`. Moving a box does not move its pointee, so there is
+nothing to propagate. When you genuinely need inline storage — no allocation per layer —
+projection is the price, and the ecosystem's answer is a crate that generates it for you.
+`pin-project` is named here as that answer and never used in this book.
+
+## 7. The drop guarantee
+
+Pinning promises more than "will not be moved". The documented invariant is: from the moment
+a value is pinned, it must **remain valid at that same address until its drop handler is
+called**. The second clause is easy to skip and is what makes intrusive structures sound.
+
+Two consequences follow, and both are stated in the module documentation:
+
+1. The value must not be moved out of its location.
+2. The memory holding it must not be invalidated or repurposed before its destructor runs.
+
+So overwriting a pinned value requires dropping it first. Ordinary safe Rust does this for
+you — a stack value is dropped on scope exit, a heap value on free. The hazard appears when
+storage is reused *without* a drop. The documentation's examples: setting an `Option` that
+held a pinned value to `None` invalidates it; using `Vec::set_len` to discard elements
+invalidates them. Both are `unsafe` operations, which is where they belong.
+
+This is also why `Pin::set` is a legitimate way to assign through a pinning pointer: it runs
+the old value's destructor before installing the new one, so dependent code gets its
+notification. It is named here as a reading shape.
+
+The mirror image is worth knowing because it looks wrong at first: **leaking is fine**.
+`mem::forget` on a box means the storage is never reused, so the guarantee is never
+violated. Wasteful, not unsound — the same verdict Part 08 gave for reference cycles.
+
+And the trap: wrapping a pinned value in `ManuallyDrop` and then projecting a pin *inside*
+it can never be made safe, because the destructor is inhibited and the notification never
+happens. `ManuallyDrop` and `NonNull` are Part 13's; the reason they appear in this
+paragraph is that the drop guarantee is the rule that makes their misuse unsound rather
+than merely wrong.
+
+One last documented restriction: a type using structural pinning cannot be
+`#[repr(packed)]`, because the compiler moves fields of a packed type to drop them. Layout
+attributes are Part 13's too; the rule is recorded here because it belongs to pinning.
+
+## 8. Engineering notes
+
+**Reach for `Box::pin` first.** It works for every future, it can be returned, and its one
+allocation is rarely the cost that matters. Optimise to `pin!` when a profile says the
+allocation matters, not before.
+
+**Pin at the point of use, not at construction.** The `pin!` documentation's advice is to
+pass a value around unpinned until the place that will consume it, then pin locally. A
+value pinned too early cannot be moved into the structure that wanted it.
+
+**Do not add `PhantomPinned` speculatively.** It removes `Unpin` from your type and infects
+every type containing it, which makes the whole family harder to use. Add it when your
+implementation genuinely relies on address stability — and if it does, you are writing
+`unsafe` somewhere, which means Part 13's rules apply.
+
+**`PhantomPinned` alone prevents nothing.** It is a marker. Two values of a `!Unpin` type
+with public fields can still be swapped by safe code holding them by value. The prevention
+comes from `Pin` in your API and private fields behind it. Exercise 7 is exactly this bug.
+
+**Prefer boxed inner futures over projection.** One allocation per layer buys you a
+move-happy wrapper, ordinary field access, and no `unsafe`. Inline storage plus projection
+is the optimisation, and it needs a crate or careful hand-written invariants.
+
+**Keep the guarantee's end in mind.** If your type is ever pinned, its destructor must be
+written as though it received a pinned receiver, and its storage must not be recycled
+without a drop. Soundness must never depend on a destructor running — but pinning is the
+one place where the *absence* of a destructor is itself the soundness problem.
+
+## 9. Common misconceptions
+
+:::warning Pinning makes a value immutable
+
+It does not. Reading works through `Deref`; mutation works through `DerefMut` when the
+pointee is `Unpin`, and through interior mutability or a non-structural field otherwise.
+What is forbidden is *moving out*, not writing.
+
+:::
+
+:::warning A pinned value cannot be moved, so a Pin cannot be moved either
+
+The pinning pointer moves freely. `Pin<Box<T>>` and `Pin<&mut T>` are themselves always
+`Unpin`. Moving the pointer does not move the pointee, which is why a constructor can return
+one.
+
+:::
+
+:::warning Unpin means the value is pinned
+
+It means the opposite: the type is happy to move, so `Pin`'s restrictions cancel. `Unpin`
+is the opt-out, and almost every type you write has it automatically.
+
+:::
+
+:::warning PhantomPinned stops safe code from moving my value
+
+It does not. It removes `Unpin`, which changes what a `Pin` allows. Safe code holding two
+values of your type by value can still `mem::swap` them. The protection is your API:
+private fields, and only pinning pointers handed out.
+
+:::
+
+:::warning pin! is the cheap Box::pin, so use it everywhere
+
+It is cheaper, and it cannot escape its block. Returning a `pin!`-produced reference is
+rejected — the docs say it is unsuitable for returning values. Use it at the point of use;
+use `Box::pin` to return.
+
+:::
+
+:::warning Pinning is enforced by the compiler
+
+It is a library contract. Constructing a `Pin` changes no codegen. The enforcement is the
+absence of safe operations that would move the pointee, and `unsafe` code can break it —
+which is why the unchecked constructors carry documented invariants.
+
+:::
+
+## 10. Summary
+
+1. A mechanical move copies bytes to a new address. Rust may perform one without notifying
+   the value, so a pointer aimed inside the value becomes stale.
+2. Compiler-generated futures are self-referential when a local is borrowed across an
+   await. The first poll creates that state; before it, moving is fine.
+3. Pinning promises the value stays valid at its address from the construction of a pinning
+   pointer until its destructor is called.
+4. `Pin<Ptr>` pins the **pointee**, not the pointer. `Unpin` is consulted on the pointee and
+   cancels the restrictions; it is an auto trait derived from fields, and `PhantomPinned`
+   opts out.
+5. Three doors: `pin!` for local pinning with no allocation and no escape, `Box::pin` for an
+   owned pinning pointer you can return, `Pin::new` for a move-happy value.
+   `Box::into_pin` pins an existing box without moving the pointee.
+6. Projection turns a pin on a struct into a pin on a field. Structural fields bring
+   structural `Unpin`, pinned destruction, notice of destruction, and no moving out.
+   Boxing inner futures avoids projection entirely, at one allocation per layer.
+7. The drop guarantee forbids reusing the storage before the destructor runs. `Pin::set`
+   respects it; leaking respects it; inhibiting a destructor does not.
+8. `Pin::new_unchecked`, `get_unchecked_mut` and `map_unchecked_mut` are the `unsafe` doors,
+   named here and owned by Part 13. Nothing on this page needed them.
+
+### Self-check
+
+What exactly does pinning guarantee, and when does the guarantee begin and end?
+
+:::details Solution
+
+1. That the value remains valid at the same address in memory — not moved out, and its
+   storage not invalidated or repurposed.
+2. It begins when a pinning pointer to the value is constructed.
+3. It ends when the value's drop handler is called. Reusing the storage before that is a
+   violation.
+
+:::
+
+Why is `Pin<Box<T>>` itself `Unpin` even when `T` is not?
+
+:::details Solution
+
+1. Because moving the box moves a pointer, not the pointee. The heap allocation stays put.
+2. `Unpin` is consulted through the pointee for the *restrictions*, and the pointer's own
+   `Unpin` is a separate question.
+3. This is what lets a constructor return a `Pin<Box<T>>`, and what lets a wrapper storing
+   pinned boxes be move-happy.
+
+:::
+
+A future has been polled once and suspended. Name two operations the API forbids and one
+it still allows.
+
+:::details Solution
+
+1. Forbidden: obtaining `&mut` to the future from its pinning pointer, because the pointee
+   is not `Unpin`.
+2. Forbidden: any `mem::swap` or `mem::replace` through such a reference, which would move
+   the value out.
+3. Allowed: moving the pinning pointer itself — assigning the `Pin<Box<..>>` to another
+   binding, or returning it.
+
+:::
+
+When would you choose `pin!` over `Box::pin`, and when is `pin!` not an option?
+
+:::details Solution
+
+1. `pin!` when the value is consumed locally and you want no allocation.
+2. `Box::pin` when you must return the pinning pointer, or store it in a structure that
+   outlives the current block.
+3. `pin!` is not an option for returning: its reference borrows a block-local and cannot
+   escape.
+
+:::
+
+Your wrapper stores its inner future inline and projects a pin to it. Name three
+obligations you have just taken on.
+
+:::details Solution
+
+1. Structural `Unpin`: the wrapper may be `Unpin` only if that field's type is.
+2. Pinned destruction: write `Drop` as if it took a pinned receiver.
+3. No moving out: no `take`-shaped method may extract the field's value while pinned. A
+   fourth is notice of destruction — the field's destructor must run before the storage is
+   reused.
+
+:::
+
+Why is leaking a pinned box sound, while inhibiting its destructor is not?
+
+:::details Solution
+
+1. Leaking means the storage is never reused, so the value stays valid at its address
+   forever. The guarantee is never violated.
+2. Inhibiting the destructor while still reusing or projecting into the storage breaks the
+   promise that dependent code is notified before invalidation.
+3. The distinction is the drop guarantee's second clause, not its first.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: the `pin` module](https://doc.rust-lang.org/std/pin/index.html) — the primary source for every contract claim here: mechanical moves, the address-sensitive lifecycle, pinning as a library contract, `Unpin` through the pointee, structural pinning and its obligations, and the drop guarantee.
+2. [std: `pin!`](https://doc.rust-lang.org/std/pin/macro.pin.html) — local pinning, why "local" is more accurate than "stack", the no-escape restriction and the documented E0716 example.
+3. [std: `Pin`](https://doc.rust-lang.org/std/pin/struct.Pin.html) — the pointer wrapper's method surface, including the safe constructors and the unchecked ones named in §8.
+4. [std: `Future`](https://doc.rust-lang.org/std/future/trait.Future.html) — the pinned receiver this page exists to explain, and the polling contract around it.
+5. [The Reference: async blocks](https://doc.rust-lang.org/reference/expressions/block-expr.html) — the generated type is anonymous, its data format unspecified, and roughly one variant per await point.
+6. [std: `Box`](https://doc.rust-lang.org/std/boxed/struct.Box.html) — the owning pointer behind `Box::pin`, and why moving a box does not move its pointee.
