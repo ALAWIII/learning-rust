@@ -1,0 +1,700 @@
+---
+title: "Exercises: Async Communication"
+description: Eight exercises on channel flavours, capacity and backpressure, the disconnect rule, broadcast versus watch retention, the mutable receiver, a hanging pipeline, and replacing a lock with an actor.
+page_id: 11.06.01 · exercises
+location: Part 11 · Asynchronous Programming → 6 · Async communication
+tier: Intermediate
+Prerequisites: 11.06.01 lesson — Async Communication
+time: "~75 min"
+format: Code and prediction — every program is complete and runnable except the two labelled code to read
+---
+
+# Exercises: Async Communication
+
+Eight problems, rising difficulty: the flavour table → writing a receive loop → predicting
+backpressure versus deadlock → reading retention rules → diagnosing the mutable receiver →
+finding the hang → replacing a lock with an actor → a fan-in pipeline with a reported count.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. Every exercise needs Tokio with the `rt`, `macros`
+and `sync` features. Exercises 3 and 6 contain variants labelled code to read that would
+block forever — do not run those.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Pick the flavour (comprehension)
+
+For each job, name the flavour and give the reason.
+
+| # | Job |
+| --- | --- |
+| 1 | Several producers feed one worker that processes items in arrival order |
+| 2 | A caller asks a task for its current total and waits for the answer |
+| 3 | Every connected client must see every event, in order |
+| 4 | A shutdown flag that many tasks check, where only the newest state matters |
+| 5 | A worker's final result, produced as its last action before the task ends |
+
+:::details Hint
+
+Ask three questions each time: how many producers, how many consumers, and what must be
+retained. Job 5 has an answer that needs no channel at all.
+
+:::
+
+:::details Solution
+
+1. **`mpsc`.** Many producers, one consumer, ordered up to capacity. The bounded queue also
+   throttles the producers.
+2. **`oneshot`.** One value, once, in reply to one request. Usually carried inside an `mpsc`
+   command, as the lesson's actor does.
+3. **`broadcast`.** Every consumer receives every value, within the buffer. A slow consumer
+   is the documented failure case to read about before relying on it.
+4. **`watch`.** Latest value only, with a change notification. Intermediate states are
+   overwritten, which is exactly what a flag wants.
+5. **Neither.** The join handle already carries the task's output. The documentation makes
+   this point explicitly: a reply channel for a value the task returns as its final action
+   buys nothing.
+
+Why it matters: choosing the wrong flavour is a design bug the compiler cannot catch — a
+`watch` used as a work queue silently drops items.
+
+:::
+
+## Exercise 2 ★ — Send, receive, close (syntax)
+
+Write a complete program that creates an `mpsc` channel with capacity 4, spawns one task that
+sends `7.0`, `21.5` and `-3.0`, collects everything received into a vector, awaits the
+producer, then prints the vector and its sum.
+
+Acceptance — exact output:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+```
+
+:::details Hint
+
+The sender must be moved into the task, not cloned into it. The receiver binding needs
+`mut`. The receive loop is `while let Some(value) = rx.recv().await`.
+
+:::
+
+:::details Solution
+
+Reasoning: one producer, so arrival order is send order and no sorting is needed. Moving the
+sender into the task means it drops when the task ends, which is what makes the receive loop
+return `None`.
+
+Code:
+
+`src/main.rs` — Exercise 2 solution:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(4);
+
+    let producer = tokio::spawn(async move {
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).await.expect("receiver alive");
+        }
+    });
+
+    let mut received = Vec::new();
+    while let Some(value) = rx.recv().await {
+        received.push(value);
+    }
+    producer.await.expect("producer failed");
+
+    println!("{received:?}");
+    let mut total = 0.0;
+    for value in &received {
+        total += *value;
+    }
+    println!("total {total}");
+}
+```
+
+Notes:
+
+1. No sort is needed here, and that is a property of having one producer. Add a second and
+   the arrival order becomes unspecified — Exercise 8 handles that.
+2. Awaiting the producer after the loop is safe: the loop only ends once the sender dropped,
+   which happens as the task finishes.
+3. `Debug` on the vector keeps the trailing zero fractions, so `7.0` rather than `7`. The sum
+   prints through `Display`, giving `25.5`.
+
+:::
+
+## Exercise 3 ★★ — Backpressure or deadlock (prediction)
+
+Here are two arrangements of the same three sends and receives.
+
+`src/main.rs` — Exercise 3, arrangement 1:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(1);
+
+    let producer = tokio::spawn(async move {
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).await.expect("receiver alive");
+        }
+    });
+
+    let mut received = Vec::new();
+    while let Some(value) = rx.recv().await {
+        received.push(value);
+    }
+    producer.await.expect("producer failed");
+    println!("{received:?}");
+}
+```
+
+`src/main.rs` — Exercise 3, arrangement 2, code to read, do not run:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(1);
+
+    for value in [7.0, 21.5, -3.0] {
+        tx.send(value).await.expect("receiver alive");
+    }
+
+    let mut received = Vec::new();
+    while let Some(value) = rx.recv().await {
+        received.push(value);
+    }
+    println!("{received:?}");
+}
+```
+
+1. Predict arrangement 1's output.
+2. Explain what arrangement 2 does and why, naming the exact send that cannot complete.
+3. Give two different repairs for arrangement 2.
+
+:::details Hint
+
+Capacity 1 means one buffered value. In arrangement 2, ask who could possibly receive while
+the current task is inside `send`.
+
+:::
+
+:::details Solution
+
+Reasoning: in arrangement 1 the producer is a separate task. When its send waits, the task
+yields, the runtime runs the receiving task, a slot frees, and the producer resumes. In
+arrangement 2 both roles are in one task, so nothing can drain the buffer while the send is
+waiting.
+
+1. Arrangement 1 output — guaranteed:
+
+```text
+[7.0, 21.5, -3.0]
+```
+
+2. Arrangement 2 sends `7.0` into the empty buffer successfully. The **second** send, `21.5`,
+   finds the buffer full and waits. Nothing else runs on this task, and no other task holds a
+   receiver, so the wait never ends. The program hangs at that send having printed nothing.
+   This is a self-deadlock, not backpressure: backpressure needs a consumer that can run.
+3. Two repairs:
+   1. Move the producer into its own task, as arrangement 1 does.
+   2. Raise the capacity to at least 3 so all sends fit before any receive — which removes
+      the backpressure and is only acceptable when the item count is genuinely bounded.
+
+Notes: a third repair is to interleave sends and receives by hand, which works and is
+fragile. The structural fix is to separate the roles. The lesson's pipeline uses capacity 2
+with three values precisely to show that a waiting send is normal and safe **between tasks**.
+
+:::
+
+## Exercise 4 ★★ — Retention rules (code reading)
+
+Two programs, same three sends, receiver created before any send.
+
+`src/main.rs` — Exercise 4, program 1:
+
+```rust
+use tokio::sync::broadcast;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = broadcast::channel(8);
+    for value in [7.0, 21.5, -3.0] {
+        tx.send(value).expect("receiver alive");
+    }
+    let a = rx.recv().await.expect("value");
+    let b = rx.recv().await.expect("value");
+    let c = rx.recv().await.expect("value");
+    println!("{a} {b} {c}");
+}
+```
+
+`src/main.rs` — Exercise 4, program 2:
+
+```rust
+use tokio::sync::watch;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = watch::channel(7.0);
+    for value in [21.5, -3.0] {
+        tx.send(value).expect("receiver alive");
+    }
+    println!("{}", *rx.borrow());
+}
+```
+
+1. Predict both outputs.
+2. Explain the difference in one sentence about retention.
+3. Which one would you use for a work queue, and what would go wrong with the other?
+
+:::details Hint
+
+Program 1's buffer holds more than three values. Program 2 has no buffer at all — it has a
+current value.
+
+:::
+
+:::details Solution
+
+Reasoning: broadcast retains each value in its buffer until every receiver has read it, so
+three receives yield three values in send order. Watch retains only the newest, so a borrow
+after two sends sees the second one.
+
+1. Expected outputs:
+
+```text
+7 21.5 -3
+```
+
+```text
+-3
+```
+
+2. Broadcast keeps a buffer of values; watch keeps one current value and overwrites it.
+3. Neither is a work queue — that is `mpsc`, with one consumer. Using broadcast for work
+   would give every worker every item, duplicating the work. Using watch would silently drop
+   items whenever the producer outran the consumer, which is worse: the loss is invisible.
+
+Notes: program 2's initial value `7.0` is never observed because both sends happened before
+the borrow. A watch receiver created after a send sees the current value immediately — there
+is no notion of "missing" the earlier ones.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile.
+
+`src/main.rs` — Exercise 5 program:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(7.0).await.expect("receiver alive");
+    drop(tx);
+    let value = rx.recv().await;
+    println!("{value:?}");
+}
+```
+
+1. State the rule it breaks, in prose. Do not guess an error code.
+2. Give the repair, and its exact output.
+3. Explain why the sender binding does not need the same change.
+
+:::details Hint
+
+Receiving takes something out of the queue and advances the receiver's position. What does
+that require of the binding?
+
+:::
+
+:::details Solution
+
+1. **Rule.** Receiving mutates the receiver: it removes a value and advances its position in
+   the queue. The method therefore takes a mutable receiver, which requires the binding to be
+   declared `mut`. An immutable binding cannot be mutably borrowed.
+2. **Repair.** Declare the receiver mutable.
+
+`src/main.rs` — Exercise 5 solution:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(4);
+    tx.send(7.0).await.expect("receiver alive");
+    drop(tx);
+    let value = rx.recv().await;
+    println!("{value:?}");
+}
+```
+
+Expected output:
+
+```text
+Some(7.0)
+```
+
+3. Sending pushes into the shared queue, whose interior state is synchronised inside the
+   channel; the handle itself is not mutated, which is also why it can be cloned and shared
+   between producers. The receiver is single-consumer by design, so its position is its own
+   mutable state.
+
+Notes: the buffered value is still delivered after the sender drops — the channel drains
+before reporting completion. A second receive here would return `None`.
+
+:::
+
+## Exercise 6 ★★★ — The pipeline that never ends (debugging)
+
+:::warning Code to read — do not run
+
+The program below compiles, prints nothing, and blocks forever. Read it, find the bug, and
+explain the hang.
+
+:::
+
+`src/main.rs` — Exercise 6, code to read, do not run:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let producer_tx = tx.clone();
+
+    let producer = tokio::spawn(async move {
+        for value in [7.0, 21.5, -3.0] {
+            producer_tx.send(value).await.expect("receiver alive");
+        }
+    });
+
+    let mut total = 0.0;
+    while let Some(value) = rx.recv().await {
+        total += value;
+    }
+    producer.await.expect("producer failed");
+    println!("total {total}");
+}
+```
+
+1. Which lines print before the hang?
+2. State the broken rule.
+3. Give two repairs as fragments, and the output after either.
+
+:::details Hint
+
+Count the sender handles and ask where each one lives. The task owns one; who owns the other?
+
+:::
+
+:::details Solution
+
+Reasoning: `tx.clone()` created a second handle and the **original `tx` is still alive in
+`main`**. The producer task finishes and drops its clone, but one sender remains, so the
+channel never disconnects. The receive loop drains three values, then waits forever on a
+fourth that cannot arrive.
+
+1. **None.** The only print is after the loop, and the loop never ends. The three values are
+   received and summed silently.
+2. **Broken rule.** The receiver reports completion only once **every** sender clone has
+   dropped. The documentation states this explicitly and warns that keeping the current
+   task's handle alive leaves one sender outstanding.
+3. Two repairs:
+
+`src/main.rs` — repair 1, drop the original before the loop in Exercise 6's program:
+
+```rust
+    drop(tx);
+
+    let mut total = 0.0;
+    while let Some(value) = rx.recv().await {
+        total += value;
+    }
+```
+
+`src/main.rs` — repair 2, move the original into the task instead of cloning, replacing the
+spawn setup in Exercise 6's program:
+
+```rust
+    let producer = tokio::spawn(async move {
+        for value in [7.0, 21.5, -3.0] {
+            tx.send(value).await.expect("receiver alive");
+        }
+    });
+```
+
+Expected output after either repair:
+
+```text
+total 25.5
+```
+
+Notes:
+
+1. Repair 2 is the better habit: move rather than clone when there is only one producer, so
+   the handle's lifetime is the task's lifetime by construction.
+2. This is Part 10's classic hang unchanged. The async version is easier to write by accident
+   because `tx.clone()` reads like preparation rather than ownership.
+3. The compiler cannot help. Nothing in the types says "you must drop this", so the invariant
+   lives in your review checklist.
+
+:::
+
+## Exercise 7 ★★★ — Replace the lock with an actor (refactoring)
+
+Here is the lesson's shared-state counter.
+
+`src/main.rs` — Exercise 7 program:
+
+```rust
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let total = Arc::new(Mutex::new(0.0));
+    let mut handles = Vec::new();
+
+    for value in [7.0, 21.5, -3.0] {
+        let shared = Arc::clone(&total);
+        handles.push(tokio::spawn(async move {
+            let mut guard = shared.lock().await;
+            *guard += value;
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("task failed");
+    }
+    println!("total {}", *total.lock().await);
+}
+```
+
+Refactor so the total lives in one task and is reached only by message, with no `Arc` and no
+lock. Print the same line.
+
+Acceptance — exact output, before and after:
+
+```text
+total 25.5
+```
+
+Then answer: what did you gain, and what did you pay?
+
+:::details Hint
+
+An `mpsc` channel of commands, one of which carries a `oneshot` sender for the answer. The
+actor task owns the accumulator as a plain local.
+
+:::
+
+:::details Solution
+
+Reasoning: confining the state to one task removes the need for mutual exclusion — the task
+processes commands one at a time by construction. The reply slot makes a read possible
+without exposing the accumulator.
+
+Code:
+
+`src/main.rs` — Exercise 7 solution:
+
+```rust
+use tokio::sync::{mpsc, oneshot};
+
+enum Command {
+    Add(f64),
+    Total(oneshot::Sender<f64>),
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+
+    let actor = tokio::spawn(async move {
+        let mut total = 0.0;
+        while let Some(command) = cmd_rx.recv().await {
+            match command {
+                Command::Add(value) => total += value,
+                Command::Total(reply) => {
+                    let _ = reply.send(total);
+                }
+            }
+        }
+    });
+
+    for value in [7.0, 21.5, -3.0] {
+        cmd_tx.send(Command::Add(value)).await.expect("actor alive");
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    cmd_tx
+        .send(Command::Total(reply_tx))
+        .await
+        .expect("actor alive");
+    println!("total {}", reply_rx.await.expect("actor replied"));
+
+    drop(cmd_tx);
+    actor.await.expect("actor failed");
+}
+```
+
+Notes:
+
+1. **Gained:** no `Arc`, no lock, no guard, and no question about holding a guard across an
+   await. The accumulator is an ordinary local, testable by sending commands. Contention
+   becomes queueing, which is observable and bounded.
+2. **Paid:** one allocation per read for the reply slot, and a round trip through the queue
+   for every access. A lock read is a pointer dereference; an actor read is two messages.
+3. The `drop(cmd_tx)` is required for the same reason as Exercise 6: it is the only sender,
+   and the actor's loop ends only when it drops.
+4. Valid variants: a single `Command::AddAndReport` carrying a reply slot, halving the round
+   trips; returning the total as the actor's final output through its handle, which removes
+   the reply channel entirely — the documentation's own advice for a value produced as the
+   last action. What is not valid is sharing the accumulator back out through an `Arc` while
+   claiming the lock is gone.
+
+:::
+
+## Exercise 8 ★★★★ — Fan in, process, report (integrated, open-ended)
+
+Build a bounded fan-in pipeline.
+
+Requirements:
+
+1. One `mpsc` channel with capacity 2, and **two** producer tasks: one sends `7.0` and `21.5`,
+   the other sends `-3.0`.
+2. One processing task receives everything, doubles each value, keeps the non-negative
+   results, and reports how many it kept through a `oneshot` before finishing.
+3. `main` collects the kept values, orders them, and prints the values, the reported count and
+   the total.
+4. Nothing may hang, and the printed order must not depend on the schedule.
+
+Acceptance — exact output:
+
+```text
+[14.0, 43.0]
+count 2
+total 57
+```
+
+Then answer: is the `oneshot` actually necessary here, and what does the documentation say
+about that? Several designs are valid.
+
+:::details Hint
+
+Move both sender handles into their tasks so the channel closes. Arrival order between the
+two producers is unspecified, so sort before printing.
+
+:::
+
+:::details Solution
+
+Reasoning: two producers means arrival order is unspecified, so the processing task's vector
+order is not a contract. Sorting in `main` fixes it. Both handles are moved into tasks, so the
+channel disconnects when both finish, which ends the processing loop.
+
+Code:
+
+`src/main.rs` — Exercise 8 solution:
+
+```rust
+use tokio::sync::{mpsc, oneshot};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let first = tx.clone();
+    let second = tx;
+
+    let a = tokio::spawn(async move {
+        for value in [7.0, 21.5] {
+            first.send(value).await.expect("processor alive");
+        }
+    });
+    let b = tokio::spawn(async move {
+        second.send(-3.0).await.expect("processor alive");
+    });
+
+    let (count_tx, count_rx) = oneshot::channel();
+    let processor = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Some(value) = rx.recv().await {
+            let scaled = value * 2.0;
+            if scaled >= 0.0 {
+                kept.push(scaled);
+            }
+        }
+        let _ = count_tx.send(kept.len());
+        kept
+    });
+
+    let mut kept = processor.await.expect("processor failed");
+    a.await.expect("producer failed");
+    b.await.expect("producer failed");
+    let count = count_rx.await.expect("count reported");
+
+    kept.sort_by(|x: &f64, y: &f64| x.total_cmp(y));
+    println!("{kept:?}");
+    println!("count {count}");
+    let mut total = 0.0;
+    for value in &kept {
+        total += *value;
+    }
+    println!("total {total}");
+}
+```
+
+Notes:
+
+1. **The `oneshot` is not necessary.** The processor already returns its vector through its
+   join handle, and the count is that vector's length. The documentation makes this point
+   directly: when a task produces its result as its final action before terminating, the
+   handle can carry it instead of allocating a reply channel. The reply slot here is
+   justified only if the count were needed *before* the processor finished — which is the
+   real reason to reach for `oneshot`.
+2. Capacity 2 with three values is safe because the producers and the processor are separate
+   tasks. A producer's send may wait; the runtime runs the processor, which drains a slot.
+   Exercise 3's arrangement 2 is what happens when that separation is missing.
+3. Sorting is what makes the first line a contract. The count and the total are invariant
+   under any arrival order, so they would be safe even unsorted.
+4. Valid variants: a separate doubling stage and filtering stage, as the lesson's pipeline
+   does; returning `(Vec<f64>, usize)` through the handle and dropping the reply channel;
+   collecting into a vector of `(producer, value)` pairs and sorting by a key instead of by
+   value. What is not valid is keeping the original sender alive in `main`, or printing the
+   vector unsorted and asserting the order.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] choose a channel flavour by producer count, consumer count and retention;
+- [ ] write a receive loop that terminates because every sender was moved or dropped;
+- [ ] distinguish backpressure between tasks from self-deadlock within one task;
+- [ ] predict what broadcast and watch deliver after several sends;
+- [ ] name the mutable-receiver rule and repair the rejection;
+- [ ] find the surviving sender handle that makes a pipeline hang;
+- [ ] replace a shared lock with a message-passing actor and state the trade; and
+- [ ] fan in from two producers, order the results, and justify or remove a reply channel.

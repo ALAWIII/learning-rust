@@ -1,0 +1,748 @@
+---
+title: Async Communication
+description: Channels that yield instead of blocking — mpsc capacity and backpressure, oneshot replies, broadcast and watch, async locks, and the readings pipeline rebuilt as async stages.
+page_id: 11.06.01
+location: Part 11 · Asynchronous Programming → 6 · Async communication
+tier: Intermediate
+Prerequisites: 11.05.01 — Tokio Basics
+time: "~55 min lesson + ~75 min exercises"
+format: Code and traces — you connect stages and predict when each one ends
+---
+
+# Async Communication
+
+Part 10 gave you channels, and the three-stage pipeline you built with them was correct.
+What it cost was a thread per stage: a producer blocked on `send`, a doubler blocked on
+`recv`, a filter blocked on `recv`, and the operating system parked each one in turn. For
+three stages that is nothing. For ten thousand connections it is the cost model the first
+page of this Part was about. This page rebuilds the same coordination with tasks instead of
+threads — and the surprising part is how little changes. The queue is still a queue. The
+termination rule is still "drop the last sender". What changes is that waiting no longer
+occupies a thread.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Choose between `mpsc`, `oneshot`, `broadcast` and `watch` by producer count, consumer count and retention.
+2. Explain what the capacity argument does and why it is the backpressure knob.
+3. Predict when a receive loop ends, and diagnose the hang when it does not.
+4. Build a request/response actor with `mpsc` plus `oneshot`, and say when the handle makes the reply channel unnecessary.
+5. Distinguish broadcast's every-value delivery from watch's latest-value delivery.
+6. Use an async lock and say how its guard differs from the standard library's.
+7. Rebuild the readings pipeline as async stages with its output preserved.
+8. State what std does not provide for async iteration, and what the practical shape is instead.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. The manifest line is in §2.
+
+No timers and no racing on this page. Every wait ends because of data — a message arrives, a
+sender drops, a reply is sent — so every transcript here is deterministic by construction
+rather than by luck. The one combinator that races, and the cancellation questions it
+raises, belong to the next page.
+
+Two deliberate limits. The `Semaphore` and `Notify` types are described, not demonstrated:
+their method surfaces are re-verified where they are used. And what a broadcast receiver
+sees when it falls behind the buffer is documented on its error type and is deliberately not
+asserted here — this page's demos keep every receiver ahead.
+
+:::
+
+## 1. Why async channels
+
+The threaded pipeline works, and its shape is right: stages that own their state, connected
+by queues that transfer ownership. Nothing about that design was a compromise. What it
+costs is a thread per stage, and a thread is the expensive thing when the work is mostly
+waiting.
+
+Consider what a stage actually does. It receives — which means waiting for the previous
+stage. It computes — usually a few arithmetic operations. It sends — which means waiting if
+the next stage is behind. Two of those three steps are waiting, and in the threaded version
+each wait parks an OS thread.
+
+Async channels change exactly that. `send` and `recv` become futures: when the operation
+cannot complete, the task yields to the runtime instead of blocking the thread. Ten thousand
+idle connections can each have a receive pending, and the cost is ten thousand small stored
+states rather than ten thousand stacks.
+
+The mental shift is small but worth stating plainly. In Part 10 you asked "which thread is
+blocked here?" Now you ask "which task is suspended here, and what will wake it?" The second
+question has the same answer as the executor page: a waker, held by the channel, called when
+a message arrives or the last sender drops.
+
+Everything else you learned about channels carries over. Ownership moves through the queue.
+A single sender's values arrive in the order sent. Arrival order between different senders is
+unspecified, so you collect and sort. And the receive loop ends when every sender is gone —
+which is still the rule people forget, and still the classic hang.
+
+## 2. Mental model: await instead of block
+
+Four channel flavours, distinguished by three questions: how many producers, how many
+consumers, and what the channel keeps.
+
+| # | Flavour | Producers | Consumers | Keeps | Reach for it when |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `mpsc` | many | one | up to capacity, in order | work queues, pipelines |
+| 2 | `oneshot` | one | one | one value, once | a reply to one request |
+| 3 | `broadcast` | many | many | the recent buffer | every consumer needs every event |
+| 4 | `watch` | many | many | the latest value only | configuration, shutdown flags |
+
+Add the manifest line. Three features: the runtime, the macros, and the sync primitives.
+
+`Cargo.toml` — the `[dependencies]` section, Programs A to F:
+
+```toml
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync"] }
+```
+
+`sync` is what makes the module exist at all — the documentation states the module is
+present only with that feature enabled. No `time` feature here, because nothing on this page
+waits for a duration.
+
+Two documented properties of the whole module are worth knowing before you use any of it.
+First, **every primitive here is runtime-agnostic**: you can move them between runtime
+instances, or use them from a non-Tokio runtime. The exception is methods whose names end in
+`_timeout`, which need the Tokio timer. Second, when used on a Tokio runtime these
+primitives **participate in cooperative scheduling to avoid starvation** — the fairness the
+executor page said was your responsibility is handled for you here.
+
+## 3. mpsc: capacity, backpressure, disconnect
+
+The workhorse. The constructor takes a capacity, and that number is the design decision.
+
+`src/main.rs` — Program A:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let second = tx.clone();
+
+    let a = tokio::spawn(async move {
+        for value in [7.0, 21.5] {
+            tx.send(value).await.expect("receiver alive");
+        }
+    });
+    let b = tokio::spawn(async move {
+        second.send(-3.0).await.expect("receiver alive");
+    });
+
+    let mut received = Vec::new();
+    while let Some(value) = rx.recv().await {
+        received.push(value);
+    }
+    a.await.expect("producer failed");
+    b.await.expect("producer failed");
+
+    received.sort_by(|x: &f64, y: &f64| x.total_cmp(y));
+    println!("{received:?}");
+    let mut total = 0.0;
+    for value in &received {
+        total += *value;
+    }
+    println!("total {total}");
+}
+```
+
+Output trace — Program A, guaranteed. The arrival order between the two producers is
+unspecified; sorting is what makes the printed order a contract:
+
+```text
+[-3.0, 7.0, 21.5]
+total 25.5
+```
+
+Five things to read off this:
+
+1. **`send` is async and fallible.** It awaits, and it returns a `Result` — the failure case
+   is a receiver that has gone away. `recv` is async and returns `Option`, with `None` meaning
+   the channel is finished.
+2. **The capacity is the backpressure knob.** The documentation is direct about it: setting
+   it properly is key to robust programs, because the capacity plays a critical part in
+   handling back pressure. When the buffer is full, `send` waits — which throttles the
+   producer to the consumer's pace without blocking a thread.
+3. **The receiver needs `mut`.** Receiving changes the receiver's own state, so the binding
+   must be mutable. The sender does not.
+4. **Cloning the sender is how you fan in.** Each producer owns its own handle.
+5. **Moving the handles into tasks is what closes the channel.** Both `tx` and `second` were
+   moved, so both drop when their tasks end. That is why the receive loop terminates. The
+   documentation warns about exactly this: the receiver returns `None` only once **all**
+   sender clones drop, and if the handle owned by the current task is not dropped, one
+   sender is always outstanding.
+
+That last point is the whole difference between a pipeline that finishes and one that hangs.
+In Part 10 the fix was an explicit `drop(tx)`. Here, moving the handle into a spawned task
+does it for you — but only if you actually moved it rather than cloning into the task and
+keeping the original.
+
+Note what is *not* here: an unbounded constructor. Tokio's `channel` takes a capacity and is
+bounded, so the backpressure std puts behind a separate constructor is the default here.
+
+## 4. oneshot: request and response
+
+A one-value channel, sent once. On its own it is a reply slot; combined with `mpsc` it becomes
+a way to share state without a lock.
+
+The pattern the documentation recommends: spawn one task to own a resource, and talk to it
+by message. Each command carries a `oneshot` sender for its answer.
+
+`src/main.rs` — Program B:
+
+```rust
+use tokio::sync::{mpsc, oneshot};
+
+enum Command {
+    Add(f64),
+    Total(oneshot::Sender<f64>),
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+
+    let actor = tokio::spawn(async move {
+        let mut total = 0.0;
+        while let Some(command) = cmd_rx.recv().await {
+            match command {
+                Command::Add(value) => total += value,
+                Command::Total(reply) => {
+                    let _ = reply.send(total);
+                }
+            }
+        }
+    });
+
+    for value in [7.0, 21.5, -3.0] {
+        cmd_tx.send(Command::Add(value)).await.expect("actor alive");
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    cmd_tx
+        .send(Command::Total(reply_tx))
+        .await
+        .expect("actor alive");
+    let total = reply_rx.await.expect("actor replied");
+    println!("total {total}");
+
+    drop(cmd_tx);
+    actor.await.expect("actor failed");
+}
+```
+
+Output trace — Program B, guaranteed:
+
+```text
+total 25.5
+```
+
+The ordering is forced by data, not by scheduling. Commands arrive in the order this one
+client sent them, so the three additions are applied before the total is read. The reply is
+a handshake: `reply_rx.await` cannot complete until the actor has processed the `Total`
+command.
+
+Three API details, all from the documented examples:
+
+1. **`oneshot`'s `send` is not async.** It takes the value and returns a `Result` immediately.
+   There is nothing to wait for — the slot is either free or the receiver is gone.
+2. **The receiver is itself a future.** You write `reply_rx.await`, not `reply_rx.recv().await`.
+3. **`let _ =` on the reply send is deliberate.** A send fails only if the receiver has been
+   dropped, which means the requester gave up. An actor must not panic because a client
+   stopped caring.
+
+The architectural point is larger than the API. **The total lives in one task, and nothing
+else can touch it.** No `Arc`, no lock, no `Send` bound on a guard. Message passing replaced
+shared state, exactly as Part 10's channels did — and here it costs no thread.
+
+One documented caveat worth internalising before you reach for a reply channel: if the task
+produces its result as its final action before terminating, the `JoinHandle` already carries
+that value, and the `oneshot` allocation buys nothing. Exercise 8 makes you notice this.
+
+## 5. broadcast and watch
+
+Two flavours for many consumers, with opposite retention rules.
+
+`broadcast` keeps a buffer and delivers **every** value to **every** receiver. Receivers are
+created from the sender by subscribing.
+
+`src/main.rs` — Program C:
+
+```rust
+use tokio::sync::broadcast;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, mut first) = broadcast::channel(8);
+    let mut second = tx.subscribe();
+
+    tx.send(7.0).expect("receivers alive");
+    tx.send(21.5).expect("receivers alive");
+
+    let a = first.recv().await.expect("first value");
+    let b = first.recv().await.expect("second value");
+    let c = second.recv().await.expect("first value");
+    let d = second.recv().await.expect("second value");
+
+    println!("first {a} {b}");
+    println!("second {c} {d}");
+}
+```
+
+Output trace — Program C, guaranteed. Both receivers existed before any send, and the buffer
+holds more than the two messages, so neither falls behind:
+
+```text
+first 7 21.5
+second 7 21.5
+```
+
+`watch` keeps only the newest value. The documentation describes it as similar to a broadcast
+channel with capacity one, and is explicit that consumers are notified of changes but there
+is **no guarantee they see all values**.
+
+`src/main.rs` — Program D:
+
+```rust
+use tokio::sync::watch;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = watch::channel(7.0);
+    println!("initial {}", *rx.borrow());
+
+    tx.send(21.5).expect("receiver alive");
+    println!("latest {}", *rx.borrow());
+
+    tx.send(-3.0).expect("receiver alive");
+    println!("latest again {}", *rx.borrow());
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let watcher = tokio::spawn(async move {
+        for _ in 0..4 {
+            if *stop_rx.borrow_and_update() {
+                return "stopped";
+            }
+            let _ = stop_rx.changed().await;
+        }
+        "gave up"
+    });
+    stop_tx.send(true).expect("watcher alive");
+    println!("{}", watcher.await.expect("watcher failed"));
+}
+```
+
+Output trace — Program D, guaranteed:
+
+```text
+initial 7
+latest 21.5
+latest again -3
+stopped
+```
+
+Read the first three lines as the retention rule made visible. Nothing consumed `21.5`; it
+was simply replaced. A watch channel is not a queue — it is a shared cell with a change
+notification, which is why it suits configuration and shutdown flags rather than work items.
+
+The second half is the shutdown shape. `borrow_and_update` reads the value and marks it seen;
+`changed` waits for something newer. The loop is bounded so it terminates even if the signal
+never arrives, and the result is `stopped` either way: whether the watcher runs before or
+after the send, it observes `true` on its first or second look.
+
+| # | Question | `broadcast` | `watch` |
+| --- | --- | --- | --- |
+| 1 | What a slow consumer sees | the buffered values it has not read | only the newest value |
+| 2 | How you add a consumer | subscribe on the sender | clone the receiver |
+| 3 | Reading | receive, asynchronously | borrow the current value |
+| 4 | Waiting for news | receive | `changed` |
+| 5 | Fits | event fan-out | configuration, shutdown |
+
+## 6. Async state: locks and permits
+
+Channels avoid shared state. Sometimes you genuinely need it, and the module provides
+async counterparts of Part 10's primitives.
+
+`src/main.rs` — Program E:
+
+```rust
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let total = Arc::new(Mutex::new(0.0));
+    let mut handles = Vec::new();
+
+    for value in [7.0, 21.5, -3.0] {
+        let shared = Arc::clone(&total);
+        handles.push(tokio::spawn(async move {
+            let mut guard = shared.lock().await;
+            *guard += value;
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("task failed");
+    }
+    println!("total {}", *total.lock().await);
+}
+```
+
+Output trace — Program E, guaranteed. The sum is collected after every handle is awaited, and
+these three values add exactly in any order:
+
+```text
+total 25.5
+```
+
+The shape is Part 10's `Arc<Mutex<T>>` with two differences. `lock` is async, so a task waiting
+for the lock yields rather than blocking its worker. And the guard is `Send` — the
+documentation states it can be held across any `.await` point for exactly that reason. That
+is the opposite of the standard library's guard, and it is the centre of the hazard the page
+after next owns.
+
+The rest of the state family, with the roles the documentation gives them:
+
+| # | Type | Role |
+| --- | --- | --- |
+| 1 | `Mutex` | mutual exclusion; one accessor at a time |
+| 2 | `RwLock` | many readers or one exclusive writer |
+| 3 | `Semaphore` | a permit budget limiting how much concurrency runs |
+| 4 | `Notify` | wake a task without sending any data |
+| 5 | `Barrier` | rendezvous: several tasks wait until all arrive |
+| 6 | `OnceCell`, `SetOnce` | write-once cells |
+
+Rows 3 and 4 are the two you will reach for most after `Mutex`. A semaphore is how you bound
+"at most N of these at once" without inventing a queue; `Notify` is the async counterpart of
+a signal with no payload. Both are described here and demonstrated where they are used, with
+their method surfaces re-verified there.
+
+The fallible doors that the documentation names explicitly are `Mutex::try_lock`,
+`RwLock::try_read` and `RwLock::try_write` — the non-waiting attempts that report contention
+as a value, exactly as Part 10's did — and the semaphore's `acquire` and `try_acquire`.
+
+:::important An async lock is not a faster lock
+
+It is a lock that waits without occupying a thread. If your critical section is short and
+uncontended, the standard library's mutex is cheaper and simpler. Reach for the async one
+when a task must hold the lock across an await, or when contention would otherwise park a
+worker. And prefer Program B's actor when you can: no lock at all beats any lock.
+
+:::
+
+## 7. Upgrading the readings pipeline
+
+Now the promised upgrade. Part 10's pipeline was producer → doubler → filter → collect over
+bounded std channels, one thread per stage. Here is the mapping.
+
+| # | Threaded stage | Async stage | What changes |
+| --- | --- | --- | --- |
+| 1 | a bounded std channel | `mpsc::channel(n)` | capacity is required, not optional |
+| 2 | `send(v)` blocks the thread | `send(v).await` yields the task | backpressure without a parked thread |
+| 3 | `recv()` blocks the thread | `recv().await` yields the task | waiting without a parked thread |
+| 4 | one thread per stage, joined | one task per stage, handles awaited | all stages on one worker thread |
+| 5 | drop the last sender to end the cascade | unchanged | same termination rule |
+| 6 | `[14.0, 43.0]`, count 2, total 57 | unchanged | the contract is preserved |
+
+Row 6 is the point of the exercise. The upgrade changes when the work happens, not what it
+computes.
+
+`src/main.rs` — Program F:
+
+```rust
+use tokio::sync::mpsc;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (raw_tx, mut raw_rx) = mpsc::channel(2);
+    let (scaled_tx, mut scaled_rx) = mpsc::channel(2);
+    let (kept_tx, mut kept_rx) = mpsc::channel(2);
+
+    let producer = tokio::spawn(async move {
+        for value in [7.0, 21.5, -3.0] {
+            raw_tx.send(value).await.expect("doubler alive");
+        }
+    });
+
+    let doubler = tokio::spawn(async move {
+        while let Some(value) = raw_rx.recv().await {
+            scaled_tx.send(value * 2.0).await.expect("filter alive");
+        }
+    });
+
+    let filter = tokio::spawn(async move {
+        while let Some(value) = scaled_rx.recv().await {
+            if value >= 0.0 {
+                kept_tx.send(value).await.expect("collector alive");
+            }
+        }
+    });
+
+    let collector = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Some(value) = kept_rx.recv().await {
+            kept.push(value);
+        }
+        kept
+    });
+
+    let kept = collector.await.expect("collector failed");
+    producer.await.expect("producer failed");
+    doubler.await.expect("doubler failed");
+    filter.await.expect("filter failed");
+
+    println!("{kept:?}");
+    println!("count {}", kept.len());
+    let mut total = 0.0;
+    for value in &kept {
+        total += *value;
+    }
+    println!("total {total}");
+}
+```
+
+Output trace — Program F, guaranteed. One producer, ordered queues, and each stage's sender
+moved into its own task:
+
+```text
+[14.0, 43.0]
+count 2
+total 57
+```
+
+The termination argument is the same cascade as Part 10, one link at a time. The producer
+ends after three sends, dropping `raw_tx`. The doubler's receive then returns `None`, so it
+ends, dropping `scaled_tx`. The filter's receive returns `None`, so it ends, dropping
+`kept_tx`. The collector's receive returns `None`, so it returns its vector. Every stage
+terminates because the one before it did.
+
+Capacity 2 with three values is deliberate. The producer's third send may wait — and that is
+backpressure working, not a deadlock, because the doubler is a separate task that the runtime
+can run. Put the producer and the consumer in the *same* task and the same code hangs: the
+send would wait for a receive that cannot happen until the send returns. Exercise 3 is
+exactly that distinction.
+
+## 8. Streams: what std does not have
+
+You have now written the practical shape of async iteration four times:
+
+Excerpt — the async receive loop, from Program A:
+
+```rust
+while let Some(value) = rx.recv().await {
+    received.push(value);
+}
+```
+
+Compare it with the iterator protocol you already know:
+
+| # | Question | Iterator | Async receiver loop |
+| --- | --- | --- | --- |
+| 1 | How you ask for the next item | `next()` | `recv().await` |
+| 2 | What comes back | `Option<Item>` | `Option<Item>` |
+| 3 | How it ends | `None` | `None`, once every sender drops |
+| 4 | Can asking suspend the caller | no | yes, at the await |
+| 5 | Is the protocol in std | yes, `Iterator` | no trait; the loop is the shape |
+
+Row 5 is the honest state of things. **The standard library has no stable async-iterator
+trait.** The `future` module provides `Future`, `IntoFuture` and the polling vocabulary; an
+async counterpart of `Iterator` is not among them. The Async Book names async iterators as
+one of the rough edges you are likely to meet, and Tokio's own documentation explains that
+its stream utilities moved out into a separate crate.
+
+So the ecosystem fills the gap, and the names are worth knowing as reading shapes:
+`tokio-stream` and `futures` both provide a `Stream` trait and an extension trait of
+combinators; `async-stream` provides a way to write one with generator-like syntax. None is
+used in this book, and no version is asserted here.
+
+What is *not* available is syntax. `for` does not accept an async source, and the language's
+generator machinery is still unstable, so there is no `for await` to reach for. The receive
+loop above is not a workaround — it is the idiom, and it composes with everything else on
+this page. When you need adaptors over an async source, that is what the ecosystem crates
+are for.
+
+## 9. Engineering notes
+
+**Set the capacity deliberately.** It is the backpressure knob, and the documentation says so
+plainly. A queue sized "large enough to never block" is a queue that can absorb unbounded
+memory when a consumer stalls. Start small — the pipeline above uses two — and raise it with
+a reason.
+
+**Own the termination.** Every receive loop ends because all senders dropped. Move handles
+into the tasks that use them, or drop the original explicitly. The hang from keeping one
+alive is not detectable by the compiler and is the most common async pipeline bug.
+
+**Prefer an actor to a lock.** Program B's total is confined to one task. No `Arc`, no guard,
+no question about holding a lock across an await. Reach for shared state when the access
+pattern genuinely needs it, not by default.
+
+**Use the handle when it already carries the answer.** The documentation makes this point
+directly: a task that produces its result as its final action can hand it back through its
+join handle, and a reply channel for that value is wasted allocation.
+
+**Collect, then order.** Arrival order between producers is unspecified. Sorting before
+printing is what turns a schedule-dependent transcript into a contract — the same discipline
+as every concurrent page before this one.
+
+**These primitives are runtime-agnostic, except the timed doors.** That is documented, and it
+matters for library code: a sync primitive from this module does not commit your callers to
+Tokio, while a `_timeout` method does.
+
+## 10. Common misconceptions
+
+:::warning Async channels are just faster channels
+
+They are channels that wait without occupying a thread. The queue semantics, the ownership
+transfer and the ordering rules are the same. What you save is the thread per waiting stage.
+
+:::
+
+:::warning The capacity is a performance hint
+
+It is a correctness and memory decision. When the buffer is full, `send` waits. That is
+backpressure, and it is the mechanism that stops a fast producer from exhausting memory.
+
+:::
+
+:::warning A receive loop ends when the producer finishes
+
+It ends when every sender clone has dropped. A task finishing drops the handles it owns; a
+handle still sitting in the caller keeps the channel open, and the loop waits forever.
+
+:::
+
+:::warning watch is a queue with capacity one
+
+It is a shared cell with a change notification. Intermediate values are overwritten, not
+buffered, and the documentation says consumers are not guaranteed to see all values. Use
+broadcast when every value matters.
+
+:::
+
+:::warning broadcast delivers to everyone regardless of pace
+
+Each consumer receives each value while it keeps up. The buffer is bounded, so a receiver
+that falls behind is in a documented failure case — read the error type before relying on
+broadcast for lossless delivery.
+
+:::
+
+:::warning An async mutex is always the right mutex here
+
+If the critical section is short and never spans an await, the standard library's is simpler
+and cheaper. The async one earns its cost when a task would otherwise park a worker, or when
+the guard must cross an await.
+
+:::
+
+:::warning There is a for-await loop
+
+There is not, on stable. The idiom is `while let Some(x) = rx.recv().await`, and the
+async-iterator trait lives in ecosystem crates rather than std.
+
+:::
+
+## 11. Summary
+
+1. Async channels keep Part 10's semantics and change what waiting costs: a suspended task
+   instead of a parked thread.
+2. Four flavours by shape: `mpsc` many-to-one ordered queue, `oneshot` one reply,
+   `broadcast` every value to every consumer, `watch` the latest value only.
+3. `mpsc::channel(n)` is bounded. The capacity is the backpressure knob; `send` awaits and is
+   fallible, `recv` awaits and returns `Option`, and the receiver binding must be mutable.
+4. A receive loop ends when every sender clone drops. Moving handles into tasks achieves
+   that; keeping one alive is the classic hang.
+5. `mpsc` plus `oneshot` builds an actor: state confined to one task, reached by message, with
+   a reply slot per request. No lock, no shared guard.
+6. `broadcast` subscribes receivers from the sender; `watch` borrows the current value and
+   waits for change with `changed`. Retention is the difference.
+7. Async locks wait without blocking a worker, and their guards are `Send` — the opposite of
+   the standard library's, which is the next page's hazard but one.
+8. std has no stable async-iterator trait. The receive loop is the practical shape;
+   `tokio-stream`, `futures` and `async-stream` are the ecosystem doors.
+
+### Self-check
+
+Which flavour for each: a work queue, a reply to one request, an event log every consumer
+must see in full, a shutdown flag?
+
+:::details Solution
+
+1. Work queue: `mpsc` — many producers, one consumer, ordered, bounded.
+2. Reply: `oneshot` — one value, once.
+3. Event log: `broadcast` — every consumer receives every value, within the buffer.
+4. Shutdown flag: `watch` — only the newest value matters, and consumers wait for change.
+
+:::
+
+Your producer sends faster than the consumer receives, with capacity 2. What happens, and
+why is that desirable?
+
+:::details Solution
+
+1. The buffer fills, and the producer's `send` waits.
+2. The waiting task yields, so the runtime runs the consumer, which drains a slot and wakes
+   the producer.
+3. Desirable because memory stays bounded: the producer is throttled to the consumer's pace
+   instead of allocating an unbounded queue.
+
+:::
+
+A receive loop never ends. Name the first thing to check and the fix.
+
+:::details Solution
+
+1. Check for a sender handle that is still alive — usually the original, kept in the caller
+   after cloning into a task.
+2. The channel closes only when every sender clone has dropped.
+3. Fix by moving the original into a task, or dropping it explicitly before the loop.
+
+:::
+
+Why does Program B need no lock, and what does it give up?
+
+:::details Solution
+
+1. The total lives inside one task, and every access is a message that task processes in
+   order. Nothing else can touch it.
+2. No `Arc`, no guard, and no question about holding a lock across an await.
+3. It gives up direct access: every read is a round trip through a queue and a reply, which
+   costs latency and one allocation per request.
+
+:::
+
+A watch channel receives three sends before anyone reads. What does the reader see?
+
+:::details Solution
+
+1. Only the last value. Intermediate values are overwritten, not queued.
+2. The documentation states consumers are notified of changes but are not guaranteed to see
+   all values.
+3. If every value matters, that is broadcast, not watch.
+
+:::
+
+Name two differences between the standard library's mutex guard and this module's.
+
+:::details Solution
+
+1. Acquiring: the async `lock` awaits and yields the task; the standard one blocks the
+   thread.
+2. Sending: this module's guard is `Send` and is documented as holdable across an await; the
+   standard guard is not `Send`.
+3. The second difference is what makes the hazard two pages away possible to write at all.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Tokio: `sync`](https://docs.rs/tokio/latest/tokio/sync/index.html) — the primary source for every flavour's semantics, the capacity-and-backpressure guidance, the drop-all-senders rule, the actor pattern, runtime-agnosticism and cooperative scheduling.
+2. [Tokio: `sync::mpsc`](https://docs.rs/tokio/latest/tokio/sync/mpsc/index.html) — the bounded queue's method surface.
+3. [Tokio: `sync::oneshot`](https://docs.rs/tokio/latest/tokio/sync/oneshot/index.html) — the single-value channel and its awaitable receiver.
+4. [Tokio: `sync::watch`](https://docs.rs/tokio/latest/tokio/sync/watch/index.html) — latest-value retention, borrowing and change notification.
+5. [Tokio: `task`](https://docs.rs/tokio/latest/tokio/task/index.html) — spawning, join handles, and why a handle can carry the result a reply channel would otherwise duplicate.
+6. [std: the `future` module](https://doc.rust-lang.org/std/future/index.html) — what std does provide for async, and the absence of an async-iterator trait.
