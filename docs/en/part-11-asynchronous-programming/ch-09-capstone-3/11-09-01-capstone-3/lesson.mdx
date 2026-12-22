@@ -1,0 +1,1114 @@
+---
+title: Capstone 3
+description: An async TCP service serving the C1/C2 analyzer contract over a counted-line protocol, with a bounded HTTP subset, connection budget, idle timeout, graceful shutdown, and a deterministic loopback demo.
+page_id: 11.09.01
+location: Part 11 · Asynchronous Programming → 9 · Capstone 3
+tier: Advanced
+Prerequisites: 11.08.01 — Async Traits and Pitfalls
+time: "~90 min lesson + ~110 min exercises"
+format: Multi-file workspace — every file printed inline; you run a loopback demo and tests
+---
+
+# Capstone 3
+
+Capstone 1 built the analyzer. Capstone 2 made it concurrent and left a `Fetch` seam where a
+network client would slot in. This capstone puts the analyzer behind a network server: an
+async TCP service that accepts connections, fetches documents through the async `Fetch`
+seam, and returns the same report text and JSON summary byte-for-byte. The concurrency is
+now tasks instead of threads; the waiting is async; the core computation is still ordinary
+synchronous Rust. The HTTP half is a deliberately bounded teaching subset, not a framework
+and not a complete protocol implementation.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Assemble a two-crate async workspace: `c3-core` for the contract, `c3-server` for the service.
+2. Preserve the C1/C2 report contract while changing the execution model to async tasks.
+3. Design a counted-line protocol over TCP and explain why framing is necessary.
+4. Bound concurrency with a semaphore, bound idle reads with a timeout, and shut down gracefully.
+5. Consume the async `Fetch` seam without changing the fixture or absence rule.
+6. Write a deterministic loopback demo and integration tests that need no second terminal.
+7. Explain what the hand-written HTTP subset does and deliberately does not do.
+
+:::note What you will run
+
+Every file in the workspace is printed inline. Type them into your own project and run the
+demo with `cargo run` — that is the only run reminder on this page. The tests are the
+single test reminder: `cargo test`. No other command is a step.
+
+The default binary runs a loopback demo: it binds an ephemeral port, spawns the server,
+connects a client in the same process, prints the canonical report and summary, shuts down,
+and exits. The optional `--serve` mode is bounded by a teaching timeout so no program here
+hangs indefinitely. A production server would use a signal or a supervisor instead.
+
+:::
+
+## 1. What we are building
+
+The service has one job: serve the analyzer contract over a socket. The contract is the
+same one Capstone 1 and Capstone 2 preserved:
+
+1. The fixture has nine lines: seven valid entries, one blank line skipped silently, and one
+   malformed non-blank line reported with its 1-based line number.
+2. The text report is twelve lines: entry count, failure count, each failure, level counts in
+   severity order, service counts sorted by name.
+3. The JSON summary is `{"entries":7,"failures":1}`.
+4. Every printed message is unchanged: `empty line`, `expected: TIMESTAMP LEVEL SERVICE MESSAGE`,
+   `unknown level`, `entries {n}`, `failures {n}`, `line {n}: {msg}`, `level {TAG} {n}`,
+   `service {name} {n}`.
+
+What changes is the shell. Capstone 1 was a CLI. Capstone 2 was a concurrent pipeline with a
+local `Fetch` seam. Capstone 3 is an async service: one task per connection, a bounded
+connection budget, an idle timeout, and a shutdown signal. The core still computes; the
+server only waits and orchestrates.
+
+The HTTP half is bounded honestly. The same port recognises a `GET` request line and serves
+a tiny HTTP/1.1 subset: `/report` and `/summary`. It is a teaching subset, not an HTTP
+implementation. Real HTTP frameworks belong to the specialization track.
+
+## 2. Architecture
+
+The diagram shows the pieces and the direction of dependency. The server depends on the
+core; the core does not depend on Tokio. The async `Fetch` seam is in the core, implemented
+by a local fixture; a real client would slot in later without changing the report contract.
+
+Diagram — service architecture:
+
+```mermaid
+flowchart TB
+    C["client: loopback demo or test"]
+    L["TcpListener: accept loop"]
+    S["Semaphore: connection budget"]
+    T["per-connection task"]
+    P["protocol dispatch: line or HTTP subset"]
+    F["async Fetch seam: LocalFetch"]
+    R["c3-core: Report, render_text, render_json"]
+    W["watch: graceful shutdown"]
+    C --> L
+    L --> S
+    S --> T
+    T --> P
+    P --> F
+    F --> R
+    W --> L
+```
+
+Two boundaries are load-bearing:
+
+1. **Core versus shell.** `c3-core` parses, counts and renders. It has no socket, no runtime,
+   no subscriber. `c3-server` owns the listener, the tasks, the timeout and the shutdown.
+2. **Fixture versus network.** `LocalFetch` implements the async `Fetch` trait over a local
+   fixture. The server does not know whether a document came from memory or a socket; the
+   seam is the same one Capstone 2 left open.
+
+## 3. The workspace and the core contract
+
+The workspace mirrors Capstone 1 and Capstone 2: a virtual root, a core library, and a
+server package. The server package has both a library and a binary so integration tests can
+call the server functions directly.
+
+File tree — `c3-service/`:
+
+```sh
+c3-service/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── c3-core/
+│   ├── Cargo.toml
+│   └── src/
+│       └── lib.rs
+└── c3-server/
+    ├── Cargo.toml
+    ├── src/
+    │   ├── lib.rs
+    │   └── main.rs
+    └── tests/
+        └── service.rs
+```
+
+`c3-service/Cargo.toml`:
+
+```toml
+[workspace]
+members = ["c3-core", "c3-server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[workspace.dependencies]
+tokio = { version = "1" }
+```
+
+`c3-service/rust-toolchain.toml`:
+
+```toml
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+```
+
+`c3-service/c3-core/Cargo.toml`:
+
+```toml
+[package]
+name = "c3-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+```
+
+`c3-service/c3-server/Cargo.toml`:
+
+```toml
+[package]
+name = "c3-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+c3-core = { path = "../c3-core" }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util", "sync"] }
+```
+
+The core is the analyzer contract, reprinted self-contained. It also carries the async
+`Fetch` seam. The fixture timestamps are teaching values; reconcile them against the
+author's carried C1/C2 fixture if they differ.
+
+`c3-service/c3-core/src/lib.rs` — part 1 of 2:
+
+```rust
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [
+        Level::Trace,
+        Level::Debug,
+        Level::Info,
+        Level::Warn,
+        Level::Error,
+    ];
+
+    pub fn parse(text: &str) -> Option<Level> {
+        match text {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Level::Trace => "TRACE",
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    EmptyLine,
+    Shape,
+    UnknownLevel,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            ParseError::EmptyLine => "empty line",
+            ParseError::Shape => "expected: TIMESTAMP LEVEL SERVICE MESSAGE",
+            ParseError::UnknownLevel => "unknown level",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub line: usize,
+    pub level: Level,
+    pub service: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub line: usize,
+    pub message: String,
+}
+
+pub fn parse_entry(line: &str, number: usize) -> Result<Entry, ParseError> {
+    if line.trim().is_empty() {
+        return Err(ParseError::EmptyLine);
+    }
+    let mut parts = line.splitn(4, char::is_whitespace);
+    let timestamp = parts.next().ok_or(ParseError::Shape)?;
+    let level = parts.next().ok_or(ParseError::Shape)?;
+    let service = parts.next().ok_or(ParseError::Shape)?;
+    let message = parts.next().ok_or(ParseError::Shape)?;
+    if timestamp.is_empty() || service.is_empty() || message.is_empty() {
+        return Err(ParseError::Shape);
+    }
+    let level = Level::parse(level).ok_or(ParseError::UnknownLevel)?;
+    Ok(Entry {
+        line: number,
+        level,
+        service: service.to_string(),
+        message: message.to_string(),
+    })
+}
+
+pub const FIXTURE: &str = "00:00:01 TRACE auth starting
+00:00:02 DEBUG cache warm
+00:00:03 INFO auth ready
+00:00:04 WARN disk slow
+00:00:05 ERROR cache miss
+00:00:06 INFO db ready
+
+00:00:08 BOGUS db bad
+00:00:09 WARN disk slow
+";
+```
+
+`c3-service/c3-core/src/lib.rs` — part 2 of 2, appended:
+
+```rust
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub failures: Vec<Failure>,
+}
+
+impl Report {
+    pub fn analyze(text: &str) -> Report {
+        let mut entries = Vec::new();
+        let mut failures = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let number = index + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            match parse_entry(line, number) {
+                Ok(entry) => entries.push(entry),
+                Err(error) => failures.push(Failure {
+                    line: number,
+                    message: error.to_string(),
+                }),
+            }
+        }
+        Report { entries, failures }
+    }
+
+    pub fn level_counts(&self) -> Vec<(Level, usize)> {
+        let mut counts = [0usize; 5];
+        for entry in &self.entries {
+            counts[entry.level as usize] += 1;
+        }
+        Level::ALL
+            .iter()
+            .copied()
+            .map(|level| (level, counts[level as usize]))
+            .collect()
+    }
+
+    pub fn service_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for entry in &self.entries {
+            *counts.entry(entry.service.clone()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("entries {}\n", self.entries.len()));
+        out.push_str(&format!("failures {}\n", self.failures.len()));
+        for failure in &self.failures {
+            out.push_str(&format!("line {}: {}\n", failure.line, failure.message));
+        }
+        for (level, count) in self.level_counts() {
+            out.push_str(&format!("level {} {}\n", level.tag(), count));
+        }
+        for (service, count) in self.service_counts() {
+            out.push_str(&format!("service {} {}\n", service, count));
+        }
+        out
+    }
+
+    pub fn summary(&self) -> Summary {
+        Summary {
+            entries: self.entries.len(),
+            failures: self.failures.len(),
+        }
+    }
+
+    pub fn render_json(&self) -> String {
+        self.summary().render_json()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Summary {
+    pub entries: usize,
+    pub failures: usize,
+}
+
+impl Summary {
+    pub fn render_json(&self) -> String {
+        format!("{{\"entries\":{},\"failures\":{}}}", self.entries, self.failures)
+    }
+}
+
+pub trait Fetch {
+    async fn fetch(&self, target: &str) -> Option<String>;
+}
+
+pub struct LocalFetch {
+    pub entries: Vec<(String, String)>,
+}
+
+impl LocalFetch {
+    pub fn fixture() -> LocalFetch {
+        LocalFetch {
+            entries: vec![
+                (String::from("a.log"), String::from(FIXTURE)),
+                (String::from("b.log"), String::from(FIXTURE)),
+            ],
+        }
+    }
+}
+
+impl Fetch for LocalFetch {
+    async fn fetch(&self, target: &str) -> Option<String> {
+        for (name, document) in &self.entries {
+            if name == target {
+                return Some(document.clone());
+            }
+        }
+        None
+    }
+}
+
+pub async fn fetch_targets<F: Fetch>(
+    fetcher: &F,
+    targets: &[&str],
+) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for target in targets {
+        out.push((String::from(*target), fetcher.fetch(target).await));
+    }
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out
+}
+```
+
+Output trace — `Report::analyze(FIXTURE).render_text()`, guaranteed:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+level TRACE 1
+level DEBUG 1
+level INFO 2
+level WARN 2
+level ERROR 1
+service auth 2
+service cache 2
+service db 1
+service disk 2
+```
+
+Output trace — `Report::analyze(FIXTURE).render_json()`, guaranteed:
+
+```text
+{"entries":7,"failures":1}
+```
+
+The core is deliberately synchronous except for the `Fetch` trait. Parsing and rendering do
+not wait, so they do not need a runtime. The async seam is the edge where a real client
+would wait.
+
+## 4. The protocol
+
+TCP is a byte stream, not a message stream. One `read` does not correspond to one request.
+The service therefore uses a counted-line protocol:
+
+1. A request is one line: `analyze <target>`, `summary <target>`, `fetch <target>`, or `quit`.
+2. A response is either `ok <n>` followed by exactly `n` lines, or `err <message>`.
+3. `quit` responds `ok 0` and closes the connection.
+
+The count makes multi-line reports unambiguous. Framing in depth belongs to the networking
+track; here the count is the minimum that makes the contract testable.
+
+`c3-service/c3-server/src/lib.rs` — part 1 of 4:
+
+```rust
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use c3_core::{Fetch, LocalFetch, Report, FIXTURE};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
+use tokio::time::timeout;
+
+pub const MAX_CONNECTIONS: usize = 4;
+pub const IDLE: Duration = Duration::from_secs(5);
+
+enum Response {
+    Lines(Vec<String>),
+    Err(String),
+}
+
+async fn dispatch(line: &str, fetcher: &LocalFetch) -> Response {
+    let mut parts = line.splitn(2, ' ');
+    let command = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    if command == "quit" {
+        return Response::Lines(Vec::new());
+    }
+    if target.is_empty() {
+        return Response::Err(String::from("missing target"));
+    }
+
+    let document = match fetcher.fetch(target).await {
+        Some(document) => document,
+        None => return Response::Err(String::from("absent")),
+    };
+
+    match command {
+        "analyze" => {
+            let report = Report::analyze(&document);
+            Response::Lines(report.render_text().lines().map(String::from).collect())
+        }
+        "summary" => {
+            let report = Report::analyze(&document);
+            Response::Lines(vec![report.render_json()])
+        }
+        "fetch" => Response::Lines(document.lines().map(String::from).collect()),
+        _ => Response::Err(String::from("unknown command")),
+    }
+}
+
+async fn write_response(
+    reader: &mut BufReader<TcpStream>,
+    response: Response,
+) -> io::Result<()> {
+    let socket = reader.get_mut();
+    match response {
+        Response::Lines(lines) => {
+            let head = format!("ok {}\n", lines.len());
+            socket.write_all(head.as_bytes()).await?;
+            for line in lines {
+                socket.write_all(line.as_bytes()).await?;
+                socket.write_all(b"\n").await?;
+            }
+        }
+        Response::Err(message) => {
+            let head = format!("err {message}\n");
+            socket.write_all(head.as_bytes()).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_line(
+    first: String,
+    reader: &mut BufReader<TcpStream>,
+    fetcher: Arc<LocalFetch>,
+) -> io::Result<()> {
+    let mut line = first;
+    loop {
+        let response = dispatch(&line, fetcher.as_ref()).await;
+        write_response(reader, response).await?;
+        if line == "quit" {
+            break;
+        }
+        let mut next = String::new();
+        let n = reader.read_line(&mut next).await?;
+        if n == 0 {
+            break;
+        }
+        line = next.trim_end().to_string();
+    }
+    Ok(())
+}
+
+async fn handle_connection(
+    socket: TcpStream,
+    fetcher: Arc<LocalFetch>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(socket);
+    let mut first = String::new();
+    let n = reader.read_line(&mut first).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let first = first.trim_end().to_string();
+    if first.starts_with("GET ") {
+        return handle_http(first, &mut reader, fetcher).await;
+    }
+    handle_line(first, &mut reader, fetcher).await
+}
+```
+
+The dispatcher is async because it fetches. The report computation is synchronous. The
+absence rule is unchanged: a missing target is `err absent`, not an empty report.
+
+## 5. The accept loop and per-connection tasks
+
+The server accepts connections in a loop and spawns one task per connection. Each task owns
+its socket and a permit from the connection budget. The accept loop also watches a shutdown
+signal.
+
+`c3-service/c3-server/src/lib.rs` — part 2 of 4, appended:
+
+```rust
+pub async fn serve(
+    listener: TcpListener,
+    fetcher: Arc<LocalFetch>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (socket, _) = accepted?;
+                let permit = semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore closed");
+                let fetcher = Arc::clone(&fetcher);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = timeout(IDLE, handle_connection(socket, fetcher)).await;
+                });
+            }
+            changed = shutdown.changed() => {
+                let _ = changed;
+                if *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn serve_addr(addr: &str) -> io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let fetcher = Arc::new(LocalFetch::fixture());
+    let result = timeout(Duration::from_secs(60), serve(listener, fetcher, stop_rx)).await;
+    let _ = stop_tx;
+    match result {
+        Ok(inner) => inner,
+        Err(_) => {
+            println!("server stopped");
+            Ok(())
+        }
+    }
+}
+```
+
+Three bounds keep the service from hanging:
+
+1. **Connection budget.** The semaphore limits live connections to `MAX_CONNECTIONS`. A
+   permit is moved into the task and released when the task ends.
+2. **Idle timeout.** Each connection handler is wrapped in `timeout(IDLE, ...)`. A client
+   that connects and says nothing is dropped after the timeout.
+3. **Shutdown.** The accept loop races `accept` against `shutdown.changed()`. When the flag
+   becomes true, the loop breaks. The optional `--serve` mode is additionally bounded by a
+   teaching timeout so the program exits.
+
+A production server would replace the teaching timeout with a signal or a supervisor. The
+shape is the same: a shutdown future raced against the accept loop.
+
+## 6. Bounded concurrency, timeouts and shutdown
+
+The previous section's code is the whole concurrency policy. It is worth reading as three
+separate decisions.
+
+| # | Decision | Mechanism | What it prevents |
+| --- | --- | --- | --- |
+| 1 | At most four live connections | `Semaphore` permit per task | unbounded task growth |
+| 2 | No connection idle forever | `timeout(IDLE, handler)` | a silent client holding a permit |
+| 3 | Accept loop can stop | `watch` shutdown raced with accept | a server that cannot be stopped |
+
+The semaphore permit is an RAII guard: moving it into the task means the permit is released
+when the task ends, including on timeout or error. The timeout drops the handler future,
+which drops the socket, which closes the connection. Cancellation is doing the cleanup.
+
+The shutdown channel is a `watch` because only the newest value matters. The accept loop
+does not need every intermediate flag; it needs to know when the flag becomes true. That is
+the retention rule from the communication page applied to a real service.
+
+:::important The core stays synchronous
+
+The server's async part is waiting: accept, read, write, fetch, shutdown. The analyzer is
+ordinary functions. That keeps the core testable without a runtime and keeps the async
+boundary at the edge. If you make `Report::analyze` async, you spread the runtime into the
+pure core for no benefit.
+
+:::
+
+## 7. The loopback demo and the tests
+
+The default binary runs a loopback demo. It binds an ephemeral port, spawns the server,
+connects a client in the same process, sends canonical requests, prints the responses in a
+fixed order, shuts down, and exits. No second terminal, no fixed port, no waiting for a
+connection that may never arrive.
+
+`c3-service/c3-server/src/lib.rs` — part 3 of 4, appended:
+
+```rust
+pub async fn write_request(socket: &mut TcpStream, line: &str) -> io::Result<()> {
+    socket.write_all(line.as_bytes()).await?;
+    socket.write_all(b"\n").await?;
+    Ok(())
+}
+
+pub async fn read_response(reader: &mut BufReader<TcpStream>) -> io::Result<Vec<String>> {
+    let mut header = String::new();
+    let n = reader.read_line(&mut header).await?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no response"));
+    }
+    let header = header.trim_end();
+    if let Some(count) = header.strip_prefix("ok ") {
+        let n: usize = count
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad count"))?;
+        let mut lines = Vec::new();
+        for _ in 0..n {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).await?;
+            if read == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short response"));
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        Ok(lines)
+    } else if let Some(message) = header.strip_prefix("err ") {
+        Err(io::Error::new(io::ErrorKind::Other, message.to_string()))
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData, "bad response"))
+    }
+}
+
+pub async fn demo() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let fetcher = Arc::new(LocalFetch::fixture());
+    let server = tokio::spawn(serve(listener, fetcher, stop_rx));
+
+    let mut client = TcpStream::connect(addr).await?;
+    write_request(&mut client, "analyze a.log").await?;
+    let mut reader = BufReader::new(client);
+    let report = read_response(&mut reader).await?;
+    for line in report {
+        println!("{line}");
+    }
+
+    write_request(reader.get_mut(), "summary a.log").await?;
+    let summary = read_response(&mut reader).await?;
+    for line in summary {
+        println!("{line}");
+    }
+
+    write_request(reader.get_mut(), "quit").await?;
+    let _ = read_response(&mut reader).await?;
+
+    stop_tx.send(true).expect("server alive");
+    server.await.expect("server task failed")?;
+    Ok(())
+}
+```
+
+`c3-service/c3-server/src/main.rs`:
+
+```rust
+use std::env;
+use std::io;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> io::Result<()> {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        None => c3_server::demo().await,
+        Some("--serve") => {
+            let addr = args
+                .next()
+                .unwrap_or_else(|| String::from("127.0.0.1:8080"));
+            c3_server::serve_addr(&addr).await
+        }
+        Some(other) => {
+            eprintln!("unknown argument {other}");
+            Ok(())
+        }
+    }
+}
+```
+
+Output trace — `cargo run`, guaranteed. The first twelve lines are the report; the last is
+the JSON summary:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+level TRACE 1
+level DEBUG 1
+level INFO 2
+level WARN 2
+level ERROR 1
+service auth 2
+service cache 2
+service db 1
+service disk 2
+{"entries":7,"failures":1}
+```
+
+The tests drive the same protocol against an ephemeral port. They are deterministic because
+each step waits for data the previous step produced.
+
+`c3-service/c3-server/tests/service.rs`:
+
+```rust
+use std::sync::Arc;
+
+use c3_core::{LocalFetch, Report, FIXTURE};
+use c3_server::{read_response, serve, write_request};
+use tokio::io::BufReader;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+async fn start() -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    watch::Sender<bool>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let fetcher = Arc::new(LocalFetch::fixture());
+    let handle = tokio::spawn(async move {
+        serve(listener, fetcher, stop_rx).await.expect("serve");
+    });
+    (addr, handle, stop_tx)
+}
+
+#[tokio::test]
+async fn analyze_matches_report() {
+    let (addr, server, stop) = start().await;
+    let mut socket = TcpStream::connect(addr).await.expect("connect");
+    write_request(&mut socket, "analyze a.log").await.expect("write");
+    let mut reader = BufReader::new(socket);
+    let lines = read_response(&mut reader).await.expect("response");
+    assert_eq!(
+        lines.join("\n"),
+        Report::analyze(FIXTURE).render_text().trim_end()
+    );
+    write_request(reader.get_mut(), "quit").await.expect("quit");
+    let _ = read_response(&mut reader).await.expect("quit response");
+    stop.send(true).expect("server alive");
+    server.await.expect("server task");
+}
+
+#[tokio::test]
+async fn summary_and_absent() {
+    let (addr, server, stop) = start().await;
+    let mut socket = TcpStream::connect(addr).await.expect("connect");
+    write_request(&mut socket, "summary a.log").await.expect("write");
+    let mut reader = BufReader::new(socket);
+    let lines = read_response(&mut reader).await.expect("response");
+    assert_eq!(lines, vec![String::from("{\"entries\":7,\"failures\":1}")]);
+
+    write_request(reader.get_mut(), "fetch missing").await.expect("write");
+    let error = read_response(&mut reader).await.expect_err("absent");
+    assert_eq!(error.to_string(), "absent");
+
+    write_request(reader.get_mut(), "quit").await.expect("quit");
+    let _ = read_response(&mut reader).await.expect("quit response");
+    stop.send(true).expect("server alive");
+    server.await.expect("server task");
+}
+```
+
+The single test reminder on this page is `cargo test`. It runs the two integration tests.
+The demo is the run reminder; the tests are the test reminder. No other command is a step.
+
+## 8. The HTTP half, honestly bounded
+
+The same port recognises a `GET` request line and serves a tiny HTTP/1.1 subset. This is a
+teaching subset, not an HTTP implementation. It does not handle persistent connections,
+chunked encoding, headers beyond the minimum, or any method other than `GET`. Real HTTP
+frameworks belong to the specialization track.
+
+`c3-service/c3-server/src/lib.rs` — part 4 of 4, appended:
+
+```rust
+async fn handle_http(
+    request_line: String,
+    reader: &mut BufReader<TcpStream>,
+    fetcher: Arc<LocalFetch>,
+) -> io::Result<()> {
+    loop {
+        let mut header = String::new();
+        let n = reader.read_line(&mut header).await?;
+        if n == 0 || header.trim_end().is_empty() {
+            break;
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    if method != "GET" {
+        return write_http(reader, 405, "method not allowed").await;
+    }
+
+    let document = fetcher
+        .fetch("a.log")
+        .await
+        .unwrap_or_else(|| String::from(FIXTURE));
+    let report = Report::analyze(&document);
+
+    let body = match path {
+        "/report" => report.render_text(),
+        "/summary" => report.render_json(),
+        _ => return write_http(reader, 404, "not found").await,
+    };
+    write_http(reader, 200, &body).await
+}
+
+async fn write_http(
+    reader: &mut BufReader<TcpStream>,
+    status: u16,
+    body: &str,
+) -> io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let socket = reader.get_mut();
+    socket.write_all(head.as_bytes()).await?;
+    socket.write_all(body.as_bytes()).await?;
+    Ok(())
+}
+```
+
+The subset maps two routes to the same core calls:
+
+| # | Route | Core call | Body |
+| --- | --- | --- | --- |
+| 1 | `GET /report` | `Report::analyze` then `render_text` | the twelve-line report |
+| 2 | `GET /summary` | `Report::analyze` then `render_json` | the JSON summary |
+| 3 | any other path | none | `404 not found` |
+| 4 | any other method | none | `405 method not allowed` |
+
+The `Content-Length` header is the body's byte length. The `Connection: close` header tells
+the client the server will close after the response, which is what makes the subset simple.
+A real HTTP implementation would negotiate persistence and framing; this one does not.
+
+## 9. Engineering notes
+
+**Keep the core synchronous.** The analyzer does not wait. Making it async would spread the
+runtime into the pure core and make every test need a runtime. The async boundary is the
+socket and the fetch seam.
+
+**Frame every message.** TCP is a byte stream. The counted-line protocol is the minimum that
+makes multi-line responses unambiguous. A real protocol would use a length prefix or a
+delimiter with escaping; the networking track owns that depth.
+
+**Bound every resource.** A connection budget, an idle timeout, and a shutdown signal are
+not optional decorations. Without them a service can accumulate silent clients, hold permits
+forever, or refuse to stop.
+
+**Use the seam, not the fixture.** The server depends on the `Fetch` trait, not on
+`LocalFetch` concretely. A real client slots in by implementing the same trait. The fixture
+is a stand-in, not the architecture.
+
+**Do not claim the HTTP subset is HTTP.** It is a teaching shape: two routes, one method,
+close after response. Naming its limits is part of the contract. A framework belongs to the
+specialization track.
+
+**Reconcile the fixture.** The timestamps here are teaching values. The report contract is
+the counts and messages; if the author's carried C1/C2 fixture uses different timestamps,
+reconcile them without changing the printed report.
+
+## 10. Common misconceptions
+
+:::warning One read is one request
+
+TCP is a byte stream. A read may return part of a line, several lines, or zero bytes at
+close. The protocol's count and the buffered reader's line framing are what make messages
+whole.
+
+:::
+
+:::warning The server can stop by dropping the listener
+
+Dropping the listener stops new connections, but existing connection tasks keep running.
+Graceful shutdown needs a signal the accept loop watches and a policy for outstanding
+connections.
+
+:::
+
+:::warning A semaphore is just a counter
+
+It is a permit budget with RAII release. Moving the permit into the task means the permit is
+released when the task ends, including on timeout or error. A plain counter would leak on
+every failed path.
+
+:::
+
+:::warning The HTTP subset is a complete HTTP implementation
+
+It is not. It handles two routes, one method, and close-after-response. It does not handle
+persistence, chunked encoding, or the rest of the protocol. Naming the limit is the point.
+
+:::
+
+:::warning The core should be async because the service is async
+
+The core computes; it does not wait. Keeping it synchronous keeps it testable without a
+runtime and confines async to the edge. The service is async because the socket is async.
+
+:::
+
+:::warning The loopback demo is deterministic because the runtime is single-threaded
+
+It is deterministic because of the data handshake: the listener exists before the client
+connects, the server reads before it writes, the client reads until the count is satisfied.
+A current-thread runtime still interleaves at every await.
+
+:::
+
+## 11. Summary
+
+1. Capstone 3 serves the C1/C2 analyzer contract over an async TCP service, preserving the
+   twelve-line report and the JSON summary byte-for-byte.
+2. The workspace is `c3-core` plus `c3-server`; the core is synchronous except for the async
+   `Fetch` seam, and the server owns the runtime, sockets, tasks and shutdown.
+3. The counted-line protocol frames multi-line responses: `ok <n>` plus `n` lines, or
+   `err <message>`.
+4. Concurrency is bounded by a semaphore, idle reads by a timeout, and the accept loop by a
+   watch shutdown signal.
+5. The loopback demo and integration tests are deterministic by data handshake and need no
+   second terminal or fixed port.
+6. The HTTP half is a bounded teaching subset: two routes, one method, close after response.
+   Real HTTP frameworks belong to the specialization track.
+7. The async `Fetch` seam is consumed unchanged: `LocalFetch` implements it over a fixture,
+   and a real client would slot in without changing the report contract.
+
+### Self-check
+
+Why does the core stay synchronous while the server is async?
+
+:::details Solution
+
+1. The core parses, counts and renders; it does not wait.
+2. Keeping it synchronous keeps it testable without a runtime and confines async to the
+   waiting edge.
+3. The server is async because accept, read, write and fetch wait.
+
+:::
+
+What does the counted-line protocol solve that a raw byte stream does not?
+
+:::details Solution
+
+1. TCP is a byte stream; one read is not one message.
+2. The count tells the reader exactly how many lines belong to the response.
+3. Without framing, a multi-line report could be split or merged across reads.
+
+:::
+
+How does the semaphore release a permit when a connection times out?
+
+:::details Solution
+
+1. The permit is moved into the connection task.
+2. The timeout drops the handler future, which drops the task's locals, including the permit.
+3. The permit's destructor releases it back to the semaphore.
+
+:::
+
+Why is the loopback demo deterministic despite two tasks?
+
+:::details Solution
+
+1. The listener is bound before the client connects.
+2. The server reads the request before writing the response.
+3. The client reads until the counted response is complete before sending the next request.
+   The ordering is forced by data, not by the scheduler.
+
+:::
+
+What does the HTTP subset deliberately not do?
+
+:::details Solution
+
+1. It does not handle persistent connections, chunked encoding, or methods other than GET.
+2. It serves two routes and closes after the response.
+3. It is a teaching shape, not a complete HTTP implementation; frameworks belong to the
+   specialization track.
+
+:::
+
+Where does a real network client slot in without changing the report contract?
+
+:::details Solution
+
+1. The async `Fetch` trait in `c3-core`.
+2. A real client implements `fetch` over a socket; the server depends on the trait, not on
+   `LocalFetch`.
+3. The report contract is unchanged because the core computation is unchanged.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Tokio: `net`](https://docs.rs/tokio/latest/tokio/net/index.html) — `TcpListener`, `TcpStream`, and the async socket surface.
+2. [Tokio: `io`](https://docs.rs/tokio/latest/tokio/io/index.html) — `BufReader`, `AsyncBufReadExt`, `AsyncWriteExt`, and buffered async I/O.
+3. [Tokio: `sync`](https://docs.rs/tokio/latest/tokio/sync/index.html) — `Semaphore`, `watch`, and the runtime-agnostic sync primitives.
+4. [Tokio: `time`](https://docs.rs/tokio/latest/tokio/time/index.html) — `timeout` and the timer.
+5. [Tokio: `task`](https://docs.rs/tokio/latest/tokio/task/index.html) — spawning, join handles, and cancellation.
+6. [std: `future::Future`](https://doc.rust-lang.org/std/future/trait.Future.html) — the trait the async `Fetch` seam returns.

@@ -1,0 +1,516 @@
+---
+title: "Exercises: Capstone 3"
+description: Eight exercises on the counted-line protocol, the report contract, shutdown, connection budgets, a framing bug, and extending the service without breaking the contract.
+page_id: 11.09.01 · exercises
+location: Part 11 · Asynchronous Programming → 9 · Capstone 3
+tier: Advanced
+Prerequisites: 11.09.01 lesson — Capstone 3
+time: "~110 min"
+format: Code and prediction — every program is complete and runnable except the one labelled code to read
+---
+
+# Exercises: Capstone 3
+
+Eight problems, rising difficulty: the contract → adding a command → predicting framing →
+reading shutdown → diagnosing a lock-across-await → finding a framing bug → refactoring the
+HTTP duplicate fetch → an integrated filter command.
+
+:::note How to work
+
+Type the workspace from the lesson into your own project. Run the demo with `cargo run`;
+run the tests with `cargo test`. Expected output is given in `text` blocks; compare exactly.
+Exercise 6 contains a variant labelled code to read that would hang; do not run it.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The contract (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | The core should be async because the service is async |
+| 2 | One TCP read returns one request |
+| 3 | The semaphore permit is released when the connection task ends |
+| 4 | The HTTP subset handles persistent connections |
+| 5 | The loopback demo is deterministic because the runtime is single-threaded |
+
+:::details Hint
+
+Two of these are about the core/shell boundary; one is about framing; one is about RAII; one
+is about the source of determinism.
+
+:::
+
+:::details Solution
+
+1. **False.** The core computes and does not wait. Keeping it synchronous keeps it testable
+   without a runtime.
+2. **False.** TCP is a byte stream; a read may return part of a line, several lines, or zero
+   bytes at close.
+3. **True.** The permit is moved into the task; its destructor releases it when the task
+   ends, including on timeout or error.
+4. **False.** The subset sends `Connection: close` and closes after the response.
+5. **False.** It is deterministic because of the data handshake, not the runtime flavour. A
+   current-thread runtime still interleaves at every await.
+
+Why it matters: every extension below must preserve the contract and the bounds.
+
+:::
+
+## Exercise 2 ★ — Add a levels command (syntax)
+
+Add a `levels <target>` command to the dispatcher. It fetches the target, analyzes it, and
+returns only the level-count lines, in severity order.
+
+Acceptance — for `levels a.log`, the response body is exactly:
+
+```text
+level TRACE 1
+level DEBUG 1
+level INFO 2
+level WARN 2
+level ERROR 1
+```
+
+:::details Hint
+
+The report already has `level_counts`. Format each pair as `level {tag} {count}`.
+
+:::
+
+:::details Solution
+
+Reasoning: the command reuses the core's level counts. The dispatcher fetches, analyzes,
+and maps the counts to lines. The framing is unchanged: `ok 5` plus five lines.
+
+Code:
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+        "levels" => {
+            let report = Report::analyze(&document);
+            Response::Lines(
+                report
+                    .level_counts()
+                    .into_iter()
+                    .map(|(level, count)| format!("level {} {}", level.tag(), count))
+                    .collect(),
+            )
+        }
+```
+
+Notes:
+
+1. Add the arm inside `dispatch`'s final `match command`, before the wildcard.
+2. The response count is five because there are five levels, including zero counts.
+3. The core is unchanged; the command is a new view over the same report.
+
+:::
+
+## Exercise 3 ★★ — Predict the framing (prediction)
+
+A client sends these three requests on one connection:
+
+```text
+analyze a.log
+summary a.log
+fetch missing
+```
+
+Predict the response header for each, and the number of body lines that follow each header.
+
+:::details Hint
+
+`analyze` returns the twelve-line report. `summary` returns one JSON line. A missing target
+is an error, not a counted body.
+
+:::
+
+:::details Solution
+
+Reasoning: the dispatcher returns counted lines for success and an error line for absence.
+The report has twelve lines; the summary has one; absence is `err absent`.
+
+Expected response headers and body counts:
+
+```text
+ok 12
+ok 1
+err absent
+```
+
+Notes:
+
+1. `ok 12` is followed by twelve report lines.
+2. `ok 1` is followed by the JSON summary line.
+3. `err absent` has no body lines. The client's `read_response` turns it into an `Err`.
+
+:::
+
+## Exercise 4 ★★ — Read the shutdown (code reading)
+
+Here is the accept loop's shutdown branch.
+
+Excerpt — `c3-service/c3-server/src/lib.rs`:
+
+```rust
+            changed = shutdown.changed() => {
+                let _ = changed;
+                if *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+```
+
+1. Why does the branch ignore the `changed` result?
+2. What does `borrow_and_update` do that `borrow` does not?
+3. What would happen if the branch used `borrow` instead?
+
+:::details Hint
+
+`changed` waits for a value newer than the last one seen. The loop must mark the new value
+seen or it will keep waking.
+
+:::
+
+:::details Solution
+
+Reasoning: `changed` returns a `Result` because the sender may drop. The loop only needs to
+know whether the flag is true; ignoring the result keeps the branch simple. The flag is
+read with `borrow_and_update` to mark the new value seen.
+
+1. The branch only cares about the flag's value, not whether the change notification
+   succeeded. If the sender dropped, the loop would still read the current flag.
+2. `borrow_and_update` marks the value seen, so the next `changed` waits for a newer value.
+3. With `borrow`, the value would not be marked seen, and `changed` could return immediately
+   again, spinning the loop.
+
+Notes: in a production server you would also handle the sender-dropped case explicitly.
+Here the sender is kept alive by the demo and tests until shutdown is sent.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+A connection handler tries to share a counter across tasks with a std mutex and holds the
+guard across an await.
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+use std::sync::{Arc, Mutex};
+
+async fn count_connection(counter: Arc<Mutex<usize>>) {
+    let mut guard = counter.lock().expect("lock poisoned");
+    tokio::task::yield_now().await;
+    *guard += 1;
+}
+```
+
+1. State the rule it breaks when spawned, in prose. Do not guess an error code.
+2. Give two repairs.
+3. Say which repair keeps the lock across the await.
+
+:::details Hint
+
+The std guard is not `Send`. A spawned future must be `Send`. The async lock's guard is
+`Send`.
+
+:::
+
+:::details Solution
+
+1. **Rule.** The std `MutexGuard` is not `Send`. Holding it across an await puts a
+   non-`Send` value in the future at a suspension point, so the future is not `Send`, and
+   `tokio::spawn` rejects it.
+2. **Repairs.** Scope the guard before the await, or use the async lock.
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+use std::sync::{Arc, Mutex};
+
+async fn count_connection(counter: Arc<Mutex<usize>>) {
+    {
+        let mut guard = counter.lock().expect("lock poisoned");
+        *guard += 1;
+    }
+    tokio::task::yield_now().await;
+}
+```
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+async fn count_connection(counter: Arc<Mutex<usize>>) {
+    let mut guard = counter.lock().await;
+    tokio::task::yield_now().await;
+    *guard += 1;
+}
+```
+
+3. The second repair keeps the lock across the await; the async guard is `Send`. The first
+   removes the await from the critical section.
+
+Notes: for a counter, an actor or an atomic is often better than a lock. The point is the
+guard's `Send` bound, not the counter.
+
+:::
+
+## Exercise 6 ★★★ — The framing bug (debugging)
+
+:::warning Code to read — do not run
+
+The response writer below has a bug that makes the client hang. Read it, find the bug, and
+explain the hang.
+
+:::
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+async fn write_response(
+    reader: &mut BufReader<TcpStream>,
+    response: Response,
+) -> io::Result<()> {
+    let socket = reader.get_mut();
+    match response {
+        Response::Lines(lines) => {
+            let head = format!("ok {}\n", lines.len() + 1);
+            socket.write_all(head.as_bytes()).await?;
+            for line in lines {
+                socket.write_all(line.as_bytes()).await?;
+                socket.write_all(b"\n").await?;
+            }
+        }
+        Response::Err(message) => {
+            let head = format!("err {message}\n");
+            socket.write_all(head.as_bytes()).await?;
+        }
+    }
+    Ok(())
+}
+```
+
+1. Which line is wrong?
+2. Why does the client hang?
+3. Give the repair.
+
+:::details Hint
+
+The count tells the client how many body lines to read. Compare the count with the number
+of lines actually written.
+
+:::
+
+:::details Solution
+
+Reasoning: the header says `lines.len() + 1`, but the loop writes exactly `lines.len()`
+lines. The client reads the header, then waits for one more line that never arrives.
+
+1. The `format!("ok {}\n", lines.len() + 1)` line.
+2. The client's `read_response` loops `n` times, where `n` is the header count. The server
+   writes one fewer line than promised, so the client's last `read_line` waits forever.
+3. Repair:
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+            let head = format!("ok {}\n", lines.len());
+```
+
+Notes: this is why framing is a contract. The count and the body must agree exactly. A
+test that reads the whole response catches this; a test that only checks the first line
+does not.
+
+:::
+
+## Exercise 7 ★★★ — Refactor the duplicate fetch (refactoring)
+
+The HTTP handler fetches `a.log` directly, while the line dispatcher fetches the requested
+target. Refactor so both paths share one helper that fetches and analyzes a target.
+
+Requirements:
+
+1. Add an async helper `report_for(fetcher: &LocalFetch, target: &str) -> Option<Report>`.
+2. Use it in the HTTP handler for `/report` and `/summary`.
+3. Keep the printed report and summary unchanged.
+
+Acceptance — the demo output is unchanged.
+
+:::details Hint
+
+The helper fetches, then analyzes. The HTTP handler maps `None` to a fallback or a 404;
+choose one and keep the demo unchanged.
+
+:::
+
+:::details Solution
+
+Reasoning: both paths need the same fetch-and-analyze step. Extracting it removes the
+duplicate and makes the HTTP handler a thin route mapper.
+
+Code:
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+async fn report_for(fetcher: &LocalFetch, target: &str) -> Option<Report> {
+    let document = fetcher.fetch(target).await?;
+    Some(Report::analyze(&document))
+}
+```
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+    let report = match report_for(fetcher.as_ref(), "a.log").await {
+        Some(report) => report,
+        None => return write_http(reader, 404, "not found").await,
+    };
+
+    let body = match path {
+        "/report" => report.render_text(),
+        "/summary" => report.render_json(),
+        _ => return write_http(reader, 404, "not found").await,
+    };
+    write_http(reader, 200, &body).await
+```
+
+Notes:
+
+1. The demo is unchanged because `a.log` is present in the fixture.
+2. The HTTP handler now returns 404 if the fixture target is absent, instead of falling back
+   to `FIXTURE`. That is a deliberate policy choice; the demo still passes.
+3. The line dispatcher can also use the helper, but it needs the document for `fetch`, so
+   the helper is most useful for the report routes.
+
+:::
+
+## Exercise 8 ★★★★ — Add a filter command (integrated, open-ended)
+
+Add a `filter <target> <min-level>` command that returns the report filtered to entries at
+or above a minimum severity, with failures unchanged.
+
+Requirements:
+
+1. Add `Report::filter_min_level(&self, min: Level) -> Report` in the core.
+2. Add a `filter` arm to the dispatcher, parsing the minimum level from the request.
+3. The response is the filtered report's twelve-line text.
+4. Add an integration test asserting the filtered entry count and the unchanged failure.
+
+Acceptance — for `filter a.log WARN`, the first three body lines are:
+
+```text
+entries 3
+failures 1
+line 8: unknown level
+```
+
+Then answer: why are failures unchanged, and what would change if the filter also removed
+failures below the minimum? Several designs are valid.
+
+:::details Hint
+
+The filter keeps entries whose level is at or above the minimum. Failures are not entries;
+they are parse failures, and the contract reports them regardless of severity.
+
+:::
+
+:::details Solution
+
+Reasoning: severity filtering applies to entries, not to parse failures. A malformed line
+has no level, so it cannot be filtered by severity. The contract reports failures
+unchanged.
+
+Code:
+
+`c3-service/c3-core/src/lib.rs`:
+
+```rust
+    pub fn filter_min_level(&self, min: Level) -> Report {
+        Report {
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| entry.level >= min)
+                .cloned()
+                .collect(),
+            failures: self.failures.clone(),
+        }
+    }
+```
+
+`c3-service/c3-server/src/lib.rs`:
+
+```rust
+        "filter" => {
+            let mut words = target.splitn(2, ' ');
+            let target = words.next().unwrap_or("");
+            let level = words.next().unwrap_or("");
+            let min = match c3_core::Level::parse(level) {
+                Some(min) => min,
+                None => return Response::Err(String::from("unknown level")),
+            };
+            let document = match fetcher.fetch(target).await {
+                Some(document) => document,
+                None => return Response::Err(String::from("absent")),
+            };
+            let report = Report::analyze(&document).filter_min_level(min);
+            Response::Lines(report.render_text().lines().map(String::from).collect())
+        }
+```
+
+`c3-service/c3-server/tests/service.rs`:
+
+```rust
+#[tokio::test]
+async fn filter_keeps_failures() {
+    let (addr, server, stop) = start().await;
+    let mut socket = TcpStream::connect(addr).await.expect("connect");
+    write_request(&mut socket, "filter a.log WARN").await.expect("write");
+    let mut reader = BufReader::new(socket);
+    let lines = read_response(&mut reader).await.expect("response");
+    assert_eq!(lines[0], "entries 3");
+    assert_eq!(lines[1], "failures 1");
+    assert_eq!(lines[2], "line 8: unknown level");
+    write_request(reader.get_mut(), "quit").await.expect("quit");
+    let _ = read_response(&mut reader).await.expect("quit response");
+    stop.send(true).expect("server alive");
+    server.await.expect("server task");
+}
+```
+
+Notes:
+
+1. Failures are unchanged because they are parse failures, not entries. A malformed line
+   has no severity, so severity filtering does not apply.
+2. If the filter also removed failures, the report would no longer match the C1/C2 contract
+   for the same fixture. That is a different contract, not an upgrade.
+3. The dispatcher arm parses the target and level from the request's second word. The
+   `filter` command's target is the first word after the command; the level is the second.
+4. Valid variants: a `filter` route in the HTTP subset; a `min-level` query parameter; a
+   separate `Filter` struct carrying the minimum. What is not valid is dropping failures
+   silently or changing the preserved messages.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] preserve the C1/C2 report contract while changing the execution model to async tasks;
+- [ ] add a command to the counted-line protocol without breaking framing;
+- [ ] predict response headers and body counts for success and absence;
+- [ ] read the shutdown branch and explain `borrow_and_update`;
+- [ ] diagnose a std lock held across an await and repair it two ways;
+- [ ] find a framing bug where the count and body disagree;
+- [ ] refactor duplicate fetch-and-analyze into a shared helper; and
+- [ ] add a severity filter that keeps failures unchanged and test it.
