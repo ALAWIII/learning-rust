@@ -1,0 +1,652 @@
+---
+title: "Exercises: Async Traits and Pitfalls"
+description: Eight exercises on async trait methods, the dyn erasure door, async closures, the Fetch upgrade, a blocking bug, and the lock-across-await repairs.
+page_id: 11.08.01 · exercises
+location: Part 11 · Asynchronous Programming → 8 · Async traits/pitfalls
+tier: Advanced
+Prerequisites: 11.08.01 lesson — Async Traits and Pitfalls
+time: "~85 min"
+format: Code and prediction — every program is complete and runnable except the one labelled code to read
+---
+
+# Exercises: Async Traits and Pitfalls
+
+Eight problems, rising difficulty: the vocabulary → writing an async trait → predicting a
+future's borrow → reading the erasure signature → diagnosing a dyn rejection → finding a
+blocking bug → upgrading a sync trait to async → an integrated fetch-and-compute pipeline.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare exactly. Exercises need Tokio with the `rt`, `macros` and
+`sync` features; Exercise 6 also needs `time`. Exercise 5 contains a variant labelled code to
+read that does not compile when spawned.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The vocabulary (comprehension)
+
+For each statement, answer true or false and give the reason.
+
+| # | Statement |
+| --- | --- |
+| 1 | An async trait method returns its named output type directly |
+| 2 | A trait with an `async fn` method is dyn compatible |
+| 3 | An async closure can lend a capture across an await |
+| 4 | A std `MutexGuard` held across an await makes a spawned future non-`Send` |
+| 5 | `spawn_blocking` work can be aborted once running |
+
+:::details Hint
+
+Two of these are about what an async method returns; one is about a guard's thread-safety.
+Re-read §2 and §8 of the lesson.
+
+:::
+
+:::details Solution
+
+1. **False.** It returns a future whose output is the named type; the caller awaits it.
+2. **False.** The opaque future return type is not nameable by the vtable, so the trait is not
+   dyn compatible. The boxed-future shape is the erasure door.
+3. **True.** That is the capability the async-closure feature adds over a closure returning a
+   future.
+4. **True.** The guard is not `Send`, so the future holding it at a suspension point is not
+   `Send`, and spawn rejects it.
+5. **False.** A blocking closure on the dedicated pool cannot be aborted once running.
+
+Why it matters: every exercise below turns on what an async method returns and what the
+runtime requires of a spawned future.
+
+:::
+
+## Exercise 2 ★ — Write an async trait (syntax)
+
+Write a complete program with a trait `Double` whose async method `value` returns an `f64`,
+implement it for a struct holding an `f64`, and use a generic async function to read it.
+Print the doubled value for `21.5`.
+
+Acceptance — exact output:
+
+```text
+43
+```
+
+:::details Hint
+
+The trait method is `async fn value(&self) -> f64`. The generic caller is
+`async fn read<T: Double>(t: &T) -> f64`. The implementation returns `self.0 * 2.0`.
+
+:::
+
+:::details Solution
+
+Reasoning: the async method returns a future; the generic caller awaits it. The concrete
+future type is fixed by the implementation, so there is no erasure.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+trait Double {
+    async fn value(&self) -> f64;
+}
+
+struct Holder(f64);
+
+impl Double for Holder {
+    async fn value(&self) -> f64 {
+        self.0 * 2.0
+    }
+}
+
+async fn read<T: Double>(t: &T) -> f64 {
+    t.value().await
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let holder = Holder(21.5);
+    println!("{}", read(&holder).await);
+}
+```
+
+Notes:
+
+1. `43` rather than `43.0` because `Display` omits the trailing zero fraction.
+2. The method takes `&self`, so the returned future borrows the holder; the generic caller
+   holds that borrow across the await, which is ordinary borrowing.
+3. A valid variant returns `impl Future<Output = f64>` explicitly instead of `async fn`; it is
+   the same shape written out.
+
+:::
+
+## Exercise 3 ★★ — Predict the borrow (prediction)
+
+Predict the output, then answer: what does the returned future borrow, and why does the
+program still compile?
+
+`src/main.rs`:
+
+```rust
+trait Fetch {
+    async fn fetch(&self, target: &str) -> Option<f64>;
+}
+
+struct LocalFetch {
+    entries: Vec<(String, f64)>,
+}
+
+impl Fetch for LocalFetch {
+    async fn fetch(&self, target: &str) -> Option<f64> {
+        for (name, value) in &self.entries {
+            if name == target {
+                return Some(*value);
+            }
+        }
+        None
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let fetcher = LocalFetch {
+        entries: vec![
+            (String::from("a.log"), 7.0),
+            (String::from("b.log"), 21.5),
+        ],
+    };
+    let first = fetcher.fetch("a.log");
+    let second = fetcher.fetch("b.log");
+    println!("{:?}", first.await);
+    println!("{:?}", second.await);
+}
+```
+
+:::details Hint
+
+Both futures are created before either is awaited. Each borrows the fetcher. Does creating
+two shared borrows conflict?
+
+:::
+
+:::details Solution
+
+Reasoning: each call returns a future borrowing `fetcher` and the target. Both borrows are
+shared, so they coexist. Creating a future runs nothing; awaiting drives it.
+
+Expected output:
+
+```text
+Some(7.0)
+Some(21.5)
+```
+
+Notes:
+
+1. The returned futures borrow `self` (the fetcher) and the target string. Two shared borrows
+   of the fetcher coexist, so creating both futures before awaiting is legal.
+2. The printed order is the await order, not any schedule; the program is single-task.
+3. If the method took `&mut self`, two live futures would conflict — that is the aliasing rule
+   applying to the future's captured borrow.
+
+:::
+
+## Exercise 4 ★★ — Read the erasure signature (code reading)
+
+Here is the boxed-future shape.
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+
+trait Fetch {
+    fn fetch<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<f64>> + Send + 'a>>;
+}
+
+struct LocalFetch {
+    entries: Vec<(String, f64)>,
+}
+
+impl Fetch for LocalFetch {
+    fn fetch<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<f64>> + Send + 'a>> {
+        Box::pin(async move {
+            for (name, value) in &self.entries {
+                if name == target {
+                    return Some(*value);
+                }
+            }
+            None
+        })
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let fetcher = LocalFetch {
+        entries: vec![(String::from("b.log"), 21.5)],
+    };
+    let boxed: Box<dyn Fetch> = Box::new(fetcher);
+    println!("{:?}", boxed.fetch("b.log").await);
+}
+```
+
+1. Predict the output.
+2. Why is the return type `Pin<Box<dyn Future<...>>>` rather than `impl Future`?
+3. What do the lifetime `'a` and the `+ Send` bound each guarantee?
+
+:::details Hint
+
+The trait is used as `dyn Fetch`. What does a trait object need that an opaque return type
+cannot give?
+
+:::
+
+:::details Solution
+
+Reasoning: the boxed future is a nameable return type, so the trait is dyn compatible. The
+lifetime ties the future to the borrows; `Send` makes it spawnable.
+
+1. Expected output:
+
+```text
+Some(21.5)
+```
+
+2. A trait object needs a single nameable return type. `impl Future` would be an opaque type
+   chosen by the implementation, which the vtable cannot carry. `Pin<Box<dyn Future<...>>>`
+   is one concrete type, and pinning makes the boxed future pollable.
+3. `'a` ties the returned future to the borrows of `self` and `target`, so the future cannot
+   outlive them. `+ Send` makes the future sendable, which a runtime's spawn requires; it holds
+   here because `LocalFetch` is `Sync` and the captured references are `Send`.
+
+Notes: the cost is one allocation per call and dynamic dispatch. That is the trade for trait
+objects; the AFIT shape avoids it when callers are generic.
+
+:::
+
+## Exercise 5 ★★ — Name the rejection (error diagnosis)
+
+This program does not compile.
+
+`src/main.rs`:
+
+```rust
+trait Fetch {
+    async fn fetch(&self, target: &str) -> Option<f64>;
+}
+
+struct LocalFetch;
+
+impl Fetch for LocalFetch {
+    async fn fetch(&self, _target: &str) -> Option<f64> {
+        Some(21.5)
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let fetchers: Vec<Box<dyn Fetch>> = vec![Box::new(LocalFetch)];
+    println!("{:?}", fetchers[0].fetch("b.log").await);
+}
+```
+
+1. State the rule it breaks, in prose. Do not guess an error code.
+2. Give the repair, and its exact output.
+3. Explain why the repair makes the trait usable as a trait object.
+
+:::details Hint
+
+The vector holds `dyn Fetch`. What does the async method's return type prevent?
+
+:::
+
+:::details Solution
+
+1. **Rule.** A trait with an `async fn` method is not dyn compatible: the method's return type
+   is an opaque future chosen by the implementation, which a trait object's vtable cannot
+   carry. So `dyn Fetch` is not a valid type for this trait.
+2. **Repair.** Return a boxed future explicitly.
+
+`src/main.rs`:
+
+```rust
+use std::future::Future;
+use std::pin::Pin;
+
+trait Fetch {
+    fn fetch<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<f64>> + Send + 'a>>;
+}
+
+struct LocalFetch;
+
+impl Fetch for LocalFetch {
+    fn fetch<'a>(
+        &'a self,
+        _target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Option<f64>> + Send + 'a>> {
+        Box::pin(async move { Some(21.5) })
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let fetchers: Vec<Box<dyn Fetch>> = vec![Box::new(LocalFetch)];
+    println!("{:?}", fetchers[0].fetch("b.log").await);
+}
+```
+
+Expected output:
+
+```text
+Some(21.5)
+```
+
+3. The boxed future is one concrete, nameable return type, so the vtable can carry it. The
+   trait becomes dyn compatible, and `Vec<Box<dyn Fetch>>` is valid.
+
+Notes: an alternative repair keeps the AFIT trait and makes the caller generic instead of
+using trait objects. That avoids the allocation but cannot hold heterogeneous fetchers in one
+collection.
+
+:::
+
+## Exercise 6 ★★★ — The sleep that does not overlap (debugging)
+
+This program is meant to overlap two waits. It prints the right line but does not overlap.
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+
+async fn wait_for(millis: u64) -> &'static str {
+    std::thread::sleep(Duration::from_millis(millis));
+    "done"
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (a, b) = tokio::join!(wait_for(100), wait_for(100));
+    println!("{a} {b}");
+}
+```
+
+1. Find the bug and explain why the waits do not overlap.
+2. Give the repair as a fragment.
+3. State what is guaranteed about the elapsed time after the repair, and what is only an
+   observation.
+
+:::details Hint
+
+There is no await in `wait_for`. What does that mean for when the task can hand control back?
+
+:::
+
+:::details Solution
+
+Reasoning: `std::thread::sleep` blocks the worker, and `wait_for` has no await, so each branch
+runs its whole body in one poll. The first blocks the worker, then the second runs. `join!`
+cannot help because the current task never yielded.
+
+1. Expected output before the repair — the line is guaranteed, the timing is an observation:
+
+```text
+done done
+```
+
+2. **Repair.** Use the runtime's timer, which yields. Add the `time` feature.
+
+`src/main.rs`:
+
+```rust
+use std::time::Duration;
+use tokio::time::sleep;
+
+async fn wait_for(millis: u64) -> &'static str {
+    sleep(Duration::from_millis(millis)).await;
+    "done"
+}
+```
+
+3. **Guaranteed:** both waits are in flight together, so the total is bounded by the slower
+   wait plus overhead rather than the sum. **Observation:** the actual milliseconds; the timer's
+   granularity is platform-specific.
+
+Notes: the std documentation for `thread::sleep` states it is blocking and should not be used
+in async functions. A second valid repair is `spawn_blocking`, which moves the blocking call
+to the blocking pool.
+
+:::
+
+## Exercise 7 ★★★ — Upgrade a sync trait to async (refactoring)
+
+Here is a synchronous trait and a caller.
+
+`src/main.rs`:
+
+```rust
+trait Fetch {
+    fn fetch(&self, target: &str) -> Option<f64>;
+}
+
+struct LocalFetch {
+    entries: Vec<(String, f64)>,
+}
+
+impl Fetch for LocalFetch {
+    fn fetch(&self, target: &str) -> Option<f64> {
+        for (name, value) in &self.entries {
+            if name == target {
+                return Some(*value);
+            }
+        }
+        None
+    }
+}
+
+fn main() {
+    let fetcher = LocalFetch {
+        entries: vec![
+            (String::from("a.log"), 7.0),
+            (String::from("b.log"), 21.5),
+        ],
+    };
+    println!("{:?}", fetcher.fetch("b.log"));
+    println!("{:?}", fetcher.fetch("missing"));
+}
+```
+
+Refactor so the trait method is async, the caller awaits it, and the printed output is
+unchanged.
+
+Acceptance — exact output, before and after:
+
+```text
+Some(21.5)
+None
+```
+
+Then answer: what did the upgrade change, and what stayed the same?
+
+:::details Hint
+
+Change `fn fetch` to `async fn fetch` in both the trait and the impl. Make `main` async under
+the runtime attribute and await each call.
+
+:::
+
+:::details Solution
+
+Reasoning: the async method returns a future; the caller awaits it. The fixture, the lookup
+and the absence rule are unchanged, so the output is identical.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+trait Fetch {
+    async fn fetch(&self, target: &str) -> Option<f64>;
+}
+
+struct LocalFetch {
+    entries: Vec<(String, f64)>,
+}
+
+impl Fetch for LocalFetch {
+    async fn fetch(&self, target: &str) -> Option<f64> {
+        for (name, value) in &self.entries {
+            if name == target {
+                return Some(*value);
+            }
+        }
+        None
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let fetcher = LocalFetch {
+        entries: vec![
+            (String::from("a.log"), 7.0),
+            (String::from("b.log"), 21.5),
+        ],
+    };
+    println!("{:?}", fetcher.fetch("b.log").await);
+    println!("{:?}", fetcher.fetch("missing").await);
+}
+```
+
+Notes:
+
+1. **Changed:** the method is async, the caller awaits, and the returned future borrows the
+   fetcher. **Same:** the fixture, the lookup, the absence rule and the printed output.
+2. This is the AFIT shape; no boxing is needed because the caller is not using trait objects.
+3. A valid variant uses the boxed-future shape if the caller needs `dyn Fetch`; the output is
+   identical, at one allocation per call.
+
+:::
+
+## Exercise 8 ★★★★ — Fetch and compute, without blocking the worker (integrated, open-ended)
+
+Build a small pipeline that fetches two targets and doubles each result, keeping the
+computation off the worker.
+
+Requirements:
+
+1. An async `Fetch` trait and a `LocalFetch` fixture with `a.log = 7.0` and `b.log = 21.5`.
+2. Fetch both targets concurrently with `join!`.
+3. Double each fetched value with `spawn_blocking`, so the computation does not hold the
+   worker.
+4. Print the two doubled results in a fixed order. Do not hold a lock across an await.
+
+Acceptance — exact output:
+
+```text
+14
+43
+```
+
+Then answer: why is `spawn_blocking` used for a computation this small, and what would change
+if the computation were genuinely parallel? Several designs are valid.
+
+:::details Hint
+
+Fetch with the AFIT trait and `join!`. Move each doubling into `spawn_blocking` and await the
+handles. Print in the order the handles were created.
+
+:::
+
+:::details Solution
+
+Reasoning: the fetches are waiting, so they are async and run concurrently with `join!`. The
+doubling is computation, so it goes to the blocking pool. Awaiting the handles yields the
+current task; no lock is involved.
+
+Code:
+
+`src/main.rs`:
+
+```rust
+trait Fetch {
+    async fn fetch(&self, target: &str) -> Option<f64>;
+}
+
+struct LocalFetch {
+    entries: Vec<(String, f64)>,
+}
+
+impl Fetch for LocalFetch {
+    async fn fetch(&self, target: &str) -> Option<f64> {
+        for (name, value) in &self.entries {
+            if name == target {
+                return Some(*value);
+            }
+        }
+        None
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let fetcher = LocalFetch {
+        entries: vec![
+            (String::from("a.log"), 7.0),
+            (String::from("b.log"), 21.5),
+        ],
+    };
+
+    let (a, b) = tokio::join!(fetcher.fetch("a.log"), fetcher.fetch("b.log"));
+    let a = a.expect("a.log present");
+    let b = b.expect("b.log present");
+
+    let da = tokio::task::spawn_blocking(move || a * 2.0);
+    let db = tokio::task::spawn_blocking(move || b * 2.0);
+
+    println!("{}", da.await.expect("blocking task failed"));
+    println!("{}", db.await.expect("blocking task failed"));
+}
+```
+
+Notes:
+
+1. `spawn_blocking` is used here to demonstrate the boundary, not because doubling one number
+   needs a thread. For a computation this small the overhead outweighs the benefit; the point
+   is that computation belongs off the worker, and the shape scales to real work.
+2. If the computation were genuinely parallel — doubling a large collection — a data-parallel
+   pool would be the right tool, not one `spawn_blocking` per element.
+3. The printed order is the handle-creation order, so it is a contract. No lock is held across
+   an await; the values are moved into the blocking closures.
+4. Valid variants: fetch with the boxed-future trait if heterogeneous fetchers are needed;
+   collect the handles into a vector and await them in order; use `join!` on the two handles.
+   What is not valid is holding a std lock across an await, or doing the doubling in a tight
+   loop on the worker without yielding.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] explain what an async trait method returns and why it matters for dyn;
+- [ ] write an async trait and use it through a generic caller;
+- [ ] predict the borrows a returned future holds and why shared borrows coexist;
+- [ ] read the boxed-future signature and name what each part guarantees;
+- [ ] diagnose a dyn rejection and repair it with the erasure door;
+- [ ] find a blocking call in async code and replace it with the yielding form;
+- [ ] upgrade a sync trait to async without changing its contract; and
+- [ ] fetch concurrently and compute off the worker, without holding a lock across an await.
