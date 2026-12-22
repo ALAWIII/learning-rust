@@ -1,0 +1,795 @@
+---
+title: Attribute and Function-like Macros
+description: The other two procedural-macro kinds — an attribute macro that wraps a function body, a function-like macro with a custom parser, and the two-layer testing story that proc-macro2 makes possible.
+page_id: 12.02.02
+location: Part 12 · Macros and Metaprogramming → 2 · Proc macros
+tier: Advanced
+Prerequisites: "12.02.01 — Derive Macros"
+time: "~60 min lesson + ~75 min exercises"
+format: Code and tests — a two-crate workspace printed inline, tested at two layers
+---
+
+# Attribute and Function-like Macros
+
+A derive is the polite kind of procedural macro: it reads your type and adds items after it.
+The other two kinds are less polite, and more powerful. An **attribute macro** receives the
+item you attached it to and **replaces** it. A **function-like macro** receives whatever you
+put inside its delimiters and replaces the invocation — and because it parses that input
+itself, it is not restricted to Rust's grammar at all.
+
+Those two capabilities are the reason `#[tracing::instrument]` can wrap a function body and
+the reason a crate can offer a mini-language inside `some_macro!{ ... }`. This page builds
+one of each, and then does the thing the previous page deliberately postponed: **test them**.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Distinguish the three procedural-macro kinds by what they receive and whether they replace or append.
+2. Write an attribute macro that parses a function, preserves its signature and attributes, and wraps its body.
+3. Explain what body wrapping does not capture, and why a closure is not a free fix.
+4. Write a function-like macro with a custom parser, and explain why it escapes the follow-set restrictions `macro_rules!` obeys.
+5. Test a proc macro at two layers: helper unit tests inside the macro crate, generated-code tests in the consumer.
+6. Choose between `macro_rules!`, a derive, an attribute macro and a function-like macro on purpose.
+
+:::note What you will run
+
+This page prints a complete two-crate workspace inline. Create the files exactly as labelled
+and run `cargo test` from the workspace root — the only command reminder on this page. That
+one command builds both crates, runs the macro crate's helper unit tests, and runs the
+consumer's integration tests. Every expansion shown is a **hand-derived trace**:
+`cargo expand` is a third-party subcommand and is not installed in this authoring
+environment, so no expansion here was produced by a tool. Nothing on this page uses
+`unsafe`.
+
+:::
+
+## 1. Why a derive is not enough
+
+The previous page's `Describe` derive added a method to a struct. That is exactly what a
+derive is for, and exactly where its power stops. Three jobs it cannot do:
+
+| # | Job | Why a derive cannot |
+| --- | --- | --- |
+| 1 | Wrap an existing function's body with enter and leave logging | A derive appends items after its input; it cannot rewrite the input |
+| 2 | Accept a grammar that is not Rust syntax | A derive receives a struct, enum or union — already parsed |
+| 3 | Reject a specific field with a message pointing at that field's tokens | Appending an impl gives you no place to intercept the original item |
+
+Job 1 is what `#[tracing::instrument]` does, and you have been using it since the logging
+page: it takes a function and produces a function whose body runs inside a span. That is a
+**replacement**, not an addition. Job 2 is what a query macro or a route macro does. Job 3
+is a diagnostics quality issue that gets easier once you control the whole item.
+
+In C you would wrap a function with a macro that redefines its name, or with linker
+interposition — both fragile and neither aware of the function's signature. In Python a
+decorator wraps a callable at run time, paying a call indirection on every invocation and
+losing the static signature. Rust's attribute macro does the wrapping at compile time, on
+tokens, and the result is an ordinary function with the signature you wrote. No runtime
+layer, no lost type information.
+
+## 2. Mental model: three kinds, two contracts
+
+All three kinds share one entry-point shape: a `pub` function over token streams, at the
+crate root, with the Rust ABI and no other qualifiers. They differ in what arrives and where
+the output goes.
+
+| # | Kind | Attribute | Receives | Output |
+| --- | --- | --- | --- | --- |
+| 1 | Derive | `#[proc_macro_derive(Name)]` | The struct, enum or union | New items appended after it |
+| 2 | Attribute | `#[proc_macro_attribute]` | Two streams: the attribute's arguments, then the item | Replaces the item |
+| 3 | Function-like | `#[proc_macro]` | The tokens inside the invocation's delimiters | Replaces the invocation |
+
+Row 2's two streams are the whole API difference. For `#[announce] fn total(...)`, the first
+stream is empty — there is nothing between the brackets. For `#[route(GET, "/")]` the first
+stream would be `GET, "/"`. Your function decides what to do with it.
+
+Row 3 carries a freedom worth stating precisely, because it connects back to the first page
+of this Part. A `macro_rules!` matcher may only place certain tokens after a captured
+fragment: an `expr` capture may be followed only by `=>`, `,` or `;`. That restriction exists
+to keep future language syntax unambiguous. A function-like procedural macro has **no
+matcher and no follow sets** — it receives raw tokens and parses them with code you write.
+Any grammar you can parse is a grammar you can accept.
+
+Two limits do not change across kinds:
+
+1. A procedural macro may not be used from the crate that defines it. Two crates, always.
+2. Procedural-macro output is **unhygienic**. Every path to an item you do not control must be absolute, exactly as the derive page established.
+
+:::important Function-like macros in expression position are stable
+
+A function-like procedural macro may be invoked in statement, expression, pattern, type and
+item positions, including inside impl blocks and trait definitions. No feature gate is
+needed. If you have seen older code carrying a feature attribute for this, it predates the
+stabilization and is not required today.
+
+:::
+
+## 3. The workspace, file by file
+
+Same shape as the derive page: one virtual root, one proc-macro crate, one consumer. This
+consumer also has an integration-test directory, because §8 tests the generated code from
+outside.
+
+File tree — the `m-tools` workspace:
+
+```sh
+m-tools/
+├── Cargo.toml                  virtual root manifest
+├── rust-toolchain.toml         toolchain pin
+├── m-tools-macros/
+│   ├── Cargo.toml              proc-macro crate manifest
+│   └── src/lib.rs              Programs A and B, printed in §4 and §6
+└── m-tools-app/
+    ├── Cargo.toml              consumer manifest
+    ├── src/main.rs             Program C, below
+    └── tests/macros.rs         the consumer tests, printed in §8
+```
+
+**`m-tools/Cargo.toml`** — the workspace root manifest
+
+```toml
+[workspace]
+members = ["m-tools-macros", "m-tools-app"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+```
+
+**`m-tools/rust-toolchain.toml`** — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+**`m-tools/m-tools-macros/Cargo.toml`** — the proc-macro crate manifest
+
+```toml
+[package]
+name = "m-tools-macros"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "3", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+```
+
+**`m-tools/m-tools-app/Cargo.toml`** — the consumer manifest
+
+```toml
+[package]
+name = "m-tools-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+m-tools-macros = { path = "../m-tools-macros" }
+```
+
+Three manifest decisions differ from the derive page, and each has a reason:
+
+1. **`syn` needs the `full` feature.** The default features cover derive inputs — the shape of a struct. Parsing a whole function item, or an arbitrary expression, is what `full` buys. Without it the item types this page uses are not available, and the macro crate itself fails to compile.
+2. **`proc-macro2` is a direct dependency here.** The derive page named it; this page uses it, in the helper unit tests of §8. That is its documented reason for existing.
+3. **One binary target in the workspace**, so the consumer is unambiguous. The test directory adds test targets, not binaries.
+
+Here is the consumer, written first because it is the API being designed toward:
+
+**`m-tools/m-tools-app/src/main.rs`** — Program C
+
+```rust
+use m_tools_macros::{announce, readings};
+
+#[announce]
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[announce]
+fn greet(name: &str) -> String {
+    format!("hello {name}")
+}
+
+fn main() {
+    let values = readings![7.0, 21.5, -3.0];
+    println!("{values:?}");
+    println!("{}", total(values.as_slice()));
+    println!("{}", greet("world"));
+    let subset = readings![7.0, 21.5];
+    println!("{}", total(subset.as_slice()));
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+enter total
+leave total
+25.5
+enter greet
+leave greet
+hello world
+enter total
+leave total
+28.5
+```
+
+The canonical datum is untouched: `[7.0, 21.5, -3.0]`, sum `25.5`, two-element subset `28.5`.
+What is new is the four log lines, and the fact that `readings!` is now a procedural macro
+rather than a `macro_rules!` definition.
+
+## 4. The attribute macro, end to end
+
+The macro crate holds two entry points and two helpers. Keep the entry points thin: convert
+tokens, call a helper on library types, convert back. The helpers are where the logic lives
+and the only part a unit test can reach.
+
+**`m-tools/m-tools-macros/src/lib.rs`** — Program A, the attribute half
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, ItemFn};
+
+#[proc_macro_attribute]
+pub fn announce(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        panic!("announce takes no arguments");
+    }
+    let function = parse_macro_input!(item as ItemFn);
+    expand_announce(&function).into()
+}
+
+fn expand_announce(function: &ItemFn) -> proc_macro2::TokenStream {
+    let attrs = &function.attrs;
+    let sig = &function.sig;
+    let body = &function.block;
+    let name = &sig.ident;
+
+    quote! {
+        #(#attrs)*
+        #sig {
+            ::std::println!("enter {}", ::std::stringify!(#name));
+            let result = #body;
+            ::std::println!("leave {}", ::std::stringify!(#name));
+            result
+        }
+    }
+}
+```
+
+Read it in pipeline order:
+
+1. **`#[proc_macro_attribute]`** registers an attribute macro named after the function. The public name is `announce`, so callers write `#[announce]`.
+2. **The first parameter is the attribute's arguments.** For `#[announce]` that stream is empty. The `is_empty` check turns `#[announce(something)]` into a clear failure instead of silently ignoring the arguments — the panic door, which the compiler catches and reports at the invocation.
+3. **`parse_macro_input!(item as ItemFn)`** parses the second stream as a function item. This is the line that needs `syn`'s `full` feature.
+4. **The helper takes a borrowed tree** and returns library tokens. It never touches `proc_macro`, which is what makes it testable.
+5. **The template re-emits the function**, with the original attributes and signature, and a new body.
+
+The template's four moving parts:
+
+| # | Fragment | What it does |
+| --- | --- | --- |
+| 1 | `#(#attrs)*` | Re-emits every attribute on the original function, including doc comments |
+| 2 | `#sig` | Re-emits the signature verbatim: name, generics, parameters, return type |
+| 3 | `let result = #body;` | Runs the original block as an expression and binds its value |
+| 4 | `result` | The new body's tail expression, so the function still returns what it returned |
+
+Row 3 is the trick that makes body wrapping work. A brace-delimited block is an expression,
+so the original body can be placed on the right of a `let`. Its locals stay inside it, its
+tail expression becomes the bound value, and the wrapper gets to run code before and after.
+
+Hand-derived expansion trace — Program A applied to `total`. Worked out from the template
+and the parsed function, **not** produced by a tool:
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    ::std::println!("enter {}", ::std::stringify!(total));
+    let result = {
+        let mut sum = 0.0;
+        for value in readings {
+            sum += *value;
+        }
+        sum
+    };
+    ::std::println!("leave {}", ::std::stringify!(total));
+    result
+}
+```
+
+Three observations on the trace. The signature is byte-identical to what the caller wrote.
+The original body became a block expression on a `let`. And every path begins with `::`,
+because a consumer who has shadowed `println` or `stringify` must not be able to change what
+this function does.
+
+## 5. What wrapping preserves, and what it does not
+
+The signature survives, which is the point: `total` still takes `&[f64]` and returns `f64`,
+so every call site compiles unchanged. Attributes survive too, because the template re-emits
+them — a doc comment on the wrapped function is still a doc comment on the result.
+
+Early returns do **not** survive the wrapping, and this is the honest limit of the technique.
+
+**`m-tools/m-tools-app/src/main.rs`** — the early-return excerpt, showing the limit
+
+```rust
+#[announce]
+fn first_or_zero(readings: &[f64]) -> f64 {
+    if readings.is_empty() {
+        return 0.0;
+    }
+    readings[0]
+}
+```
+
+Hand-derived expansion trace — the same template applied to a guard clause:
+
+```rust
+fn first_or_zero(readings: &[f64]) -> f64 {
+    ::std::println!("enter {}", ::std::stringify!(first_or_zero));
+    let result = {
+        if readings.is_empty() {
+            return 0.0;
+        }
+        readings[0]
+    };
+    ::std::println!("leave {}", ::std::stringify!(first_or_zero));
+    result
+}
+```
+
+`return` returns from the **function**, not from the block. On the empty path the function
+exits at the `return`, so the leave line never prints. The wrapper is not a boundary the
+original body cannot cross.
+
+:::warning A closure is not a free fix
+
+Wrapping the body in a closure and calling it would capture `return` — but it would also
+capture `?`, change what `break` and `continue` can reach, and change how captures work.
+Every one of those is a semantic change to code the caller wrote and expects to behave
+normally. Real instrumentation crates accept the early-return limitation, or do
+considerably more work. Choose the limitation knowingly; do not trade it for a subtler bug.
+
+:::
+
+Two smaller limits belong here as well:
+
+1. **`async` functions.** Wrapping an `async fn` body with synchronous prints compiles, but the prints run when the future is polled, not when the function is called — and the leave line runs before any `.await` inside the body completes if you place it wrongly. Instrumenting async code is its own design problem.
+2. **Generic functions and where clauses.** `#sig` re-emits them faithfully, so they keep working. What does not automatically work is generated code that needs a bound the original signature did not have — adding a `Debug` requirement, for instance, would break callers whose types do not satisfy it.
+
+The engineering rule: an attribute macro that wraps a body should add only code that cannot
+change the original body's meaning. Printing is safe. Adding a bound, changing the receiver,
+or capturing control flow is not.
+
+## 6. Function-like macros and custom grammars
+
+A function-like macro is the third kind, and the one with the fewest restrictions. It
+receives the tokens inside its delimiters and replaces the whole invocation. Because it
+parses those tokens itself, it defines the grammar.
+
+**`m-tools/m-tools-macros/src/lib.rs`** — Program B, the function-like half, appended to Program A
+
+```rust
+use syn::parse::{Parse, ParseStream};
+use syn::{LitFloat, Token};
+
+struct ReadingList {
+    values: Vec<LitFloat>,
+}
+
+impl Parse for ReadingList {
+    fn parse(input: ParseStream) -> syn::Result<ReadingList> {
+        let mut values = Vec::new();
+        while !input.is_empty() {
+            values.push(input.parse::<LitFloat>()?);
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![,]>()?;
+        }
+        Ok(ReadingList { values })
+    }
+}
+
+#[proc_macro]
+pub fn readings(input: TokenStream) -> TokenStream {
+    let list = parse_macro_input!(input as ReadingList);
+    expand_readings(&list).into()
+}
+
+fn expand_readings(list: &ReadingList) -> proc_macro2::TokenStream {
+    let values = &list.values;
+    quote! {
+        ::std::vec![#(#values),*]
+    }
+}
+```
+
+The parser is the interesting part, and it is ordinary Rust:
+
+| # | Line | Meaning |
+| --- | --- | --- |
+| 1 | `impl Parse for ReadingList` | Teaches the parser how to build your own type from a token stream |
+| 2 | `while !input.is_empty()` | Keep consuming until the input is exhausted — this is what allows an empty list |
+| 3 | `input.parse::<LitFloat>()?` | Ask for one float literal; a non-literal produces a spanned parse error |
+| 4 | `input.parse::<Token![,]>()?` | Ask for a comma; anything else is an error at that token |
+| 5 | `Ok(ReadingList { values })` | The parsed grammar, as a value you can inspect and test |
+
+Row 3 is a deliberate narrowing. `LitFloat` accepts a float literal and nothing else, so
+`readings![7.0, 21.5, -3.0]` works and `readings![value]` is rejected at compile time with a
+message pointing at the offending token. The `macro_rules!` version accepted any expression;
+this one accepts a grammar you chose. That is the trade a custom parser makes: more
+control, more responsibility.
+
+Hand-derived expansion trace — Program B invoked as `readings![7.0, 21.5, -3.0]`:
+
+```rust
+::std::vec![7.0, 21.5, -3.0]
+```
+
+That is the entire output. A function-like macro that emits one expression is the common
+case, and the emptiness of the trace is the point: all the work happened in the parser.
+
+Now the follow-set freedom, made concrete. This parser accepts `=>` between values — a
+separator a `macro_rules!` matcher may not place after an `expr` capture, because `=>` is in
+that fragment's follow set only in the other direction and the grammar would be ambiguous.
+
+**`m-tools/m-tools-macros/src/lib.rs`** — the arrow-separated parser excerpt, an alternative grammar
+
+```rust
+impl Parse for ReadingList {
+    fn parse(input: ParseStream) -> syn::Result<ReadingList> {
+        let mut values = Vec::new();
+        while !input.is_empty() {
+            values.push(input.parse::<LitFloat>()?);
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![=>]>()?;
+        }
+        Ok(ReadingList { values })
+    }
+}
+```
+
+With that parser installed, `readings![7.0 => 21.5 => -3.0]` is a valid invocation. No
+`macro_rules!` definition can accept it. This excerpt is an alternative to Program B's
+parser, not an addition to it — the workspace ships the comma version, so the asserted
+output in §3 stays as written.
+
+## 7. `readings!` as a proc macro: the upgrade
+
+The call site does not change. That is the point of the exercise: two implementations, one
+contract.
+
+| # | Aspect | `macro_rules!` version | Proc-macro version | Change |
+| --- | --- | --- | --- | --- |
+| 1 | Call site | `readings![7.0, 21.5, -3.0]` | identical | none |
+| 2 | Result | `Vec<f64>` | `Vec<f64>` | none |
+| 3 | Accepted input | any expression | float literals only | narrower, deliberately |
+| 4 | Empty invocation | needs a type annotation on the binding | same | none |
+| 5 | Trailing comma | accepted by an optional repetition | rejected by this parser | a parser choice, not a limit |
+| 6 | Where it lives | one file | its own crate plus a consumer | the language requires it |
+| 7 | Failure reporting | no rule matched | a spanned parse error at the offending token | better |
+| 8 | Printed values | `25.5`, `28.5` | identical | none |
+
+Rows 3 and 5 are decisions, not consequences. A proc macro can accept expressions and a
+trailing comma — you would parse an expression type instead of a literal type, and consume
+an optional trailing separator before returning. The narrower grammar is here because a
+readings list is a list of numbers, and saying so in the parser turns a confusing downstream
+type error into a clear message at the call site.
+
+Row 7 is the real gain. A `macro_rules!` rejection says that no rule matched your tokens. A
+custom parser says which token it could not use, at that token's location. For a macro with
+a non-trivial grammar, that difference is most of the user experience.
+
+Row 6 is the cost, and it is not negotiable: a procedural macro cannot be used from its own
+crate, so a one-file convenience becomes a two-crate workspace. §9 is about deciding when
+that trade is worth it.
+
+## 8. Testing: two layers, one command
+
+A proc macro cannot be exercised from a unit test in its own crate, for two independent
+reasons: the macro may not be used there at all, and the compiler's token type is not
+available outside a macro invocation. The second reason is exactly what `proc_macro2`
+exists to solve.
+
+So the testing story has two layers, and they check different things.
+
+| # | Layer | Lives in | Checks | Cannot check |
+| --- | --- | --- | --- | --- |
+| 1 | Helper unit tests | the macro crate | parsing and token generation, on library types | whether the generated code compiles or behaves |
+| 2 | Generated-code tests | the consumer crate | that the emitted code compiles and does the right thing | the parser's edge cases directly |
+
+Layer 1 tests the pure functions. `expand_readings` takes a parsed list and returns
+`proc_macro2` tokens, so a test can build the input from a string and inspect the output
+without a compiler in the loop.
+
+**`m-tools/m-tools-macros/src/lib.rs`** — the test module, appended to Programs A and B
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::{expand_readings, ReadingList};
+
+    #[test]
+    fn parses_three_values() {
+        let list: ReadingList = syn::parse_str("7.0, 21.5, -3.0").unwrap();
+        assert_eq!(list.values.len(), 3);
+        let tokens = expand_readings(&list);
+        assert_eq!(tokens.to_string(), ":: std :: vec ! [7.0 , 21.5 , -3.0]");
+    }
+
+    #[test]
+    fn parses_an_empty_list() {
+        let list: ReadingList = syn::parse_str("").unwrap();
+        assert_eq!(list.values.len(), 0);
+    }
+
+    #[test]
+    fn rejects_a_non_literal() {
+        let result: syn::Result<ReadingList> = syn::parse_str("value");
+        assert!(result.is_err());
+    }
+}
+```
+
+Three notes on these tests, and one honest flag:
+
+1. **`syn::parse_str` builds a tree from a string.** That is the door that makes parsing testable: no `TokenStream` from the compiler, no macro invocation, just a string and a type implementing the parse trait.
+2. **The count assertions are contracts.** Three literals in, three values parsed. Zero in, zero parsed. A non-literal is an error. These are properties of your parser and they do not depend on rendering.
+3. **The `to_string` comparison is an observation.** Turning tokens back into text involves spacing choices that are not a stability promise. The exact string in that assertion is what current toolchains produce; if it differs on yours, assert the count and the presence of the literals instead, and keep the exact-text version as a debugging aid.
+
+Layer 2 tests the generated code from outside, where the macros are actually usable.
+
+**`m-tools/m-tools-app/tests/macros.rs`** — the consumer integration tests
+
+```rust
+use m_tools_macros::{announce, readings};
+
+#[announce]
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[test]
+fn readings_builds_the_canonical_vector() {
+    let values = readings![7.0, 21.5, -3.0];
+    assert_eq!(values, vec![7.0, 21.5, -3.0]);
+    assert_eq!(total(values.as_slice()), 25.5);
+}
+
+#[test]
+fn readings_accepts_an_empty_list() {
+    let values: Vec<f64> = readings![];
+    assert_eq!(values.len(), 0);
+}
+
+#[test]
+fn announce_preserves_the_signature() {
+    let values = readings![7.0, 21.5];
+    assert_eq!(total(values.as_slice()), 28.5);
+}
+```
+
+These tests assert behaviour, not output text. The log lines are demonstrated by Program C
+and checked by eye; capturing standard output from a test is a testing-infrastructure topic
+that belongs to the advanced testing page, not here. What these three tests prove is the part
+that matters: the macro emits code that compiles, the vector holds the right values, the
+empty case works, and the wrapped function still has the signature its callers expect.
+
+One command runs both layers, because the root manifest is a workspace: the macro crate's
+unit tests and the consumer's integration tests are all targets of the same build.
+
+## 9. Choosing a kind
+
+Four tools now, and the choice is a design decision with costs on both sides.
+
+| # | Need | Reach for | Cost |
+| --- | --- | --- | --- |
+| 1 | Variable arity, simple token shape | `macro_rules!` | Hygiene helps you; follow sets constrain the grammar; errors are coarse |
+| 2 | An impl that follows from a type's shape | Derive | A separate crate; append-only; generics need bounds handling |
+| 3 | Rewrite an item — wrap a body, add attributes, rename | Attribute macro | A separate crate; you own the whole item, including its limits |
+| 4 | A grammar that is not Rust, or precise input rejection | Function-like macro | A separate crate; you write and maintain a parser |
+| 5 | Anything a function can do | A function | None of the above |
+
+Row 5 is not a joke. Every macro in this Part replaced something a function could not do —
+arity, item generation, source-text capture, compile-time rejection. If your need is not on
+that list, a function is easier to read, easier to test, and produces better errors.
+
+Two more decision inputs:
+
+1. **Compile time and dependency weight.** A proc-macro crate pulls in a parser and a quoting library, and every consumer compiles them. A `macro_rules!` definition costs almost nothing. For a five-line convenience, the crate is not worth it.
+2. **Error quality at scale.** For a macro with a real grammar used by many callers, a custom parser's spanned errors pay for the crate. That is why the ecosystem's query and route macros are procedural while its small collection helpers are declarative.
+
+The `#[tracing::instrument]` attribute you already use is row 3 with a much larger body of
+work behind it: it handles async functions, records arguments as fields, and integrates with
+a subscriber. It is named here as the real-world example, not reimplemented — the version on
+this page is a teaching shape with stated limits.
+
+## 10. Engineering notes
+
+**Keep entry points thin and helpers pure.** Convert, call, convert. The helper takes a
+parsed tree and returns library tokens, which is the only shape a unit test can call. This
+is the seam the derive page created and this page cashes in.
+
+**Reject arguments you do not use.** Program A panics on a non-empty attribute argument
+stream. Silently ignoring `#[announce(something)]` invites a caller to believe they
+configured something.
+
+**Absolute paths, always.** `::std::println!`, `::std::stringify!`, `::std::vec!`. Output is
+unhygienic, so a bare name means whatever the consumer's scope says it means.
+
+**Do not change the meaning of the body you wrap.** Adding prints is safe. Capturing control
+flow, adding trait bounds, or changing the receiver is not. State the early-return limitation
+in your macro's documentation rather than discovering it in someone else's logs.
+
+**Narrow the grammar on purpose.** Accepting only literals turns a downstream type error
+into a message at the call site. Accepting arbitrary expressions is more flexible and less
+helpful. Both are valid; pick one and document it.
+
+**Assert contracts, not renderings.** Token-to-text spacing and `stringify!` output are
+implementation details. Counts, parsed values and generated behaviour are contracts. Write
+tests that survive a toolchain upgrade.
+
+**Never loop without a bound.** The parser's loop consumes input on every iteration and stops
+when the input is empty. A procedural macro that loops endlessly hangs the compiler — the
+Reference is explicit that this case is not caught.
+
+**Compile-fail suites are the next step, elsewhere.** Testing that a macro *rejects* bad
+input with the right message is a job for a compile-fail harness. That tooling belongs to the
+advanced testing page; this page tests rejection at the parser level, which needs no extra
+dependency.
+
+## 11. Common misconceptions
+
+:::warning An attribute macro adds code after the item
+
+It **replaces** the item. That is the difference from a derive, and it is why an attribute
+macro can wrap a body. If your template forgets to re-emit the signature or the attributes,
+they are gone — nothing merges them back for you.
+
+:::
+
+:::warning Wrapping a body captures its early returns
+
+It does not. `return` inside the wrapped block returns from the function, skipping whatever
+the wrapper placed after the block. A closure would capture `return` but also change `?`,
+`break` and capture semantics. The limitation is real; document it.
+
+:::
+
+:::warning A function-like macro obeys the same follow sets as macro_rules!
+
+It has no matcher and no follow sets. It receives tokens and parses them with code you write,
+so any grammar you can parse is available — including separators a declarative matcher would
+reject.
+
+:::
+
+:::warning You can unit-test a macro by invoking it in its own crate
+
+Two rules forbid it: a procedural macro may not be used from its defining crate, and the
+compiler's token type is unavailable outside a macro invocation. Test the pure helpers on
+library token types, and test the generated code from a consumer.
+
+:::
+
+:::warning The default syn features are enough for any macro
+
+They cover derive inputs. Parsing a whole function item or an arbitrary expression needs the
+`full` feature. Without it the macro crate itself does not compile — the failure is in your
+crate, not your user's.
+
+:::
+
+:::warning A proc macro is always the better tool
+
+It costs a crate, a parser dependency, compile time for every consumer, and a maintenance
+burden. Reach for it when you need item rewriting or a custom grammar. For variable arity
+with a simple shape, `macro_rules!` is cheaper; for anything a function can do, use a function.
+
+:::
+
+## 12. Summary
+
+- Three kinds, one entry-point shape. A derive appends items after its input; an attribute macro replaces its item; a function-like macro replaces its invocation.
+- An attribute macro receives two streams: the attribute's arguments and the item. Reject arguments you do not use rather than ignoring them.
+- Body wrapping works because a block is an expression: bind the original block on a `let`, run code before and after, return the bound value. Re-emit the original attributes and signature.
+- Wrapping does not capture `return`, and a closure would change other semantics. Instrumenting `async` functions is a separate design problem.
+- A function-like macro parses its own input, so it escapes the follow-set restrictions `macro_rules!` obeys and can produce spanned errors at the offending token.
+- Narrowing the grammar is a design choice: literals-only turns a downstream type error into a clear message at the call site.
+- Testing has two layers. Helper unit tests inside the macro crate use library token types — the documented reason `proc_macro2` exists. Generated-code tests live in the consumer, where the macros are usable.
+- Assert counts, parsed values and behaviour. Token-to-text spacing and `stringify!` renderings are observations, not contracts.
+- Procedural-macro output is unhygienic and its crate cannot use its own macros. Absolute paths and two crates are not optional.
+
+### Self-check
+
+`#[announce]` is applied to a function. What arrives in each of the entry point's two
+parameters, and what happens to the item?
+
+:::details Solution
+
+1. The first parameter is the attribute's argument stream — empty for `#[announce]`.
+2. The second is the function item's tokens.
+3. The output replaces the item entirely, which is why the template must re-emit the signature and attributes explicitly.
+
+:::
+
+Why does `let result = #body;` work, and what does the wrapper lose?
+
+:::details Solution
+
+1. A brace-delimited block is an expression, so the original body can be bound on a `let`; its tail expression becomes the value.
+2. The wrapper loses early returns: a `return` inside the block exits the function, skipping the code after the `let`.
+3. A closure would capture `return` but also change `?`, `break` and capture semantics — a different bug, not a fix.
+
+:::
+
+Why can a function-like macro accept `7.0 => 21.5` when no `macro_rules!` matcher can?
+
+:::details Solution
+
+1. A declarative matcher restricts what may follow a captured fragment; an `expr` capture may only be followed by `=>`, `,` or `;` in the matcher's own grammar, and the restriction protects future syntax.
+2. A function-like macro has no matcher. It receives tokens and parses them with code you write.
+3. So the grammar is whatever your parser accepts, including separators a declarative matcher would reject.
+
+:::
+
+Your macro crate has a unit test that calls `readings![7.0]`. Name the two rules it breaks
+and the fix.
+
+:::details Solution
+
+1. A procedural macro may not be used from the crate that defines it.
+2. The compiler's token type is not available outside a macro invocation, so even a hand-built stream of that type cannot be constructed in a test.
+3. Test the pure helper on library token types instead, and test the invocation from a consumer crate.
+
+:::
+
+Which of these are contracts you can assert: the number of values your parser produced, the
+exact text of `tokens.to_string()`, the sum of the generated vector?
+
+:::details Solution
+
+1. The parsed count — a contract, a property of your parser.
+2. The exact token text — an observation; spacing is a rendering choice and not promised.
+3. The sum — a contract, asserted from the consumer where the generated code actually runs.
+
+:::
+
+You need a five-line convenience macro accepting a variable number of arguments inside one
+binary. Which kind, and why?
+
+:::details Solution
+
+1. `macro_rules!`. Variable arity with a simple token shape is exactly its strength.
+2. A procedural macro would require a second crate and a parser dependency for no gain, and every consumer would pay the compile time.
+3. Reach for a proc macro when you need item rewriting or a custom grammar — neither applies here.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Reference: Procedural macros](https://doc.rust-lang.org/reference/procedural-macros.html) — the primary source: the three kinds, the two-stream attribute signature, the invocation positions a function-like macro may occupy, the crate and entry-point rules, the two error doors, and the unhygienic-output guidance.
+- [The Reference: Macros by example](https://doc.rust-lang.org/reference/macros-by-example.html) — the follow-set restrictions this page's custom parser escapes, and the repetition rules the `readings!` comparison rests on.
+- [The `proc_macro` crate](https://doc.rust-lang.org/proc_macro/index.html) — the compiler-provided token types, and which of them are stable versus experimental.
+- [syn](https://docs.rs/syn/latest/syn/) — the parser: the parse trait, the item and literal types, and the feature list this page's manifest depends on.
+- [proc-macro2](https://docs.rs/proc-macro2/latest/proc_macro2/) — the documented reason a library mirror of the compiler's token types exists, which is what makes the helper unit tests possible.

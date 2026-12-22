@@ -1,0 +1,752 @@
+---
+title: "Exercises: Attribute and Function-like Macros"
+description: Six exercises on the three procedural-macro kinds, writing an attribute macro, reading a custom parser, diagnosing three proc-macro failures, building a grammar macro_rules cannot express, and testing a macro at two layers.
+page_id: 12.02.02 · exercises
+location: Part 12 · Macros and Metaprogramming → 2 · Proc macros
+tier: Advanced
+Prerequisites: 12.02.02 lesson — Attribute and Function-like Macros
+time: "~75 min"
+format: Code and tests — a two-crate workspace, every file printed inline
+---
+
+# Exercises: Attribute and Function-like Macros
+
+Six problems, rising difficulty: the three kinds and their contracts → writing an attribute
+macro → reading a custom parser → diagnosing three failures → a grammar no declarative
+matcher can accept → the two-layer test suite with a whole-output assertion.
+
+:::note How to work
+
+Every exercise uses the same two-crate workspace. Create it once with the tree and manifests
+below, then replace the source files with the ones each exercise prints. Run `cargo test`
+from the workspace root — the only command reminder here. That builds both crates and runs
+the macro crate's unit tests plus the consumer's integration tests. Every expansion you are
+asked for is a **hand-derived trace**; no exercise needs a third-party subcommand or a
+nightly tool.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+File tree — the `m-tools` workspace used by every exercise:
+
+```sh
+m-tools/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── m-tools-macros/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── m-tools-app/
+    ├── Cargo.toml
+    ├── src/main.rs
+    └── tests/macros.rs
+```
+
+**`m-tools/Cargo.toml`**
+
+```toml
+[workspace]
+members = ["m-tools-macros", "m-tools-app"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+```
+
+**`m-tools/rust-toolchain.toml`**
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+**`m-tools/m-tools-macros/Cargo.toml`**
+
+```toml
+[package]
+name = "m-tools-macros"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "3", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"
+```
+
+**`m-tools/m-tools-app/Cargo.toml`**
+
+```toml
+[package]
+name = "m-tools-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+m-tools-macros = { path = "../m-tools-macros" }
+```
+
+## Exercise 1 ★ — Three kinds, three contracts (comprehension)
+
+For each row, name the kind, say how many token streams its entry point receives, and say
+whether the output replaces or is appended to the input.
+
+| # | Invocation |
+| --- | --- |
+| 1 | `#[derive(Describe)] struct Reading { value: f64 }` |
+| 2 | `#[announce] fn total(readings: &[f64]) -> f64 { ... }` |
+| 3 | `readings![7.0, 21.5, -3.0]` implemented procedurally |
+| 4 | `#[route(GET, "/")] fn index() { ... }` |
+
+Then answer:
+
+1. Which of the four could accept a grammar that is not valid Rust syntax?
+2. Which of them may place a separator after a captured expression that a `macro_rules!` matcher would reject?
+3. What are the only two ways any of them may report an error?
+
+:::details Hint
+
+One kind receives two streams. One receives the tokens inside its delimiters and nothing
+else. Follow sets are a property of matchers, and only one of these kinds has no matcher.
+
+:::
+
+:::details Solution
+
+1. **Derive.** One stream, the item. Output is appended after it.
+2. **Attribute macro.** Two streams: the attribute's arguments (empty here) and the item. Output replaces the item.
+3. **Function-like macro.** One stream, the tokens inside the delimiters. Output replaces the invocation.
+4. **Attribute macro.** Two streams: `GET, "/"` and the function item. Output replaces the item.
+
+Answers:
+
+1. Only row 3. A function-like macro parses its input itself, so the grammar is whatever its parser accepts. The other kinds receive already-parsed Rust items.
+2. Only row 3, for the same reason: it has no matcher, so it has no follow sets.
+3. Panic, or emit a `compile_error!` invocation. Returning plausible but wrong syntax is not an error door.
+
+Notes:
+
+1. All four share the entry-point rules: a `pub` function over token streams at the crate root, Rust ABI, no other qualifiers, in a crate whose type is `proc-macro`.
+2. None of them may be used from the crate that defines them, which is why every exercise here has two crates.
+
+:::
+
+## Exercise 2 ★★ — An attribute that runs the body twice (syntax)
+
+Write an attribute macro named `twice` that takes no arguments and replaces its function's
+body so the original body runs **two times**, with the second result returned. Preserve the
+signature and any attributes on the original function.
+
+Acceptance — this consumer:
+
+```rust
+use m_tools_macros::twice;
+
+#[twice]
+fn tick() -> i32 {
+    println!("tick");
+    7
+}
+
+fn main() {
+    println!("{}", tick());
+}
+```
+
+prints exactly:
+
+```text
+tick
+tick
+7
+```
+
+Then answer: how many times would the body run if the original function contained an early
+`return`, and why?
+
+:::details Hint
+
+A block is an expression, so you can bind it on a `let` twice. Re-emit the attributes and the
+signature from the parsed item rather than rebuilding them.
+
+:::
+
+:::details Solution
+
+Reasoning: parse the item as a function, then emit the same attributes and signature with a
+new body that evaluates the original block twice. Binding the first result to a discarded
+local keeps the side effect and drops the value; the second becomes the tail expression.
+
+Code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, ItemFn};
+
+#[proc_macro_attribute]
+pub fn twice(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        panic!("twice takes no arguments");
+    }
+    let function = parse_macro_input!(item as ItemFn);
+    expand_twice(&function).into()
+}
+
+fn expand_twice(function: &ItemFn) -> proc_macro2::TokenStream {
+    let attrs = &function.attrs;
+    let sig = &function.sig;
+    let body = &function.block;
+
+    quote! {
+        #(#attrs)*
+        #sig {
+            let _first = #body;
+            #body
+        }
+    }
+}
+```
+
+```rust
+use m_tools_macros::twice;
+
+#[twice]
+fn tick() -> i32 {
+    println!("tick");
+    7
+}
+
+fn main() {
+    println!("{}", tick());
+}
+```
+
+Notes:
+
+1. The body appears twice in the template, so it runs twice — the same multiple-evaluation hazard a `macro_rules!` transcriber has, here under your control and deliberate.
+2. **With an early `return`, the body runs once.** `return` exits the function from inside the first block, so the second block is never reached. Wrapping does not capture control flow.
+3. `let _first = ...` binds the value and drops it at the end of the statement. Writing `let _ = ...` would also work; a bare `#body;` as a statement would discard the value too, and is the shortest form.
+4. Valid variants: run the body a number of times taken from the attribute's arguments, which means parsing that first stream instead of rejecting it. What is not valid is dropping `#(#attrs)*` — that silently deletes doc comments and any other attributes the caller wrote.
+
+:::
+
+## Exercise 3 ★★ — Read the custom parser (code reading)
+
+This is a function-like macro's parser and generator. Predict the expansion for the given
+invocation, and answer the three follow-ups.
+
+```rust
+struct ReadingList {
+    values: Vec<LitFloat>,
+}
+
+impl Parse for ReadingList {
+    fn parse(input: ParseStream) -> syn::Result<ReadingList> {
+        let mut values = Vec::new();
+        while !input.is_empty() {
+            values.push(input.parse::<LitFloat>()?);
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![,]>()?;
+        }
+        Ok(ReadingList { values })
+    }
+}
+
+fn expand_readings(list: &ReadingList) -> proc_macro2::TokenStream {
+    let values = &list.values;
+    quote! {
+        ::std::vec![#(#values),*]
+    }
+}
+```
+
+The invocation is `readings![7.0, 21.5, -3.0]`.
+
+1. Write the hand-derived expansion.
+2. What does `readings![]` produce, and what does the caller need to add?
+3. What happens for `readings![7.0,]` and for `readings![value]`, and at which line does each fail?
+
+:::details Hint
+
+Walk the loop's two checks in order: is the input empty, then is the next token a comma. A
+trailing comma leaves the input non-empty after the comma is consumed.
+
+:::
+
+:::details Solution
+
+Reasoning: the loop consumes a literal, stops if nothing remains, otherwise consumes a comma
+and repeats. The generator splices the parsed literals into a vector literal.
+
+1. Hand-derived expansion — not tool output:
+
+```rust
+::std::vec![7.0, 21.5, -3.0]
+```
+
+2. `readings![]` produces `::std::vec![]`. The loop body never runs, so the value list is empty. The caller needs a type annotation on the binding — `let values: Vec<f64> = readings![];` — because nothing fixes the element type. This is the same inference rule the declarative version had.
+3. `readings![7.0,]` fails at the literal parse. After the comma is consumed the input is empty, the loop continues, and asking for a float literal on empty input is an error. `readings![value]` also fails at the literal parse, because an identifier is not a float literal. Both report at the offending token's location — or at the end of input for the trailing comma.
+
+Notes:
+
+1. Accepting a trailing comma is a two-line change: after consuming the separator, break if the input is empty. That is a parser decision, not a limitation of the technique.
+2. The negative literal works because a literal token may carry a leading minus sign; the parser asks for a literal, not for a positive number.
+3. The narrowing to literals is deliberate. It turns `readings![value]` from a downstream type error into a message at the call site — the main ergonomic gain of writing a parser.
+
+:::
+
+## Exercise 4 ★★★ — Three proc-macro failures (error diagnosis)
+
+Each fragment fails. Name the rule, in prose, without inventing an error code, and give the
+repair.
+
+1. A missing feature:
+
+```toml
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = "3"
+quote = "1"
+```
+
+```rust
+#[proc_macro_attribute]
+pub fn announce(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let function = parse_macro_input!(item as ItemFn);
+    /* ... */
+}
+```
+
+2. The wrong item kind:
+
+```rust
+#[announce]
+struct Reading {
+    value: f64,
+}
+```
+
+3. Ignored arguments:
+
+```rust
+#[proc_macro_attribute]
+pub fn announce(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let function = parse_macro_input!(item as ItemFn);
+    expand_announce(&function).into()
+}
+```
+
+```rust
+#[announce(verbose)]
+fn total(readings: &[f64]) -> f64 { 0.0 }
+```
+
+For each, say whether the failure lands in the macro crate's own build, at the consumer's
+invocation, or nowhere at all.
+
+:::details Hint
+
+One is a dependency-feature problem, one is a parse problem, and one is not a compile failure
+but a design defect. Ask which crate is being compiled when the problem appears.
+
+:::
+
+:::details Solution
+
+1. **Missing feature — fails in the macro crate's own build.** The default `syn` features cover derive inputs; parsing a whole function item needs `full`. Without it the item type is not available and the macro crate does not compile. Repair — enable the feature:
+
+```toml
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "3", features = ["full"] }
+quote = "1"
+```
+
+2. **Wrong item kind — fails at the consumer's invocation.** The macro parses its input as a function item; a struct is not one, so the parse fails and the early-exit macro reports a compiler error at the invocation. Repair — either apply the attribute to a function, or widen the macro to parse an item enum and handle each shape:
+
+```rust
+#[announce]
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+```
+
+3. **Ignored arguments — no compile failure at all.** The macro discards its first stream, so `#[announce(verbose)]` compiles and silently does nothing with `verbose`. That is a design defect, not a compiler error, and it is the dangerous kind: the caller believes they configured something. Repair — reject what you do not use:
+
+```rust
+#[proc_macro_attribute]
+pub fn announce(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        panic!("announce takes no arguments");
+    }
+    let function = parse_macro_input!(item as ItemFn);
+    expand_announce(&function).into()
+}
+```
+
+Notes:
+
+1. Failure 1 is the one to check first when a proc-macro crate will not build: the feature list, not the code.
+2. Failure 2's error location is the consumer's attribute, which is why the parse door is the right one for a wrong item kind — the message lands where the mistake is.
+3. Failure 3 produces no diagnostic, which is exactly why it needs a deliberate check. Panicking is one of the two error doors, and the compiler turns it into a clear report at the invocation.
+
+:::
+
+## Exercise 5 ★★★★ — A grammar no matcher can accept (abstraction)
+
+Write a function-like macro named `arrows!` that accepts **one or more** float literals
+separated by `=>` and produces a `Vec<f64>`.
+
+Requirements: the parser must reject a missing separator and a non-literal; the empty
+invocation must be rejected too, since one or more is the contract; every generated path must
+be absolute.
+
+Acceptance — this consumer:
+
+```rust
+use m_tools_macros::arrows;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let values = arrows![7.0 => 21.5 => -3.0];
+    println!("{values:?}");
+    println!("total {}", total(values.as_slice()));
+    let one = arrows![7.0];
+    println!("{one:?}");
+}
+```
+
+prints exactly:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+[7.0]
+```
+
+Then explain, in two sentences, why no `macro_rules!` definition can accept this call site.
+
+:::details Hint
+
+Parse a literal, then require the separator, then repeat — a do-while shape rather than the
+comma version's check-first shape. The follow-set table from the first page of this Part is
+the answer to the last question.
+
+:::
+
+:::details Solution
+
+Reasoning: one or more means parse a literal first, then loop while a separator follows.
+Structuring it that way rejects the empty invocation naturally, because the first literal
+parse fails on empty input.
+
+Code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::parse::{Parse, ParseStream};
+use syn::{parse_macro_input, LitFloat, Token};
+
+struct ArrowList {
+    values: Vec<LitFloat>,
+}
+
+impl Parse for ArrowList {
+    fn parse(input: ParseStream) -> syn::Result<ArrowList> {
+        let mut values = Vec::new();
+        loop {
+            values.push(input.parse::<LitFloat>()?);
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![=>]>()?;
+        }
+        Ok(ArrowList { values })
+    }
+}
+
+#[proc_macro]
+pub fn arrows(input: TokenStream) -> TokenStream {
+    let list = parse_macro_input!(input as ArrowList);
+    expand_arrows(&list).into()
+}
+
+fn expand_arrows(list: &ArrowList) -> proc_macro2::TokenStream {
+    let values = &list.values;
+    quote! {
+        ::std::vec![#(#values),*]
+    }
+}
+```
+
+```rust
+use m_tools_macros::arrows;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let values = arrows![7.0 => 21.5 => -3.0];
+    println!("{values:?}");
+    println!("total {}", total(values.as_slice()));
+    let one = arrows![7.0];
+    println!("{one:?}");
+}
+```
+
+Notes:
+
+1. **Why no declarative matcher can accept it.** A `macro_rules!` matcher restricts what may follow a captured fragment, and an `expr` capture may be followed only by `=>`, `,` or `;` — but the restriction is about the matcher's own grammar and the language's future syntax, and a repetition separated by `=>` after expressions is not an accepted declarative shape. A function-like macro has no matcher at all: it receives tokens and parses them with code, so the grammar is whatever the parser accepts.
+2. The empty invocation fails at the first literal parse, which is the contract. A `while`-first structure would accept it and would need an explicit check instead.
+3. A missing separator fails at the separator parse; a non-literal fails at the literal parse. Both report at the offending token.
+4. Valid variants: accept a trailing separator by breaking after consuming it when the input is empty; accept arbitrary expressions instead of literals, which widens the grammar and weakens the diagnostics. What is not valid is a bare `vec!` in the template — the consumer's scope decides what that name means.
+
+:::
+
+## Exercise 6 ★★★★ — Two layers, one command (integrated, open-ended)
+
+Assemble the full workspace: the `announce` attribute macro, the comma-separated `readings!`
+function-like macro, one helper unit test, and two consumer integration tests. Prove the
+runtime contract with one whole-output comparison.
+
+Requirements:
+
+1. `announce` rejects a non-empty argument stream, preserves the signature and attributes, and wraps the body with an enter line and a leave line naming the function.
+2. `readings!` accepts zero or more comma-separated float literals and produces a `Vec<f64>`.
+3. One unit test in the macro crate asserts the parsed count for the canonical datum.
+4. Two integration tests in the consumer assert the generated vector's contents and that a wrapped function still returns the right total.
+5. The program below prints exactly the six lines given.
+
+Acceptance — this consumer:
+
+```rust
+use m_tools_macros::{announce, readings};
+
+#[announce]
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let values = readings![7.0, 21.5, -3.0];
+    println!("{values:?}");
+    println!("{}", total(values.as_slice()));
+    let subset = readings![7.0, 21.5];
+    println!("{}", total(subset.as_slice()));
+}
+```
+
+prints exactly:
+
+```text
+[7.0, 21.5, -3.0]
+enter total
+leave total
+25.5
+enter total
+leave total
+28.5
+```
+
+Then decide, and justify in one or two sentences each:
+
+1. Why the unit test lives in the macro crate and the behaviour tests live in the consumer.
+2. What you would assert about the generated tokens instead of their exact text, and why.
+3. One thing the enter/leave wrapping does not handle, and whether you would fix it.
+
+:::details Hint
+
+The helpers take parsed trees and return library tokens, so a test can build the input from a
+string. The consumer is the only place the macros may be invoked. Count assertions survive a
+toolchain upgrade; text assertions may not.
+
+:::
+
+:::details Solution
+
+Reasoning: keep both entry points thin and both helpers pure. The macro crate's test builds a
+parsed list from a string and checks the count, which needs no compiler token type. The
+consumer's tests invoke the macros for real and assert behaviour. The runtime output is
+asserted as a whole by eye against the six lines.
+
+Code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::parse::{Parse, ParseStream};
+use syn::{parse_macro_input, ItemFn, LitFloat, Token};
+
+#[proc_macro_attribute]
+pub fn announce(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        panic!("announce takes no arguments");
+    }
+    let function = parse_macro_input!(item as ItemFn);
+    expand_announce(&function).into()
+}
+
+fn expand_announce(function: &ItemFn) -> proc_macro2::TokenStream {
+    let attrs = &function.attrs;
+    let sig = &function.sig;
+    let body = &function.block;
+    let name = &sig.ident;
+
+    quote! {
+        #(#attrs)*
+        #sig {
+            ::std::println!("enter {}", ::std::stringify!(#name));
+            let result = #body;
+            ::std::println!("leave {}", ::std::stringify!(#name));
+            result
+        }
+    }
+}
+
+struct ReadingList {
+    values: Vec<LitFloat>,
+}
+
+impl Parse for ReadingList {
+    fn parse(input: ParseStream) -> syn::Result<ReadingList> {
+        let mut values = Vec::new();
+        while !input.is_empty() {
+            values.push(input.parse::<LitFloat>()?);
+            if input.is_empty() {
+                break;
+            }
+            input.parse::<Token![,]>()?;
+        }
+        Ok(ReadingList { values })
+    }
+}
+
+#[proc_macro]
+pub fn readings(input: TokenStream) -> TokenStream {
+    let list = parse_macro_input!(input as ReadingList);
+    expand_readings(&list).into()
+}
+
+fn expand_readings(list: &ReadingList) -> proc_macro2::TokenStream {
+    let values = &list.values;
+    quote! {
+        ::std::vec![#(#values),*]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadingList;
+
+    #[test]
+    fn parses_the_canonical_datum() {
+        let list: ReadingList = syn::parse_str("7.0, 21.5, -3.0").unwrap();
+        assert_eq!(list.values.len(), 3);
+    }
+}
+```
+
+```rust
+use m_tools_macros::{announce, readings};
+
+#[announce]
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let values = readings![7.0, 21.5, -3.0];
+    println!("{values:?}");
+    println!("{}", total(values.as_slice()));
+    let subset = readings![7.0, 21.5];
+    println!("{}", total(subset.as_slice()));
+}
+```
+
+```rust
+use m_tools_macros::{announce, readings};
+
+#[announce]
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[test]
+fn readings_builds_the_canonical_vector() {
+    let values = readings![7.0, 21.5, -3.0];
+    assert_eq!(values, vec![7.0, 21.5, -3.0]);
+}
+
+#[test]
+fn announce_preserves_the_signature() {
+    let values = readings![7.0, 21.5];
+    assert_eq!(total(values.as_slice()), 28.5);
+}
+```
+
+Notes:
+
+1. **Why the split.** A procedural macro may not be used from its own crate, and the compiler's token type is unavailable outside a macro invocation — so the macro crate can only test its pure helpers. The consumer is the only place the macros are usable, which makes it the only place their generated behaviour can be checked.
+2. **What to assert instead of text.** The parsed count, the presence of each expected literal, and the generated code's behaviour. Token-to-text spacing is a rendering choice with no stability promise, so an exact-text assertion can break on a toolchain upgrade without anything being wrong.
+3. **What wrapping does not handle.** Early returns: a `return` inside the wrapped block exits the function and skips the leave line. Whether to fix it is a design decision — a closure would capture `return` but also change `?`, `break` and capture semantics, so the honest default is to document the limitation rather than trade it for a subtler bug.
+4. Valid variants: add a trailing-comma branch to the parser; accept expressions rather than literals and document the weaker diagnostics; assert the log output by capturing standard output, which needs testing infrastructure this page does not build. What is not valid is invoking either macro inside the macro crate's own tests, or emitting a bare `vec!` or `println!` path.
+5. The canonical values are untouched: the datum, sum `25.5`, subset `28.5`. The only new printed lines are the four enter/leave messages, and they name the function rather than any value.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the three procedural-macro kinds, their stream counts, and which replaces versus appends;
+- [ ] write an attribute macro that preserves the signature and attributes and wraps the body;
+- [ ] explain why wrapping does not capture early returns, and why a closure is not a free fix;
+- [ ] write a function-like macro with a custom parser and narrow its grammar on purpose;
+- [ ] explain why a custom parser escapes the follow-set restrictions a declarative matcher obeys;
+- [ ] diagnose a missing-feature failure, a wrong-item-kind failure and a silently ignored argument;
+- [ ] test a macro at two layers and say what each layer cannot check;
+- [ ] assert contracts rather than token renderings; and
+- [ ] choose between a function, `macro_rules!`, a derive, an attribute macro and a function-like macro, with the costs stated.
