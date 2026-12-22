@@ -1,0 +1,687 @@
+---
+title: Derive Macros
+description: Authoring a derive macro — why it needs its own crate, the token pipeline through syn and quote, absolute paths in unhygienic output, the two error doors, and a Describe derive over the carried shapes.
+page_id: 12.02.01
+location: Part 12 · Macros and Metaprogramming → 2 · Proc macros
+tier: Advanced
+Prerequisites: "12.01.02 — Hygiene and Debugging Macros"
+time: "~60 min lesson + ~80 min exercises"
+format: Code and traces — a two-crate workspace printed inline, with hand-derived expansions
+---
+
+# Derive Macros
+
+You have written `#[derive(Debug)]`, `#[derive(Clone)]`, `#[derive(thiserror::Error)]` and
+`#[derive(clap::Parser)]`. Every one of them read your type's shape and wrote an impl you
+did not type. Until now that was a facility you consumed. This page is where you build one.
+
+The jump is smaller than it looks. A derive macro is a **function from tokens to tokens**
+that the compiler runs during compilation. It lives in its own crate, it receives the item
+you attached it to, and it returns new items that the compiler appends. Everything else —
+`syn`, `quote`, spans, absolute paths — is machinery in service of that one sentence.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why a procedural macro must live in a separate crate and what its entry point's signature is.
+2. Trace the token pipeline from the derive attribute to the appended items, and name which crate owns each step.
+3. Parse a named-field struct with `syn` and generate an impl with `quote!`, including repetition.
+4. Explain why procedural-macro output is unhygienic and why generated paths must be absolute.
+5. Report a bad input through one of the two error doors, and know what each costs.
+6. Upgrade the carried `Reading` and `Summary` shapes to a `Describe` derive without changing a printed value.
+
+:::note What you will run
+
+This page prints a complete two-crate workspace inline. Create the files exactly as labelled
+and run `cargo run` from the workspace root — the only command reminder on this page. There
+is exactly one binary target in the workspace, so plain `cargo run` is unambiguous. Every
+expansion shown is a **hand-derived trace**: `cargo expand` is a third-party subcommand and
+is not installed in this authoring environment, so no expansion here was produced by a tool.
+Nothing on this page uses `unsafe`; a proc-macro crate is ordinary safe Rust.
+
+:::
+
+## 1. Why a derive needs its own crate
+
+A `macro_rules!` definition is expanded by the compiler's pattern matcher, so it can sit in
+the same file as its caller. A procedural macro is different in kind: it is **your Rust
+code, compiled and executed during someone else's compilation**. The compiler has to build
+it into a loadable module before it can run it, and that build is a separate compilation
+unit.
+
+The Reference states the consequences plainly, and they are rules, not conventions:
+
+| # | Rule | Consequence for you |
+| --- | --- | --- |
+| 1 | A procedural macro must be defined in the root of a crate whose crate type is `proc-macro` | The macro lives in `src/lib.rs`, not a submodule |
+| 2 | It may not be used from the crate that defines it | A consumer crate is mandatory, not stylistic |
+| 3 | Cargo spells the crate type as `proc-macro = true` in the `[lib]` table | One manifest line |
+| 4 | The entry point is a `pub` function taking `TokenStream` and returning `TokenStream`, with the Rust ABI and no other qualifiers | No `async`, no `const`, no generics on it |
+| 5 | It must return syntax, panic, or loop endlessly | Only the first two are acceptable; see §7 |
+
+Row 2 is why this page prints two crates. Row 5 is why a proc macro is the one place in this
+book where an infinite loop is not merely a bug but a **hung compiler**: the Reference says
+panics are caught and turned into a compiler error, while endless loops are not caught at
+all. Every loop you write in a macro must be over finite input.
+
+In C you would generate code with a separate script and commit the output, or with
+templates the compiler instantiates. In Java an annotation processor runs as a plugin over
+a parsed model. Rust's answer is closer to the Java shape than the C one: a compiled plugin,
+running at compile time, over a token model — with no reflection and no runtime cost,
+because by the time your program runs, the generated code is simply code.
+
+## 2. Mental model: tokens in, tokens out
+
+Three kinds of procedural macro exist, and they differ only in what they receive and where
+their output goes:
+
+| # | Kind | Attribute | Receives | Output |
+| --- | --- | --- | --- | --- |
+| 1 | Derive | `#[proc_macro_derive(Name)]` | The struct, enum or union it is attached to | New items, **appended after** that item |
+| 2 | Attribute | `#[proc_macro_attribute]` | The attribute's arguments and the item | Replaces the item |
+| 3 | Function-like | `#[proc_macro]` | Whatever is inside the invocation's delimiters | Replaces the invocation |
+
+This page builds kind 1. The other two are the next page.
+
+The derive row carries the most important limit in the whole topic: a derive **appends**.
+It cannot edit the struct you wrote, cannot rename its fields, cannot add a field, cannot
+remove an attribute. It receives a copy of the item's tokens and returns items that are
+placed after it. That is why `#[derive(Debug)]` cannot change your type — it can only add an
+impl for it.
+
+```mermaid
+flowchart TD
+    A["derive attribute on a struct"] --> B["compiler hands the item's tokens to the macro"]
+    B --> C["proc_macro::TokenStream"]
+    C --> D["syn parses a syntax tree"]
+    D --> E["your code walks the tree"]
+    E --> F["quote! builds new tokens"]
+    F --> G["proc_macro2::TokenStream"]
+    G --> H["converted back to proc_macro::TokenStream"]
+    H --> I["compiler appends the new items after the struct"]
+```
+
+Three types appear in that pipeline and it is worth being precise about who owns them:
+
+1. `proc_macro::TokenStream` is the compiler's type. It is roughly a sequence of token trees, and the Reference notes it is cheap to clone. It exists only inside a proc-macro crate's entry points.
+2. `proc_macro2::TokenStream` is a library type that mirrors it. Its documented reason for existing is twofold: bring proc-macro-like functionality to non-macro contexts, and **make procedural macros unit testable** — code touching `proc_macro` cannot run from an ordinary test.
+3. `syn` parses tokens into a syntax tree; `quote!` turns a tree, or fragments of one, back into tokens. Both operate on the `proc_macro2` types, which is why the middle of the pipeline is testable and the edges are not.
+
+Every token carries a **span** — an opaque value recording where in the source it came
+from. The Reference says a span cannot be modified but can be manufactured and
+re-associated with a token. Spans are what make a generated error point at your code
+instead of at the macro's internals. Tokens you write inside `quote!` get the call site's
+span by default, which is the behaviour you want for a first derive.
+
+## 3. The workspace, file by file
+
+Two crates under one virtual root. The macro crate is the plugin; the app crate is the
+consumer that gets to write `#[derive(Describe)]`.
+
+File tree — the `m-describe` workspace:
+
+```sh
+m-describe/
+├── Cargo.toml                  virtual root manifest
+├── rust-toolchain.toml         toolchain pin
+├── m-describe-macros/
+│   ├── Cargo.toml              proc-macro crate manifest
+│   └── src/lib.rs              Program A, printed in §4
+└── m-describe-app/
+    ├── Cargo.toml              consumer manifest
+    └── src/main.rs             Program B, below
+```
+
+**`m-describe/Cargo.toml`** — the workspace root manifest
+
+```toml
+[workspace]
+members = ["m-describe-macros", "m-describe-app"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+```
+
+**`m-describe/rust-toolchain.toml`** — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+**`m-describe/m-describe-macros/Cargo.toml`** — the proc-macro crate manifest
+
+```toml
+[package]
+name = "m-describe-macros"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = "3"
+quote = "1"
+```
+
+**`m-describe/m-describe-app/Cargo.toml`** — the consumer manifest
+
+```toml
+[package]
+name = "m-describe-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+m-describe-macros = { path = "../m-describe-macros" }
+```
+
+Four decisions in those manifests are load-bearing:
+
+1. **`[lib] proc-macro = true`** is the whole crate-type declaration. Without it the entry-point attributes are rejected.
+2. **`syn = "3"` with no feature list.** syn's default features already include what a derive needs: parsing, printing, the derive-input types and the `proc-macro` bridge. Adding `full` here would buy nothing — that feature is for parsing whole items and expressions, which the next page needs and this one does not.
+3. **A path dependency**, because both crates live in one repository. The consumer names the macro crate with a hyphen; Rust code refers to it with underscores, the crate-name normalization you already know.
+4. **Exactly one binary target in the workspace.** That is what makes plain `cargo run` from the root unambiguous.
+
+Here is the consumer, written first, because it is the API you are designing toward:
+
+**`m-describe/m-describe-app/src/main.rs`** — Program B
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+
+#[derive(Describe)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+
+fn main() {
+    println!("{}", Reading::describe());
+    println!("{}", Summary::describe());
+}
+```
+
+Expected output, once Program A is in place:
+
+```text
+Reading { label: String, value: f64 }
+Summary { entries: usize, failures: usize }
+```
+
+Notice what the consumer does **not** do: it does not import a trait, does not implement
+anything, and does not name `syn` or `quote`. The derive adds an inherent method to each
+type, and the call looks like any associated function.
+
+## 4. Parsing: from tokens to a syntax tree
+
+The macro crate has one job with two halves: understand the input, then write the output.
+Keep those halves in separate functions. The entry point does the token conversion; a plain
+helper does the work on library types, so the helper can be tested without a compiler.
+
+**`m-describe/m-describe-macros/src/lib.rs`** — Program A
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, Data, DeriveInput, Fields};
+
+#[proc_macro_derive(Describe)]
+pub fn describe(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand(&input) {
+        Some(tokens) => tokens.into(),
+        None => quote! {
+            ::std::compile_error!("Describe supports named-field structs only");
+        }
+        .into(),
+    }
+}
+
+fn expand(input: &DeriveInput) -> Option<proc_macro2::TokenStream> {
+    let name = &input.ident;
+
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(named) => &named.named,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let entries = fields
+        .iter()
+        .map(|field| {
+            let ident = field.ident.as_ref()?;
+            let ty = &field.ty;
+            Some(quote! {
+                ::std::format!("{}: {}", ::std::stringify!(#ident), ::std::stringify!(#ty))
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(quote! {
+        impl #name {
+            fn describe_entries() -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#(#entries),*]
+            }
+
+            pub fn describe() -> ::std::string::String {
+                ::std::format!(
+                    "{} {{ {} }}",
+                    ::std::stringify!(#name),
+                    Self::describe_entries().join(", ")
+                )
+            }
+        }
+    })
+}
+```
+
+Read it in the order the pipeline runs:
+
+1. **`#[proc_macro_derive(Describe)]`** registers the derive under the name `Describe`. The function's own name is irrelevant to callers; the attribute's argument is the public name. That is why the function is `describe` and the attribute is `Describe`.
+2. **`parse_macro_input!`** parses the incoming tokens as a `DeriveInput`. On a parse failure it returns from the entry point with a compiler error, which is why the line has no `?` or `match` — the macro handles the early exit for you.
+3. **`expand`** takes a borrowed tree and returns library tokens, or `None` for a shape this derive does not support. It never touches `proc_macro`. That is the testable seam.
+4. **The nested `match`** narrows the input: a struct, with named fields. Everything else — an enum, a union, a tuple struct, a unit struct — returns `None`.
+5. **`fields.iter()`** walks the named-field list. Each field carries an optional identifier and a type; for named fields the identifier is always present, and the `?` is belt-and-braces rather than a real branch.
+6. **`collect::<Option<Vec<_>>>()`** gathers the per-field token fragments, short-circuiting to `None` if any step produced none. That is the `Option` collecting behaviour you already know, doing real work.
+
+The two `match` arms with `_ => return None` are the derive's **input contract**, written
+as code. Being explicit about what you do not support is the difference between a derive
+that produces a clear message and one that produces a confusing type error inside its own
+output.
+
+## 5. Generating: quasi-quoting with `quote!`
+
+`quote!` is quasi-quoting: you write the Rust you want to emit, and mark the holes with `#`.
+It produces tokens, not a string, which is why the result composes and why syntax errors in
+your template are your problem rather than a runtime surprise.
+
+**`m-describe/m-describe-macros/src/lib.rs`** — the generation excerpt from Program A
+
+```rust
+    Some(quote! {
+        impl #name {
+            fn describe_entries() -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#(#entries),*]
+            }
+
+            pub fn describe() -> ::std::string::String {
+                ::std::format!(
+                    "{} {{ {} }}",
+                    ::std::stringify!(#name),
+                    Self::describe_entries().join(", ")
+                )
+            }
+        }
+    })
+```
+
+| # | Form | Meaning |
+| --- | --- | --- |
+| 1 | `#name` | Interpolate one value that can be turned into tokens |
+| 2 | `#(#entries),*` | Repeat once per element, comma-separated, no trailing comma |
+| 3 | `#(#entries ,)*` | Repeat with a trailing comma after every element |
+| 4 | Anything without `#` | Emitted literally, including braces and string literals |
+
+Row 2 is the whole repetition story on this page: `entries` is a `Vec` of token fragments,
+one per field, and the repetition splices them into the vector literal in order. The
+separator rules mirror `macro_rules!` conceptually, but the mechanism is different — there
+is no matcher here, just a collection you already built.
+
+Row 4 explains the odd-looking `"{} {{ {} }}"`. Those are ordinary format-string escapes for
+literal braces, untouched by `quote!`. The generated `format!` call receives a type name and
+a joined field list and produces the rendering you saw in §3.
+
+Here is what the compiler actually sees for `Reading`. Hand-derived expansion trace —
+worked out from Program A's template and the two fields, **not** produced by a tool:
+
+```rust
+impl Reading {
+    fn describe_entries() -> ::std::vec::Vec<::std::string::String> {
+        ::std::vec![
+            ::std::format!("{}: {}", ::std::stringify!(label), ::std::stringify!(String)),
+            ::std::format!("{}: {}", ::std::stringify!(value), ::std::stringify!(f64))
+        ]
+    }
+
+    pub fn describe() -> ::std::string::String {
+        ::std::format!(
+            "{} {{ {} }}",
+            ::std::stringify!(Reading),
+            Self::describe_entries().join(", ")
+        )
+    }
+}
+```
+
+Three things to notice in the trace:
+
+1. The impl is a **new item after the struct**. The struct definition is untouched — §2's append-only rule, visible.
+2. `describe_entries` is private. A derive may emit private helpers alongside the public surface, and should: the alternative is duplicating the field list in two methods.
+3. Every path starts with `::`. That is §6, and it is not decoration.
+
+One honest caveat about the rendering. `stringify!` turns tokens into a string, and its
+documentation warns that the expanded rendering may change. For a single identifier or a
+single-segment type path — `label`, `f64`, `String`, `usize` — the rendering is that name,
+which is why this page's asserted output uses only those. Give a field the type
+`Vec<f64>` and the rendered spacing becomes an **observation**, not a contract. A
+production derive that needs stable type names would not use `stringify!` for them at all.
+
+## 6. Absolute paths and hygiene
+
+The previous page taught that `macro_rules!` has mixed-site hygiene: its locals are its own,
+and its item paths resolve at the call site. Procedural macros get **no such protection**.
+The Reference is blunt: procedural macros are unhygienic, behaving as if the output token
+stream were written inline next to the code, affected by external items and affecting
+external imports.
+
+So if your generated code says `String`, it means whatever `String` means in the consumer's
+module. Consider a consumer who has shadowed the name:
+
+**`m-describe/m-describe-app/src/main.rs`** — a consumer excerpt that breaks a relative path
+
+```rust
+struct String;
+
+#[derive(Describe)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+```
+
+With a generated body that said `String::from(...)` or `Vec<String>`, this consumer would
+get a type error inside code they never wrote, referring to a name they did not choose. The
+Reference's own guidance is the fix: use absolute paths to items in libraries, and prefer
+names unlikely to clash.
+
+That is why every path in Program A begins with `::`:
+
+| # | Written in the template | Why |
+| --- | --- | --- |
+| 1 | `::std::string::String` | The consumer's `String` cannot shadow it |
+| 2 | `::std::vec::Vec` and `::std::vec!` | Same, for the collection and its macro |
+| 3 | `::std::format!` and `::std::stringify!` | Same, for the macros |
+| 4 | `::std::compile_error!` | Same, for the error door |
+| 5 | `Self::describe_entries()` | Relative on purpose: it resolves inside the impl the derive just wrote |
+
+Row 5 is the exception that proves the rule. `Self` is fine because the derive controls the
+impl it appears in. Anything the derive does **not** control gets an absolute path.
+
+:::important There is no crate-root metavariable here
+
+The `$crate` metavariable that rescued exported `macro_rules!` definitions has no
+procedural-macro equivalent. A derive that needs to name items from its own companion
+library must emit that library's absolute path, which is why the ecosystem convention is a
+trait crate plus a derive crate with predictable names. This page sidesteps the question by
+generating an inherent impl and naming only `std` — a deliberate design choice, not an
+oversight.
+
+:::
+
+## 7. Errors: the two doors
+
+The Reference gives a procedural macro exactly two ways to report an error: **panic**, or
+**emit a `compile_error!` invocation**. Both end compilation. They differ in what the user
+sees and where.
+
+| # | Door | Mechanism | What the user gets |
+| --- | --- | --- | --- |
+| 1 | Panic | The compiler catches it and turns it into a compiler error | The panic message, located at the macro invocation |
+| 2 | Emitted `compile_error!` | Your template contains the invocation | Your message, as an ordinary compiler error |
+| 3 | Return valid syntax | Not an error door | Compiles, possibly wrongly — the failure mode to avoid |
+
+Program A uses door 2. The `None` branch emits a fixed message naming what the derive
+supports, so an unsupported shape produces an instruction rather than a cascade:
+
+**`m-describe/m-describe-app/src/main.rs`** — the rejected consumer excerpt
+
+```rust
+#[derive(Describe)]
+struct Point(f64, f64);
+```
+
+Hand-derived diagnostic — trimmed and paraphrased; the wording is current compiler
+behaviour, not a promise:
+
+```text
+error: Describe supports named-field structs only
+```
+
+Door 1 is what `parse_macro_input!` uses on a parse failure, and it is the right door when
+the input is not even syntactically the kind of thing you asked for. Door 2 is the right
+door for a **semantic** rejection: the input parsed, and your derive declines it.
+
+Two limits of this page's error handling, stated rather than hidden:
+
+1. The message is fixed, so it does not name the offending type. Naming it requires interpolating a string literal into the template and attaching a chosen span; read syn's error type in its documentation for that shape. This page keeps the simpler door so the pipeline stays the subject.
+2. The span is the call site's, because tokens written inside `quote!` default to it. For a derive on one struct that is exactly right. For a derive that rejects one *field*, you would re-associate the message with that field's span.
+
+And the third row of the table is the one to fear. A derive that silently generates
+something wrong for an unsupported shape produces a program that compiles and misbehaves.
+Returning `None` and emitting a message is strictly better than guessing.
+
+## 8. The `Describe` derive over the carried shapes
+
+The upgrade. `Reading` and `Summary` are shapes you have used before; here they gain a
+description method without a line of hand-written impl.
+
+| # | Before | After | What changes |
+| --- | --- | --- | --- |
+| 1 | A hand-written `impl Reading` with a `describe` body | `#[derive(Describe)]` | The impl is generated |
+| 2 | Field names typed twice: in the struct and in the string | Typed once, in the struct | The derive reads them from the tree |
+| 3 | Adding a field means editing the description too | Adding a field updates the description automatically | The class of bug removed |
+| 4 | `Summary`'s `entries` and `failures` field names | Unchanged | The report contract's vocabulary is preserved |
+| 5 | Every printed value elsewhere in the project | Unchanged | This adds a method; it edits nothing |
+
+Here is the baseline the derive replaces — the code you would otherwise write, once per
+type, keeping the field list in sync by hand:
+
+**`m-describe/m-describe-app/src/main.rs`** — the hand-written baseline, for comparison
+
+```rust
+impl Reading {
+    pub fn describe() -> String {
+        String::from("Reading { label: String, value: f64 }")
+    }
+}
+```
+
+That is correct today and wrong the moment someone adds a field. The derive's version
+cannot drift, because it reads the same tree the compiler does. That is the entire argument
+for a derive over a hand-written impl: **not brevity, but the removal of a synchronization
+obligation**.
+
+The standalone demo is Program B, and its output is the two lines in §3. Both shapes are
+defined here self-contained from their documented behaviour rather than quoted from a
+carried project; reconcile the field lists against your own definitions before relying on
+the exact rendering.
+
+:::note What about a trait-based derive?
+
+The familiar shape is a trait in a library crate plus a derive that implements it, so
+callers can be generic over "things that can describe themselves". That needs a third
+crate, because the trait must live in a normal library the consumer links — and the
+generated impl must name the trait by absolute path, per §6. This page generates an
+inherent impl to keep the workspace at two crates and the pipeline in focus. The trait
+version is the same code with one more path in the template.
+
+:::
+
+## 9. Engineering notes
+
+**Keep the entry point thin.** Convert tokens, call a helper on library types, convert back.
+The helper is where the logic lives and the only part you can unit-test without a compiler.
+The next page builds that test suite; the seam is created here.
+
+**Write your input contract as code.** Match the shapes you support and reject the rest
+explicitly. A derive that accepts everything and generates nonsense is worse than one that
+refuses clearly.
+
+**Absolute paths for everything you do not control.** `::std::...` for library items and
+macros; `Self` and the type's own name for things inside the impl you generated. This is
+the single highest-value habit in procedural-macro authoring, because its absence produces
+errors in your users' code that they cannot diagnose.
+
+**Emit a private helper rather than duplicating a list.** Program A's `describe_entries`
+exists so `describe` and any future method read one source of truth. Generated code should
+be as well-factored as hand-written code — it is the code that ships.
+
+**Never loop without a bound.** The Reference says an endless loop hangs the compiler. Every
+loop in a proc macro must be over a finite collection parsed from the input.
+
+**Reach for a derive only when the impl is mechanical.** If the impl needs judgement, write
+it by hand. A derive is right when the output follows from the type's shape — `Debug`,
+`Clone`, a field list — and wrong when it would have to guess intent.
+
+**Helper attributes are the next complexity step.** A derive may declare attributes it
+consumes, written as `proc_macro_derive(Name, attributes(helper))`. Using one means walking
+the item's attributes and parsing their contents, which is a larger job than this page's
+derive. The declaration form is shown here so you recognise it; this derive declares none.
+
+## 10. Common misconceptions
+
+:::warning A derive can modify the struct it is attached to
+
+It cannot. A derive receives the item's tokens and returns new items that the compiler
+appends **after** it. It cannot add a field, rename one, or change an attribute. Attribute
+macros, on the next page, can replace their item — derives cannot.
+
+:::
+
+:::warning You can use a derive in the crate that defines it
+
+The Reference forbids it. A procedural macro may not be used from its own crate, which is
+why a consumer crate is mandatory and why this page prints two.
+
+:::
+
+:::warning Generated code is hygienic like macro_rules!
+
+Procedural macros are **unhygienic**: the output behaves as if written inline at the call
+site. A bare `String` in your template means the consumer's `String`. Use absolute paths,
+and remember there is no crate-root metavariable to rescue you.
+
+:::
+
+:::warning A proc macro can return an error value
+
+The entry point returns `TokenStream`, not a `Result`. The two error doors are panicking
+and emitting a `compile_error!` invocation. A third behaviour — returning plausible but
+wrong syntax — is not an error door; it is a bug that compiles.
+
+:::
+
+:::warning stringify! gives a stable type name
+
+Its documentation warns the rendering may change. A single-segment path renders as its
+name, which is what this page asserts; a compound type's spacing is an observation. Do not
+build a comparison on it.
+
+:::
+
+:::warning A derive is worth it to save typing
+
+The argument is not brevity. It is removing a synchronization obligation: the field list
+exists once, in the type, and the generated code cannot drift from it. If your impl needs
+judgement rather than shape, write it by hand.
+
+:::
+
+## 11. Summary
+
+- A procedural macro is your code run by the compiler. It must live in the root of a crate with crate type `proc-macro`, spelled `proc-macro = true` in the manifest, and it cannot be used from that crate.
+- The entry point is a `pub` function from `TokenStream` to `TokenStream`, Rust ABI, no other qualifiers. It must return syntax, panic, or loop endlessly — and an endless loop hangs the compiler.
+- A derive receives a struct, enum or union and **appends** new items after it. It cannot edit the item.
+- The pipeline is compiler tokens → `syn` tree → your code → `quote!` tokens → compiler tokens. `syn` and `quote` work on `proc_macro2` types, which is what makes the middle testable.
+- `quote!` interpolates with `#name` and repeats with `#(...),*`. Everything without `#` is emitted literally.
+- Procedural-macro output is unhygienic. Every path to an item you do not control must be absolute; there is no crate-root metavariable.
+- Two error doors: panic, or emit `compile_error!`. Reject unsupported shapes explicitly rather than generating something plausible.
+- `Describe` over `Reading` and `Summary` adds a method and removes a hand-maintained field list. Nothing else about the project changes.
+
+### Self-check
+
+Why does this page print two crates instead of one file?
+
+:::details Solution
+
+1. A procedural macro must be defined in a crate whose crate type is `proc-macro`, and it may not be used from that crate.
+2. So a consumer crate is required by the language, not chosen for style.
+3. The consumer is also where the generated code's behaviour is observable, which is why the app crate prints the asserted output.
+
+:::
+
+A derive is attached to a struct with three named fields. How many items does the struct
+have after expansion, and can the derive have changed the struct's fields?
+
+:::details Solution
+
+1. The struct is unchanged, and the derive's output is appended after it — here one impl block.
+2. No. A derive appends; it cannot add, remove or rename fields.
+3. Attribute macros can replace their item; that is the next page's kind, not this one's.
+
+:::
+
+Why does Program A's template write `::std::vec::Vec` rather than `Vec`?
+
+:::details Solution
+
+1. Procedural-macro output is unhygienic, so a bare `Vec` resolves in the consumer's scope.
+2. A consumer who defined their own `Vec` would get an error inside generated code they never wrote.
+3. The absolute path removes the dependency on the consumer's imports; `Self` stays relative because the derive controls that impl.
+
+:::
+
+Your derive receives a tuple struct. What are the two acceptable outcomes, and what is the
+unacceptable one?
+
+:::details Solution
+
+1. Panic — the compiler catches it and reports a compiler error at the invocation.
+2. Emit a `compile_error!` invocation with your message, as Program A's `None` branch does.
+3. Unacceptable: return plausible-looking syntax that compiles and is wrong. That is a bug that ships, not an error door.
+
+:::
+
+What does `#(#entries),*` do, and how would you keep a trailing comma?
+
+:::details Solution
+
+1. It repeats once per element of `entries`, separated by commas, with no trailing comma.
+2. `#(#entries ,)*` puts the separator inside the repetition, so every element is followed by a comma.
+3. Both are valid Rust in an array or vector literal; the second is friendlier to diffs.
+
+:::
+
+Why is `expand` a separate function returning library tokens rather than part of the entry
+point?
+
+:::details Solution
+
+1. It never touches `proc_macro`, so it can be called from an ordinary unit test.
+2. That is the documented reason `proc_macro2` exists: code using `proc_macro` cannot run from a test.
+3. The entry point keeps only the conversions and the error door, which is the part a test cannot reach anyway.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Reference: Procedural macros](https://doc.rust-lang.org/reference/procedural-macros.html) — the primary source: the three kinds, the crate-type and entry-point rules, the append-only behaviour of derives, the two error doors, unhygienic output and the absolute-path guidance, and the helper-attribute syntax.
+- [The `proc_macro` crate](https://doc.rust-lang.org/proc_macro/index.html) — the compiler-provided types, and which of them are stable versus experimental.
+- [syn](https://docs.rs/syn/latest/syn/) — the parser: the derive-input types, the canonical entry-point shape, and the feature list this page's manifest relies on.
+- [quote](https://docs.rs/quote/latest/quote/) — quasi-quoting: interpolation, repetition and separators, span defaults, and the conversions to and from the compiler's token stream.
+- [proc-macro2](https://docs.rs/proc-macro2/latest/proc_macro2/) — why a library mirror of the compiler's types exists, and why it is what makes a derive testable.

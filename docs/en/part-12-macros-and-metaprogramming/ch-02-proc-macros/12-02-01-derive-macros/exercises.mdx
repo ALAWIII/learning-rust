@@ -1,0 +1,828 @@
+---
+title: "Exercises: Derive Macros"
+description: Seven exercises on the three procedural-macro kinds, reading a derive's syntax-tree walk, writing a minimal derive, predicting generated output, diagnosing three proc-macro failures, extending a derive, and asserting the Describe contract.
+page_id: 12.02.01 · exercises
+location: Part 12 · Macros and Metaprogramming → 2 · Proc macros
+tier: Advanced
+Prerequisites: 12.02.01 lesson — Derive Macros
+time: "~80 min"
+format: Code and prediction — a two-crate workspace, every file printed inline
+---
+
+# Exercises: Derive Macros
+
+Seven problems, rising difficulty: the three kinds and their limits → reading a tree walk →
+writing a minimal derive → predicting generated output → diagnosing three failures →
+extending a derive with a second method → the `Describe` contract asserted as a whole.
+
+:::note How to work
+
+Every exercise uses the same two-crate workspace. Create it once with the tree and manifests
+below, then replace the two source files with the ones each exercise prints. Run `cargo run`
+from the workspace root — the only command reminder here. There is exactly one binary
+target, so plain `cargo run` is unambiguous. Every expansion you are asked for is a
+**hand-derived trace**; no exercise needs a third-party subcommand or a nightly tool.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+File tree — the `m-describe` workspace used by every exercise:
+
+```sh
+m-describe/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── m-describe-macros/
+│   ├── Cargo.toml
+│   └── src/lib.rs
+└── m-describe-app/
+    ├── Cargo.toml
+    └── src/main.rs
+```
+
+**`m-describe/Cargo.toml`**
+
+```toml
+[workspace]
+members = ["m-describe-macros", "m-describe-app"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100.1"
+```
+
+**`m-describe/rust-toolchain.toml`**
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+**`m-describe/m-describe-macros/Cargo.toml`**
+
+```toml
+[package]
+name = "m-describe-macros"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = "3"
+quote = "1"
+```
+
+**`m-describe/m-describe-app/Cargo.toml`**
+
+```toml
+[package]
+name = "m-describe-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+m-describe-macros = { path = "../m-describe-macros" }
+```
+
+## Exercise 1 ★ — Three kinds, three contracts (comprehension)
+
+For each row, name the kind of procedural macro, what it receives, and whether its output
+replaces or is appended to the input.
+
+| # | Situation |
+| --- | --- |
+| 1 | `#[derive(Describe)] struct Reading { ... }` |
+| 2 | `#[announce] fn total(...) { ... }` |
+| 3 | `readings![7.0, 21.5, -3.0]` implemented as a procedural macro |
+
+Then answer:
+
+1. Which of the three could add a field to `Reading`?
+2. Which of the three may be used inside the crate that defines it?
+3. What are the only two ways any of them may report an error?
+
+:::details Hint
+
+One of the three receives an item and appends; one receives an item and replaces; one
+receives whatever is inside its delimiters.
+
+:::
+
+:::details Solution
+
+1. **Derive.** Receives the struct, enum or union it is attached to; its output is appended after that item.
+2. **Attribute macro.** Receives the attribute's arguments and the item; its output replaces the item.
+3. **Function-like macro.** Receives the tokens inside the invocation's delimiters; its output replaces the invocation.
+
+Answers:
+
+1. None of them can add a field to a struct the caller wrote and keep it a struct the caller wrote — but the attribute macro is the only one that could *replace* the whole item with a different struct. A derive appends and cannot touch the item at all.
+2. None. A procedural macro may not be used from the crate that defines it, whatever its kind.
+3. Panic, or emit a `compile_error!` invocation. Returning plausible-but-wrong syntax is not an error door.
+
+Notes:
+
+1. The entry-point signature is the same for all three in shape — a `pub` function over token streams — with the attribute kind taking two streams instead of one.
+2. The append-versus-replace distinction is the single most useful thing to remember when choosing a kind.
+
+:::
+
+## Exercise 2 ★★ — Read the tree walk (code reading)
+
+This is a derive's helper. Predict what it generates for the struct below, and answer the
+three follow-ups.
+
+```rust
+fn expand(input: &DeriveInput) -> Option<proc_macro2::TokenStream> {
+    let name = &input.ident;
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(named) => &named.named,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let first = fields.iter().next()?;
+    let ident = first.ident.as_ref()?;
+    Some(quote! {
+        impl #name {
+            pub fn first_field() -> &'static str {
+                ::std::stringify!(#ident)
+            }
+        }
+    })
+}
+```
+
+The consumer:
+
+```rust
+#[derive(FirstField)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+```
+
+1. Write the hand-derived expansion.
+2. What does `Summary::first_field()` return, and why is that value safe to assert?
+3. What happens for `struct Point(f64, f64);` and for `struct Empty {}`?
+
+:::details Hint
+
+`next()` on the field iterator gives the first field in declaration order. `Empty {}` has
+named fields — zero of them.
+
+:::
+
+:::details Solution
+
+Reasoning: the helper narrows to a named-field struct, takes the first field in declaration
+order, and emits one inherent method returning that field's name as a string literal.
+
+1. Hand-derived expansion — not tool output:
+
+```rust
+impl Summary {
+    pub fn first_field() -> &'static str {
+        ::std::stringify!(entries)
+    }
+}
+```
+
+2. It returns `"entries"`. Safe to assert because `stringify!` on a single identifier renders that identifier; the documentation's warning about changing renderings bites on compound input, not on a lone name.
+3. `struct Point(f64, f64);` has unnamed fields, so the inner `match` returns `None` and the entry point's error door fires. `struct Empty {}` **has** named fields — zero of them — so the outer narrowing succeeds, `next()` yields nothing, and the `?` returns `None`. Both are rejected, by different lines.
+
+Notes:
+
+1. Declaration order is the field list's order, which is why "first" is meaningful here. It is not the memory layout order, which the default representation does not promise.
+2. Two different `None` paths producing the same user-visible message is a design smell worth noticing: a more helpful derive would distinguish "unsupported shape" from "no fields".
+
+:::
+
+## Exercise 3 ★★ — A minimal derive (syntax)
+
+Write a derive named `TypeName` that adds one inherent method:
+
+```rust
+pub fn type_name() -> &'static str
+```
+
+returning the type's own name. It must support named-field structs, tuple structs and unit
+structs alike — the shape does not matter, only the name — and must use an absolute path for
+anything it names from the standard library.
+
+Acceptance — this consumer:
+
+```rust
+use m_describe_macros::TypeName;
+
+#[derive(TypeName)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+
+#[derive(TypeName)]
+struct Marker;
+
+fn main() {
+    println!("{}", Reading::type_name());
+    println!("{}", Marker::type_name());
+}
+```
+
+prints exactly:
+
+```text
+Reading
+Marker
+```
+
+:::details Hint
+
+You do not need the field list at all, so you do not need to narrow on the data shape.
+`stringify!` on the type's identifier gives a static string, so no allocation is needed.
+
+:::
+
+:::details Solution
+
+Reasoning: the only input this derive needs is the type's identifier, which every
+`DeriveInput` carries regardless of shape. Skipping the field walk entirely is what makes
+all three struct forms work.
+
+Code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, DeriveInput};
+
+#[proc_macro_derive(TypeName)]
+pub fn type_name(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand(&input).into()
+}
+
+fn expand(input: &DeriveInput) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    quote! {
+        impl #name {
+            pub fn type_name() -> &'static str {
+                ::std::stringify!(#name)
+            }
+        }
+    }
+}
+```
+
+```rust
+use m_describe_macros::TypeName;
+
+#[derive(TypeName)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+
+#[derive(TypeName)]
+struct Marker;
+
+fn main() {
+    println!("{}", Reading::type_name());
+    println!("{}", Marker::type_name());
+}
+```
+
+Notes:
+
+1. No error door is needed because no shape is rejected — the helper is total. That is a legitimate design, and it is only legitimate because the output is correct for every input the parser accepts.
+2. `&'static str` rather than `String`: `stringify!` already yields a static string, so allocating would be waste. The return type is a contract, so choose it deliberately.
+3. This derive also works on enums and unions, because it never inspects the data. Widening support is free when the output does not depend on the shape — and only then.
+
+:::
+
+## Exercise 4 ★★★ — Predict the description (prediction)
+
+The lesson's `Describe` derive is installed. Predict the output of this consumer, and mark
+each line as a contract or an observation.
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+
+#[derive(Describe)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+
+#[derive(Describe)]
+struct Empty {}
+
+#[derive(Describe)]
+struct Nested {
+    values: Vec<f64>,
+}
+
+fn main() {
+    println!("{}", Reading::describe());
+    println!("{}", Summary::describe());
+    println!("{}", Empty::describe());
+    println!("{}", Nested::describe());
+}
+```
+
+Then answer: why does the generated code build a vector with a type annotation rather than
+an array literal?
+
+:::details Hint
+
+The generated body collects one formatted string per field and joins them. Zero fields
+means an empty collection — and an empty array literal has an unconstrained element type.
+
+:::
+
+:::details Solution
+
+Reasoning: each field contributes `name: type`, joined with `", "` and wrapped in the type
+name and braces. Field order is declaration order.
+
+Expected output — lines 1 to 3 are contracts; line 4 is an observation:
+
+```text
+Reading { label: String, value: f64 }
+Summary { entries: usize, failures: usize }
+Empty {  }
+Nested { values: Vec<f64> }
+```
+
+Notes:
+
+1. Lines 1 and 2 use only single identifiers and single-segment type paths, so their `stringify!` renderings are the names themselves.
+2. Line 3 is a contract for a different reason: with no fields the joined string is empty, so the output is the type name, a space, an opening brace, a space, an empty join, a space and a closing brace. The **double space** is real — it comes from the format string's `"{} {{ {} }}"` with an empty middle. If you find that ugly, the fix is a conditional in the generated code, not a different assertion.
+3. Line 4 is an **observation**. `Vec<f64>` is a compound type, and `stringify!` does not promise its spacing. Assert the field name and the presence of the type; do not build a test on the exact rendering.
+4. **Why a vector, not an array.** With zero fields an array literal is `[]`, whose element type nothing constrains, so the generated code would fail to compile for `Empty {}`. A vector literal with an explicit type annotation resolves the empty case. This is the same inference rule that made `readings![]` need an annotation, appearing inside generated code — where the caller cannot fix it, so the derive must.
+
+:::
+
+## Exercise 5 ★★★ — Three proc-macro failures (error diagnosis)
+
+Each fragment fails. Name the rule, in prose, without inventing an error code, and give the
+repair.
+
+1. A derive used at home:
+
+```rust
+#[proc_macro_derive(Describe)]
+pub fn describe(input: TokenStream) -> TokenStream {
+    /* ... */
+}
+
+#[derive(Describe)]
+struct Reading {
+    value: f64,
+}
+```
+
+2. A relative path in the template, with this consumer:
+
+```rust
+// in the macro crate's template
+quote! {
+    impl #name {
+        pub fn describe() -> String {
+            String::from("Reading")
+        }
+    }
+}
+```
+
+```rust
+// in the consumer
+struct String;
+
+#[derive(Describe)]
+struct Reading {
+    value: f64,
+}
+```
+
+3. A qualifier on the entry point:
+
+```rust
+#[proc_macro_derive(Describe)]
+pub const fn describe(input: TokenStream) -> TokenStream {
+    /* ... */
+}
+```
+
+For each, say whether the failure is about crate structure, hygiene, or the entry-point
+signature.
+
+:::details Hint
+
+One rule is about where a macro may be used, one about what names mean in generated code,
+one about which qualifiers the entry point may carry.
+
+:::
+
+:::details Solution
+
+1. **Crate structure.** A procedural macro may not be used from the crate that defines it. Repair — move the consuming struct into a separate crate that depends on the macro crate:
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Reading {
+    value: f64,
+}
+
+fn main() {
+    println!("{}", Reading::describe());
+}
+```
+
+2. **Hygiene.** Procedural-macro output is unhygienic, so `String` in the template resolves in the consumer's scope — where it names their unit struct, not the library type. Repair — absolute paths for everything the derive does not control:
+
+```rust
+    quote! {
+        impl #name {
+            pub fn describe() -> ::std::string::String {
+                ::std::string::String::from("Reading")
+            }
+        }
+    }
+```
+
+3. **Entry-point signature.** The entry point must be a `pub` function over token streams with the Rust ABI and **no other function qualifiers**; `const` is not permitted. Repair — drop the qualifier:
+
+```rust
+#[proc_macro_derive(Describe)]
+pub fn describe(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    expand(&input).into()
+}
+```
+
+Notes:
+
+1. Failure 1 is a language rule, not a Cargo limitation — no manifest arrangement makes a derive usable at home.
+2. Failure 2 is the dangerous class: with a consumer who *hasn't* shadowed `String`, the relative version compiles and works, so the bug ships silently and breaks someone else's build later.
+3. Failure 3 also rules out `async`, `unsafe` and generic parameters on the entry point. The helper functions may carry whatever qualifiers you like; only the registered entry point is constrained.
+
+:::
+
+## Exercise 6 ★★★★ — Two methods, one field list (abstraction)
+
+Extend the lesson's derive so it generates **three** items inside one impl:
+
+1. a private helper returning the formatted field entries as a vector of owned strings;
+2. `pub fn describe() -> String` as before;
+3. `pub fn field_count() -> usize`.
+
+Requirements: the field list must be written **once** in the template; the empty-struct case
+must compile and return `0`; every path to a standard-library item must be absolute.
+
+Acceptance — this consumer:
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+
+#[derive(Describe)]
+struct Empty {}
+
+fn main() {
+    println!("{}", Summary::describe());
+    println!("{}", Summary::field_count());
+    println!("{}", Empty::describe());
+    println!("{}", Empty::field_count());
+}
+```
+
+prints exactly:
+
+```text
+Summary { entries: usize, failures: usize }
+2
+Empty {  }
+0
+```
+
+Then name one alternative design for `field_count` and its trade-off.
+
+:::details Hint
+
+Both public methods can call the private helper. Generating the count as a literal would
+mean interpolating a number; deriving it from the helper's length avoids that entirely.
+
+:::
+
+:::details Solution
+
+Reasoning: one repetition builds the entry list, in one place. A private helper owns it, and
+both public methods read it — so the count cannot disagree with the description, and the
+empty case is handled once by the annotated vector.
+
+Code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, Data, DeriveInput, Fields};
+
+#[proc_macro_derive(Describe)]
+pub fn describe(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand(&input) {
+        Some(tokens) => tokens.into(),
+        None => quote! {
+            ::std::compile_error!("Describe supports named-field structs only");
+        }
+        .into(),
+    }
+}
+
+fn expand(input: &DeriveInput) -> Option<proc_macro2::TokenStream> {
+    let name = &input.ident;
+
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(named) => &named.named,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let entries = fields
+        .iter()
+        .map(|field| {
+            let ident = field.ident.as_ref()?;
+            let ty = &field.ty;
+            Some(quote! {
+                ::std::format!("{}: {}", ::std::stringify!(#ident), ::std::stringify!(#ty))
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(quote! {
+        impl #name {
+            fn describe_entries() -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#(#entries),*]
+            }
+
+            pub fn describe() -> ::std::string::String {
+                ::std::format!(
+                    "{} {{ {} }}",
+                    ::std::stringify!(#name),
+                    Self::describe_entries().join(", ")
+                )
+            }
+
+            pub fn field_count() -> usize {
+                Self::describe_entries().len()
+            }
+        }
+    })
+}
+```
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+
+#[derive(Describe)]
+struct Empty {}
+
+fn main() {
+    println!("{}", Summary::describe());
+    println!("{}", Summary::field_count());
+    println!("{}", Empty::describe());
+    println!("{}", Empty::field_count());
+}
+```
+
+Notes:
+
+1. The field list appears once, in `describe_entries`. Both public methods derive from it, so they cannot drift — the same argument that justified the derive over a hand-written impl, applied inside the generated code.
+2. `field_count` allocates a vector to read its length. That is wasteful, and it is a deliberate trade: the alternative is emitting the count as a literal, which means interpolating a number into the template and keeping a second source of truth in the macro. For a method called rarely, the allocation is the cheaper mistake.
+3. Valid alternatives: emit an associated constant for the count and have `field_count` return it; or emit a private array of field-name strings and take its length, which needs its own annotation for the empty case. What is not valid is counting the fields twice in the template and hoping the two agree.
+4. `usize` needs no absolute path — it is a primitive in the prelude of every edition, not an item a consumer can shadow with a `use`. Named library items are the ones that need `::`.
+
+:::
+
+## Exercise 7 ★★★★ — The Describe contract, asserted as a whole (integrated, open-ended)
+
+Install the derive from Exercise 6 and prove the contract with one whole-output comparison
+over three shapes, including the carried report vocabulary.
+
+Requirements:
+
+1. `Reading` with a `label` and a `value`; `Summary` with `entries` and `failures`; a third struct `Filter` with a single `minimum` field.
+2. Every field type must be a single-segment path, so the asserted rendering is a contract rather than an observation.
+3. The program below prints exactly the six lines given.
+
+Acceptance — this consumer:
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+
+#[derive(Describe)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+
+#[derive(Describe)]
+struct Filter {
+    minimum: u32,
+}
+
+fn main() {
+    println!("{}", Reading::describe());
+    println!("{}", Summary::describe());
+    println!("{}", Filter::describe());
+    println!("{}", Reading::field_count());
+    println!("{}", Summary::field_count());
+    println!("{}", Filter::field_count());
+}
+```
+
+prints exactly:
+
+```text
+Reading { label: String, value: f64 }
+Summary { entries: usize, failures: usize }
+Filter { minimum: u32 }
+2
+2
+1
+```
+
+Then decide, and justify in one or two sentences each:
+
+1. Why requirement 2 exists, and what you would change to lift it.
+2. Where a `Describe` **trait** would have to live, and what the generated impl would then need that this one does not.
+3. What you would have to add to support enums, and whether appending is still sufficient.
+
+:::details Hint
+
+The derive from Exercise 6 already satisfies the code requirements; the design questions are
+the point. Think about what a trait impl must name, and what an enum's description would
+have to say.
+
+:::
+
+:::details Solution
+
+Reasoning: the macro crate is unchanged from Exercise 6 — one field list, one private helper,
+two public methods, absolute paths, and an explicit rejection for unsupported shapes. The
+consumer defines three named-field structs whose field types are all single-segment paths,
+so every rendered name is the name itself.
+
+Code:
+
+```rust
+use proc_macro::TokenStream;
+use quote::quote;
+use syn::{parse_macro_input, Data, DeriveInput, Fields};
+
+#[proc_macro_derive(Describe)]
+pub fn describe(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand(&input) {
+        Some(tokens) => tokens.into(),
+        None => quote! {
+            ::std::compile_error!("Describe supports named-field structs only");
+        }
+        .into(),
+    }
+}
+
+fn expand(input: &DeriveInput) -> Option<proc_macro2::TokenStream> {
+    let name = &input.ident;
+
+    let fields = match &input.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(named) => &named.named,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let entries = fields
+        .iter()
+        .map(|field| {
+            let ident = field.ident.as_ref()?;
+            let ty = &field.ty;
+            Some(quote! {
+                ::std::format!("{}: {}", ::std::stringify!(#ident), ::std::stringify!(#ty))
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    Some(quote! {
+        impl #name {
+            fn describe_entries() -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#(#entries),*]
+            }
+
+            pub fn describe() -> ::std::string::String {
+                ::std::format!(
+                    "{} {{ {} }}",
+                    ::std::stringify!(#name),
+                    Self::describe_entries().join(", ")
+                )
+            }
+
+            pub fn field_count() -> usize {
+                Self::describe_entries().len()
+            }
+        }
+    })
+}
+```
+
+```rust
+use m_describe_macros::Describe;
+
+#[derive(Describe)]
+struct Reading {
+    label: String,
+    value: f64,
+}
+
+#[derive(Describe)]
+struct Summary {
+    entries: usize,
+    failures: usize,
+}
+
+#[derive(Describe)]
+struct Filter {
+    minimum: u32,
+}
+
+fn main() {
+    println!("{}", Reading::describe());
+    println!("{}", Summary::describe());
+    println!("{}", Filter::describe());
+    println!("{}", Reading::field_count());
+    println!("{}", Summary::field_count());
+    println!("{}", Filter::field_count());
+}
+```
+
+Notes:
+
+1. **Why requirement 2 exists.** `stringify!` does not promise its rendering, and compound types are where that bites. Restricting the asserted data to single-segment paths keeps the whole-output comparison a contract. To lift it you would stop using `stringify!` for type names and instead walk the type tree yourself, emitting a canonical spelling — more code, and the reason real crates do not render types this way.
+2. **Where the trait lives.** In a normal library crate the consumer links, not in the proc-macro crate. The generated impl would then need that library's **absolute path** to the trait, because procedural-macro output is unhygienic and there is no crate-root metavariable. That is a third crate and one more path in the template — the same code otherwise.
+3. **Enums.** You would accept the enum variant list, decide what a description of a sum type should say — variant names, their payloads, or the active variant at run time — and generate a `match` if the description is value-dependent. Appending is still sufficient: an impl block after the enum is all you need. The hard part is the design decision, not the mechanism.
+4. Valid variants: make `describe` take `&self` and include values, which changes the contract and needs a different assertion; return a `Vec` of entries instead of a joined string and let the caller format; or add a helper attribute so a field can be excluded. What is not valid is asserting the exact rendering of a compound type, or naming the trait by a bare path in generated code.
+5. The carried vocabulary is untouched: `Summary`'s fields are still `entries` and `failures`, and this derive adds methods without editing any existing item or printed value.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the three procedural-macro kinds and say which appends and which replaces;
+- [ ] state the crate-type, entry-point and own-crate rules, and explain why two crates are mandatory;
+- [ ] read a derive's syntax-tree walk and predict the items it appends;
+- [ ] write a minimal derive with `parse_macro_input!` and `quote!`, including repetition;
+- [ ] explain why generated paths must be absolute and why there is no crate-root metavariable;
+- [ ] distinguish a crate-structure failure, a hygiene failure and an entry-point-signature failure;
+- [ ] report an unsupported shape through one of the two error doors instead of generating nonsense;
+- [ ] extend a derive with a second method without duplicating the field list; and
+- [ ] assert a derive's whole output while marking which renderings are observations.
