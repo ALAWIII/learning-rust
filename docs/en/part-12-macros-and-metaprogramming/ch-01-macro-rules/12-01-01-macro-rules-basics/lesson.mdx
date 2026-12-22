@@ -1,0 +1,868 @@
+---
+title: macro_rules! Basics
+description: Declarative macros from first principles — matchers and transcribers, fragment specifiers and their follow sets, repetition, hand-traced expansion, and macro scope.
+page_id: 12.01.01
+location: Part 12 · Macros and Metaprogramming → 1 · macro_rules!
+tier: Intermediate
+Prerequisites: "09.09.01 — Capstone 1"
+time: "~55 min lesson + ~75 min exercises"
+format: Code and traces — you predict an expansion by hand, then run the program
+---
+
+# macro_rules! Basics
+
+You have been calling macros since your first program. `println!` formatted text, `vec!`
+built a vector, `matches!` tested a pattern, `assert_eq!` compared two values, `dbg!`
+printed a location, `todo!` marked a hole. Every one of those pages named the `!` as
+"compile-time code expansion" and pointed forward to this Part. This is that page.
+
+The question worth answering is not "what is the syntax" but "why could these not be
+functions". `vec![7.0, 21.5, -3.0]` takes three arguments; `vec![7.0]` takes one;
+`vec![]` takes none. No Rust function can do that. `assert_eq!` reports the *source text*
+of the expressions that failed — a function only ever receives their values. Those are
+not ergonomic conveniences. They are things a function cannot do at all, and
+`macro_rules!` is the tool that does them.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a macro can do that a function cannot, and name the cost of reaching for one.
+2. Read and write a `macro_rules!` definition: matcher, transcriber, rule order, delimiters.
+3. Choose a fragment specifier deliberately, and predict which tokens may follow it.
+4. Use repetition with `*`, `+` and `?`, with separators and a trailing comma, and state the transcriber's nesting rules.
+5. Trace an expansion by hand and explain why a macro argument may be evaluated more than once.
+6. Explain textual versus path-based macro scope, and upgrade the readings datum to a `readings!` macro without changing a single printed value.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — that is the only command reminder on this page. Expansions are shown as
+**hand-derived traces**, never as tool output: `cargo expand` is a third-party subcommand
+and is not installed here, so no expansion on this page was produced by a tool. Two
+topics are deliberately held for the next page: macro **hygiene** (which names resolve
+where) and macro **debugging** with `stringify!` and `compile_error!`. Where they matter
+here, they are named and pointed at, not used.
+
+:::
+
+## 1. Why a function cannot do this
+
+Start from the readings datum you have used since Part 02. Building it with `push` is
+honest, verbose, and exactly what a macro will remove:
+
+`src/main.rs` — Program A
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let mut readings: Vec<f64> = Vec::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    println!("{readings:?}");
+    println!("total {}", total(readings.as_slice()));
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+```
+
+Notice what functions already handle well. `total` takes `&[f64]`, so one signature serves
+an array, a vector and a sub-slice — varying *lengths* are not the problem. Slices solved
+that. The problem is elsewhere:
+
+| # | Need | Can a function do it? | Why |
+| --- | --- | --- | --- |
+| 1 | Accept one, three, or zero arguments | No | A signature fixes the number and types of parameters |
+| 2 | Accept arguments of different types in one list | No | Same reason; generics fix one shape per call |
+| 3 | Generate a new item — a function, an `impl`, a trait | No | A function runs at run time; items must exist at compile time |
+| 4 | Report the source text of an argument | No | The argument arrives as a value; the text is gone |
+| 5 | Reject a program with a chosen message | No | A function's failure is a run-time event |
+| 6 | Prepare formatting arguments without allocating | No | The argument list itself must be re-shaped at compile time |
+
+Row 1 is `vec!`. Row 3 is `#[derive(...)]` and `thiserror`'s `#[error(...)]`. Row 4 is
+`assert_eq!` and `dbg!`. Row 5 is `compile_error!`, which the next page demonstrates.
+Row 6 is `format_args!`: the std docs state that it produces a `fmt::Arguments` value, that
+every other formatting macro is proxied through it, and that unlike its derived macros it
+**avoids heap allocations**. That is why `println!` can print without building a `String`
+first — a piece of compile-time shaping, not a library trick.
+
+In C you would reach for the preprocessor, which substitutes *text* before the compiler
+parses anything, with no notion of Rust syntax and no hygiene. In Lisp-family languages
+macros operate on the language's own data structures. Rust's declarative macros sit
+between: they match **token structure**, not raw characters and not values, and they are
+expanded before type checking. That single sentence is the whole mental model.
+
+## 2. Mental model: tokens, not values
+
+A function call evaluates its arguments, then hands the resulting values to a body that
+runs once. A macro invocation hands its **tokens** to a rule that produces code, and that
+code is what runs. The tokens are copied into the output wherever the rule puts them —
+once, twice, or not at all.
+
+Program B makes the difference observable with a function that announces itself:
+
+`src/main.rs` — Program B
+
+```rust
+fn reading() -> f64 {
+    println!("reading() ran");
+    7.0
+}
+
+fn double_value(x: f64) -> f64 {
+    x + x
+}
+
+macro_rules! double_expr {
+    ($value:expr) => {
+        $value + $value
+    };
+}
+
+fn main() {
+    println!("{}", double_value(reading()));
+    println!("{}", double_expr!(reading()));
+}
+```
+
+Expected output:
+
+```text
+reading() ran
+14
+reading() ran
+reading() ran
+14
+```
+
+Both produce `14`. They do not do the same work. `double_value` receives one `f64`, because
+`reading()` was evaluated once at the call. `double_expr!` receives the tokens
+`reading ( )` and pastes them into two places, so the expansion is
+`reading() + reading()` — two calls. This is **multiple evaluation**, the single most
+common declarative-macro bug, and it is invisible at the call site.
+
+:::important A macro argument is code, not a value
+
+If a transcriber mentions a metavariable twice, the captured code appears twice, and any
+side effect in it happens twice. The fix is always the same: bind the capture to a local
+inside a block, then use the local. Both macros you write in §8 do exactly that.
+
+:::
+
+Three consequences follow from "tokens, not values", and they are worth stating as
+guarantees rather than surprises:
+
+1. Expansion happens **before type checking**. A macro can produce a type error, and the error points into the expansion, not into your intent.
+2. A macro can expand to an expression, a statement, an item — including a trait, an `impl` or a foreign item — a type, or a pattern. The Reference lists exactly these positions.
+3. A macro cannot inspect a value. It has no idea that `7.0 + 21.5` is `28.5`; it only knows the shape of the tokens. Anything requiring evaluation is not a macro's job.
+
+## 3. Anatomy of a rule
+
+A `macro_rules!` definition has a name and one or more **rules**. Each rule has a
+**matcher** on the left of `=>` and a **transcriber** on the right. Both must be surrounded
+by delimiters.
+
+`src/main.rs` — Program C
+
+```rust
+macro_rules! sum_of {
+    () => { 0.0 };
+    ($first:expr) => { $first };
+    ($first:expr, $second:expr) => { $first + $second };
+}
+
+fn main() {
+    println!("{}", sum_of!());
+    println!("{}", sum_of!(7.0));
+    println!("{}", sum_of!(7.0, 21.5));
+}
+```
+
+Expected output:
+
+```text
+0
+7
+28.5
+```
+
+`0.0` prints as `0` and `7.0` as `7` because `{}` is `Display`; `{:?}` would keep the
+trailing `.0`. That rule has not changed.
+
+The mechanics, precisely:
+
+| # | Part | Rule |
+| --- | --- | --- |
+| 1 | Definition body | May be `{ ... }`, or `( ... );` or `[ ... ];` — the parenthesised and bracketed forms require a trailing semicolon |
+| 2 | Rule separator | A semicolon between rules; the semicolon after the last rule is optional |
+| 3 | Matcher delimiters | `()`, `[]` or `{}`; the **outer** matcher delimiters match any pair, so a matcher written `(())` also accepts `{()}` |
+| 4 | Transcriber | A delimited token tree; braces are the conventional choice for a block |
+| 5 | Invocation delimiters | `()`, `[]` or `{}`; `vec![...]` and `vec!(...)` are the same invocation |
+| 6 | Rule selection | Rules are tried in written order; the **first** successful match is transcribed |
+| 7 | Literal `$` | Cannot be matched or transcribed literally; it always introduces macro machinery |
+
+Row 6 has a sharp edge that catches everyone once. The Reference states that if
+transcribing the first successful match results in an error, **later rules are not tried**.
+There is no backtracking. So a broad rule placed above a narrow one silently steals the
+invocation, and the resulting error is a type error inside the wrong expansion rather than
+"no rule matched". Order rules narrowest first.
+
+Row 6 also means macro rules are not `match` arms. There is no exhaustiveness check, no
+compiler warning for an unreachable rule, and the "scrutinee" is source syntax rather than
+a value. Program C's three rules cover three arities and nothing else; `sum_of!(7.0, 21.5, -3.0)`
+is simply a rejected invocation. §5 removes that ceiling.
+
+One more restriction, verified in the Reference and worth knowing before you meet it: the
+macro parser performs **no lookahead**. It must decide one token at a time. A matcher like
+`($($name:ident)* $last:ident)` is legal to write but ambiguous to invoke with a single
+identifier — the parser cannot tell whether that identifier belongs to the repetition or
+to `$last`, and it reports a local ambiguity rather than guessing. Exercise 5 asks you to
+diagnose exactly this.
+
+## 4. Fragment specifiers and what may follow them
+
+A metavariable is written `$name:specifier` in the matcher and `$name` in the transcriber.
+The specifier says which kind of Rust syntax the capture accepts. There are fifteen:
+
+| # | Specifier | Accepts |
+| --- | --- | --- |
+| 1 | `expr` | An expression |
+| 2 | `expr_2021` | An expression except a bare `_` or a const block at the top level |
+| 3 | `stmt` | A statement, without its trailing semicolon |
+| 4 | `block` | A brace-delimited block |
+| 5 | `ident` | An identifier or keyword, except `_`, a raw identifier, or `$crate` |
+| 6 | `path` | A type path |
+| 7 | `ty` | A type |
+| 8 | `tt` | One token tree: a single token, or a delimited group |
+| 9 | `item` | An item |
+| 10 | `pat` | A pattern, including a top-level or-pattern |
+| 11 | `pat_param` | A pattern without a top-level or-pattern |
+| 12 | `lifetime` | A lifetime token |
+| 13 | `literal` | A literal expression, optionally preceded by `-` |
+| 14 | `meta` | The contents of an attribute |
+| 15 | `vis` | A visibility qualifier, **possibly empty** |
+
+Two rows deserve a second look. `vis` may match nothing at all, which is what lets a macro
+accept both `pub struct S;` and `struct S;` through one rule. And in edition 2024 `expr`
+also accepts a bare `_` and a const block at the top level; `expr_2021` is the narrower
+specifier that excludes them. This book uses edition 2024 only, so `expr` is the wide one.
+
+Now the part that surprises people: **you may not put any token you like after a capture.**
+The parser must remain unambiguous even as the language grows, so each restricted
+specifier has a fixed set of permitted followers.
+
+| # | Specifier | May be followed only by |
+| --- | --- | --- |
+| 1 | `expr`, `stmt` | `=>` `,` `;` |
+| 2 | `pat` | `=>` `,` `=` `if` `in` |
+| 3 | `pat_param` | `=>` `,` `=` `\|` `if` `in` |
+| 4 | `ty`, `path` | `=>` `,` `=` `\|` `;` `:` `>` `>>` `[` `{` `as` `where`, or a `block` metavariable |
+| 5 | `vis` | `,` an identifier other than non-raw `priv`, any token that can begin a type, or an `ident`/`ty`/`path` metavariable |
+| 6 | all others | anything |
+
+The Reference's own example explains the reasoning better than a rule list can. A matcher
+`$i:expr [ , ]` would be unambiguous *today*, because `[,]` cannot continue a legal
+expression. It is still rejected, because `[` can begin an expression, and if the language
+later allowed `[,]` there, your working macro would silently misparse. The restriction
+protects future syntax, not present syntax. Write `$i:expr,` or `$i:expr;` instead — both
+are legal expression separators.
+
+With repetitions the rules apply to **every possible expansion count**: the separator must
+be able to follow the repeated contents; for `*` and `+` the contents must be able to
+follow themselves; and for `*` and `?` whatever comes after must be able to follow whatever
+came before. That is why `$( $value:expr ),*` is legal and `$( $value:expr )+` with a `-`
+separator is not.
+
+Here is a macro that uses `ident` to do something no function can do — create a function:
+
+`src/main.rs` — Program D
+
+```rust
+macro_rules! total_fn {
+    ($name:ident) => {
+        fn $name(readings: &[f64]) -> f64 {
+            let mut sum = 0.0;
+            for value in readings {
+                sum += *value;
+            }
+            sum
+        }
+    };
+}
+
+total_fn!(sum_readings);
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", sum_readings(&readings));
+}
+```
+
+Expected output:
+
+```text
+25.5
+```
+
+The invocation sits in item position and ends with a semicolon, because a `()`-delimited
+macro invocation used as an item needs one. The transcriber emits a whole `fn` item whose
+name came from the call site. `&readings` is a `&[f64; 3]` coerced to `&[f64]` at the
+argument — the unsizing coercion you already know.
+
+:::note Forwarding a capture to another macro
+
+When one macro passes a capture to another macro-by-example, the second matcher sees an
+**opaque syntax tree** of that fragment kind, not the original tokens. It can match the
+capture only with the same specifier, never with literal tokens. `ident`, `lifetime` and
+`tt` are the three exceptions: they stay matchable as tokens. So a macro that forwards to
+a helper matching literal text must capture `tt`, not `expr`. The Reference documents this
+with a two-macro example; the rule is what matters here.
+
+:::
+
+## 5. Repetition
+
+Three fixed-arity rules were acceptable while you had no repetition. Here is when that
+stops being acceptable. A repetition is `$( ... )` followed by an operator, optionally with
+a separator token before the operator:
+
+| # | Operator | Meaning | Separator allowed |
+| --- | --- | --- | --- |
+| 1 | `*` | zero or more | yes |
+| 2 | `+` | one or more | yes |
+| 3 | `?` | zero or one | **no** |
+
+The separator may be any token except a delimiter or a repetition operator; `,` and `;`
+are the common choices. Nested repetitions are permitted.
+
+`src/main.rs` — Program E
+
+```rust
+macro_rules! total_of {
+    ($($value:expr),* $(,)?) => {{
+        let mut sum = 0.0;
+        $(
+            sum += $value;
+        )*
+        sum
+    }};
+}
+
+fn main() {
+    println!("{}", total_of!());
+    println!("{}", total_of!(7.0));
+    println!("{}", total_of!(7.0, 21.5, -3.0));
+    println!("{}", total_of!(7.0, 21.5, -3.0,));
+}
+```
+
+Expected output:
+
+```text
+0
+7
+25.5
+25.5
+```
+
+Four things are happening in one line of matcher:
+
+1. `$( $value:expr ),*` captures any number of comma-separated expressions, including none.
+2. `$(,)?` accepts one optional trailing comma. `?` takes no separator, which is why it is written `$(,)?` and not `$(,),?`.
+3. The transcriber's outer braces are the rule delimiter; the **inner** braces make the expansion a block expression, so the macro can declare a local and still yield a value.
+4. `$( sum += $value; )*` repeats once per capture, in capture order.
+
+The transcriber has two rules of its own, and they are strict:
+
+| # | Rule | Consequence |
+| --- | --- | --- |
+| 1 | A metavariable must appear at the same repetition depth, kind and nesting as in the matcher | For matcher `$( $v:expr ),*`, the transcribers `$v`, `$( $v )+` and `$( $( $v )* )*` are all illegal; `$( $v );*` is legal and swaps the separator |
+| 2 | Every transcriber repetition must contain at least one metavariable, and several metavariables in one repetition must bind equal counts | The count comes from the captures; two lists of different lengths cannot be zipped |
+
+Rule 2 is worth seeing work. Two independent repetitions, joined positionally:
+
+`src/main.rs` — Program F
+
+```rust
+macro_rules! zip_totals {
+    ($($left:expr),+ ; $($right:expr),+) => {
+        [ $( ($left, $right) ),+ ]
+    };
+}
+
+fn main() {
+    let pairs = zip_totals!(7.0, 21.5 ; 14.0, 43.0);
+    println!("{pairs:?}");
+}
+```
+
+Expected output:
+
+```text
+[(7.0, 14.0), (21.5, 43.0)]
+```
+
+`zip_totals!(7.0, 21.5 ; 14.0)` is rejected: `$left` binds two fragments and `$right` binds
+one, and the transcriber's single repetition cannot decide how many times to run. The
+rejection is at the invocation, not at the definition — the definition is perfectly legal.
+
+Note also that the separator inside a repetition need not survive transcription. Program E
+matches commas and emits semicolons; Program F matches commas and emits commas inside
+tuples. Matching syntax and emitting syntax are separate decisions.
+
+## 6. Expansion, step by step
+
+Expansion is deterministic. Given the same definition and the same invocation tokens, the
+same code comes out. That means you can do it by hand — and you should, because it is the
+only reliable way to debug a macro without tooling.
+
+```mermaid
+flowchart TD
+    A["call site: total_of! with three expressions"] --> B["the invocation is tokenized, not evaluated"]
+    B --> C["rules are tried in written order"]
+    C --> D["the matcher binds value three times"]
+    D --> E["the transcriber is copied"]
+    E --> F["the marked repetition runs once per capture"]
+    F --> G["each capture is substituted as tokens"]
+    G --> H["the result is parsed as ordinary Rust"]
+    H --> I["type checking and code generation see only the expansion"]
+```
+
+Hand-derived expansion trace — Program E invoked as `total_of!(7.0, 21.5, -3.0)`. This is
+worked out on paper from the matcher and transcriber, **not** produced by a tool:
+
+| # | Step | Result |
+| --- | --- | --- |
+| 1 | Tokenize the invocation | `7.0` `,` `21.5` `,` `-3.0` |
+| 2 | Try rule 1 (the only rule) | matches; `$value` binds `7.0`, `21.5`, `-3.0`; `$(,)?` binds nothing |
+| 3 | Copy the transcriber's block | `let mut sum = 0.0;` then the repetition, then `sum` |
+| 4 | Run the repetition three times | one `sum += ...;` statement per capture |
+| 5 | Substitute each capture | the block below |
+| 6 | Re-parse | an ordinary block expression of type `f64` |
+
+Hand-derived expansion trace — the code the compiler sees at step 5:
+
+```rust
+{
+    let mut sum = 0.0;
+    sum += 7.0;
+    sum += 21.5;
+    sum += -3.0;
+    sum
+}
+```
+
+Look at the fourth line. It reads `sum += -3.0;`, not `sum -= 3.0;`. Substitution is
+token-level, not algebraic: the capture was the expression `-3.0` and that is what was
+pasted. The compiler then folds it exactly as it would fold the same tokens written by
+hand. Nothing about a macro changes arithmetic, evaluation order within an expression, or
+the borrow rules — the expansion is ordinary Rust and is checked as ordinary Rust.
+
+Two limits belong here, stated as limits rather than numbers:
+
+1. Expansion is recursive — a transcriber may invoke other macros, including itself — and the compiler bounds that recursion. Exceeding the limit is a compile error, not a hang. The default limit is an implementation detail, not something to design against.
+2. Expansion is compile-time work. A macro that generates a thousand items costs compile time and binary size. Measuring that belongs to performance engineering, later in the book; the honest summary now is that a macro moves work from your fingers to the compiler.
+
+## 7. Scoping and export
+
+Macros do not scope like items. This is the one place where source **order** matters for a
+name, and it explains most "cannot find macro" surprises.
+
+There are two scopes. **Textual scope** is the default: a macro enters scope *after* its
+definition and stays in scope until its enclosing module closes, flowing into child
+modules and even across files. **Path-based scope** works like an item's and must be
+earned. An unqualified invocation looks in textual scope first, then path-based; a
+path-qualified invocation looks only in path-based scope.
+
+`src/main.rs` — Program G
+
+```rust
+macro_rules! twice {
+    ($value:expr) => { $value + $value };
+}
+
+mod inner {
+    pub fn run() {
+        println!("{}", twice!(21.5));
+    }
+}
+
+fn main() {
+    println!("{}", twice!(7.0));
+    inner::run();
+}
+```
+
+Expected output:
+
+```text
+14
+43
+```
+
+`inner` never imports anything. Textual scope reached into it because the definition
+appears above the module. Move the `macro_rules!` block below `mod inner` and the
+invocation inside `inner` stops resolving — the same tokens, a different order, a different
+program. Defining a macro twice is not an error either; the later definition shadows the
+earlier one for the rest of its scope.
+
+Path-based scope is what you want for a macro that lives in a module and is called by
+path. A `use` re-export grants it:
+
+`src/main.rs` — Program H
+
+```rust
+mod macros {
+    macro_rules! triple {
+        ($value:expr) => { $value + $value + $value };
+    }
+
+    pub(crate) use triple;
+}
+
+fn main() {
+    println!("{}", macros::triple!(7.0));
+}
+```
+
+Expected output:
+
+```text
+21
+```
+
+The re-export must sit inside the macro's textual scope, which is why it follows the
+definition inside the same module. Order no longer matters at the call site: path-based
+names are items.
+
+For a library that publishes a macro to other crates, the attribute is `#[macro_export]`.
+It does two things: raises the macro's implicit visibility from `pub(crate)` to `pub`, and
+places it at the **crate root** for path-based resolution, regardless of which module
+defined it.
+
+`src/lib.rs` — the export form, a library item rather than a runnable program
+
+```rust
+#[macro_export]
+macro_rules! triple {
+    ($value:expr) => { $value + $value + $value };
+}
+```
+
+A downstream crate then reaches it as `your_crate::triple!(...)`, or imports it with a
+`use` declaration. Inside the defining crate, `crate::triple!` and `self::triple!` resolve
+by path.
+
+| # | Mechanism | Scope granted | Visibility |
+| --- | --- | --- | --- |
+| 1 | Plain `macro_rules!` | Textual, from the definition onward | Implicitly `pub(crate)` |
+| 2 | `pub(crate) use name;` inside that scope | Path-based, from that module | As written on the `use` |
+| 3 | `#[macro_export]` | Path-based, at the crate root | `pub` |
+| 4 | `#[macro_use]` on a module | Extends the module's textual scope past its braces | Unchanged |
+
+:::warning Exporting is only half the job
+
+An exported macro's body is pasted into a *different* crate, where the helper functions and
+helper macros it names may not exist. `$crate` is the metavariable that fixes this, and
+mixed-site hygiene decides which names travel and which do not. Both are the next page's
+subject. Until then, keep exported macros self-contained or expect surprises.
+
+:::
+
+## 8. Two macros over the readings datum
+
+Now the upgrade. The canonical datum stays `[7.0, 21.5, -3.0]`, the sum stays `25.5`, the
+two-element subset stays `28.5`, and no printed message changes. Only the construction and
+the checking get shorter.
+
+| # | Before | After | What changes |
+| --- | --- | --- | --- |
+| 1 | `Vec::new()` plus three `push` calls | `readings![7.0, 21.5, -3.0]` | Construction only; the value is identical |
+| 2 | `vec![7.0, 21.5, -3.0]` | `readings![7.0, 21.5, -3.0]` | Same result; the macro is now yours to read and change |
+| 3 | `assert_eq!(total(...), 25.5)` repeated by hand | `assert_total!(&readings, 25.5)` | One place decides how a total is checked |
+| 4 | `total(readings: &[f64]) -> f64` | unchanged | The function stays; the macro calls it |
+| 5 | Every printed line | unchanged | Contracts are preserved byte-for-byte |
+
+`src/main.rs` — Program I
+
+```rust
+macro_rules! readings {
+    ($($value:expr),* $(,)?) => {{
+        let values = [$($value),*];
+        values.to_vec()
+    }};
+}
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = readings![7.0, 21.5, -3.0];
+    println!("{readings:?}");
+    println!("total {}", total(readings.as_slice()));
+    let empty: Vec<f64> = readings![];
+    println!("empty len {}", empty.len());
+    let trailing = readings![7.0, 21.5,];
+    println!("{trailing:?}");
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+empty len 0
+[7.0, 21.5]
+```
+
+The design is deliberately small. The transcriber builds an **array literal** from the
+captures and converts it with `to_vec`, so each captured expression is evaluated exactly
+once, in written order, and the vector's capacity comes from the array's length rather
+than from a growth strategy. The cost is honest: one array of `N` elements in the frame,
+one allocation, one copy. `to_vec` needs `Clone` on the element type; `f64` is `Copy`, so it
+qualifies.
+
+The empty invocation is instructive. `readings![]` expands to an empty array whose element
+type nothing constrains, so the binding needs the annotation — exactly the inference rule
+you met with `Vec::new()`.
+
+It is worth comparing this with the real `vec!`, whose documented rules are:
+
+| # | `vec!` rule | Accepts |
+| --- | --- | --- |
+| 1 | `()` | nothing, producing an empty vector |
+| 2 | `($elem:expr; $n:expr)` | one expression and a count, cloning the element |
+| 3 | `($($x:expr),+ $(,)?)` | **one or more** comma-separated expressions, optional trailing comma |
+
+Two differences to notice. `vec!` handles the empty case with a separate rule and uses `+`
+for the list; `readings!` uses `*` and covers both with one rule. And `vec![expr; 0]` still
+*evaluates* `expr` and immediately drops the result — a documented side-effect caveat, and
+another instance of the rule from §2: what the transcriber mentions, runs.
+
+Now the checking macro:
+
+`src/main.rs` — Program J
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+macro_rules! assert_total {
+    ($readings:expr, $expected:expr $(,)?) => {{
+        let values: &[f64] = $readings;
+        let expected: f64 = $expected;
+        assert_eq!(total(values), expected, "total mismatch");
+    }};
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    assert_total!(&readings, 25.5);
+    assert_total!(&[7.0, 21.5], 28.5);
+    println!("both totals matched");
+}
+```
+
+Expected output:
+
+```text
+both totals matched
+```
+
+Four decisions worth naming:
+
+1. **Each capture is bound once.** `values` and `expected` are locals, so a caller passing an expression with a side effect gets exactly one evaluation. This is the §2 fix, applied.
+2. **The block keeps the temporaries out of the caller's scope.** Whether those local *names* can collide with the caller's is a hygiene question, and it is the next page's.
+3. **The type annotation is what makes the coercion happen.** `let values: &[f64] = &readings;` is a typed coercion site, so a `&Vec<f64>` and a `&[f64; 2]` both arrive as `&[f64]`. The macro asks for a borrow explicitly instead of taking one behind the caller's back.
+4. **The macro calls a function and another macro.** `total` does the arithmetic; `assert_eq!` does the reporting. Macros compose, and the composition is where the forwarding rule from §4 applies — here the arguments passed on are locals, not opaque captures, so nothing is hidden.
+
+The failure path is the point of the macro. Change `25.5` to `26.5` and the assertion fails,
+reporting `total mismatch` plus both values, at the line where you wrote `assert_total!`.
+Making that location precise is `#[track_caller]`'s job, and it arrives later in this Part.
+
+## 9. Engineering notes
+
+**Reach for a function first.** A macro is harder to read, harder to debug, and worse at
+error messages than the equivalent function. Use one only for a row of §1's table that a
+function genuinely cannot serve: variable arity, item generation, source-text capture,
+compile-time rejection, or allocation-free argument shaping. `readings!` earns its place on
+arity; `total` stays a function because it should.
+
+**Bind captures once, in a block.** The house shape for any macro that uses an argument
+more than once, or needs temporaries, is `=> {{ let bound = $capture; ... }}`. Programs I
+and J both use it. The outer braces are the rule delimiter, the inner braces are the block
+expression — and the block is also what lets the macro be used wherever an expression is
+allowed.
+
+**Order rules narrowest first, and remember there is no backtracking.** A catch-all rule
+placed first swallows everything. A catch-all placed last is the right home for a helpful
+diagnostic; `compile_error!` is the macro that turns "no rule matched" into a message you
+chose, and the next page demonstrates it.
+
+**Keep the transcriber's syntax valid in its position.** A macro that emits statements
+cannot be used where an expression is required, and vice versa. Wrapping in a block is the
+usual repair for an expression macro; emitting a bare item is the usual shape for an
+item macro like Program D.
+
+**Prefer `tt` when forwarding to a token-matching helper.** An `expr` capture becomes an
+opaque tree in the next macro; `tt`, `ident` and `lifetime` stay matchable. Choosing the
+specifier is an API decision, not a detail.
+
+**Write the expansion down before you run it.** A three-column table — invocation tokens,
+captures, emitted code — finds most macro bugs faster than reading diagnostics does. Every
+expansion on this page is such a trace, and none was produced by a tool.
+
+## 10. Common misconceptions
+
+:::warning A macro is a function with a bang
+
+A function receives values at run time. A macro receives tokens at compile time and emits
+code. It can create items, accept any number of arguments, and refuse to compile a program.
+It cannot look at a value, and it does not run when your program runs.
+
+:::
+
+:::warning A macro argument is evaluated once
+
+It is evaluated once per occurrence in the transcriber. Program B calls `reading()` twice
+because the transcriber mentions `$value` twice. Bind the capture to a local first.
+
+:::
+
+:::warning Macro rules work like match arms
+
+They match token structure, not values. There is no exhaustiveness check, no unreachable-arm
+warning, and the first match wins with **no backtracking**: if the chosen rule's expansion
+fails to compile, later rules are never tried.
+
+:::
+
+:::warning Any token can follow an expression capture
+
+`expr` and `stmt` may be followed only by `=>`, `,` or `;`. `pat`, `ty`, `path` and `vis`
+have their own lists. The restriction exists so that future language syntax cannot make a
+working macro misparse — not because today's grammar is ambiguous.
+
+:::
+
+:::warning Two repetitions can bind different counts
+
+Metavariables sharing one transcriber repetition must bind equal counts, at every nesting
+layer. `zip_totals!(7.0, 21.5 ; 14.0)` is rejected at the invocation. The definition is
+legal; the call is not.
+
+:::
+
+:::warning A macro is visible everywhere in the file
+
+Textual scope begins **after** the definition and flows into child modules declared later.
+Path-based scope must be earned with a `use` re-export or `#[macro_export]`, and it is
+order-free. Two different mechanisms, two different sets of rules.
+
+:::
+
+## 11. Summary
+
+- A declarative macro matches **token structure** and emits Rust code before type checking. It is not a function with different punctuation.
+- A definition is a name plus rules; a rule is a matcher and a transcriber, both delimited. Rules are tried in written order, the first match is transcribed, and there is no backtracking. The macro parser performs no lookahead.
+- Fifteen fragment specifiers name what a capture accepts. `vis` may match empty; `ident` excludes `_`, raw identifiers and `$crate`; edition 2024's `expr` includes a bare `_` and a const block, and `expr_2021` is the narrower form.
+- Restricted specifiers have fixed follow sets: `expr` and `stmt` take `=>`, `,` or `;`. With repetition, the rules must hold for every possible expansion count.
+- Repetition is `$( ... )` with `*`, `+` or `?`, and an optional separator that `?` may not have. In the transcriber, nesting must match the matcher, every repetition needs a metavariable, and metavariables sharing a repetition must bind equal counts.
+- Expansion is deterministic and can be traced by hand. Substitution is token-level: a capture used twice runs twice, which is why the house shape binds captures once inside a block.
+- Textual scope starts after the definition and enters child modules; path-based scope comes from a `use` re-export or `#[macro_export]`, which also raises visibility to `pub` and places the macro at the crate root.
+- `readings!` and `assert_total!` replace construction and checking ceremony, not behaviour: the datum, the sums and every printed line are unchanged.
+
+### Self-check
+
+What can `vec!` do that no Rust function can, and which fragment machinery makes it possible?
+
+:::details Solution
+
+1. Accept zero, one, or many arguments in a single call. A function's signature fixes its arity.
+2. The machinery is repetition: the documented list rule is `($($x:expr),+ $(,)?)`, with separate rules for the empty case and for the element-and-count form.
+3. The transcriber then repeats one statement per capture, which is how a fixed body serves an unbounded argument list.
+
+:::
+
+A transcriber is `{{ let n = $value; n + n }}` and the capture is a function call. How many times does the call run? What if the transcriber were `$value + $value`?
+
+:::details Solution
+
+1. Once. The capture is substituted into the `let`, and the local `n` is read twice.
+2. Twice, with `$value + $value` — the tokens appear in two places, so the call appears twice.
+3. Same value, different work. That is the whole reason the bind-once shape is the house form.
+
+:::
+
+Why is the matcher `($value:expr + $rest:expr)` rejected, when `+` could never be ambiguous there today?
+
+:::details Solution
+
+1. `+` is not in the follow set of `expr`; only `=>`, `,` and `;` are permitted.
+2. The rule protects future syntax. If a later edition allowed `+` to continue an expression in that position, an already-working macro would change meaning.
+3. Write `($value:expr, $rest:expr)` — a comma is a legal expression separator and is in the follow set.
+
+:::
+
+For matcher `($($name:ident),*)`, which of these transcribers are legal: `$name`, `$( $name )+`, `$( $name );*`, `$( $( $name )* )*`?
+
+:::details Solution
+
+1. `$name` — illegal. The matcher binds it inside one repetition; the transcriber uses it at depth zero.
+2. `$( $name )+` — illegal. The repetition operator must match the matcher's `*`, not `+`.
+3. `$( $name );*` — legal. Same depth, same kind, same operator; only the separator changed.
+4. `$( $( $name )* )*` — illegal. Extra nesting the matcher never had.
+
+:::
+
+A macro is defined at the bottom of `src/main.rs`. Can a module declared above it invoke the macro by bare name? Can `crate::name!` work instead?
+
+:::details Solution
+
+1. No. Textual scope begins after the definition, so an earlier module never sees it.
+2. Not by default. A plain `macro_rules!` has no path-based scope, so `crate::name!` fails too.
+3. Add `#[macro_export]`, which places the macro at the crate root with `pub` visibility, or re-export it with a `use` declaration inside its textual scope.
+
+:::
+
+`readings![]` needs a type annotation on the binding, but `readings![7.0]` does not. Why?
+
+:::details Solution
+
+1. The transcriber builds an array literal from the captures. With no captures, the array is `[]` and its element type is unconstrained.
+2. `to_vec` returns `Vec` of that unknown element type, so nothing pins it down without help.
+3. With `7.0` present, the literal fixes the element type by inference — the same reason `Vec::new()` sometimes needs an annotation and `vec![7.0]` never does.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Reference: Macros by example](https://doc.rust-lang.org/reference/macros-by-example.html) — the primary source: the grammar, the fragment-specifier list, the transcription and repetition rules, the follow-set restrictions, and the scoping and export rules.
+- [The Reference: Macro follow-set ambiguity formal specification](https://doc.rust-lang.org/reference/macro-ambiguity.html) — the formal FIRST/LAST/FOLLOW definitions behind §4, with worked legal and illegal matchers.
+- [The Book, ch. 20.5: Macros](https://doc.rust-lang.org/book/ch20-05-macros.html) — tutorial framing for the macro-versus-function distinction and a first look at the three procedural-macro kinds, which open later in this Part.
+- [std: vec!](https://doc.rust-lang.org/std/macro.vec.html) — the three documented rules quoted in §8, including the `vec![expr; 0]` evaluation caveat.
+- [std: format_args!](https://doc.rust-lang.org/std/macro.format_args.html) — why the formatting macros share one allocation-free core, and what `fmt::Arguments` is.

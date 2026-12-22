@@ -1,0 +1,580 @@
+---
+title: "Exercises: macro_rules! Basics"
+description: Seven exercises on macro versus function boundaries, writing matchers and transcribers, predicting repetition and expansion, diagnosing follow-set and ambiguity errors, and upgrading the readings datum.
+page_id: 12.01.01 · exercises
+location: Part 12 · Macros and Metaprogramming → 1 · macro_rules!
+tier: Intermediate
+Prerequisites: 12.01.01 lesson — macro_rules! Basics
+time: "~75 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: macro_rules! Basics
+
+Seven problems, rising difficulty: the macro/function boundary → writing a repetition →
+reading a transcriber → predicting repetition behaviour → diagnosing three macro errors →
+refactoring fixed arity into repetition and removing a double evaluation → the readings
+upgrade with a whole-output assertion.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is
+given in `text` blocks; compare by eye. Every expansion you are asked for is a
+**hand-derived trace** — write it on paper first, then check it by running the program. No
+expansion here was produced by a tool, and no exercise needs one.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What only a macro can do (comprehension)
+
+For each row, answer "function", "macro", or "either", and give the reason in one sentence.
+
+| # | Task |
+| --- | --- |
+| 1 | Sum the elements of a borrowed slice of `f64` |
+| 2 | Build a `Vec<f64>` from one, three, or zero written arguments |
+| 3 | Emit a new `fn` item whose name comes from the call site |
+| 4 | Report the source text of the expression that failed a check |
+| 5 | Return `None` when a slice is empty |
+| 6 | Make a program fail to compile with a message you chose |
+
+Then answer: which of these is a *guarantee* about macros, and which is merely a capability
+the standard library happens to use?
+
+:::details Hint
+
+Ask when the work happens. Anything that needs a value at run time is a function's job;
+anything that needs the *shape of the source* is not.
+
+:::
+
+:::details Solution
+
+1. **Function.** It needs values, and one signature already serves every length through `&[f64]`.
+2. **Macro.** A signature fixes arity; only repetition accepts a variable argument count.
+3. **Macro.** Items must exist at compile time; a function runs too late to create one.
+4. **Macro.** By the time a function receives an argument, the source text is gone.
+5. **Either, but a function is right.** Nothing about it needs source shape, and a function is easier to read, test and debug.
+6. **Macro.** Failing compilation is a compile-time event; `compile_error!` is the door, demonstrated on the next page.
+
+Notes:
+
+1. The guarantee is that expansion happens before type checking and that a transcriber may emit items, types, patterns, statements or expressions. Everything else in the table is a consequence.
+2. "Either" in row 5 is the important answer. Reaching for a macro when a function suffices is the most common misuse of the tool.
+
+:::
+
+## Exercise 2 ★ — One rule, any positive count (syntax)
+
+Write a complete program defining `product_of!`, which multiplies **one or more**
+comma-separated expressions and accepts an optional trailing comma. Use `+`, not `*`, and
+start the accumulator at `1.0`. Acceptance — this `main`:
+
+```rust
+fn main() {
+    println!("{}", product_of!(2.0));
+    println!("{}", product_of!(2.0, 3.0));
+    println!("{}", product_of!(2.0, 3.0, 4.0,));
+}
+```
+
+prints exactly:
+
+```text
+2
+6
+24
+```
+
+Then state what `product_of!()` does and why.
+
+:::details Hint
+
+Copy Program E's shape and change three things: the operator, the accumulator, and the
+statement inside the repetition. Keep the double braces.
+
+:::
+
+:::details Solution
+
+Reasoning: `+` requires at least one capture, so the empty invocation has no matching rule.
+The accumulator must start at the multiplicative identity, and the block expression lets
+the macro declare it and still yield a value.
+
+Code:
+
+```rust
+macro_rules! product_of {
+    ($($value:expr),+ $(,)?) => {{
+        let mut product = 1.0;
+        $(
+            product *= $value;
+        )*
+        product
+    }};
+}
+
+fn main() {
+    println!("{}", product_of!(2.0));
+    println!("{}", product_of!(2.0, 3.0));
+    println!("{}", product_of!(2.0, 3.0, 4.0,));
+}
+```
+
+Notes:
+
+1. `product_of!()` is rejected: the matcher's `+` demands one capture and there is no second rule. Making the empty case legal is a design choice — either switch to `*`, or add an explicit `() => { 1.0 };` rule above it, which is how `vec!` handles its empty case.
+2. The transcriber's repetition uses `*` even though the matcher uses `+`. That is legal: the matcher's `+` guarantees at least one capture, and `*` transcribes "as many as were bound". Matching `+` with `+` in the transcriber is also legal and equivalent here.
+3. `2.0` prints as `2` under `{}`. The values are exact in binary floating point, so no rounding is involved.
+
+:::
+
+## Exercise 3 ★★ — Read the transcriber (code reading)
+
+Predict the full output before running anything, and write the hand-derived expansion of
+the second invocation.
+
+```rust
+macro_rules! report {
+    ($label:ident, $($value:expr),+) => {{
+        let mut count = 0;
+        let mut sum = 0.0;
+        $(
+            count += 1;
+            sum += $value;
+        )+
+        (stringify!($label), count, sum)
+    }};
+}
+
+fn main() {
+    let first = report!(alpha, 7.0);
+    let second = report!(beta, 7.0, 21.5, -3.0);
+    println!("{} {} {}", first.0, first.1, first.2);
+    println!("{} {} {}", second.0, second.1, second.2);
+}
+```
+
+Two follow-ups: which metavariable appears twice in the transcriber, and does that cause
+multiple evaluation here? And what does the expansion contain if `-3.0` is replaced by a
+function call?
+
+:::details Hint
+
+The repetition contains two statements, not one. Count them per capture. `stringify!`
+turns its tokens into a string literal at compile time — the label is an `ident`, so there
+is nothing to evaluate.
+
+:::
+
+:::details Solution
+
+Reasoning: each capture contributes one `count += 1;` and one `sum += ...;`. The label is
+captured as `ident` and stringified, so it never evaluates anything.
+
+Expected output — the label text is what `stringify!` produces for a single identifier,
+which is the identifier itself:
+
+```text
+alpha 1 7
+beta 3 25.5
+```
+
+Hand-derived expansion of `report!(beta, 7.0, 21.5, -3.0)`:
+
+```rust
+{
+    let mut count = 0;
+    let mut sum = 0.0;
+    count += 1;
+    sum += 7.0;
+    count += 1;
+    sum += 21.5;
+    count += 1;
+    sum += -3.0;
+    (stringify!(beta), count, sum)
+}
+```
+
+Notes:
+
+1. `$value` appears once inside the repetition; `$label` appears once, in `stringify!`. Neither is duplicated *within a single expansion step*, so nothing is evaluated twice. Repetition is not duplication of one capture — it is one use per distinct capture.
+2. Replace `-3.0` with a call and the call runs exactly once, in written order, because the transcriber mentions `$value` once per repetition.
+3. `count` is an integer, so `{}` prints `3`; `sum` is `f64`, so `{}` prints `25.5` without a trailing `.0`. The exact spacing `stringify!` produces is not a stability promise — for a single identifier it is the identifier, but do not build logic on the rendering of larger inputs. The next page treats `stringify!` properly.
+
+:::
+
+## Exercise 4 ★★ — Predict the repetition (prediction)
+
+Given this definition:
+
+```rust
+macro_rules! tally {
+    ($($value:expr),* $(,)?) => {{
+        let values = [$($value),*];
+        (values.len(), values.to_vec())
+    }};
+}
+```
+
+Predict the output of each invocation below, and say which are rejected and why.
+
+| # | Invocation |
+| --- | --- |
+| 1 | `tally!(7.0)` |
+| 2 | `tally!(7.0, 21.5,)` |
+| 3 | `tally!()` |
+| 4 | `tally!(7.0 21.5)` |
+| 5 | `tally!(7.0,,)` |
+
+For row 3, state exactly what extra text the program needs and why.
+
+:::details Hint
+
+`$(,)?` accepts **at most one** trailing comma, and it sits after the separated repetition.
+Walk the tokens one at a time — the parser does not look ahead.
+
+:::
+
+:::details Solution
+
+Reasoning: the repetition consumes comma-separated expressions; the optional group then
+consumes zero or one further comma. Anything else is unmatched input.
+
+| # | Result | Why |
+| --- | --- | --- |
+| 1 | `(1, [7.0])` | one capture, no trailing comma |
+| 2 | `(2, [7.0, 21.5])` | two captures, the optional comma consumed |
+| 3 | `(0, [])` — but see below | zero captures is legal for `*` |
+| 4 | rejected | after `7.0` the parser needs `,` or the end; `21.5` is neither |
+| 5 | rejected | `$(,)?` accepts one comma, not two |
+
+Row 3 needs a type annotation on the binding:
+
+```rust
+fn main() {
+    let one = tally!(7.0);
+    let two = tally!(7.0, 21.5,);
+    let none: (usize, Vec<f64>) = tally!();
+    println!("{one:?}");
+    println!("{two:?}");
+    println!("{none:?}");
+}
+```
+
+Expected output:
+
+```text
+(1, [7.0])
+(2, [7.0, 21.5])
+(0, [])
+```
+
+Notes:
+
+1. With no captures the array literal is `[]`, whose element type nothing fixes; `to_vec` then returns a `Vec` of an unknown type. The annotation resolves it, exactly as for `Vec::new()`.
+2. Rows 4 and 5 fail at the invocation, not the definition. The definition is legal; the token sequences do not fit it.
+3. `Debug` keeps the trailing `.0` on the floats and prints tuples and vectors with the spacing shown.
+
+:::
+
+## Exercise 5 ★★★ — Three ways a macro is rejected (error diagnosis)
+
+Each fragment below is rejected. Name the rule it breaks, in prose, without inventing an
+error code, and give a legal repair.
+
+1. A follow-set violation:
+
+```rust
+macro_rules! add_pair {
+    ($left:expr + $right:expr) => { $left + $right };
+}
+```
+
+2. A local ambiguity, at the invocation rather than the definition:
+
+```rust
+macro_rules! names {
+    ($($name:ident)* $last:ident) => { () };
+}
+
+names!(alpha);
+```
+
+3. No matching rule, given Program C's definition:
+
+```rust
+macro_rules! sum_of {
+    () => { 0.0 };
+    ($first:expr) => { $first };
+    ($first:expr, $second:expr) => { $first + $second };
+}
+
+fn main() {
+    println!("{}", sum_of!(7.0, 21.5, -3.0));
+}
+```
+
+:::details Hint
+
+For 1, list the tokens permitted after `expr`. For 2, remember the parser decides one token
+at a time and never looks past the current one. For 3, count the captures each rule can
+accept.
+
+:::
+
+:::details Solution
+
+1. **Follow set.** `expr` may be followed only by `=>`, `,` or `;`. `+` is not in that set, so the matcher is rejected when the macro is *defined*. The restriction protects future syntax: a later edition could allow `+` to continue an expression there, silently changing what a working macro captures. Repair — use a comma:
+
+```rust
+macro_rules! add_pair {
+    ($left:expr, $right:expr) => { $left + $right };
+}
+
+fn main() {
+    println!("{}", add_pair!(7.0, 21.5));
+}
+```
+
+2. **Local ambiguity.** The parser must decide, on seeing `alpha`, whether it belongs to the repetition or to `$last`. It performs no lookahead, so it cannot use the following `)` to disambiguate, and it reports an ambiguity at the invocation. Repair — separate the two parts with a token that cannot start an identifier:
+
+```rust
+macro_rules! names {
+    ($($name:ident),* ; $last:ident) => { () };
+}
+
+fn main() {
+    names!(alpha, beta ; gamma);
+    println!("matched");
+}
+```
+
+3. **No matching rule.** The three rules accept zero, one and two expressions. Three expressions fit none of them, so the invocation is rejected. Repair — replace the fixed-arity rules with one repetition, which is Exercise 6:
+
+```rust
+macro_rules! sum_of {
+    ($($value:expr),* $(,)?) => {{
+        let mut sum = 0.0;
+        $(
+            sum += $value;
+        )*
+        sum
+    }};
+}
+
+fn main() {
+    println!("{}", sum_of!(7.0, 21.5, -3.0));
+}
+```
+
+Notes:
+
+1. Expected outputs, in order: `28.5`, `matched`, `25.5`.
+2. The three failures happen at three different moments: definition time, invocation parsing, and rule selection. Knowing which one you are looking at is most of macro debugging.
+3. No error codes are quoted because these rejections are reported as plain macro errors; the wording is current compiler behaviour, not a stability promise. Describe the rule, as above, rather than memorising a message.
+
+:::
+
+## Exercise 6 ★★★ — Remove the ceiling and the double evaluation (refactoring)
+
+Two independent defects in one macro:
+
+```rust
+macro_rules! check_sum {
+    ($first:expr, $second:expr) => {
+        ($first + $second, $first + $second)
+    };
+}
+```
+
+1. Explain both defects precisely: one limits what callers may pass, the other changes how often their code runs.
+2. Refactor to a single rule accepting **one or more** comma-separated expressions with an optional trailing comma, returning a `(count, sum)` pair, evaluating each capture exactly once.
+3. Give the acceptance run and its exact output, and state the worst-case number of evaluations of any single argument in your version.
+
+Acceptance: with a function `fn tick() -> f64` that prints `tick` and returns `7.0`, the
+call `check_sum!(tick(), 21.5)` must print `tick` exactly once.
+
+:::details Hint
+
+The first defect is arity. The second is that `$first` and `$second` each appear twice in
+the transcriber. Bind once inside a block; count with a repetition.
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. **Arity.** Exactly two expressions are accepted; one or three is rejected.
+2. **Multiple evaluation.** `$first + $second` is transcribed twice, so each argument's code appears twice and each side effect happens twice. With `tick()` as the first argument, the original prints `tick` twice.
+
+Code:
+
+```rust
+fn tick() -> f64 {
+    println!("tick");
+    7.0
+}
+
+macro_rules! check_sum {
+    ($($value:expr),+ $(,)?) => {{
+        let mut count = 0;
+        let mut sum = 0.0;
+        $(
+            count += 1;
+            sum += $value;
+        )+
+        (count, sum)
+    }};
+}
+
+fn main() {
+    let pair = check_sum!(tick(), 21.5);
+    println!("{pair:?}");
+    let triple = check_sum!(7.0, 21.5, -3.0,);
+    println!("{triple:?}");
+}
+```
+
+Expected output:
+
+```text
+tick
+(2, 28.5)
+(3, 25.5)
+```
+
+Notes:
+
+1. Each capture is mentioned once, inside the repetition, so **each argument is evaluated exactly once** — worst case one. `tick` prints once.
+2. The block is what makes the accumulator possible while keeping the macro usable as an expression. Without the inner braces there would be nowhere to declare `count` and `sum`.
+3. Valid variants: accumulate into an array literal and read `len()` for the count, which trades two mutable locals for one array; or use `*` plus an explicit empty rule if a zero-argument call should be legal. What is not valid is repeating `$value` in two places and calling it "the same computation" — that is the defect you were asked to remove.
+
+:::
+
+## Exercise 7 ★★★★ — The readings upgrade, asserted as a whole (integrated, open-ended)
+
+Build the two macros from the lesson yourself and prove the contract with one whole-output
+comparison.
+
+Requirements:
+
+1. `readings!` accepts zero or more comma-separated expressions with an optional trailing comma and produces a `Vec<f64>`, evaluating each argument exactly once.
+2. `assert_total!` takes a borrow of a readings sequence and an expected `f64`, and checks the sum using a `total` function that takes `&[f64]`. Its failure message must be exactly `total mismatch`.
+3. The program below must print exactly the six lines given, with no assertion failing.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let readings = readings![7.0, 21.5, -3.0];
+    println!("{readings:?}");
+    println!("total {}", total(readings.as_slice()));
+    let subset = readings![7.0, 21.5,];
+    println!("{subset:?}");
+    println!("total {}", total(subset.as_slice()));
+    let empty: Vec<f64> = readings![];
+    println!("empty len {}", empty.len());
+    assert_total!(&readings, 25.5);
+    assert_total!(&subset, 28.5);
+    println!("all totals matched");
+}
+```
+
+prints exactly:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+[7.0, 21.5]
+total 28.5
+empty len 0
+all totals matched
+```
+
+Then decide, and justify in one or two sentences each:
+
+1. Where the element type of `readings!` is fixed, and what that costs the empty invocation.
+2. One alternative transcriber design and its cost.
+3. Why `assert_total!` asks for a borrow explicitly instead of taking one itself.
+
+:::details Hint
+
+The array-literal transcriber gives you the capacity for free. In `assert_total!`, a typed
+`let` is a coercion site, which is what lets one rule accept both a vector and an array.
+
+:::
+
+:::details Solution
+
+Reasoning: keep the arithmetic in a function and the ceremony in macros. `readings!` builds
+an array from the captures and converts it, so each argument runs once and the allocation
+is sized by the array's length. `assert_total!` binds both captures to locals before use, so
+neither is evaluated twice, and the annotated `let` turns any borrow of a contiguous `f64`
+sequence into `&[f64]`.
+
+Code:
+
+```rust
+macro_rules! readings {
+    ($($value:expr),* $(,)?) => {{
+        let values = [$($value),*];
+        values.to_vec()
+    }};
+}
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+macro_rules! assert_total {
+    ($readings:expr, $expected:expr $(,)?) => {{
+        let values: &[f64] = $readings;
+        let expected: f64 = $expected;
+        assert_eq!(total(values), expected, "total mismatch");
+    }};
+}
+
+fn main() {
+    let readings = readings![7.0, 21.5, -3.0];
+    println!("{readings:?}");
+    println!("total {}", total(readings.as_slice()));
+    let subset = readings![7.0, 21.5,];
+    println!("{subset:?}");
+    println!("total {}", total(subset.as_slice()));
+    let empty: Vec<f64> = readings![];
+    println!("empty len {}", empty.len());
+    assert_total!(&readings, 25.5);
+    assert_total!(&subset, 28.5);
+    println!("all totals matched");
+}
+```
+
+Notes:
+
+1. **Where the type is fixed.** Nowhere inside the macro — it comes from the captures. With zero captures nothing fixes it, so the binding carries `Vec<f64>`. Pinning the element type inside the macro would remove that annotation but would also stop the macro from being used for any other element type; for a domain-specific `readings!` that is a defensible trade, and either choice is acceptable if you state it.
+2. **Alternative designs.** A `Vec::new()` plus one `push` per capture avoids the temporary array but may reallocate as it grows; a `Vec::with_capacity` sized from an array literal's `len()` avoids reallocation but mentions the captures twice unless you bind the array first — which is the multiple-evaluation trap again. The array-plus-`to_vec` form costs one stack array, one allocation and one copy, and is the easiest to verify by hand.
+3. **Why an explicit borrow.** Taking `&$readings` inside the macro would silently borrow whatever the caller wrote, would fail for a caller who already passes a slice, and would hide an ownership decision. Asking for `&readings` at the call site keeps the contract visible, and the annotated `let` then accepts both `&Vec<f64>` and `&[f64; 2]` through coercion.
+4. The canonical values are untouched: sum `25.5`, subset `28.5`, empty length `0`, and the failure message is exactly `total mismatch`. Change `25.5` to `26.5` and the assertion fails at the `assert_total!` line — making that location precise is `#[track_caller]`'s job, later in this Part.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name six things a macro can do that a function cannot, and say when a function is still the right tool;
+- [ ] write a `macro_rules!` definition with correct delimiters, rule separators and rule order;
+- [ ] pick a fragment specifier deliberately and state which tokens may follow it;
+- [ ] use `*`, `+` and `?` with separators and an optional trailing comma, and keep transcriber nesting legal;
+- [ ] trace an expansion by hand and predict where a capture is evaluated more than once;
+- [ ] distinguish a follow-set rejection, a local ambiguity and a no-matching-rule rejection, and repair each;
+- [ ] refactor fixed-arity rules into one repetition without introducing double evaluation; and
+- [ ] upgrade the readings datum to `readings!` and `assert_total!` with every value and message preserved.
