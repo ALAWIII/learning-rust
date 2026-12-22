@@ -1,0 +1,768 @@
+---
+title: Hygiene and Debugging Macros
+description: "Mixed-site hygiene: which names resolve at the macro definition site and which at the invocation site, what the crate-root metavariable fixes, why visibility is separate, and how to debug an expansion without a tool."
+page_id: 12.01.02
+location: Part 12 · Macros and Metaprogramming → 1 · macro_rules!
+tier: Intermediate
+Prerequisites: "12.01.01 — macro_rules! Basics"
+time: "~50 min lesson + ~70 min exercises"
+format: Code and traces — you predict which binding a macro body sees, then run it
+---
+
+# Hygiene and Debugging Macros
+
+The previous page ended with a warning: an exported macro's body is pasted into a different
+crate, where the helpers it names may not exist. That warning is really two questions, and
+they have different answers.
+
+1. When a macro body says `temp`, whose `temp` is it — the one where the macro was written, or the one where it was called?
+2. When a macro body says `total(...)`, which `total` is found — and is it even visible from the call site?
+
+Rust answers the first with **hygiene** and the second with **paths and visibility**. Getting
+them mixed up produces the two classic macro failures: a macro that silently reads the wrong
+variable, and a macro that compiles perfectly in your crate and breaks in everyone else's.
+This page fixes both, then gives you a debugging method that needs no tooling — because the
+expansion of a macro is deterministic, and you can work it out on paper.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State the mixed-site hygiene rule and predict which binding or item a macro body resolves to.
+2. Explain why two invocations of one macro cannot share a local, and what to do instead.
+3. Use the crate-root metavariable to make a macro's paths survive export, and explain what it does not fix.
+4. Separate visibility from hygiene, and build a small exported macro module.
+5. Inspect captured tokens with `stringify!` and trace an expansion by hand, flagging what is not promised.
+6. Reject a bad invocation with `compile_error!` and read a macro diagnostic back to its root cause.
+
+:::note What you will run
+
+Every program on this page is complete. Type it into your own project and run it with
+`cargo run` — the only command reminder here. Expansions are **hand-derived traces**, never
+tool output: `cargo expand` is a third-party subcommand and is not installed in this
+authoring environment, so no expansion shown here was produced by a tool. Two fragments are
+labelled as **not compiling**; they are there to name a rule, and neither is followed by a
+corrected twin. Where a rendered string is an implementation detail rather than a promise,
+the page says so at that line.
+
+:::
+
+## 1. Why hygiene exists
+
+A C-style preprocessor substitutes text. If a macro body declares `int temp = 0;` and the
+caller happens to have a `temp`, the two collide — the macro silently overwrites the caller's
+variable, or fails to compile, depending on where the expansion lands. The standard defence
+is a naming convention: prefix everything with `__MYLIB_` and hope. That is a convention,
+not a guarantee, and it fails the first time two libraries pick the same prefix.
+
+Rust's declarative macros are not text substitution. They operate on tokens that carry a
+**syntax context** — an invisible record of where they came from. Name resolution consults
+that context, so a local introduced by a macro is a *different* local from a same-named one
+at the call site, without anyone inventing a prefix.
+
+The rule is not "everything is isolated", though. It is a split, and the Reference states it
+precisely: macros by example have **mixed-site hygiene**. Loop labels, block labels and local
+variables are looked up at the macro **definition site**; other symbols are looked up at the
+macro **invocation site**.
+
+| # | Symbol written in a macro body | Resolved at |
+| --- | --- | --- |
+| 1 | Local variable introduced by `let` | Definition site |
+| 2 | Loop label | Definition site |
+| 3 | Block label | Definition site |
+| 4 | Function, method, type, constant, module path | Invocation site |
+| 5 | Another macro invoked by name | Invocation site |
+| 6 | The crate-root metavariable | The crate that defined the macro |
+
+Two consequences are worth holding onto before any code:
+
+1. A macro **cannot accidentally capture** a caller's local. If it wants one, the caller must hand it over as an argument.
+2. A macro **can accidentally depend** on a caller's items. That is what makes export fragile, and what §4 repairs.
+
+:::important The rule is a split, not an exhaustive catalogue
+
+The Reference names three definition-site categories and then says "other symbols" for the
+rest. This page's table spells that out for the cases you will meet. When an unusual case
+matters to your design, write the two-line program and check it — do not reason from a
+category list, including this one.
+
+:::
+
+## 2. Locals and labels belong to the definition site
+
+Program A puts a `temp` in the macro and a `temp` in the caller, in the same block:
+
+`src/main.rs` — Program A
+
+```rust
+macro_rules! total_of {
+    ($($value:expr),* $(,)?) => {{
+        let temp = [$($value),*];
+        let mut sum = 0.0;
+        for value in &temp {
+            sum += *value;
+        }
+        sum
+    }};
+}
+
+fn main() {
+    let temp = 7.0;
+    let sum = total_of!(7.0, 21.5, -3.0);
+    println!("caller temp {temp}");
+    println!("macro total {sum}");
+}
+```
+
+Expected output:
+
+```text
+caller temp 7
+macro total 25.5
+```
+
+The caller's `temp` is untouched, and the macro's `temp` is the array it declared. Under text
+substitution the inner `let temp` would shadow the outer one for the rest of the block, and
+the first line would print `25.5`'s array instead of `7`. Here they are two distinct bindings
+that happen to share a spelling. No prefix, no convention, no accident.
+
+Now the other direction. A macro body that names a local it never declared:
+
+`src/main.rs` — Program B, a fragment that does not compile
+
+```rust
+macro_rules! bump {
+    () => {
+        value + 1.0
+    };
+}
+
+fn main() {
+    let value = 7.0;
+    println!("{}", bump!());
+}
+```
+
+The caller has a `value`. The macro still fails. Trimmed diagnostic — paraphrased and flagged;
+the wording is current compiler behaviour, not a promise:
+
+```sh
+error: cannot find value `value` in this scope
+```
+
+The span points into the **macro body**, not at the call, and the compiler adds a note about
+where the macro was invoked. That is the mixed-site rule doing its job: `value` is a local, so
+it is looked up where the macro was written — and at the crate root there is no such binding.
+The repair is not a cleverer path; it is an argument. `bump!($value:expr)` with `$value + 1.0`
+receives the caller's expression as tokens and works, which is exactly the shape every macro
+on the previous page used.
+
+The same isolation applies **between** invocations:
+
+`src/main.rs` — Program C, a fragment that does not compile
+
+```rust
+macro_rules! stash {
+    ($value:expr) => {
+        let stashed = $value;
+    };
+}
+
+fn main() {
+    stash!(7.0);
+    stash!(21.5);
+    println!("{stashed}");
+}
+```
+
+Each expansion introduces its own `stashed`, invisible outside that expansion. The two
+declarations do not collide with each other, and neither is reachable from the `println!`.
+A macro cannot be used as a statement-shaped declaration whose name the caller then reads.
+
+The design that works is the one you already have: make the macro a **block expression** that
+owns its temporaries and yields a value. `readings!` from the previous page does exactly that,
+which is why it composes and `stash!` does not.
+
+## 3. Items and paths belong to the invocation site
+
+Locals are isolated; items are not. A function name in a macro body is resolved where the
+macro is *called*, so the same macro can pick up different functions in different modules.
+Program D makes that visible with two same-named helpers:
+
+`src/main.rs` — Program D
+
+```rust
+macro_rules! report {
+    ($value:expr) => {
+        println!("{} total {}", label(), $value)
+    };
+}
+
+fn label() -> &'static str {
+    "outer"
+}
+
+mod inner {
+    fn label() -> &'static str {
+        "inner"
+    }
+
+    pub fn run() {
+        report!(28.5);
+    }
+}
+
+fn main() {
+    report!(25.5);
+    inner::run();
+}
+```
+
+Expected output:
+
+```text
+outer total 25.5
+inner total 28.5
+```
+
+One macro, one body, two different `label` functions. Inside `main` the name resolves to the
+crate-root function; inside `inner::run` it resolves to `inner`'s own. Neither module imported
+anything for this to happen.
+
+Two separate mechanisms are in play, and it is worth naming them apart:
+
+1. `report!` itself is reachable inside `inner` by **textual scope** — the definition precedes the module, so the name flows into it. That is the previous page's rule, not hygiene.
+2. `label()` inside the expansion resolves at the **invocation site**. That is hygiene.
+
+:::warning This is a feature and a hazard
+
+Call-site resolution is what lets a macro work with the caller's types and traits without
+importing them itself. It is also what makes an unqualified helper name a liability: the macro
+silently means whatever the caller happens to have in scope. Inside one crate that is usually
+fine. Across crates it is a bug waiting for a user who named something differently — or who
+named something the same.
+
+:::
+
+## 4. The crate-root metavariable, and what it does not fix
+
+The repair for unqualified paths is a metavariable that always means "the crate where this
+macro was defined". Written `$crate`, it can start a path to an item or another macro that the
+invocation site never imported.
+
+`src/main.rs` — Program E
+
+```rust
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+mod mac {
+    #[macro_export]
+    macro_rules! total_of_readings {
+        ($($value:expr),* $(,)?) => {{
+            let values = [$($value),*];
+            $crate::total(&values)
+        }};
+    }
+}
+
+fn main() {
+    let sum = total_of_readings!(7.0, 21.5, -3.0);
+    println!("total {sum}");
+}
+```
+
+Expected output:
+
+```text
+total 25.5
+```
+
+Three things to notice:
+
+1. `$crate::total` is a **fully qualified path from the crate root**. For a non-macro item you must spell out the module route: a function in `mac::helpers` is `$crate::mac::helpers::total`, not `$crate::total`. For another macro, `$crate::helper!()` is enough, because an exported macro lives at the crate root.
+2. The macro is defined inside `mod mac` but invoked unqualified in `main`. Textual scope ended when `mac` closed; the name resolves through **path-based scope**, which `#[macro_export]` granted at the crate root. Unqualified lookup tries textual scope first and then path-based, so this works without an import.
+3. `total` is `pub`. That is not decoration.
+
+Here is the third point as a rule, with the smallest possible counter-example:
+
+`src/main.rs` — the visibility counter-example, a fragment that does not compile
+
+```rust
+fn total(readings: &[f64]) -> f64 { 0.0 }
+
+#[macro_export]
+macro_rules! total_of_readings {
+    () => { $crate::total(&[]) };
+}
+```
+
+Invoked from another crate, this fails — not because the path is wrong, but because a private
+function is not reachable from there.
+
+:::important The crate-root metavariable changes paths, not visibility
+
+`$crate` fixes *where a name is looked up*. It does nothing about *whether the item is
+reachable*. An item a macro names must still be visible from the invocation site, which for a
+downstream caller means `pub` all along the route. This is the single most common reason a
+macro that works in its own crate breaks in someone else's.
+
+:::
+
+There is an older attribute form, `#[macro_export(local_inner_macros)]`, which implicitly
+prefixes single-segment macro invocations inside the definition. The Reference describes it
+as a migration tool for code written before the crate-root metavariable existed and
+**discourages it in new code**. Write the explicit paths.
+
+## 5. Exporting a macro module
+
+Now the upgrade. The previous page's `readings!` and `assert_total!` live in one file and call
+`total` unqualified. That was fine for a single binary. Here is when it stops being fine: the
+moment the macros live in a module, or the crate is a library someone else calls.
+
+| # | Before | After | What changes |
+| --- | --- | --- | --- |
+| 1 | Macros at the crate root, textual scope | Macros in a `mac` module, `#[macro_export]` | Path-based scope at the crate root |
+| 2 | `total(values)` unqualified | `$crate::total(values)` | Survives a caller who has their own `total` |
+| 3 | `fn total` private to the file | `pub fn total` | Reachable from a downstream invocation |
+| 4 | No import needed | `use mac::{assert_total, readings};` | The module publishes a small facade |
+| 5 | Every printed line and value | Unchanged | Contracts preserved byte-for-byte |
+
+`src/main.rs` — Program F
+
+```rust
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+mod mac {
+    #[macro_export]
+    macro_rules! readings {
+        ($($value:expr),* $(,)?) => {{
+            let values = [$($value),*];
+            values.to_vec()
+        }};
+    }
+
+    #[macro_export]
+    macro_rules! assert_total {
+        ($readings:expr, $expected:expr $(,)?) => {{
+            let values: &[f64] = $readings;
+            let expected: f64 = $expected;
+            assert_eq!($crate::total(values), expected, "total mismatch");
+        }};
+    }
+
+    pub use crate::{assert_total, readings};
+}
+
+fn main() {
+    let readings = readings![7.0, 21.5, -3.0];
+    println!("{readings:?}");
+    println!("total {}", total(readings.as_slice()));
+    assert_total!(&readings, 25.5);
+    let subset = readings![7.0, 21.5,];
+    assert_total!(&subset, 28.5);
+    println!("all totals matched");
+}
+```
+
+Expected output:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+all totals matched
+```
+
+Four decisions worth naming:
+
+1. **`readings!` needs no crate-root path.** It names no item of its own crate — it builds an array and calls a slice method. Only `assert_total!` reaches for `total`, so only it carries the prefix. Add paths where they are needed, not everywhere.
+2. **The re-export is a facade.** `pub use crate::{assert_total, readings};` republishes the exported macros from `mac`, so a caller can import them from one place. This is the re-export pattern from Part 05's file-layout page, applied to macros; the export attribute put the names at the crate root, and the `use` brings them back under a tidy module path.
+3. **The temporaries are still block-local.** `values` and `expected` are introduced by the expansion and are invisible to the caller, exactly as §2 established. Hygiene is what makes it safe to use short, obvious names inside a macro.
+4. **Nothing observable changed.** Same datum, same sums, same `total mismatch` message on failure. An export refactor that changes output is a different change wearing a refactor's name.
+
+## 6. Seeing the tokens: `stringify!` and hand traces
+
+You cannot debug an expansion you cannot see. Two stable doors let you look without any
+tooling, and a third method needs nothing at all.
+
+The first door is `stringify!`, which turns its arguments into a string literal at compile
+time without evaluating them. It accepts any tokens — an expression, a type, a fragment of
+syntax that would not parse on its own.
+
+`src/main.rs` — Program G
+
+```rust
+fn main() {
+    println!("{}", stringify!(7.0 + 21.5));
+    println!("{}", stringify!(alpha));
+    println!("{}", stringify!(Vec<f64>));
+    println!("{}", 7.0 + 21.5);
+}
+```
+
+Expected output — read the flag below before treating every line as a contract:
+
+```text
+7.0 + 21.5
+alpha
+Vec<f64>
+28.5
+```
+
+Line 4 is a guarantee: the expression evaluates to `28.5`. Line 2 is safe in practice: a
+single identifier stringifies to that identifier. **Lines 1 and 3 are observations.** The std
+documentation for `stringify!` says explicitly that the expanded results of the input tokens
+may change in future and that you should be careful relying on the output. Spacing around
+operators and generic brackets is a rendering choice, not a promise. Use `stringify!` to
+*look*, never to build a value your program compares against.
+
+The second door combines `stringify!` with a capture, so a macro can label its own input:
+
+`src/main.rs` — Program H
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+macro_rules! trace_total {
+    ($readings:expr) => {{
+        let values: &[f64] = $readings;
+        println!("{} -> {}", stringify!($readings), total(values));
+    }};
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let slice = readings.as_slice();
+    trace_total!(slice);
+    let subset = &readings[..2];
+    trace_total!(subset);
+}
+```
+
+Expected output:
+
+```text
+slice -> 25.5
+subset -> 28.5
+```
+
+Both labels are single identifiers, which is why this output is safe to assert. Notice the
+habit that made it so: the expressions were **bound to locals first**, and the macro was
+handed a name. Pass `trace_total!(readings.as_slice())` instead and the label becomes the
+rendered method call — informative to read, unwise to assert. The capture is still bound once
+inside the block, so nothing is evaluated twice.
+
+The third method is the one that always works: write the expansion down. A three-column
+table — invocation tokens, captures, emitted code — is the same technique the previous page
+used, and it is the fastest way to find a macro bug.
+
+Hand-derived expansion trace — Program H invoked as `trace_total!(slice)`. Worked out from
+the matcher and transcriber, **not** produced by a tool:
+
+```rust
+{
+    let values: &[f64] = slice;
+    println!("{} -> {}", stringify!(slice), total(values));
+}
+```
+
+Read that expansion and three questions answer themselves: where the temporaries live, why
+`total` must be in scope at the call site, and why the label is the identifier rather than the
+vector's contents.
+
+| # | Method | Availability | What it tells you |
+| --- | --- | --- | --- |
+| 1 | Hand-derived step table | Always | The expansion you reason out from the rules |
+| 2 | `stringify!` on a capture | Stable | Which tokens the matcher actually received |
+| 3 | `compile_error!` in a fallback arm | Stable | That an invocation reached the arm you did not want |
+| 4 | `cargo expand` | Third-party subcommand; not installed here | Real expansion text |
+| 5 | `cargo rustc -- -Zunpretty=expanded` | Nightly-only | Real expansion text |
+
+Rows 4 and 5 are listed so you know they exist, not as steps to run. This book's toolchain is
+stable, and neither was available while writing this page.
+
+:::warning The nightly tracing macros are out of scope
+
+`trace_macros!` enables an expansion trace, and the std documentation marks it
+**nightly-only experimental**. It is named here so you recognise it in other people's code;
+it is never written in this book. If a debugging session seems to require nightly, the
+hand-derived table in row 1 is the stable alternative.
+
+:::
+
+## 7. Reading macro diagnostics
+
+Macro errors are noisy because the compiler reports a problem in code you did not write, at a
+location you did not choose. The fix is a habit: **find the root, not the loudest line.** A
+macro expansion can produce a cascade of type errors downstream of one bad capture, and the
+later messages disappear when the first is fixed — the same cascading-error rule from Part 01's
+diagnostics page.
+
+| # | Symptom | Where the root usually is | First move |
+| --- | --- | --- | --- |
+| 1 | Cannot find a value you never wrote | A free local in the macro body | Pass it as a capture (§2) |
+| 2 | Cannot find a function or macro, in a downstream crate only | An unqualified path in the body | Add the crate-root path (§4) |
+| 3 | A private item is unreachable | Visibility, not hygiene | Make the route `pub` (§4) |
+| 4 | No rule expected this token | Matcher versus invocation tokens | Write both token lists side by side |
+| 5 | Local ambiguity at the invocation | A repetition boundary the parser cannot decide | Add a separator the fragment cannot start with |
+| 6 | A type mismatch inside an expansion | The transcriber's shape in that position | Hand-trace the expansion (§6) |
+| 7 | Your own `compile_error!` message | The invocation matched the fallback arm | Compare it against the intended arms (§8) |
+
+Two reading rules make the table work:
+
+1. **Read the span before the message.** If the span points into a macro body, the mistake is in the definition or in what you passed it — not in the surrounding code. If it points at your invocation, start with the token list.
+2. **Treat wording as a hint, not a contract.** Error codes are stable identifiers; the prose around them is not. Describe the rule to yourself in your own words, as this page does, rather than memorising a sentence that may be reworded.
+
+Rows 4 and 5 are the previous page's territory: a matcher whose captures are followed by a
+token outside their follow set, and a repetition boundary the parser cannot resolve without
+lookahead. Both are definition-or-invocation shape problems, and neither is fixed by
+rearranging the call site's code.
+
+## 8. Rejecting a program on purpose
+
+The last debugging door is the one you install yourself. `compile_error!` fails compilation
+with the message you give it. The std documentation describes it as the compiler-level
+counterpart of `panic!`, intended for exactly this: giving a better error than the compiler
+would produce on its own.
+
+In a macro, its natural home is the **last arm** — the catch-all that matches everything the
+real arms did not.
+
+`src/main.rs` — Program I
+
+```rust
+macro_rules! temperature {
+    (celsius $value:expr) => { $value };
+    (fahrenheit $value:expr) => { ($value - 32.0) * 5.0 / 9.0 };
+    ($other:ident $value:expr) => {
+        compile_error!("unsupported unit: use celsius or fahrenheit")
+    };
+}
+
+fn main() {
+    println!("celsius {}", temperature!(celsius 100.0));
+    println!("fahrenheit {}", temperature!(fahrenheit 212.0));
+}
+```
+
+Expected output:
+
+```text
+celsius 100
+fahrenheit 100
+```
+
+Both supported units work, and the fallback arm is never reached. Here is what reaches it:
+
+`src/main.rs` — the rejected invocation, a fragment that does not compile
+
+```rust
+temperature!(kelvin 300.0);
+```
+
+`kelvin` is an identifier, so the third arm matches, its transcriber emits the
+`compile_error!` invocation, and compilation stops with the message you wrote. Trimmed
+diagnostic — paraphrased and flagged:
+
+```sh
+error: unsupported unit: use celsius or fahrenheit
+```
+
+Compare that with what the compiler would say without the fallback arm: a no-matching-rule
+error naming the tokens it could not place. Both are correct; only one tells the caller what
+the valid choices are.
+
+Three properties of this technique are worth stating precisely:
+
+1. **It is compile time, not run time.** The message is emitted during expansion. Nothing runs, and there is no panic at execution.
+2. **Arm order still decides everything.** The catch-all must come last. Placed first it swallows every invocation, and — because there is no backtracking once a rule matches — the intended arms are never tried.
+3. **The message is yours.** It becomes part of your crate's surface, like any other error text. Keep it short, name the valid alternatives, and do not let it drift.
+
+The same macro is the natural place for a `cfg`-based rejection, which is how a crate reports
+an impossible feature combination. That belongs to the build-scripts and conditional-compilation
+page later in this Part.
+
+## 9. Engineering notes
+
+**Pass locals in; never reach for them.** A macro body should name only its own captures, its
+own block-local temporaries, and items through a qualified path. If you find yourself writing
+a bare local name in a transcriber, the design is wrong: add a capture.
+
+**Qualify every item path in an exported macro.** The crate-root metavariable plus a `pub`
+route is the whole recipe. Inside a single binary you can skip it; the moment a macro is
+exported, skipping it is a bug you have merely not triggered yet.
+
+**Keep temporaries in a block, and give them short names.** Hygiene makes `values`, `sum` and
+`expected` safe inside a macro. The block is what lets the macro be used as an expression;
+the hygiene is what stops the names leaking.
+
+**Bind first, label second.** If a macro prints or logs its input, hand it a bound name rather
+than a compound expression. The label stays a single identifier, which is the one
+`stringify!` case you can assert.
+
+**Never compare against `stringify!` output.** Use it to look. If you need a stable string,
+write the literal, or build it with `concat!` from literals — that concatenation is a
+compile-time contract, not a rendering.
+
+**Prefer a helpful fallback arm to a bare rejection.** A catch-all with `compile_error!` costs
+three lines and turns an opaque token error into an instruction.
+
+**Debugger line information through macros is a separate concern.** Rust has an attribute for
+collapsing macro-generated debug information, stabilized alongside the compiler flag that
+controls it; it changes what a debugger attributes to your source, not what the code does.
+Name it when you need it and read its documentation for the argument form — this page does not
+assert its syntax.
+
+## 10. Common misconceptions
+
+:::warning A macro's local variables are the caller's
+
+They are not. Locals, loop labels and block labels resolve at the definition site, so a
+macro's `temp` and the caller's `temp` are distinct bindings. The converse also holds: a macro
+cannot read a caller's local unless the caller passes it as an argument.
+
+:::
+
+:::warning Hygiene means nothing leaks
+
+Only locals and labels are isolated. Items, paths and macro names resolve at the **invocation
+site**, which is precisely why an unqualified helper name is fragile and why the crate-root
+metavariable exists.
+
+:::
+
+:::warning The crate-root metavariable makes private items reachable
+
+It changes where a name is looked up, not whether it is visible. The item must still be
+reachable from the invocation site, which for a downstream caller means a public route.
+Hygiene and visibility are two different mechanisms.
+
+:::
+
+:::warning Two invocations can share a local through a macro
+
+Each expansion introduces its own bindings, invisible outside it. A statement-shaped macro
+that declares a name the caller then reads does not compile. Make the macro a block expression
+that yields a value instead.
+
+:::
+
+:::warning `stringify!` gives you a stable string
+
+The std documentation warns that the expanded rendering of the input tokens may change. A
+single identifier is safe in practice; spacing around operators and brackets is an
+observation. Use it to inspect, never to compare.
+
+:::
+
+:::warning `compile_error!` is a runtime panic
+
+It fails **compilation**. Nothing runs. It is the compiler-level counterpart of `panic!`, and
+its message is part of your crate's surface — which is why a fallback arm should name the
+valid alternatives rather than merely complain.
+
+:::
+
+## 11. Summary
+
+- Declarative macros have **mixed-site hygiene**: local variables, loop labels and block labels resolve at the definition site; other symbols resolve at the invocation site.
+- A macro therefore cannot capture a caller's local by accident, and cannot read one at all unless it is passed as a capture. Two invocations do not share locals.
+- Call-site item resolution is a feature inside one crate and a hazard across crates: the same body can mean different functions in different modules.
+- `$crate` starts a path in the crate that defined the macro. Non-macro items need the full module route; an exported macro is reachable at the crate root. It changes lookup, **not visibility**.
+- Exporting is a three-part job: `#[macro_export]` for path-based scope at the crate root, qualified paths in the body, and `pub` on everything the body names. A module `use` re-export gives callers a tidy facade.
+- `stringify!` shows the tokens a capture received; its rendering is not promised, so inspect with it and never compare against it. Binding an expression to a name first keeps the label assertable.
+- Hand-derived expansion tables are the debugging method that always works. `cargo expand` is third-party, the unpretty flag and `trace_macros!` are nightly-only, and none was available here.
+- `compile_error!` in a last catch-all arm turns an opaque rejection into a message you chose, at compile time. Arm order still decides which rule wins, with no backtracking.
+
+### Self-check
+
+A macro declares `let sum = 0.0;` inside its block. The caller has `let sum = 25.5;` before the
+invocation and prints `sum` after it. What does the caller print, and why?
+
+:::details Solution
+
+1. `25.5`. The macro's `sum` is a definition-site binding, distinct from the caller's.
+2. The macro's block also ends before the caller's `println!`, but scope is not the reason — hygiene is. Even in the same block the two names do not collide.
+3. Under text substitution the answer would depend on where the expansion landed, which is the failure mode hygiene removes.
+
+:::
+
+A macro body calls `helper()`. In module `a` there is a `helper`, and in module `b` a different
+one. The macro is defined at the crate root and invoked in both modules. Which is called?
+
+:::details Solution
+
+1. Each invocation calls its own module's `helper`, because functions resolve at the invocation site.
+2. That is useful — the macro adapts to its surroundings — and dangerous, because it depends on names the author does not control.
+3. To pin it to one function, write a qualified path from the crate root instead of a bare name.
+
+:::
+
+An exported macro uses `$crate::helpers::compute()`. It works in its own crate and fails
+downstream. Name two independent causes and the fix for each.
+
+:::details Solution
+
+1. `compute` is not `pub`, or the `helpers` module is not `pub`. The path is right but the route is not reachable. Make both public.
+2. The macro names another helper macro unqualified, which resolves at the caller's site. Prefix it with the crate-root metavariable.
+3. Both are export problems, not hygiene problems: hygiene isolates locals, never items.
+
+:::
+
+Why does a macro that expands to `let x = 1;` fail when the next line reads `x`, and what shape
+should the macro have instead?
+
+:::details Solution
+
+1. The expansion's `x` is a definition-site local, invisible outside that expansion.
+2. A second invocation would introduce a *different* `x`, so this cannot be used to pass state between invocations either.
+3. Make the macro a block expression that owns its temporaries and yields a value — the shape `readings!` uses.
+
+:::
+
+Which of these are safe to assert in a test: `stringify!(alpha)`, the exact spacing of
+`stringify!(1 + 2)`, the value of `concat!("a", "b")`?
+
+:::details Solution
+
+1. `stringify!(alpha)` — a single identifier renders as that identifier; safe in practice.
+2. The spacing of `stringify!(1 + 2)` — not safe. The documentation warns the rendering may change.
+3. `concat!("a", "b")` — safe. It concatenates literals left to right into a static string, which is a contract rather than a rendering.
+
+:::
+
+A macro's arms are `($x:expr)`, then `($other:ident)`, then a catch-all with `compile_error!`.
+You invoke it with an identifier. Which arm runs, and what does that tell you about ordering?
+
+:::details Solution
+
+1. The first arm. An identifier is a valid expression, so `($x:expr)` matches and wins.
+2. Rules are tried in written order and the first match is transcribed, with no backtracking — so a broad arm above a narrow one silently steals the invocation.
+3. Order narrowest first, and put the `compile_error!` catch-all last, where it can only be reached by input no real arm accepts.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Reference: Macros by example](https://doc.rust-lang.org/reference/macros-by-example.html) — the primary source for the mixed-site hygiene rule, the crate-root metavariable and its visibility caveat, textual versus path-based scope, and the export attributes.
+- [The Reference: Procedural macros](https://doc.rust-lang.org/reference/procedural-macros.html) — the contrast worth reading before the next chapter: procedural macros are **unhygienic**, which is why their generated paths must be absolute.
+- [std: stringify!](https://doc.rust-lang.org/std/macro.stringify.html) — the contract, including the explicit warning that the expanded rendering may change.
+- [std: compile_error!](https://doc.rust-lang.org/std/macro.compile_error.html) — the compiler-level counterpart of `panic!`, with the fallback-arm and `cfg` use cases.
+- [std: trace_macros!](https://doc.rust-lang.org/std/macro.trace_macros.html) — the nightly-only expansion trace, cited so you can recognise it; not used in this book.

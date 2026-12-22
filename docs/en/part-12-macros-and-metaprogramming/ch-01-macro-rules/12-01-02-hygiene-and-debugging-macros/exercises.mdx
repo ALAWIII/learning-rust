@@ -1,0 +1,550 @@
+---
+title: "Exercises: Hygiene and Debugging Macros"
+description: Six exercises on mixed-site hygiene, definition-site locals, call-site item resolution, crate-root paths and visibility, debugging a macro that cannot share state, and building an exported macro module.
+page_id: 12.01.02 · exercises
+location: Part 12 · Macros and Metaprogramming → 1 · macro_rules!
+tier: Intermediate
+Prerequisites: 12.01.02 lesson — Hygiene and Debugging Macros
+time: "~70 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Hygiene and Debugging Macros
+
+Six problems, rising difficulty: which site owns which symbol → predicting a shadowing
+outcome → diagnosing two export failures → debugging a macro that tries to share state →
+making a macro exportable → an exported macro module with a tracer and a whole-output
+assertion.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given
+in `text` blocks; compare by eye. Where a rendered string is an implementation detail the
+exercise says so — assert the guaranteed parts only. Every expansion you are asked for is a
+**hand-derived trace**; no exercise needs a nightly tool or a third-party subcommand.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which site owns it (comprehension)
+
+For each symbol written inside a `macro_rules!` transcriber, answer "definition site",
+"invocation site", or "the defining crate", and give the reason in one sentence.
+
+| # | Symbol in the macro body |
+| --- | --- |
+| 1 | A `let` binding the macro itself introduces |
+| 2 | A loop label the macro itself introduces |
+| 3 | A free function name, unqualified |
+| 4 | A type name used in an annotation |
+| 5 | Another macro invoked by bare name |
+| 6 | A path starting with the crate-root metavariable |
+
+Then answer: which of these six is the reason an exported macro can break in a downstream
+crate, and which is the reason it cannot accidentally overwrite a caller's variable?
+
+:::details Hint
+
+Three categories are definition-site; the rest are "other symbols". The crate-root
+metavariable is a special case, not a normal path.
+
+:::
+
+:::details Solution
+
+1. **Definition site.** Locals introduced by an expansion are looked up where the macro was written, so they are distinct from same-named caller bindings.
+2. **Definition site.** Loop labels are in the same category as locals.
+3. **Invocation site.** Functions are "other symbols", so the name means whatever the caller has in scope.
+4. **Invocation site.** Types are "other symbols" too.
+5. **Invocation site.** A bare macro name is resolved at the call site, which is why helper macros need a qualified path.
+6. **The defining crate.** The metavariable always names the crate where the macro was defined, regardless of where it is invoked.
+
+Notes:
+
+1. Rows 3, 4 and 5 are the export hazard: the body depends on names the author does not control.
+2. Rows 1 and 2 are the safety guarantee: no accidental capture, in either direction.
+3. The rule is stated as a split, not an exhaustive catalogue of symbol kinds. For an unusual case, write the two-line program and check it rather than extending this table by guesswork.
+
+:::
+
+## Exercise 2 ★★ — Predict the shadowing (prediction)
+
+Predict the full output before running anything, then explain each line by the hygiene rule.
+
+```rust
+macro_rules! summarize {
+    ($($value:expr),* $(,)?) => {{
+        let readings = [$($value),*];
+        let mut total = 0.0;
+        for value in &readings {
+            total += *value;
+        }
+        (readings.len(), total)
+    }};
+}
+
+fn main() {
+    let readings = 99;
+    let total = 1.0;
+    let (count, sum) = summarize!(7.0, 21.5, -3.0);
+    println!("{readings} {total}");
+    println!("{count} {sum}");
+    let again = summarize!(7.0, 21.5);
+    println!("{again:?}");
+    println!("{readings} {total}");
+}
+```
+
+Follow-ups: would the answer change if the macro's temporaries were named `readings2` and
+`total2`? And what would a text-substitution preprocessor have printed for line 1?
+
+:::details Hint
+
+The macro's `readings` and `total` are introduced by the expansion. The caller's are ordinary
+bindings in `main`. Two invocations means two independent sets of temporaries.
+
+:::
+
+:::details Solution
+
+Reasoning: every local the macro declares is a definition-site binding, so neither invocation
+touches the caller's `readings` or `total`, and the two invocations do not touch each other.
+
+Expected output:
+
+```text
+99 1
+3 25.5
+(2, 28.5)
+99 1
+```
+
+Notes:
+
+1. Renaming the macro's temporaries to `readings2` and `total2` changes nothing observable. That is the point of hygiene: the names inside a macro are an implementation detail, not part of its contract.
+2. A text-substitution preprocessor would have let the inner `let readings` shadow the outer one for the rest of the block, so line 1 would print the array and the sum rather than `99 1`. The exact rendering would depend on where the expansion landed — which is the fragility hygiene removes.
+3. `count` is an integer and `sum` is `f64`, so `{}` prints `3` and `25.5`; `{:?}` on the tuple keeps the trailing `.0` on the floats.
+
+:::
+
+## Exercise 3 ★★ — Two export failures (error diagnosis)
+
+Both fragments work when invoked in their own crate and fail when invoked from a downstream
+crate. Name the rule each breaks, in prose, without inventing an error code, and give the
+repair.
+
+1. A private route:
+
+```rust
+mod helpers {
+    pub fn total(readings: &[f64]) -> f64 {
+        readings.iter().sum()
+    }
+}
+
+#[macro_export]
+macro_rules! sum_readings {
+    ($($value:expr),* $(,)?) => {{
+        let values = [$($value),*];
+        $crate::helpers::total(&values)
+    }};
+}
+```
+
+2. An unqualified helper macro:
+
+```rust
+#[macro_export]
+macro_rules! checked_total {
+    ($($value:expr),* $(,)?) => {
+        total_of!($($value),*)
+    };
+}
+
+#[macro_export]
+macro_rules! total_of {
+    ($($value:expr),* $(,)?) => {{
+        let mut sum = 0.0;
+        $(
+            sum += $value;
+        )*
+        sum
+    }};
+}
+```
+
+For each, state whether the failure is a **hygiene** problem or a **visibility/path** problem.
+
+:::details Hint
+
+For 1, ask whether every module on the route is reachable from outside the crate. For 2, ask
+where a bare macro name is looked up.
+
+:::
+
+:::details Solution
+
+1. **Visibility, not hygiene.** The path is correct, but `mod helpers` is private, so a downstream caller cannot reach `helpers::total` even though the function itself is `pub`. The crate-root metavariable fixes lookup, never reachability. Repair — make the module public:
+
+```rust
+pub mod helpers {
+    pub fn total(readings: &[f64]) -> f64 {
+        readings.iter().sum()
+    }
+}
+
+#[macro_export]
+macro_rules! sum_readings {
+    ($($value:expr),* $(,)?) => {{
+        let values = [$($value),*];
+        $crate::helpers::total(&values)
+    }};
+}
+
+fn main() {
+    println!("total {}", sum_readings!(7.0, 21.5, -3.0));
+}
+```
+
+2. **Path resolution, not hygiene.** `total_of!` is invoked by a bare name, which resolves at the invocation site. A downstream caller who imported only `checked_total` has no `total_of` in scope. Repair — qualify the helper invocation:
+
+```rust
+#[macro_export]
+macro_rules! checked_total {
+    ($($value:expr),* $(,)?) => {
+        $crate::total_of!($($value),*)
+    };
+}
+
+#[macro_export]
+macro_rules! total_of {
+    ($($value:expr),* $(,)?) => {{
+        let mut sum = 0.0;
+        $(
+            sum += $value;
+        )*
+        sum
+    }};
+}
+
+fn main() {
+    println!("total {}", checked_total!(7.0, 21.5, -3.0));
+}
+```
+
+Notes:
+
+1. Expected outputs, in order: `total 25.5` and `total 25.5`.
+2. Neither failure involves locals, so neither is a hygiene problem. Hygiene isolates locals and labels; items and macro names are the caller's, which is exactly why both of these need author action.
+3. In fragment 2 the forwarded repetition keeps its depth and operator, so the helper receives the same captures. Forwarding a *single* `expr` capture to a macro that matches literal tokens would be a different problem — an opaque fragment, not a path.
+
+:::
+
+## Exercise 4 ★★★ — The macro that cannot share state (debugging)
+
+This program does not compile. Find the bug, explain it by the hygiene rule, and give two
+different repairs that compile and print the same two lines.
+
+```rust
+macro_rules! stash {
+    ($value:expr) => {
+        let stashed = $value;
+    };
+}
+
+fn main() {
+    stash!(7.0);
+    stash!(21.5);
+    println!("{stashed}");
+}
+```
+
+Required output after repair:
+
+```text
+7
+21.5
+```
+
+Then state which repair you would ship in a library, and why.
+
+:::details Hint
+
+Each expansion introduces its own binding, invisible outside it. One repair keeps the
+statement shape and names the binding at the call site; the other changes the macro's shape
+so it yields a value.
+
+:::
+
+:::details Solution
+
+Reasoning: `stashed` is introduced by the expansion, so it is a definition-site local that
+does not escape into `main`. The two invocations create two distinct bindings, neither of
+which the `println!` can see. The macro is being used as a declaration whose name the caller
+reads, and hygiene forbids exactly that.
+
+Repair 1 — pass the name in as an `ident` capture, so the binding is the caller's:
+
+```rust
+macro_rules! stash {
+    ($name:ident, $value:expr) => {
+        let $name = $value;
+    };
+}
+
+fn main() {
+    stash!(first, 7.0);
+    stash!(second, 21.5);
+    println!("{first}");
+    println!("{second}");
+}
+```
+
+Repair 2 — make the macro a block expression that yields a value:
+
+```rust
+macro_rules! stash {
+    ($value:expr) => {{
+        let stashed = $value;
+        stashed
+    }};
+}
+
+fn main() {
+    let first = stash!(7.0);
+    let second = stash!(21.5);
+    println!("{first}");
+    println!("{second}");
+}
+```
+
+Notes:
+
+1. Both print exactly the two required lines. `7.0` and `21.5` render as `7` and `21.5` under `{}`.
+2. In repair 1 the binding's name comes from the caller's tokens, so it is an ordinary local in `main` — the macro never introduces a name at all. In repair 2 the temporary stays private and the value leaves through the block's tail expression.
+3. **Ship repair 2 in a library.** It introduces no names into the caller's scope, so it cannot collide with anything and cannot be broken by a caller's choice of identifier. Repair 1 is the right tool when the macro's *purpose* is to declare something for the caller — generating a function, for instance — and the wrong tool for computing a value.
+4. A third variant is valid: have the macro return the value directly with no temporary at all. The temporary here is deliberately kept so the isolation is visible.
+
+:::
+
+## Exercise 5 ★★★ — Make it exportable (refactoring)
+
+This macro works in a single binary and is not exportable. It has three defects.
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+macro_rules! check_total {
+    ($readings:expr, $expected:expr) => {
+        assert_eq!(total($readings), $expected + 0.0, "total mismatch")
+    };
+}
+```
+
+1. Name the three defects precisely: one about paths, one about visibility, one about how many times a capture is evaluated.
+2. Refactor into an exported macro whose body names its own crate's function through a qualified path, binds each capture exactly once, and keeps the failure message byte-for-byte.
+3. Give the acceptance run and its exact output, and state the worst-case number of evaluations of the expected-value argument.
+
+Acceptance: with a function `fn expected() -> f64` that prints `expected` and returns `25.5`,
+the call must print `expected` exactly once, and the check must pass.
+
+:::details Hint
+
+Count occurrences in the transcriber, not in the matcher. A typed `let` is also the coercion
+site that lets one rule accept a vector borrow and an array borrow.
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. **Path.** `total` is unqualified, so it resolves at the invocation site; a downstream caller may not have it in scope, or may have a different `total`.
+2. **Visibility.** `fn total` is private, so even a correct qualified path is unreachable from another crate.
+3. **Evaluation.** As written each capture appears once, so this version happens to be safe — but the transcriber has no block, so there is nowhere to bind a capture if the body grows. The refactor must introduce the bindings *and* keep each capture appearing exactly once. Adding a second use of `$expected` without binding it first would evaluate it twice.
+
+Code:
+
+```rust
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+#[macro_export]
+macro_rules! check_total {
+    ($readings:expr, $expected:expr $(,)?) => {{
+        let values: &[f64] = $readings;
+        let expected: f64 = $expected;
+        assert_eq!($crate::total(values), expected, "total mismatch");
+    }};
+}
+
+fn expected() -> f64 {
+    println!("expected");
+    25.5
+}
+
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    check_total!(&readings, expected());
+    check_total!(&[7.0, 21.5], 28.5);
+    println!("both totals matched");
+}
+```
+
+Expected output:
+
+```text
+expected
+both totals matched
+```
+
+Notes:
+
+1. Each argument is evaluated **exactly once** — worst case one. `expected` prints once because `$expected` is transcribed into a single `let`.
+2. The `+ 0.0` from the original is gone. It was noise: adding zero to an `f64` changes nothing here, and dropping it removes an arithmetic step from the expansion without changing any result. The message `total mismatch` is preserved byte-for-byte.
+3. The typed `let values: &[f64]` is a coercion site, so `&Vec<f64>` and `&[f64; 2]` both arrive as `&[f64]`. That is why one rule serves both calls.
+4. Valid variants: take the expected value as a `literal` capture instead of `expr` if you want to reject computed expectations; or drop the block and inline both captures once each, which is shorter but leaves no room to grow. What is not valid is leaving `total` unqualified in an exported macro, or leaving it private.
+
+:::
+
+## Exercise 6 ★★★★ — An exported macro module, asserted as a whole (integrated, open-ended)
+
+Build a small macro facade over the readings datum and prove the contract with one
+whole-output comparison.
+
+Requirements:
+
+1. A public `total` function at the crate root taking `&[f64]`.
+2. A `mac` module holding two exported macros: `readings!` accepting zero or more comma-separated expressions with an optional trailing comma and producing a `Vec<f64>`; and `assert_total!` taking a borrow and an expected `f64`, checking through a qualified path to `total`, with failure message exactly `total mismatch`.
+3. A third exported macro `trace_total!` that takes a **bound name**, prints that name and the total separated by ` -> `, and evaluates its argument exactly once.
+4. The module republishes all three so a caller imports them from `mac`.
+5. The program below prints exactly the three lines given, with no assertion failing.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let readings = readings![7.0, 21.5, -3.0];
+    println!("{readings:?}");
+    trace_total!(readings);
+    assert_total!(&readings, 25.5);
+    let subset = readings![7.0, 21.5,];
+    assert_total!(&subset, 28.5);
+    println!("all totals matched");
+}
+```
+
+prints exactly:
+
+```text
+[7.0, 21.5, -3.0]
+readings -> 25.5
+all totals matched
+```
+
+Then decide, and justify in one or two sentences each:
+
+1. Why `trace_total!` asks for a bound name rather than any expression.
+2. Which of the three macros needs a qualified path, and why the others do not.
+3. One thing the crate-root metavariable does **not** fix, and where that would bite first.
+
+:::details Hint
+
+`trace_total!` can take an `ident` capture and call the slice method on it, which keeps the
+label a single identifier. Only the macros that name `total` need the prefix.
+
+:::
+
+:::details Solution
+
+Reasoning: keep the arithmetic in a public function, the ceremony in macros, and the names in
+one module. `readings!` builds an array from the captures and converts it, so each argument
+runs once. `assert_total!` and `trace_total!` bind their capture to a local before use, and
+reach `total` through a path anchored at the defining crate. `trace_total!` takes an `ident`,
+so its label is one identifier — the one `stringify!` case that is safe to assert.
+
+Code:
+
+```rust
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+mod mac {
+    #[macro_export]
+    macro_rules! readings {
+        ($($value:expr),* $(,)?) => {{
+            let values = [$($value),*];
+            values.to_vec()
+        }};
+    }
+
+    #[macro_export]
+    macro_rules! assert_total {
+        ($readings:expr, $expected:expr $(,)?) => {{
+            let values: &[f64] = $readings;
+            let expected: f64 = $expected;
+            assert_eq!($crate::total(values), expected, "total mismatch");
+        }};
+    }
+
+    #[macro_export]
+    macro_rules! trace_total {
+        ($readings:ident) => {{
+            let values: &[f64] = $readings.as_slice();
+            println!("{} -> {}", stringify!($readings), $crate::total(values));
+        }};
+    }
+
+    pub use crate::{assert_total, readings, trace_total};
+}
+
+fn main() {
+    let readings = readings![7.0, 21.5, -3.0];
+    println!("{readings:?}");
+    trace_total!(readings);
+    assert_total!(&readings, 25.5);
+    let subset = readings![7.0, 21.5,];
+    assert_total!(&subset, 28.5);
+    println!("all totals matched");
+}
+```
+
+Notes:
+
+1. **Why a bound name.** `stringify!` renders whatever tokens it receives, and the std documentation warns that the rendering may change. A single identifier is the safe case; a compound expression's spacing is an observation. Taking an `ident` makes the safe case the only reachable one, which is an API decision rather than a restriction you happened to accept.
+2. **Who needs the path.** `assert_total!` and `trace_total!` name `total`, so both carry the crate-root prefix. `readings!` names no item of its own crate — it builds an array and calls a slice method — so it needs no prefix at all. Add paths where a name crosses the boundary, not uniformly.
+3. **What the metavariable does not fix.** Visibility. If `total` were private, or `mac` were a private module in a library, a downstream invocation would fail on reachability even with a perfect path. That bites the first time someone outside the crate calls the macro — which is exactly when you least want to discover it.
+4. Valid variants: put the three macros in three modules and republish them all from one facade; take `trace_total!`'s argument as `expr` and accept that its label is an observation, documenting that; or drop `trace_total!` and use `dbg!` at the call site instead. What is not valid is comparing against the rendered form of a compound `stringify!` input, or leaving `total` private while exporting a macro that names it.
+5. The canonical values are untouched: the datum, sum `25.5`, subset `28.5`, and the failure message `total mismatch`.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the mixed-site hygiene rule and predict which binding or item a macro body resolves to;
+- [ ] explain why a macro cannot read a caller's local, and why two invocations cannot share one;
+- [ ] show that call-site item resolution lets one macro body mean different functions in different modules;
+- [ ] qualify an exported macro's paths and make every item it names publicly reachable;
+- [ ] distinguish a hygiene failure from a visibility failure from a path-resolution failure;
+- [ ] debug a statement-shaped macro that tries to leak a name, and reshape it into a block expression;
+- [ ] inspect captured tokens with `stringify!` while asserting only the parts that are promised; and
+- [ ] build an exported macro module with a tracer and a fallback diagnostic, with every value and message preserved.
