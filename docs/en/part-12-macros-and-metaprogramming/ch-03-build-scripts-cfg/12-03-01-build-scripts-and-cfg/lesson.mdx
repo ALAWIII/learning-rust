@@ -1,0 +1,710 @@
+---
+title: Build Scripts and cfg
+description: Build scripts and the instruction channel, generated code through OUT_DIR and include!, the three forms of conditional compilation, features and custom cfgs, and #[track_caller] as the attribute that moves a reported location.
+page_id: 12.03.01
+location: Part 12 · Macros and Metaprogramming → 3 · Build scripts/cfg
+tier: Intermediate
+Prerequisites: "12.02.02 — Attribute and Function-like Macros"
+time: "~55 min lesson + ~80 min exercises"
+format: Code and traces — one package with a build script, every file printed inline
+---
+
+# Build Scripts and cfg
+
+A macro generates code from tokens you wrote. A **build script** generates code from facts
+you could not know when you wrote it: how many lines a data file has, what a native library
+is called on this machine, which platform you are compiling for. It is an ordinary Rust
+program that Cargo compiles and runs *before* your package, and it talks to Cargo by
+printing lines.
+
+The second half of the page is the receiving end. Conditional compilation decides which
+code exists at all — `#[cfg]` removes items, `cfg!` becomes a boolean literal, `cfg_select!`
+picks one arm. And one small attribute, `#[track_caller]`, answers a question the debugging
+page left open: why does `unwrap` report *your* line rather than a line inside the standard
+library?
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain the two compilations in a package with a build script, and which one is the host.
+2. Emit the instruction lines that set an environment variable, enable a `cfg`, and control re-running.
+3. Generate a Rust file into the output directory and bring it in with `include!`, asserting its content rather than its path.
+4. Choose between `#[cfg]`, `cfg!` and `cfg_select!`, and predict what each does to the code.
+5. Declare a custom `cfg` so the unexpected-cfg lint stays quiet, and explain what features are.
+6. Explain what `#[track_caller]` changes, what it does not, and where the caller information is lost.
+
+:::note What you will run
+
+This page prints one complete package inline, including its build script and its data file.
+Create the files exactly as labelled and run `cargo run` from the package root — the only
+command reminder on this page. Build-script output is hidden during a normal build, so the
+page asserts the **generated content** and the program's output, never a directory path, a
+timestamp or a host triple. Nothing here uses `unsafe`.
+
+:::
+
+## 1. Why a build script exists
+
+Three jobs no macro can do:
+
+| # | Job | Why a macro cannot |
+| --- | --- | --- |
+| 1 | Count the lines of a data file shipped with the crate | A macro sees tokens, not the filesystem |
+| 2 | Discover a native library's location on this machine | Same: no I/O, no environment |
+| 3 | Emit a table computed from a build-time input | The input does not exist at the call site |
+
+A procedural macro *can* read files — the Reference notes it has the compiler's resources —
+but doing so makes expansion depend on invisible state, and nothing tells Cargo to re-run it
+when that state changes. A build script is the sanctioned door, because Cargo knows about
+it, tracks its inputs, and re-runs it on the right conditions.
+
+In C you would run a `configure` script and commit a generated header, or hand-maintain a
+`config.h` per platform. In Java a build tool generates sources into a source folder that
+the compiler then reads. Rust's answer keeps the generated code out of your source tree: the
+script writes into a build-owned directory, and the crate includes it from there. Nothing
+generated is committed, and nothing generated is edited by hand.
+
+The receiving half — conditional compilation — is the same idea from the other side. In C,
+`#ifdef` removes text before parsing. Rust's `#[cfg]` removes *items* after parsing, so what
+remains is still checked as Rust, and what is removed cannot leave a syntactic hole.
+
+## 2. Mental model: two programs, one package
+
+A package with a build script is compiled twice, and confusing the two is the most common
+build-script mistake.
+
+| # | | `build.rs` | the package itself |
+| --- | --- | --- | --- |
+| 1 | Compiled | first, as an executable for the **host** | second, for the **target** |
+| 2 | Runs | at build time | at run time |
+| 3 | What `cfg!` describes | the host machine | the target platform |
+| 4 | Dependencies come from | `[build-dependencies]` | `[dependencies]` |
+| 5 | May write to | the output directory only | wherever the process may |
+| 6 | Talks to Cargo by | printing `cargo::` lines on stdout | not at all |
+
+Row 3 is a trap the Cargo Book states explicitly as a warning: using `cfg!` or `#[cfg]` in a
+build script to ask about `target_os` answers about the machine *running the script*, which
+is wrong whenever you cross-compile. The script's environment carries `CARGO_CFG_*`
+variables describing the real target; read those instead.
+
+Row 4 has a consequence worth remembering: a build script cannot use anything from
+`[dependencies]`, because those are not built yet.
+
+The lifecycle, in order: Cargo compiles `build.rs`, runs it with the package root as its
+working directory, reads its stdout, then compiles the package with whatever the script
+asked for. A non-zero exit stops the build and shows the script's output.
+
+## 3. The package, file by file
+
+One package, four files plus the pin. The data file is the nine-line fixture the analyzer
+projects have used since Part 06; its timestamps here are teaching values.
+
+File tree — the `b-demo` package:
+
+```sh
+b-demo/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── build.rs                    Program B, printed in §4
+├── data/fixture.log
+└── src/main.rs                 Program A, below
+```
+
+**`b-demo/Cargo.toml`** — the package manifest
+
+```toml
+[package]
+name = "b-demo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[features]
+extra = []
+```
+
+**`b-demo/rust-toolchain.toml`** — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+**`b-demo/data/fixture.log`** — the nine-line fixture, line 7 blank
+
+```log
+00:00:01 TRACE auth start
+00:00:02 DEBUG cache warm
+00:00:03 INFO auth ready
+00:00:04 WARN disk slow
+00:00:05 ERROR cache miss
+00:00:06 INFO db open
+
+00:00:08 BOGUS db strange
+00:00:09 WARN disk slow
+```
+
+No `build = ` key is needed: a file named `build.rs` at the package root is discovered
+automatically. The manifest key exists to rename it or disable it.
+
+**`b-demo/src/main.rs`** — Program A
+
+```rust
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/fixture_table.rs"));
+}
+
+#[cfg(has_fixture)]
+fn fixture_lines() -> &'static str {
+    env!("FIXTURE_LINES")
+}
+
+#[cfg(not(has_fixture))]
+fn fixture_lines() -> &'static str {
+    "0"
+}
+
+#[cfg(feature = "extra")]
+fn extra_note() -> &'static str {
+    "extra feature on"
+}
+
+#[cfg(not(feature = "extra"))]
+fn extra_note() -> &'static str {
+    "extra feature off"
+}
+
+#[cfg_attr(not(debug_assertions), inline)]
+fn non_blank_count() -> usize {
+    generated::NON_BLANK.len()
+}
+
+fn main() {
+    println!("fixture lines {}", fixture_lines());
+    println!("non-blank {}", non_blank_count());
+    println!("{:?}", generated::NON_BLANK);
+    println!("{}", extra_note());
+    let source = cfg_select! {
+        has_fixture => "generated",
+        _ => "fallback",
+    };
+    println!("source {source}");
+    println!("debug assertions {}", cfg!(debug_assertions));
+}
+```
+
+Expected output:
+
+```text
+fixture lines 9
+non-blank 8
+[1, 2, 3, 4, 5, 6, 8, 9]
+extra feature off
+source generated
+debug assertions true
+```
+
+The last line is **profile-dependent**: debug assertions are on by default when compiling
+without optimizations, which is what a plain run does. The first five lines are contracts —
+they follow from the fixture and the build script, not from the profile.
+
+## 4. The instruction channel
+
+A build script has no API to call. It prints lines, and Cargo interprets the ones beginning
+with `cargo::`. Everything else on stdout is ignored.
+
+**`b-demo/build.rs`** — Program B
+
+```rust
+use std::env;
+use std::fs;
+use std::path::Path;
+
+fn main() {
+    println!("cargo::rerun-if-changed=data/fixture.log");
+    println!("cargo::rustc-check-cfg=cfg(has_fixture)");
+
+    let text = fs::read_to_string("data/fixture.log").expect("fixture is readable");
+    let lines: Vec<&str> = text.lines().collect();
+
+    println!("cargo::rustc-env=FIXTURE_LINES={}", lines.len());
+    println!("cargo::rustc-cfg=has_fixture");
+
+    let non_blank: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, _)| index + 1)
+        .collect();
+
+    let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set");
+    let path = Path::new(&out_dir).join("fixture_table.rs");
+    let table = format!(
+        "pub const NON_BLANK: [usize; {}] = {:?};\n",
+        non_blank.len(),
+        non_blank
+    );
+    fs::write(&path, table).expect("generated table is writable");
+}
+```
+
+Five things happen, in the order the script prints them:
+
+1. **Declare the input.** `rerun-if-changed` narrows re-running to this one file. Without any
+   `rerun-if` instruction, Cargo takes the conservative route and re-runs the script when
+   *any* file in the package changes.
+2. **Declare the cfg name.** `rustc-check-cfg` tells the compiler that `has_fixture` is a
+   cfg this crate legitimately uses. §7 explains what happens if you skip it.
+3. **Set a compile-time variable.** `rustc-env` makes `FIXTURE_LINES` readable by `env!`.
+4. **Enable a cfg.** `rustc-cfg` turns on `has_fixture` for the package's compilation. It
+   does **not** touch Cargo's feature or dependency resolution.
+5. **Write generated code.** The script computes the 1-based numbers of the non-blank lines
+   and writes them as a Rust constant into the output directory.
+
+The path is relative to the package root, because that is the script's working directory.
+The line count is 9 and the non-blank numbers are `[1, 2, 3, 4, 5, 6, 8, 9]` — both derived
+from the fixture printed above, both contracts.
+
+The instruction vocabulary, verified against the Cargo Book:
+
+| # | Instruction | Effect |
+| --- | --- | --- |
+| 1 | `cargo::rerun-if-changed=PATH` | Re-run when that path's modification time changes; a directory is scanned recursively |
+| 2 | `cargo::rerun-if-env-changed=VAR` | Re-run when that environment variable's value changes |
+| 3 | `cargo::rustc-env=VAR=VALUE` | Set a variable `env!` reads while compiling the package |
+| 4 | `cargo::rustc-cfg=KEY[="VALUE"]` | Enable a configuration option for the package |
+| 5 | `cargo::rustc-check-cfg=CHECK` | Declare an expected cfg name, and optionally its values |
+| 6 | `cargo::warning=MESSAGE` | Show a warning after the script finishes |
+| 7 | `cargo::error=MESSAGE` | Show an error and fail the build |
+| 8 | `cargo::rustc-link-lib`, `cargo::rustc-link-search` | Native linking; the FFI page owns these |
+
+Two details worth knowing. The double-colon spelling is the current form; the older
+single-colon spelling exists for older toolchains. And since `env!` and `option_env!` in
+source automatically trigger a rebuild when the variable changes, you do not need
+`rerun-if-env-changed` for a variable your code already reads with those macros.
+
+:::warning Do not ask `cfg!` about the target inside a build script
+
+`cfg!` and `#[cfg]` in `build.rs` describe the **host**. When cross-compiling, that is the
+wrong machine. Read the `CARGO_CFG_*` environment variables the script receives instead —
+they describe the target you are actually building for.
+
+:::
+
+## 5. Generated code, `env!`, and the upgrade
+
+The script wrote a file. Here is its content — asserted as content, never as a path:
+
+Generated content — the file `fixture_table.rs` in the output directory:
+
+```rust
+pub const NON_BLANK: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 9];
+```
+
+Program A brings it in with `include!`, inside a module so the generated item has a home.
+`include!` parses the file as items or as an expression depending on where it appears, and
+it is **unhygienic**: the included code lands in the surrounding scope as if you had typed
+it there. That is why the std documentation warns against using it for multi-file projects —
+those use modules. Its two legitimate jobs are including documentation and including build
+artifacts, and this is the second.
+
+The path is assembled at compile time: `concat!(env!("OUT_DIR"), "/fixture_table.rs")`.
+`env!` yields a static string; `concat!` joins literals left to right into another static
+string. Neither allocates, and both fail at compile time rather than at run time.
+
+| # | Macro | Yields | When the variable or file is missing |
+| --- | --- | --- | --- |
+| 1 | `env!("NAME")` | A static string | Compile error |
+| 2 | `option_env!("NAME")` | An `Option` of a static string | `None`, no error |
+| 3 | `include_str!("path")` | A static string of the file's text | Compile error |
+| 4 | `include!("path")` | Items or an expression, parsed in place | Compile error |
+
+Row 1's failure is a feature: a build that forgot to set the variable stops instead of
+producing a binary with a wrong value. Row 2 is the door for genuinely optional metadata.
+
+Note that `env!` yields **text**. `FIXTURE_LINES` is the string `"9"`, which is why Program A
+prints it directly rather than doing arithmetic on it. When you need a typed build-time
+value, generate a typed constant instead — which is exactly what the generated table does
+with `[usize; 8]`.
+
+Two important habits about the output directory. Cargo does **not** clean it between builds,
+so a script must never assume it starts empty. And its location is an implementation detail:
+assert what your script wrote, never where it landed.
+
+Now the upgrade. The analyzer projects embed the fixture as a constant and count lines at
+run time. That was correct, and it stays correct — this page adds build-time facts beside
+it, not instead of it.
+
+| # | Before | After | What changes |
+| --- | --- | --- | --- |
+| 1 | Line count computed at run time | Also available at compile time via `env!` | A fact known before the program starts |
+| 2 | Blank-line skipping done in the parser | Also summarized as a generated table | The parser is unchanged |
+| 3 | Nine lines, blank line 7 skipped | Unchanged | The fixture is byte-for-byte the same |
+| 4 | Line 8 the only failure; 7 entries, 1 failure | Unchanged | The analyzer contract is untouched |
+| 5 | Every report rendering | Unchanged | No printed message is altered |
+
+This page deliberately does not re-implement the analyzer. A build script that duplicated
+parsing logic would create a second source of truth — the exact failure mode a derive
+removes. Generate facts; leave behaviour where it lives.
+
+## 6. Conditional compilation: three forms
+
+A **configuration predicate** is one of: an option (a bare name, or a name equal to a
+string), `all(...)` , `any(...)`, `not(...)`, or the literals `true` and `false`. Two edge
+rules surprise people and are worth memorizing: `all()` with no arguments is **true**, and
+`any()` with no arguments is **false**.
+
+Some options are set by the compiler from facts about the build — the target's architecture,
+operating system, family, pointer width, endianness, the `test` option when compiling a test
+harness, `debug_assertions` when compiling without optimizations, and `proc_macro` when the
+crate type is a procedural macro. Others are set from outside the source, which is what a
+build script's `rustc-cfg` instruction does. You cannot set one from inside the crate being
+compiled.
+
+Three forms consume a predicate, and they do different things:
+
+| # | Form | What it does | What it is for |
+| --- | --- | --- | --- |
+| 1 | `#[cfg(pred)]` on an item | Removes the item entirely when the predicate is false | Platform-specific code, optional modules |
+| 2 | `cfg!(pred)` | Becomes the literal `true` or `false` | A branch inside one function |
+| 3 | `cfg_select! { ... }` | Expands to the first arm whose predicate is true | Choosing one of several implementations |
+
+The difference between rows 1 and 2 is the one that matters. A removed item does not exist:
+it is not type-checked, and calling it is an unresolved-name error. A `cfg!` branch still
+has to compile — both arms are checked, and the optimizer removes the dead one. Use
+`#[cfg]` when the code *cannot* compile on this platform; use `cfg!` when it can but should
+not run.
+
+`cfg_select!` takes arms in order, strips surrounding braces from the chosen payload, and
+accepts `_` as an always-true wildcard. If no arm matches, that is a compile error — there
+is no silent fallthrough.
+
+**`src/main.rs`** — Program C, a standalone single-file demo
+
+```rust
+#[cfg(all())]
+fn kept() -> &'static str {
+    "kept"
+}
+
+#[cfg(any())]
+fn removed() -> &'static str {
+    "removed"
+}
+
+fn main() {
+    println!("{}", kept());
+    println!("all() {} any() {}", cfg!(all()), cfg!(any()));
+    let label = cfg_select! {
+        any() => "no arm",
+        all() => "conjunction",
+        _ => "fallback",
+    };
+    println!("{label}");
+}
+```
+
+Expected output:
+
+```text
+kept
+all() true any() false
+conjunction
+```
+
+`removed` never exists in this build — not "exists but is unused". There is no dead-code
+warning for it, because there is no item to warn about. And `cfg_select!` skips the first
+arm because an empty `any()` is false, then takes the second.
+
+## 7. `cfg_attr`, features, and declaring custom cfgs
+
+`cfg_attr` is the conditional form of an *attribute* rather than an item. Written
+`#[cfg_attr(pred, attr)]`, it expands to the listed attributes when the predicate holds and
+to nothing otherwise. Program A uses it to suggest inlining only in optimized builds:
+
+**`b-demo/src/main.rs`** — the `cfg_attr` excerpt from Program A
+
+```rust
+#[cfg_attr(not(debug_assertions), inline)]
+fn non_blank_count() -> usize {
+    generated::NON_BLANK.len()
+}
+```
+
+In a plain run, debug assertions are on, the predicate is false, and no attribute is
+emitted. In an optimized build the attribute appears. Either way the function's behaviour
+is identical — inlining is a hint, not a semantic change. `cfg_attr` may list several
+attributes and may even expand to another `cfg_attr`; the two crate-identity attributes are
+the exception it may not carry.
+
+**Features** are the Cargo-level convention over the same mechanism. A feature is a named
+additive option declared in the manifest; Cargo turns each enabled one into a configuration
+option of the form `feature = "name"`, which `#[cfg(feature = "extra")]` then reads. Program
+A's pair of `extra_note` functions is the standard shape: one item per state, exactly one
+surviving.
+
+Three rules about features carry over from the dependency page and are worth restating here
+because build scripts tempt people to break them:
+
+1. **Additive.** A feature may add capability, never remove it. Negative features are almost
+   always a design error.
+2. **Unified.** If anything in the build graph enables a feature, it is enabled for every
+   use of that package. One member cannot disable what another enables.
+3. **Not a build-script lever.** `rustc-cfg` enables a configuration option for the compiler;
+   it does not enable a Cargo feature and cannot turn on an optional dependency.
+
+Now the lint. The compiler checks reachable cfg expressions against a list of *expected*
+names and values, and warns about anything unexpected — a typo in a cfg name is otherwise a
+silent, permanently-false branch. Cargo declares the built-in options and your manifest's
+features automatically. A cfg your build script invents is not on that list until you say
+so, which is what `cargo::rustc-check-cfg=cfg(has_fixture)` does.
+
+Declare **every** name and value the crate might use, not only the ones currently enabled,
+and emit the declaration next to the instruction that enables it. A declaration for a cfg
+that is currently off is still correct and still necessary.
+
+## 8. Attributes and diagnostics: `#[track_caller]`
+
+The debugging page observed that a failed `unwrap` reports your line, not a line inside the
+standard library. This is the mechanism, and it is an attribute you can put on your own
+functions.
+
+Every panic carries a location. By default that location is where the panic macro is
+written — inside the library. `#[track_caller]` makes a function report the location of its
+**caller** instead, and the standard library's panicking helpers use it.
+
+**`src/main.rs`** — Program D, a standalone single-file demo
+
+```rust
+use std::panic::Location;
+
+#[track_caller]
+fn tracked() -> usize {
+    Location::caller().line() as usize
+}
+
+fn untracked() -> usize {
+    Location::caller().line() as usize
+}
+
+fn helper() -> (usize, usize) {
+    (tracked(), untracked())
+}
+
+fn main() {
+    let (from_helper, inside) = helper();
+    let direct = tracked();
+    println!("tracked reports its caller: {}", from_helper != inside);
+    println!("two call sites differ: {}", from_helper != direct);
+}
+```
+
+Expected output:
+
+```text
+tracked reports its caller: true
+two call sites differ: true
+```
+
+No absolute line number is asserted, because line numbers depend on how you typed the file.
+What is asserted is the relationship: `tracked` reports the line it was *called from*, so
+the call inside `helper` and the call inside `main` report different lines; `untracked`
+reports a line inside its own body, which is a third line again.
+
+The behaviour, precisely: at the point of observation the implementation walks up from the
+attributed function's frame to the nearest frame of an **unattributed** function, and
+reports the call site there. Chain several attributed functions and they all report the
+outermost call — which is exactly why a library helper can panic and still point at your
+code.
+
+The practical use is a validation helper that panics with your domain message:
+
+**`src/main.rs`** — the validation-helper excerpt, an application of Program D's rule
+
+```rust
+#[track_caller]
+fn require_readings(readings: &[f64]) {
+    assert!(!readings.is_empty(), "no readings");
+}
+```
+
+Without the attribute, a failure points inside `require_readings`. With it, the report
+points at the call that passed the empty slice — which is the line you need to fix.
+
+| # | Rule | Status |
+| --- | --- | --- |
+| 1 | Applies to any Rust-ABI function except the entry point | Language rule |
+| 2 | On a trait declaration it applies to every implementation; on an attributed default method it applies to overrides | Language rule |
+| 3 | An `extern` declaration and its linked definition must agree, or the behaviour is undefined | Soundness requirement |
+| 4 | The reported location is a **hint**; an implementation may stop the walk early | Explicitly not a guarantee |
+| 5 | Coercing to a function pointer or a trait object builds a shim that reports the definition site, losing the real caller | Documented limitation |
+
+Row 5 is the one to design around. If your API hands out callbacks or trait objects, the
+caller information does not survive the indirection. Row 4 means you should treat the
+location as a diagnostic aid, never as data your program depends on.
+
+## 9. Engineering notes
+
+**Emit a `rerun-if` instruction.** Without one, Cargo re-runs the script on any package
+change, which is slow and imprecise. Name the exact inputs. If the script genuinely never
+needs re-running, pointing it at its own source file is the documented way to say so.
+
+**Assert content, not location.** The output directory's path, the build timestamp and the
+host triple are not contracts. What your script wrote is.
+
+**Never assume the output directory is empty.** Cargo does not clean it between builds. If
+your script needs a clean slate, it must do the cleaning.
+
+**Declare every custom cfg.** Group the check-cfg declaration with the instruction that
+enables it, and declare all possible values, not just the active ones. A typo in a cfg name
+is otherwise a branch that is silently never taken.
+
+**Generate facts, not behaviour.** A build script that reimplements your parser creates a
+second source of truth. Compute counts, tables and platform facts; leave logic in the crate.
+
+**Keep the script's dependencies separate and small.** Everything in `[build-dependencies]`
+is compiled before your package, on every clean build, for the host. It is the least
+visible part of your compile time.
+
+**Use `#[cfg]` for code that cannot compile, `cfg!` for code that should not run.** Both arms
+of a `cfg!` branch are type-checked. Only a removed item escapes checking.
+
+**Put `#[track_caller]` on panicking helpers, and document it.** It is part of your API's
+diagnostic contract. Do not rely on the location surviving a function-pointer coercion.
+
+## 10. Common misconceptions
+
+:::warning A build script runs when the program runs
+
+It runs at **build** time, as a host executable, before the package is compiled. By the time
+your program starts, the script has already finished and its output has already been baked
+into the binary.
+
+:::
+
+:::warning `cfg!` in a build script tells you the target platform
+
+It tells you the **host** — the machine running the script. Cross-compiling makes that the
+wrong answer. Read the `CARGO_CFG_*` environment variables instead.
+
+:::
+
+:::warning `cfg!` removes the code in the false branch
+
+It does not. `cfg!` becomes a boolean literal, both branches are type-checked, and the
+optimizer discards the dead one. Only `#[cfg]` removes an item, and a removed item is not
+checked at all.
+
+:::
+
+:::warning A build script can enable a Cargo feature
+
+`rustc-cfg` enables a configuration option for the compiler. It does not affect Cargo's
+feature or dependency resolution, and it cannot turn on an optional dependency. Features
+are declared in the manifest and enabled through the dependency graph.
+
+:::
+
+:::warning The output directory starts empty on every build
+
+Cargo deliberately does not clean it, so incremental builds can reuse artifacts. A script
+that assumes emptiness will eventually read a stale file it wrote last week.
+
+:::
+
+:::warning `#[track_caller]` guarantees an exact caller location
+
+The location is a **hint**. An implementation may stop the walk early, and coercing the
+function to a function pointer or trait object loses the real caller entirely. Use it to
+improve diagnostics, not as data.
+
+:::
+
+## 11. Summary
+
+- A package with a build script is compiled twice: the script for the host, then the package for the target. The script runs first, with the package root as its working directory.
+- The script talks to Cargo by printing `cargo::` lines. The core vocabulary is `rerun-if-changed`, `rustc-env`, `rustc-cfg`, `rustc-check-cfg`, `warning` and `error`.
+- `cfg!` inside a build script describes the host, not the target; the `CARGO_CFG_*` variables describe the target.
+- Generated code goes into the output directory, which Cargo does not clean. Bring it in with `include!` and a path built by `concat!` from `env!`. Assert content, never location.
+- `env!` yields text and fails compilation when the variable is absent; `option_env!` yields an `Option`; `include_str!` yields text; `include!` parses items or an expression in place and is unhygienic.
+- A predicate is an option, `all`, `any`, `not`, or a boolean literal. Empty `all()` is true; empty `any()` is false.
+- `#[cfg]` removes an item; `cfg!` becomes a literal with both branches checked; `cfg_select!` takes the first true arm and errors if none matches. `cfg_attr` conditionally applies attributes.
+- Features are additive, unified, and declared in the manifest. Custom cfgs must be declared with check-cfg or the unexpected-cfg lint warns.
+- `#[track_caller]` reports the nearest unattributed caller's location. It is a hint, it cannot go on the entry point, and it is lost across function-pointer and trait-object coercion.
+
+### Self-check
+
+Your build script prints `cargo::rustc-env=COUNT=9`. Where does that value live, and what
+happens if the script forgets to print it?
+
+:::details Solution
+
+1. It is set while compiling the package, and `env!("COUNT")` reads it as a static string.
+2. If it is never set, `env!` fails at **compile time** — the build stops rather than producing a binary with a wrong value.
+3. `option_env!("COUNT")` is the door that tolerates absence, yielding `None`.
+
+:::
+
+What do `cfg!(all())` and `cfg!(any())` evaluate to, and why does that matter for generated
+predicates?
+
+:::details Solution
+
+1. `all()` with no arguments is true; `any()` with no arguments is false.
+2. A script or macro generating a predicate list must know the empty case, or an empty list will silently invert the intended meaning.
+3. These are language rules, not implementation choices.
+
+:::
+
+You write `if cfg!(target_os = "linux") { linux_only_call(); }` and cross-compile from Linux
+to Windows. What happens?
+
+:::details Solution
+
+1. Both branches are type-checked, so `linux_only_call` must exist and compile for the target even though the branch is dead.
+2. If that function is itself `#[cfg(target_os = "linux")]`, it does not exist for the Windows target and the call is an unresolved name.
+3. Use `#[cfg]` on the item and on the call site when the code cannot compile for the other platform.
+
+:::
+
+Your build script enables a cfg named `has_fixture` and the compiler warns about an
+unexpected cfg. What is missing?
+
+:::details Solution
+
+1. A declaration: `cargo::rustc-check-cfg=cfg(has_fixture)`.
+2. Cargo declares built-in options and manifest features automatically; a cfg the script invents is not on the expected list until you add it.
+3. Declare every possible name and value, including ones currently disabled, and keep the declaration beside the enabling instruction.
+
+:::
+
+Why does a plain `cargo run` re-run your build script every time you edit an unrelated
+source file, and how do you stop it?
+
+:::details Solution
+
+1. With no `rerun-if` instruction, Cargo conservatively re-runs the script when any file in the package changes.
+2. Emit `cargo::rerun-if-changed=` naming the actual inputs; Cargo then re-runs only when those change.
+3. The check uses modification time, and a directory path is scanned recursively.
+
+:::
+
+A `#[track_caller]` function is coerced to a function pointer and called through it. Which
+location does it report?
+
+:::details Solution
+
+1. The definition site, not the real caller.
+2. The coercion creates a shim, because the implicit location parameter is not part of the function's type.
+3. The same happens for trait objects, so caller information does not survive that indirection.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Cargo Book: Build Scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) — the primary source: the lifecycle, the full instruction list, the output-directory rules, the host-versus-target warning, and change detection.
+- [The Reference: Conditional compilation](https://doc.rust-lang.org/reference/conditional-compilation.html) — the predicate grammar, the compiler-set options, and the exact behaviour of `#[cfg]`, `cfg_attr`, `cfg!` and `cfg_select!`.
+- [The Reference: Code generation attributes](https://doc.rust-lang.org/reference/attributes/codegen.html) — the `track_caller` rules, the walk to the nearest unattributed frame, and the function-pointer limitation.
+- [std: env!](https://doc.rust-lang.org/std/macro.env.html) — the compile-time variable macro, its failure mode, and the custom-message form.
+- [std: include!](https://doc.rust-lang.org/std/macro.include.html) — what it parses, why it is unhygienic, and why build artifacts are its intended use.

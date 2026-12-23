@@ -1,0 +1,699 @@
+---
+title: "Exercises: Build Scripts and cfg"
+description: Eight exercises on the host/target split, cfg predicate truth tables, writing a build script, reading generated code, diagnosing three build-time failures, fixing a script that never re-runs, adding track_caller, and asserting a generated table.
+page_id: 12.03.01 · exercises
+location: Part 12 · Macros and Metaprogramming → 3 · Build scripts/cfg
+tier: Intermediate
+Prerequisites: 12.03.01 lesson — Build Scripts and cfg
+time: "~80 min"
+format: Code and prediction — one package with a build script, every file printed inline
+---
+
+# Exercises: Build Scripts and cfg
+
+Eight problems, rising difficulty: the two compilations → predicate truth tables → writing
+a build script → reading generated code → three build-time failures → a script that never
+re-runs → moving a reported location → the generated table asserted as a whole.
+
+:::note How to work
+
+Every exercise uses the same package. Create it once with the tree and manifest below, then
+replace the source files with the ones each exercise prints. Run `cargo run` from the
+package root — the only command reminder here. Assert generated **content** and program
+output; never a directory path, a timestamp or a host triple.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+File tree — the `b-demo` package used by every exercise:
+
+```sh
+b-demo/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── build.rs
+├── data/fixture.log
+└── src/main.rs
+```
+
+**`b-demo/Cargo.toml`**
+
+```toml
+[package]
+name = "b-demo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[features]
+extra = []
+```
+
+**`b-demo/rust-toolchain.toml`**
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+**`b-demo/data/fixture.log`**
+
+```log
+00:00:01 TRACE auth start
+00:00:02 DEBUG cache warm
+00:00:03 INFO auth ready
+00:00:04 WARN disk slow
+00:00:05 ERROR cache miss
+00:00:06 INFO db open
+
+00:00:08 BOGUS db strange
+00:00:09 WARN disk slow
+```
+
+## Exercise 1 ★ — Two compilations (comprehension)
+
+For each row, answer "build script", "the package", or "both".
+
+| # | Question |
+| --- | --- |
+| 1 | Which one is compiled for the host? |
+| 2 | Which one runs when the user starts the program? |
+| 3 | Which one may read `[dependencies]`? |
+| 4 | Which one may write into the output directory? |
+| 5 | In which one does `cfg!(target_os = ...)` describe the target? |
+| 6 | Which one can print a line that changes how the other is compiled? |
+
+Then answer: why can a build script not use a crate listed in `[dependencies]`, and where
+would you put a crate the script needs?
+
+:::details Hint
+
+One of the two is an ordinary program that happens to run early. The other is the thing
+being built.
+
+:::
+
+:::details Solution
+
+1. **Build script.** Cargo compiles it as a host executable and runs it before the package.
+2. **The package.** The script has already finished by then.
+3. **The package.** The script sees only `[build-dependencies]`.
+4. **Build script.** It is the one told to write there; the running program has no such restriction and no such directory.
+5. **The package.** In the script, that predicate describes the host.
+6. **Build script.** Its `cargo::` lines are the instruction channel.
+
+Notes:
+
+1. A script cannot use `[dependencies]` because those crates are not built yet — the script runs *before* the package's compilation. Put what the script needs in `[build-dependencies]`.
+2. Both are ordinary safe Rust. Nothing about a build script requires `unsafe`.
+
+:::
+
+## Exercise 2 ★★ — Predicate truth table (prediction)
+
+Predict each value without running anything. All are decided by the predicate grammar, not
+by the machine.
+
+| # | Predicate | Value |
+| --- | --- | --- |
+| 1 | `all()` | ? |
+| 2 | `any()` | ? |
+| 3 | `not(all())` | ? |
+| 4 | `not(any())` | ? |
+| 5 | `all(any(), all())` | ? |
+| 6 | `any(not(all()), all())` | ? |
+| 7 | `all(true, not(false))` | ? |
+
+Then write a single-file program printing rows 1 to 4 on one line, and give its exact
+output.
+
+:::details Hint
+
+An empty conjunction is true; an empty disjunction is false. Everything else follows by
+ordinary boolean logic.
+
+:::
+
+:::details Solution
+
+Reasoning: `all` is a conjunction over its arguments, true when the list is empty; `any` is
+a disjunction, false when the list is empty; `not` inverts.
+
+| # | Predicate | Value |
+| --- | --- | --- |
+| 1 | `all()` | true |
+| 2 | `any()` | false |
+| 3 | `not(all())` | false |
+| 4 | `not(any())` | true |
+| 5 | `all(any(), all())` | false |
+| 6 | `any(not(all()), all())` | true |
+| 7 | `all(true, not(false))` | true |
+
+Code:
+
+```rust
+fn main() {
+    println!(
+        "{} {} {} {}",
+        cfg!(all()),
+        cfg!(any()),
+        cfg!(not(all())),
+        cfg!(not(any()))
+    );
+}
+```
+
+Expected output:
+
+```text
+true false false true
+```
+
+Notes:
+
+1. These are language rules, so the output is identical on every platform and profile.
+2. Row 5 is the trap for generated predicates: a generator that emits an empty `any()` inside an `all()` has silently made the whole conjunction false.
+3. `cfg!` produces a literal, so the optimizer removes any branch these values make dead — but both branches were still type-checked.
+
+:::
+
+## Exercise 3 ★★ — Set one variable (syntax)
+
+Write a build script that emits exactly two instructions: a re-run declaration for the
+fixture file, and an environment variable named `FIXTURE_LINES` holding the fixture's line
+count. Then write a `main` that prints it.
+
+Requirements: no generated file, no custom cfg, no dependencies. The count must be computed
+from the file, not hard-coded.
+
+Acceptance — the program prints exactly:
+
+```text
+fixture lines 9
+```
+
+Then state what happens if the build script is deleted but `main` is unchanged.
+
+:::details Hint
+
+The script's working directory is the package root, so a relative path works. `str::lines`
+yields one item per line, including an empty one for the blank line.
+
+:::
+
+:::details Solution
+
+Reasoning: read the file, count its lines, print the two instruction lines. The program
+reads the variable at compile time with `env!`, which yields text.
+
+Code:
+
+```rust
+use std::fs;
+
+fn main() {
+    println!("cargo::rerun-if-changed=data/fixture.log");
+    let text = fs::read_to_string("data/fixture.log").expect("fixture is readable");
+    let count = text.lines().count();
+    println!("cargo::rustc-env=FIXTURE_LINES={count}");
+}
+```
+
+```rust
+fn main() {
+    println!("fixture lines {}", env!("FIXTURE_LINES"));
+}
+```
+
+Notes:
+
+1. The blank line 7 counts as a line, so the count is 9 — not 8. `lines` yields an empty string for it; only a trailing newline at end of file is not an extra line.
+2. Deleting the build script removes the variable, so `env!` fails at **compile time** and the package no longer builds. That is the intended failure mode: a missing build-time fact stops the build rather than producing a wrong binary.
+3. `option_env!` would compile and yield `None` instead. Choose it only when the value is genuinely optional.
+4. Valid variants: count with a loop instead of `lines().count()`; emit `rerun-if-changed=build.rs` as well, which is redundant because Cargo already handles recompiling the script itself.
+
+:::
+
+## Exercise 4 ★★★ — Read the generated table (code reading)
+
+This build script and this `main` are installed. Predict the program's full output, and
+write the exact content of the generated file.
+
+```rust
+use std::env;
+use std::fs;
+use std::path::Path;
+
+fn main() {
+    println!("cargo::rerun-if-changed=data/fixture.log");
+    let text = fs::read_to_string("data/fixture.log").expect("fixture is readable");
+    let numbers: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, _)| index + 1)
+        .collect();
+    let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set");
+    let path = Path::new(&out_dir).join("fixture_table.rs");
+    let body = format!(
+        "pub const NON_BLANK: [usize; {}] = {:?};\n",
+        numbers.len(),
+        numbers
+    );
+    fs::write(&path, body).expect("generated table is writable");
+}
+```
+
+```rust
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/fixture_table.rs"));
+}
+
+fn main() {
+    println!("{:?}", generated::NON_BLANK);
+    println!("count {}", generated::NON_BLANK.len());
+    println!("first {}", generated::NON_BLANK[0]);
+    println!("last {}", generated::NON_BLANK[generated::NON_BLANK.len() - 1]);
+}
+```
+
+Follow-ups: why is the generated item inside a module, and what would happen if the fixture
+gained a tenth non-blank line?
+
+:::details Hint
+
+Line numbers here are 1-based, so the index from `enumerate` needs plus one. The blank line
+is filtered out but still occupies a position.
+
+:::
+
+:::details Solution
+
+Reasoning: the fixture has nine lines; line 7 is blank and is filtered out, leaving eight
+1-based numbers. The script writes them as a typed array constant; `include!` parses that
+file as an item inside the module.
+
+Generated content — the file `fixture_table.rs` in the output directory:
+
+```rust
+pub const NON_BLANK: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 9];
+```
+
+Expected output:
+
+```text
+[1, 2, 3, 4, 5, 6, 8, 9]
+count 8
+first 1
+last 9
+```
+
+Notes:
+
+1. **Why a module.** `include!` places the file's items in the surrounding scope, unhygienically. A module gives the generated item a named home and keeps it from colliding with anything in the crate root.
+2. **A tenth non-blank line** changes the array's length, which is part of its type. The script recomputes both the length and the contents, so the generated code stays consistent — that is the whole point of generating rather than hand-writing.
+3. The array's length is a compile-time constant, so `NON_BLANK.len()` costs nothing at run time.
+4. Nothing here asserts the output directory's path. It appears only inside `concat!`, where the compiler resolves it.
+
+:::
+
+## Exercise 5 ★★★ — Three build-time failures (error diagnosis)
+
+Each fragment fails. Name the rule, in prose, without inventing an error code, and give the
+repair.
+
+1. Asking the script about the target:
+
+```rust
+fn main() {
+    if cfg!(target_os = "linux") {
+        println!("cargo::rustc-cfg=linux_target");
+    }
+}
+```
+
+2. An undeclared cfg, enabled by the script and read by the crate:
+
+```rust
+println!("cargo::rustc-cfg=has_fixture");
+```
+
+```rust
+#[cfg(has_fixture)]
+fn note() -> &'static str { "fixture" }
+```
+
+3. A variable nobody set:
+
+```rust
+fn main() {
+    println!("count {}", env!("FIXTURE_LINES"));
+}
+```
+
+For each, say whether the problem appears while compiling the script, while compiling the
+package, or only when cross-compiling.
+
+:::details Hint
+
+One is a wrong-machine question, one is a missing declaration, one is a missing input.
+
+:::
+
+:::details Solution
+
+1. **Wrong machine.** In a build script, `cfg!` describes the host running the script, not the target being built. It compiles and appears to work until you cross-compile, then silently enables the cfg for the wrong platform. Repair — read the target's configuration from the script's environment:
+
+```rust
+use std::env;
+
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(linux_target)");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo::rustc-cfg=linux_target");
+    }
+}
+```
+
+2. **Missing declaration.** The compiler checks reachable cfg expressions against expected names; a cfg invented by a build script is not on that list, so the unexpected-cfg lint warns. Repair — declare it, whether or not it is currently enabled:
+
+```rust
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(has_fixture)");
+    println!("cargo::rustc-cfg=has_fixture");
+}
+```
+
+3. **Missing input.** `env!` inspects the variable at compile time and emits a compile error when it is absent. Repair — either emit it from the build script, or use the optional form if absence is legitimate:
+
+```rust
+fn main() {
+    match option_env!("FIXTURE_LINES") {
+        Some(count) => println!("count {count}"),
+        None => println!("count unknown"),
+    }
+}
+```
+
+Notes:
+
+1. Failure 1 is the dangerous class: it compiles, runs, and gives the right answer on the author's machine. Only cross-compilation exposes it.
+2. Failure 2 is a warning rather than an error, which is exactly why it is easy to ship. A typo'd cfg name is a permanently-false branch with no other symptom.
+3. Failure 3's optional repair prints `count unknown` when the variable is unset; with the build script from Exercise 3 installed it prints `count 9`.
+4. `CARGO_CFG_TARGET_OS` is one of the target-describing variables Cargo sets for the script; the family covers the same options the compiler exposes as cfgs.
+
+:::
+
+## Exercise 6 ★★★ — The script that never re-runs (debugging)
+
+This script computes the line count correctly on the first build. Afterwards, editing
+`data/fixture.log` and rebuilding leaves the printed count stale.
+
+```rust
+use std::fs;
+
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    let text = fs::read_to_string("data/fixture.log").expect("fixture is readable");
+    println!("cargo::rustc-env=FIXTURE_LINES={}", text.lines().count());
+}
+```
+
+1. Explain the bug precisely in terms of Cargo's change-detection rule.
+2. Give the repair, and state what the count becomes after appending one non-blank line.
+3. Explain why removing the `rerun-if` line entirely also fixes it, and why that is worse.
+
+:::details Hint
+
+Emitting any `rerun-if` instruction switches Cargo from its conservative default to exactly
+the inputs you named.
+
+:::
+
+:::details Solution
+
+Reasoning: with no `rerun-if` instruction, Cargo re-runs the script when any package file
+changes. Emitting one narrows that to the named paths only. This script names only its own
+source, so the data file is no longer an input.
+
+1. **The bug.** `rerun-if-changed=build.rs` tells Cargo the script's only input is itself. Editing the fixture changes nothing Cargo is watching, so the script is not re-run and the old environment value is reused.
+2. **The repair** — name the real input:
+
+```rust
+use std::fs;
+
+fn main() {
+    println!("cargo::rerun-if-changed=data/fixture.log");
+    let text = fs::read_to_string("data/fixture.log").expect("fixture is readable");
+    println!("cargo::rustc-env=FIXTURE_LINES={}", text.lines().count());
+}
+```
+
+Appending one non-blank line makes the count 10.
+
+3. **Removing the line** restores the conservative default, so any package change re-runs the script — correct, but it also re-runs on every unrelated source edit, which is slower and hides which inputs actually matter.
+
+Notes:
+
+1. Naming `build.rs` is redundant when you have other inputs: Cargo already handles recompiling and re-running the script when its own source changes.
+2. Change detection uses modification time, and a directory path is scanned recursively — so pointing at `data` would also work and would cover future files.
+3. Variables read with `env!` or `option_env!` in source trigger rebuilds automatically, so this bug is about the *script's* inputs, not about the macro.
+
+:::
+
+## Exercise 7 ★★★★ — Move the reported location (refactoring)
+
+Two defects in one validation helper.
+
+```rust
+fn require_readings(readings: &[f64]) {
+    assert!(!readings.is_empty(), "no readings");
+}
+
+fn main() {
+    let readings: Vec<f64> = Vec::new();
+    require_readings(&readings);
+}
+```
+
+1. Name the diagnostic defect: where does the panic point, and where should it point?
+2. Refactor so the report names the caller's line, keeping the message byte-for-byte.
+3. Write a second version of the helper that returns a `Result` instead of panicking, and say when you would prefer it.
+4. State one situation where the attribute's benefit disappears.
+
+Acceptance for part 2: the program still panics with exactly `no readings`, and the reported
+location is the call line in `main`, not a line inside the helper.
+
+:::details Hint
+
+The attribute changes which frame's call site is reported. It does not change whether the
+panic happens.
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. **The defect.** Without the attribute, the panic location is the `assert!` line inside `require_readings`. The reader must then walk up to find which call passed the empty slice. The useful location is the call site.
+2. **The refactor:**
+
+```rust
+#[track_caller]
+fn require_readings(readings: &[f64]) {
+    assert!(!readings.is_empty(), "no readings");
+}
+
+fn main() {
+    let readings: Vec<f64> = Vec::new();
+    require_readings(&readings);
+}
+```
+
+3. **The value-shaped version:**
+
+```rust
+fn checked_readings(readings: &[f64]) -> Result<(), &'static str> {
+    if readings.is_empty() {
+        return Err("no readings");
+    }
+    Ok(())
+}
+
+fn main() {
+    let readings: Vec<f64> = Vec::new();
+    match checked_readings(&readings) {
+        Ok(()) => println!("have readings"),
+        Err(message) => println!("{message}"),
+    }
+}
+```
+
+4. **Where the benefit disappears:** when the function is coerced to a function pointer or used through a trait object. The coercion builds a shim that reports the definition site, so the real caller is lost.
+
+Notes:
+
+1. The attribute changes only the reported location. The message `no readings` is preserved byte-for-byte, and the panic still happens on the same input.
+2. Prefer the `Result` version whenever an empty input is a recoverable condition the caller can act on — that is the recoverability axis, not a style choice. Keep the panicking version for a violated invariant, and document the panic as part of the API.
+3. The location is a hint, not a guarantee: an implementation may stop the walk early. Never parse it or branch on it.
+4. The attribute cannot go on the entry point, and an `extern` declaration must agree with its linked definition.
+
+:::
+
+## Exercise 8 ★★★★ — The generated table, asserted as a whole (integrated, open-ended)
+
+Assemble the full package: a build script that emits the line count, enables a declared
+custom cfg, and generates **two** constants — the non-blank line numbers and the count of
+blank lines. Prove the contract with one whole-output comparison.
+
+Requirements:
+
+1. The script declares its input and its cfg, sets `FIXTURE_LINES`, and writes one file containing both constants.
+2. `main` reads the generated items through a module, reads the environment variable, and uses `cfg_select!` to name the source.
+3. A feature-gated pair of functions reports whether the `extra` feature is on.
+4. The program below prints exactly the six lines given.
+
+Acceptance — this `main`:
+
+```rust
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/fixture_table.rs"));
+}
+
+#[cfg(feature = "extra")]
+fn extra_note() -> &'static str { "extra feature on" }
+
+#[cfg(not(feature = "extra"))]
+fn extra_note() -> &'static str { "extra feature off" }
+
+fn main() {
+    println!("fixture lines {}", env!("FIXTURE_LINES"));
+    println!("{:?}", generated::NON_BLANK);
+    println!("non-blank {}", generated::NON_BLANK.len());
+    println!("blank {}", generated::BLANK_COUNT);
+    println!("{}", extra_note());
+    let source = cfg_select! {
+        has_fixture => "generated",
+        _ => "fallback",
+    };
+    println!("source {source}");
+}
+```
+
+prints exactly:
+
+```text
+fixture lines 9
+[1, 2, 3, 4, 5, 6, 8, 9]
+non-blank 8
+blank 1
+extra feature off
+source generated
+```
+
+Then decide, and justify in one or two sentences each:
+
+1. Why generate a typed constant rather than parse the `env!` string at run time.
+2. What you would assert about the generated file, and what you would never assert.
+3. One thing this build script should not be allowed to do, and why.
+
+:::details Hint
+
+Both constants come from the same walk over the lines. Emit the check-cfg declaration
+whether or not the cfg ends up enabled.
+
+:::
+
+:::details Solution
+
+Reasoning: one pass over the fixture produces both facts. The script writes them as typed
+constants so the crate does no parsing, declares the cfg it enables, and names its real
+input so edits trigger a rebuild. The crate reads the environment variable as text and the
+generated items through a module.
+
+Code:
+
+```rust
+use std::env;
+use std::fs;
+use std::path::Path;
+
+fn main() {
+    println!("cargo::rerun-if-changed=data/fixture.log");
+    println!("cargo::rustc-check-cfg=cfg(has_fixture)");
+
+    let text = fs::read_to_string("data/fixture.log").expect("fixture is readable");
+    let lines: Vec<&str> = text.lines().collect();
+
+    let non_blank: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, _)| index + 1)
+        .collect();
+    let blank = lines.len() - non_blank.len();
+
+    println!("cargo::rustc-env=FIXTURE_LINES={}", lines.len());
+    println!("cargo::rustc-cfg=has_fixture");
+
+    let out_dir = env::var("OUT_DIR").expect("OUT_DIR is set");
+    let path = Path::new(&out_dir).join("fixture_table.rs");
+    let body = format!(
+        "pub const NON_BLANK: [usize; {}] = {:?};\npub const BLANK_COUNT: usize = {};\n",
+        non_blank.len(),
+        non_blank,
+        blank
+    );
+    fs::write(&path, body).expect("generated table is writable");
+}
+```
+
+```rust
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/fixture_table.rs"));
+}
+
+#[cfg(feature = "extra")]
+fn extra_note() -> &'static str { "extra feature on" }
+
+#[cfg(not(feature = "extra"))]
+fn extra_note() -> &'static str { "extra feature off" }
+
+fn main() {
+    println!("fixture lines {}", env!("FIXTURE_LINES"));
+    println!("{:?}", generated::NON_BLANK);
+    println!("non-blank {}", generated::NON_BLANK.len());
+    println!("blank {}", generated::BLANK_COUNT);
+    println!("{}", extra_note());
+    let source = cfg_select! {
+        has_fixture => "generated",
+        _ => "fallback",
+    };
+    println!("source {source}");
+}
+```
+
+Notes:
+
+1. **Why a typed constant.** `env!` yields text, so a numeric use needs parsing — at run time, with an error path, on every call. Generating `[usize; 8]` and `usize` moves that work to build time and makes the values compile-time constants with no failure path in the binary.
+2. **What to assert.** The generated *content*: the array's length and elements, and the blank count. Never the output directory's path, a build timestamp, or the host triple — those are implementation details and differ per machine.
+3. **What the script must not do.** Reimplement the analyzer. Deciding which levels are valid, which lines are failures, and how a report renders belongs to the crate; duplicating it here would create a second source of truth that drifts. The script computes counts and positions only.
+4. Valid variants: emit the blank count as another `rustc-env` variable and read it with `env!`; point `rerun-if-changed` at the `data` directory to cover future files; put the generated items in the crate root instead of a module, accepting the collision risk. What is not valid is hard-coding 9 or 8 in the script, or omitting the check-cfg declaration.
+5. The fixture contract is untouched: nine lines, blank line 7, line 8 the only malformed entry. This page adds build-time facts beside the analyzer, never instead of it.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] describe the two compilations in a package with a build script and say which is the host;
+- [ ] emit the instruction lines that set a variable, enable a cfg, and control re-running;
+- [ ] predict a cfg predicate's value, including the empty `all()` and `any()` cases;
+- [ ] generate a Rust file and bring it in with `include!`, asserting content rather than path;
+- [ ] choose between `#[cfg]`, `cfg!` and `cfg_select!` and explain what each does to the code;
+- [ ] declare a custom cfg so the unexpected-cfg lint stays quiet, and state what features are;
+- [ ] diagnose a host-versus-target mistake, an undeclared cfg and a missing compile-time variable;
+- [ ] fix a build script that never re-runs after its real input changes; and
+- [ ] add `#[track_caller]` to move a reported location, and say where the benefit is lost.
