@@ -1,0 +1,612 @@
+---
+title: Raw Pointers
+description: Creating, reading and walking raw pointers — the validity obligations, the drop-on-assignment trap, one-past-the-end arithmetic, and provenance as the permission a pointer carries.
+page_id: 13.02.01
+location: Part 13 · Unsafe Rust and Systems Programming → 2 · Raw pointers
+tier: Advanced
+Prerequisites: 13.01.01 — What unsafe Means
+time: "~60 min lesson + ~75 min exercises"
+format: Code and proofs — every pointer operation carries the obligation that makes it valid
+---
+
+# Raw Pointers
+
+A reference is a pointer the compiler has proved things about. A raw pointer is the same machine value with the proofs removed. Nothing about the hardware changes; what changes is who is responsible. `*const T` and `*mut T` may be null, may be misaligned, may point at freed memory, and carry no lifetime — and every one of those is a condition *you* now have to establish before you use the pointer. This page is about the four ways to make one, the exact obligations of reading and writing through one, how far arithmetic may legitimately take you, and the part of a pointer that is not an address at all.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Create a raw pointer with the raw borrow operators, and say when they are required rather than merely available.
+2. State the validity conditions for a read, a write and a reference conversion, and check a block against them.
+3. Explain why assignment through a raw pointer drops the old value and `ptr::write` does not.
+4. Distinguish null, dangling and misaligned as three independent defects.
+5. Apply the in-bounds and one-past-the-end rules to `add`, `sub` and `offset_from`.
+6. Explain provenance conceptually, and use the strict-provenance methods to change an address without losing permission.
+7. Choose between `copy`, `copy_nonoverlapping`, `swap` and `swap_nonoverlapping` by their overlap contracts.
+8. Name what Miri can and cannot tell you, without treating a clean run as a proof.
+
+:::note What you will run
+
+Every program here is complete and sound. Type it into your own project and run it with `cargo run` — the only command reminder on this page. No program on this page dereferences an invalid pointer, and none hangs. Two fragments in the exercises are explicitly marked do not run; nothing in the lesson is. Nothing was compiled in the author's environment, so every number is hand-derived. No address is ever asserted: where an address matters, the programs print a *relationship* — equality, ordering, or a remainder against alignment — never a numeric address.
+
+:::
+
+## 1. Why raw pointers exist
+
+References are deliberately restrictive. The compiler guarantees they are non-null, aligned, point at a live initialized value, and obey aliasing XOR mutability. Those guarantees are what make safe Rust safe, and they are also what make some correct programs unwritable:
+
+1. **A place that cannot legally hold a reference.** A field of a packed struct may be misaligned. Memory you have allocated but not yet initialized holds no valid value. Creating a reference to either is undefined behaviour *immediately*, even if you never read through it.
+2. **A shape the borrow checker cannot express.** Two disjoint halves of one buffer, a doubly-linked structure, an arena handing out handles into its own storage.
+3. **A boundary where the other side owns the memory.** A C library hands you an address. It has no lifetime parameter and no aliasing discipline; something has to bridge that.
+
+Rust's answer is not "turn the checks off everywhere". It is a second pointer type with no guarantees, whose *use* is confined to `unsafe` blocks. Creating one is safe. Dereferencing one is not. That split is the whole design: you can pass raw pointers around, store them, compare them, and do arithmetic on them in ordinary safe code, and the audit surface stays exactly where the accesses are.
+
+You have already met the consequence of this in the collections pages: a `Vec` relocation may move every element, and the borrow checker rejects a live element borrow across `push`. Inside `Vec`'s own implementation, the buffer is a raw pointer — because the buffer moves, and no reference could survive that.
+
+## 2. Mental model: an address plus permission
+
+A raw pointer is not "just a `usize`". Semantically it carries two things:
+
+1. An **address** — the numeric location, which fits in a `usize`.
+2. **Provenance** — the permission to access some memory, which the address alone does not encode.
+
+Provenance has three components. *Spatial*: which bytes this pointer may touch. *Temporal*: for how long. *Mutability*: read-only, or read and write. Every allocation has an **original pointer** — for a heap allocation, the pointer the allocator returned; for a local or a static, the binding itself. Every pointer derived from it inherits its provenance, and derivation may **shrink** permission but never grow it. Knowing that a bigger allocation exists next door does not let you widen your pointer to cover it, and two adjacent provenances cannot be merged back into one.
+
+This is why the language warns about integer-to-pointer casts: a pointer rebuilt from a bare address may be bitwise identical to a valid pointer and still not be usable, because the permission is missing. The exact rules are still being settled; the practical discipline is not.
+
+Here is the comparison worth memorising.
+
+| # | Property | `&T` / `&mut T` | `*const T` / `*mut T` |
+| --- | --- | --- | --- |
+| 1 | Non-null | guaranteed | not guaranteed |
+| 2 | Properly aligned | guaranteed | not guaranteed |
+| 3 | Points at a live, initialized value | guaranteed | not guaranteed |
+| 4 | Aliasing enforced by the compiler | yes | no |
+| 5 | Carries a lifetime | yes | no |
+| 6 | Creating it | safe | safe |
+| 7 | Dereferencing it | safe | requires `unsafe` |
+| 8 | `Copy` | `&T` yes, `&mut T` no | both yes |
+| 9 | `Send` and `Sync` | derived from the pointee | neither, ever |
+
+Row 9 matters more than it looks. A struct holding a raw pointer is automatically neither `Send` nor `Sync`, so the compiler will not let you ship it across threads until you have argued for it explicitly. That argument is the safe-abstractions page later in this Part.
+
+Row 5 is the one that bites people from other languages: a raw pointer does not keep anything alive. There is no borrow checker watching it. If the value it points at is dropped, the pointer becomes dangling silently, and the next dereference is undefined behaviour with no diagnostic.
+
+## 3. Creating raw pointers: four doors
+
+There are four ordinary ways to obtain one, and they differ in what happens *before* you hold the pointer.
+
+`src/main.rs` — Program A
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+
+    // Door 1: the raw borrow operators. No reference is created.
+    let first = &raw const readings[0];
+    let second = &raw mut readings[1];
+
+    // Door 2: the older macro spelling of the same operation.
+    let third = std::ptr::addr_of!(readings[2]);
+
+    // Door 3: coercion from a reference. The reference exists first.
+    let also_first: *const f64 = &readings[0];
+
+    println!("first {}", unsafe { *first });
+    println!("third {}", unsafe { *third });
+    println!("also first {}", unsafe { *also_first });
+
+    // SAFETY: `second` points at a live, initialized, aligned element of
+    // `readings`. No reference into the array is live at this point, and
+    // this is the only access to that element here.
+    unsafe { *second = 43.0 };
+    println!("{readings:?}");
+
+    // Door 4: an owning pointer, handed out and taken back.
+    let owned = Box::into_raw(Box::new(12.0_f64));
+    println!("owned {}", unsafe { *owned });
+    // SAFETY: `owned` came from Box::into_raw on a Box<f64> and has not been
+    // freed. Rebuilding the box restores the one owner, which frees once.
+    let back = unsafe { Box::from_raw(owned) };
+    println!("back {back}");
+}
+```
+
+Expected output — Program A:
+
+```text
+first 7
+third -3
+also first 7
+[7.0, 43.0, -3.0]
+owned 12
+back 12
+```
+
+**Door 1 is the house form.** `&raw const place` produces `*const T`, `&raw mut place` produces `*mut T`, and the operand is evaluated as a *place* — no reference is created, so no alignment or validity claim is made. The Reference is explicit that these operators **must** be used instead of `&` whenever the place might be misaligned, might not hold a valid value, or whenever creating a reference would introduce an aliasing assumption you cannot honour.
+
+**Door 2 is the same thing, spelled differently.** `std::ptr::addr_of!` and `addr_of_mut!` predate the operators and are now soft-deprecated in favour of them. They still work and you will read them in existing code. One subtlety applies to both spellings: `Deref` and `Index` coercions still happen inside them. Indexing an *array* is built in, so `&raw const readings[0]` creates no reference — but indexing a `Vec` goes through `Deref`, which does create one.
+
+**Door 3 is a coercion**, and it is the one to think about. `&readings[0]` creates a real shared reference first; the pointer inherits from it. That is fine when the place can legally be referenced, and wrong when it cannot.
+
+**Door 4 transfers ownership.** `Box::into_raw` consumes the box and hands you the pointer without dropping the value or freeing the allocation. You now owe exactly one `Box::from_raw` on that pointer. Zero calls leaks; two calls is a double free.
+
+## 4. Reading and writing through a pointer
+
+Dereferencing is where the obligations land. For a read of `T` through `*const T`, all of the following must hold: the pointer is non-null, aligned for `T`, dereferenceable for `size_of::<T>()` bytes inside one live allocation, points at a properly initialized `T`, and the access does not break the aliasing rules. A write needs the same with "valid for writes". Converting to a reference needs all of it *and* the reference's exclusivity or immutability discipline for as long as the reference lives.
+
+There is also a trap that has nothing to do with validity, and everything to do with destructors.
+
+`src/main.rs` — Program B
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let mut slot = Tag("old");
+    let pointer = &raw mut slot;
+
+    // Assignment through a raw pointer DROPS the previous value.
+    // SAFETY: `pointer` is derived from `slot`, a live, initialized, aligned
+    // local; no reference to `slot` is live, and this is the only access.
+    unsafe { *pointer = Tag("assigned") };
+    println!("after assignment");
+
+    // ptr::write OVERWRITES without reading or dropping the old value.
+    // SAFETY: same reasoning; the destination is valid for writes.
+    unsafe { std::ptr::write(pointer, Tag("written")) };
+    println!("after write");
+
+    // ptr::replace moves the old value out and installs a new one.
+    // SAFETY: same reasoning; the destination is initialized and valid for
+    // both reads and writes.
+    let previous = unsafe { std::ptr::replace(pointer, Tag("replaced")) };
+    println!("previous {}", previous.0);
+    drop(previous);
+    println!("end of main");
+}
+```
+
+Expected output — Program B:
+
+```text
+drop old
+after assignment
+after write
+previous written
+drop written
+end of main
+drop replaced
+```
+
+Three verbs, three contracts:
+
+| # | Operation | Reads the old value | Drops the old value | Needs an initialized destination |
+| --- | --- | --- | --- | --- |
+| 1 | `*ptr = value` | yes, to drop it | yes | yes |
+| 2 | `ptr::write(ptr, value)` | no | no | no |
+| 3 | `ptr::replace(ptr, value)` | yes, moves it out | no | yes |
+| 4 | `ptr::read(ptr)` | yes, bitwise copy | no | yes |
+
+Notice the missing line in the trace: `drop assigned` never appears. `ptr::write` overwrote a live value without running its destructor. That is **safe** — the language permits skipping destructors — but for a type owning a heap buffer or a file handle it is a resource leak. Here `Tag` holds only a `&'static str`, so nothing actually leaks; the skipped line is the lesson.
+
+That is exactly why `ptr::write` is the right tool for *uninitialized* memory: there is no old value to drop, and dropping garbage would be undefined behaviour. It is the wrong tool for replacing a live value you still own.
+
+`ptr::read` has the mirror-image hazard. It makes a **bitwise copy** regardless of whether the type is `Copy`, and leaves the source untouched. For a non-`Copy` type you now have two values believing they own the same buffer. Use both, or let both drop, and you have a double free. The safe pattern is `read` followed by `write` on the source before anything can exit — which is how `mem::swap` is built.
+
+## 5. Three defects: null, dangling, misaligned
+
+These are independent. A pointer can be any combination of them, and each breaks a different clause of the validity contract.
+
+- **Null** — the address is zero. Never valid for a non-zero-sized access.
+- **Dangling** — the bytes it points at are not all inside one live allocation. Out of bounds, freed, or never allocated.
+- **Misaligned** — the address is not a multiple of the pointee's alignment.
+
+Creating any of them is sound. Using any of them is not. Program C constructs all three and *inspects* them without dereferencing.
+
+`src/main.rs` — Program C
+
+```rust
+fn main() {
+    assert!(std::mem::align_of::<f64>() > 1);
+
+    let reading: f64 = 21.5;
+    let aligned = &raw const reading;
+
+    let null: *const f64 = std::ptr::null();
+    println!("null is null {}", null.is_null());
+    println!("aligned is null {}", aligned.is_null());
+
+    // Sound to create, never sound to dereference.
+    let placeholder = std::ptr::dangling::<f64>();
+    println!("placeholder is null {}", placeholder.is_null());
+    println!("placeholder aligned {}", placeholder.addr() % std::mem::align_of::<f64>() == 0);
+
+    let readings = [7.0, 21.5, -3.0];
+    let base = readings.as_ptr();
+    let misaligned = base.cast::<u8>().wrapping_add(1).cast::<f64>();
+    println!("misaligned for f64 {}", misaligned.addr() % std::mem::align_of::<f64>() != 0);
+}
+```
+
+Expected output — Program C:
+
+```text
+null is null true
+aligned is null false
+placeholder is null false
+placeholder aligned true
+misaligned for f64 true
+```
+
+`std::ptr::dangling::<T>()` is a library function with a precise contract: **non-null and well-aligned**, and pointing at nothing. It exists for lazily-allocated types that need a placeholder before their first allocation. Its documentation carries a warning worth reading twice: the address it returns may coincide with that of a real pointer, so it must **not** be used as a "not yet initialized" sentinel. Track initialization with a separate field, not by comparing addresses.
+
+Misalignment is subtler than the other two because the rule attaches to the *pointer that was dereferenced*, not to the field you finally read. If a `*const S` is misaligned for `S`, then reading a `u8` field through it is still undefined behaviour, even though `u8` has alignment 1. The repair is `read_unaligned` or `write_unaligned`, or a raw borrow of the field followed by an unaligned access — never a reference.
+
+## 6. Pointer arithmetic and the one-past-the-end rule
+
+`add`, `sub` and `offset` move a pointer by whole elements. They are `unsafe`, and the condition is not "the result points somewhere readable". It is:
+
+1. The byte offset, computed on mathematical integers, fits in an `isize`.
+2. The resulting address fits in a `usize`.
+3. If the offset is non-zero, both the start and the result lie within **one allocation**, and so does everything between them.
+
+The consequence that surprises people: **one past the end is in bounds**. `base.add(len)` is legal for an array of `len` elements. Dereferencing it is not. The end pointer is a legitimate value for comparison and subtraction, and an illegitimate source for a load.
+
+`src/main.rs` — Program D
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let base = readings.as_ptr();
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < readings.len() {
+        // SAFETY: i < len, so base.add(i) stays inside the array's
+        // allocation and points at an initialized, aligned f64.
+        sum += unsafe { *base.add(i) };
+        i += 1;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total {}", total(&readings));
+
+    let base = readings.as_ptr();
+    // SAFETY: the array has three elements, so adding 3 lands exactly one
+    // past the end — in bounds for this allocation, never dereferenceable.
+    let end = unsafe { base.add(readings.len()) };
+    // SAFETY: both pointers are derived from the same allocation, and the
+    // distance between them is a whole number of f64 elements.
+    println!("span {}", unsafe { end.offset_from(base) });
+
+    let mut cursor = base;
+    let mut walked = 0;
+    while cursor != end {
+        // SAFETY: cursor starts at base and advances by one until it equals
+        // end, so every dereference is strictly before the end pointer.
+        sum_line(unsafe { *cursor });
+        cursor = unsafe { cursor.add(1) };
+        walked += 1;
+    }
+    println!("walked {walked}");
+}
+
+fn sum_line(value: f64) {
+    let _ = value;
+}
+```
+
+Expected output — Program D:
+
+```text
+total 25.5
+span 3
+walked 3
+```
+
+`offset_from` is the inverse: it returns the distance in **elements**, as an `isize`, and requires both pointers to derive from the same allocation. Comparing pointers with `==` or `!=` is safe and compares addresses only.
+
+The `wrapping_` family — `wrapping_add`, `wrapping_sub`, `wrapping_offset` — is different in kind. Calling it is **safe**, always, because it promises nothing about usability. The result "remembers" its allocation, so it may be offset far outside and brought back. What it may never do is be dereferenced outside the provenance it came from. That makes it the right tool for address arithmetic and tagging, and the wrong tool for reaching a neighbouring variable.
+
+:::important Two allocations are never one
+
+Every stack variable is its own allocation. Offsetting from one local into another is undefined behaviour even when they happen to be adjacent on the stack, and the compiler is entitled to reorder or separate them. If you need one contiguous region, allocate one.
+
+:::
+
+## 7. Strict provenance in practice
+
+The strict-provenance methods are stable, and they exist so you can manipulate addresses **without** losing permission. `addr()` extracts the address and discards provenance without exposing it. `with_addr(a)` builds a pointer at a new address carrying the receiver's provenance. `map_addr(f)` is the convenience form: apply a function to the address, keep the permission.
+
+The classic use is packing a flag into the low bits of an aligned pointer.
+
+`src/main.rs` — Program E
+
+```rust
+fn main() {
+    let reading: f64 = 21.5;
+    let base = &raw const reading;
+
+    // The tag needs a spare low bit, which alignment provides.
+    assert!(std::mem::align_of::<f64>() > 1);
+
+    let tagged = base.map_addr(|address| address | 1);
+    println!("flag set {}", tagged.addr() & 1 == 1);
+    println!("address mapped {}", tagged.addr() == (base.addr() | 1));
+
+    let untagged = tagged.map_addr(|address| address & !1);
+    // SAFETY: `untagged` carries the address and provenance of `base`, which
+    // points at a live, initialized, aligned f64 that nothing mutates.
+    println!("value {}", unsafe { *untagged });
+    println!("provenance kept {}", std::ptr::addr_eq(untagged, base));
+}
+```
+
+Expected output — Program E:
+
+```text
+flag set true
+address mapped true
+value 21.5
+provenance kept true
+```
+
+The tagged pointer is never dereferenced — it is not aligned, and holding it is all it is for. Untagging restores both the address and the permission, because `map_addr` copies provenance from its receiver rather than inventing it.
+
+Here is the full picture. This table is the page's reference summary: what each operation does to the two halves of a pointer.
+
+| # | Operation | Address | Provenance |
+| --- | --- | --- | --- |
+| 1 | `&raw const place`, `&raw mut place` | address of the place | derived from that place's allocation |
+| 2 | `Box::into_raw` | unchanged | ownership handed out over the heap allocation |
+| 3 | `cast::<U>()`, `cast_mut`, `cast_const` | unchanged | unchanged |
+| 4 | `add`, `sub`, `offset` | moves by whole elements | inherited; must stay in bounds |
+| 5 | `wrapping_add`, `wrapping_offset` | moves, may leave the allocation | inherited; the allocation is remembered |
+| 6 | `addr()` | extracted as `usize` | discarded, not exposed |
+| 7 | `with_addr(a)`, `map_addr(f)` | replaced | copied from the receiver |
+| 8 | `expose_provenance()` | extracted as `usize` | discarded, but recorded as exposed |
+| 9 | `with_exposed_provenance(a)` | supplied | picked from exposed provenances; which one is unspecified |
+| 10 | `without_provenance(a)` | supplied | none — never dereferenceable |
+| 11 | `==`, `addr_eq` | compared | ignored |
+
+Rows 8 and 9 are the **exposed-provenance** escape hatch, also stable. They are the sanctioned spelling of an integer-to-pointer round trip, for the cases where no pointer with the right permission can be kept around — a fixed hardware register address, for instance. Their semantics are explicitly weaker: the compiler picks some previously exposed provenance, and if none justifies the access, the program has undefined behaviour. Prefer rows 6 and 7 whenever you can, and say so in a comment when you cannot.
+
+## 8. Copying and swapping ranges
+
+Four functions move bytes between locations, and their contracts differ on one axis: **may the regions overlap?**
+
+| # | Function | Overlap | Effect |
+| --- | --- | --- | --- |
+| 1 | `copy_nonoverlapping(src, dst, n)` | must not | bitwise copy of `n` elements |
+| 2 | `copy(src, dst, n)` | may | bitwise copy, overlapping regions handled |
+| 3 | `swap(x, y)` | may | exchanges two single values |
+| 4 | `swap_nonoverlapping(x, y, n)` | must not | exchanges `n` elements |
+
+All four require alignment and validity for the whole byte range, even when the count is zero. The copy pair makes bitwise copies regardless of `Copy`, so with a non-`Copy` element type you must not go on using both regions as owners.
+
+`src/main.rs` — Program F
+
+```rust
+fn main() {
+    let source = [7.0, 21.5, -3.0];
+    let mut destination = [0.0_f64; 3];
+
+    // SAFETY: both pointers derive from live three-element arrays, the
+    // ranges lie wholly inside their allocations, both are aligned for f64,
+    // and two distinct arrays cannot overlap.
+    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), destination.as_mut_ptr(), 3) };
+    println!("{destination:?}");
+
+    let first = &raw mut destination[0];
+    let last = &raw mut destination[2];
+    // SAFETY: both pointers derive from the same live array and point at
+    // distinct, initialized, aligned elements.
+    unsafe { std::ptr::swap(first, last) };
+    println!("{destination:?}");
+
+    let mut other = [14.0, 43.0, -6.0];
+    // SAFETY: two distinct live arrays of three f64 each; aligned, in
+    // bounds, and non-overlapping.
+    unsafe { std::ptr::swap_nonoverlapping(destination.as_mut_ptr(), other.as_mut_ptr(), 3) };
+    println!("{destination:?}");
+    println!("{other:?}");
+}
+```
+
+Expected output — Program F:
+
+```text
+[7.0, 21.5, -3.0]
+[-3.0, 21.5, 7.0]
+[14.0, 43.0, -6.0]
+[-3.0, 21.5, 7.0]
+```
+
+Choosing `copy_nonoverlapping` when the regions might overlap is undefined behaviour, and it is a *silent* one — the standard library's own `Vec` growth uses the non-overlapping form precisely because the old and new buffers are distinct allocations. When you cannot prove distinctness, use `copy`.
+
+## 9. Engineering notes
+
+**Prefer the operators over the macros, and the macros over `&x as *const T`.** The raw borrow operators make no validity claim; a coercion makes one implicitly. Write the form that claims the least.
+
+**Say which clause you are discharging.** "SAFETY: this is fine" is not a proof. "SAFETY: `i < len`, so the pointer stays inside the array and the element is initialized" is one, and a reviewer can check it against the line above.
+
+**Casts change the type, not the address.** `cast::<U>()` is the typed spelling of a pointer-to-pointer cast; `cast_mut` and `cast_const` change constness only. Prefer them over `as`, which will silently change the pointee type if a refactor renames something.
+
+`src/main.rs` — Program G
+
+```rust
+fn main() {
+    let mut reading: f64 = 21.5;
+    let exclusive = &raw mut reading;
+    let shared = exclusive.cast_const();
+    let again = shared.cast_mut();
+    println!("round trip {}", std::ptr::addr_eq(exclusive, again));
+
+    let copy = shared;
+    println!("copies agree {}", std::ptr::addr_eq(shared, copy));
+
+    // SAFETY: `again` derives from `reading`, a live aligned local, and no
+    // reference to it is live here.
+    unsafe { *again = -3.0 };
+    println!("{reading}");
+}
+```
+
+Expected output — Program G:
+
+```text
+round trip true
+copies agree true
+-3
+```
+
+The second line works because raw pointers are `Copy`: assigning one duplicates the pointer, not the pointee, and both remain usable. That is precisely what `&mut T` forbids.
+
+**Casting a wide pointer to a thin one discards metadata.** A pointer to a slice or a trait object carries a length or a vtable pointer alongside the address; casting to a sized pointee drops it. Casting between two unsized pointees keeps the metadata and has compatibility rules. Layout is the next page's subject; here, just know that `cast` is not always address-only.
+
+**Privacy is the blast radius.** An invariant held by a private field can only be broken by code in the same module. The Nomicon's point is worth carrying: unsafe code pollutes a *module*, not just a block, and privacy is what stops it polluting the world. Keep raw-pointer fields private and expose safe methods.
+
+**Miri interprets, it does not prove.** It runs your program under an abstract machine and reports many violations of the rules it models. It only sees code that actually executes, and a clean run is evidence, not a proof.
+
+| # | Command | What it does | Availability |
+| --- | --- | --- | --- |
+| 1 | `rustup +nightly component add miri` | installs the interpreter component | nightly toolchain |
+| 2 | `cargo +nightly miri run` | interprets the binary | nightly toolchain |
+| 3 | `cargo +nightly miri test` | interprets the test suite | nightly toolchain |
+
+:::warning The unstable pointer surface
+
+Several pointer APIs are still nightly and are named here only: building a wide pointer from parts, extracting or replacing metadata, the uninit-reference conversions, casting to and from `MaybeUninit`, raw-slice splitting, and the raw-slice element accessors. Do not write them on stable. The strict and exposed provenance methods used on this page are stable and are not part of that list.
+
+:::
+
+## 10. Common misconceptions
+
+:::warning A raw pointer is just an address
+
+It carries provenance too. Two pointers with the same address may have different permissions, and a pointer rebuilt from an integer may be unusable even when the number is right. Comparison ignores provenance; dereferencing does not.
+
+:::
+
+:::warning Creating a raw pointer is unsafe
+
+Creating one is safe, including null, dangling and misaligned ones. Only *using* one requires `unsafe`. That split is deliberate: it keeps the audit surface at the accesses.
+
+:::
+
+:::warning `base.add(len)` is out of bounds
+
+One past the end is in bounds for arithmetic and comparison. It is not dereferenceable. The illegal step is the load, not the addition.
+
+:::
+
+:::warning `ptr::write` is just a faster assignment
+
+It is a *different operation*. Assignment drops the old value; `write` does not, and does not read it. On uninitialized memory `write` is the correct choice and assignment is undefined behaviour. On a live owned value `write` silently skips a destructor.
+
+:::
+
+:::warning A raw pointer keeps its target alive
+
+It carries no lifetime. Drop the owner and the pointer dangles with no warning. If a type must not outlive its target, encode that with a lifetime and a marker field — the pointer will not do it for you.
+
+:::
+
+:::warning If Miri reports nothing, the code is sound
+
+Miri only examines paths that ran, and it models a subset of the rules. A clean run raises confidence; it does not discharge the obligation. The proof is still the argument you wrote next to the block.
+
+:::
+
+## 11. Summary
+
+- A raw pointer is an address plus provenance. It may be null, misaligned, dangling, and it carries no lifetime; creating one is safe, using one is not.
+- Four creation doors: the raw borrow operators (the house form), the older `addr_of!` macros, coercion from a reference, and `Box::into_raw`. The operators are *required* when a reference would be invalid or would introduce an aliasing assumption you cannot honour.
+- A read needs non-null, aligned, dereferenceable, initialized, and aliasing-compatible. A write needs the same for writes. A reference conversion additionally needs the reference's discipline for its whole life.
+- `*ptr = value` drops the old value; `ptr::write` does not; `ptr::replace` moves it out; `ptr::read` bitwise-copies it and leaves the source alone.
+- Null, dangling and misaligned are three independent defects. `ptr::dangling` gives a non-null, aligned placeholder and must not be used as an initialization sentinel.
+- `add`/`sub`/`offset` must stay inside one allocation; one past the end is legal to hold and compare, never to load. The `wrapping_` forms are always safe to call and never safe to dereference outside their provenance.
+- `addr`, `with_addr` and `map_addr` change addresses while keeping permission; `expose_provenance` and `with_exposed_provenance` are the weaker, explicitly opt-out round trip.
+- Copy and swap functions differ on overlap. Prove distinctness or use the overlapping form.
+
+### Self-check
+
+1. When must you use `&raw const` rather than `&x as *const T`?
+
+:::details Solution
+
+1. When the place may be misaligned — a field of a packed struct, for example.
+2. When the place may not hold a valid value of its type, such as uninitialized memory.
+3. When creating a reference would introduce an aliasing assumption you cannot honour.
+
+In all three, creating the reference is itself undefined behaviour, before any read.
+
+:::
+
+2. A pointer is non-null, aligned and inside a live allocation. Is a read through it necessarily valid?
+
+:::details Solution
+
+1. No. It must also point at a properly **initialized** value of the pointee type.
+2. And the access must not break the aliasing rules — a write through another pointer while a reference is live is a violation.
+3. Validity is a conjunction of clauses, not a single property.
+
+:::
+
+3. Why does `ptr::write` exist when assignment through a pointer already works?
+
+:::details Solution
+
+1. Assignment reads the old value in order to drop it. On uninitialized memory that is a read of garbage and a destructor call on it — undefined behaviour.
+2. `write` neither reads nor drops the destination, so it is the correct way to initialize.
+3. The trade-off: on a live owned value it silently skips the destructor, which is safe but usually a leak.
+
+:::
+
+4. Is `unsafe { base.add(len) }` legal for an array of `len` elements? Is `unsafe { *base.add(len) }`?
+
+:::details Solution
+
+1. The addition is legal: one past the end is within bounds for pointer arithmetic.
+2. The dereference is not: those bytes are not part of the initialized elements, and the load is outside what the pointer may access.
+3. The end pointer is for comparison and subtraction, which is why a `cursor != end` loop is the right shape.
+
+:::
+
+5. What does `map_addr` preserve that `addr as *const T` does not?
+
+:::details Solution
+
+1. Provenance. `map_addr` copies the receiver's permission onto the new address.
+2. `addr()` discards provenance without exposing it, so a pointer rebuilt from that number has none and is never dereferenceable.
+3. The exposed-provenance pair is the sanctioned round trip when no suitable pointer can be kept, with weaker, less specified semantics.
+
+:::
+
+6. Two raw pointers compare equal. What may you conclude?
+
+:::details Solution
+
+1. Their addresses are equal. Comparison ignores provenance and metadata.
+2. Nothing about permission: they may derive from different allocations, or one may have none.
+3. Nothing about validity either — two null pointers compare equal and neither is dereferenceable.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — the primary source for validity, allocation rules, and the provenance model including strict and exposed provenance.
+- [std: pointer primitive](https://doc.rust-lang.org/std/primitive.pointer.html) — the method surface, the `offset` safety conditions, and the note that assignment through a pointer drops the old value.
+- [std: `ptr::write`](https://doc.rust-lang.org/std/ptr/fn.write.html) — the overwrite-without-dropping contract and when it is the right tool.
+- [Reference: Operator expressions](https://doc.rust-lang.org/reference/expressions/operator-expr.html) — the raw borrow operators, dereference, assignment's drop behaviour, and the pointer cast rules.
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — dangling and misaligned places, and the invalid-value list.
+- [Nomicon: Working with Unsafe](https://doc.rust-lang.org/nomicon/working-with-unsafe.html) — why soundness is non-local and why privacy is the boundary that contains it.

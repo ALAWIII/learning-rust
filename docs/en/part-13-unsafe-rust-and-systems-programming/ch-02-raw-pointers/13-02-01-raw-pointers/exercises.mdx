@@ -1,0 +1,564 @@
+---
+title: "Exercises: Raw Pointers"
+description: Eight exercises on creating raw pointers, predicting destructor behaviour, diagnosing validity failures, finding a leak, and building sound abstractions over pointer arithmetic.
+page_id: 13.02.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 2 · Raw pointers
+tier: Advanced
+Prerequisites: 13.02.01 lesson — Raw Pointers
+time: "~75 min"
+format: Code and proofs — every program is sound unless it is explicitly marked do not run
+---
+
+# Exercises: Raw Pointers
+
+Eight problems, rising difficulty: vocabulary → creation → reading a walk → predicting destructors → diagnosing two validity failures → finding a leak → a sound in-place abstraction → a tagged pointer with a lifetime.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Exercise 5 contains one fragment that does not compile and one that is marked **do not run** — read those, do not execute them. Every other program here is sound and terminates. No expected output contains an address.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What is guaranteed (comprehension)
+
+For each row, state whether the property is guaranteed for `&T`, for `*const T`, for both, or for neither.
+
+| # | Property |
+| --- | --- |
+| 1 | Non-null |
+| 2 | Properly aligned for the pointee |
+| 3 | Carries a lifetime |
+| 4 | Is `Copy` |
+| 5 | Is `Send` |
+| 6 | Creating it requires `unsafe` |
+
+Then answer true or false:
+
+1. `base.add(len)` is undefined behaviour for an array of `len` elements.
+2. `ptr::dangling::<T>()` returns a null pointer.
+3. A raw pointer keeps its target alive.
+4. Two pointers that compare equal necessarily have the same provenance.
+
+:::details Hint
+
+Rows 4 and 5 differ between the two pointer kinds in opposite directions. Row 6 is the one people get wrong most often.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Property | `&T` | `*const T` |
+| --- | --- | --- | --- |
+| 1 | Non-null | guaranteed | not guaranteed |
+| 2 | Aligned | guaranteed | not guaranteed |
+| 3 | Lifetime | yes | no |
+| 4 | `Copy` | yes | yes |
+| 5 | `Send` | if `T: Sync` | never |
+| 6 | Creation needs `unsafe` | no | no |
+
+2. True/false:
+   1. **False.** One past the end is in bounds for arithmetic. Dereferencing it is the undefined behaviour.
+   2. **False.** It is documented as non-null and well-aligned, pointing at nothing.
+   3. **False.** No lifetime, no keep-alive. Drop the owner and the pointer dangles silently.
+   4. **False.** Comparison ignores provenance entirely.
+
+3. Why it matters: every proof you write below is a conjunction of these clauses. Knowing which ones the type system already gives you tells you exactly what is left to prove.
+
+:::
+
+## Exercise 2 ★ — Three doors, one value (syntax)
+
+Write a complete program that binds `21.5` as an `f64` local and creates three pointers to it: one with a raw borrow operator, one with `std::ptr::addr_of!`, and one by coercion from a shared reference. Read through all three and print the values, then print whether all three addresses are equal using `std::ptr::addr_eq`. Add a `SAFETY:` comment naming the facts that make the reads valid.
+
+Acceptance — exact output:
+
+```text
+21.5
+21.5
+21.5
+same true
+```
+
+:::details Hint
+
+The three creation forms differ in what happens before you hold the pointer, not in the address they produce.
+
+:::
+
+:::details Solution
+
+1. Reasoning: all three point at the same live, initialized, aligned local, and nothing mutates it, so all three reads are valid. The addresses must agree because no arithmetic was applied.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let reading: f64 = 21.5;
+
+    let by_operator = &raw const reading;
+    let by_macro = std::ptr::addr_of!(reading);
+    let by_coercion: *const f64 = &reading;
+
+    // SAFETY: all three pointers derive from `reading`, a live local that
+    // is initialized and aligned for f64. Nothing mutates it, and each
+    // access reads exactly its bytes.
+    unsafe {
+        println!("{}", *by_operator);
+        println!("{}", *by_macro);
+        println!("{}", *by_coercion);
+    }
+    let same = std::ptr::addr_eq(by_operator, by_macro)
+        && std::ptr::addr_eq(by_macro, by_coercion);
+    println!("same {same}");
+}
+```
+
+3. Notes:
+   1. The operator form is the house style: it creates no intermediate reference, so it claims the least.
+   2. `addr_of!` is the older spelling, now soft-deprecated in favour of the operators. It behaves identically here.
+   3. The coercion form creates a real `&f64` first. That is fine for an aligned, initialized local — and exactly wrong for a packed field.
+
+:::
+
+## Exercise 3 ★★ — Read the walk (code reading)
+
+Predict the exact output, then answer the three questions below.
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let base = readings.as_ptr();
+    let end = unsafe { base.add(readings.len()) };
+    let mut cursor = base;
+    let mut total = 0.0;
+    while cursor != end {
+        total += unsafe { *cursor };
+        cursor = unsafe { cursor.add(1) };
+    }
+    println!("total {total}");
+    println!("span {}", unsafe { end.offset_from(base) });
+    println!("one past is null {}", end.is_null());
+}
+```
+
+1. Which single character change to the loop condition turns this into undefined behaviour, and why?
+2. Why is `end.is_null()` guaranteed to be false rather than merely observed to be false?
+3. What does `offset_from` require that ordinary comparison does not?
+
+:::details Hint
+
+The end pointer is a legitimate value with an illegitimate load. Think about what the loop body does on the last iteration under each condition.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `cursor` starts at the first element and advances one element at a time until it equals `end`, so every dereference is strictly before the end. The sum is `7 + 21.5 - 3 = 25.5`, the distance is three elements, and the end address is non-zero.
+
+2. Expected output:
+
+```text
+total 25.5
+span 3
+one past is null false
+```
+
+3. Answers:
+   1. Changing `!=` to `<=` admits one extra iteration where `cursor == end`, and the body dereferences it. That load is outside the initialized elements — undefined behaviour, with no diagnostic.
+   2. An allocation's base is never null and `base + size` cannot wrap the address space, so one past the end of a real allocation is non-null by the allocation rules, not by luck.
+   3. `offset_from` requires both pointers to derive from the **same allocation**, and the distance to be a whole number of elements. Comparison requires nothing at all and ignores provenance.
+
+:::
+
+## Exercise 4 ★★ — Which destructor is skipped (prediction)
+
+Predict the exact output, then answer: which value's destructor never runs, what resource leaks as a result, and is any of this undefined behaviour?
+
+```rust
+struct Sample {
+    label: String,
+}
+
+impl Drop for Sample {
+    fn drop(&mut self) {
+        println!("drop {}", self.label);
+    }
+}
+
+fn main() {
+    let mut slot = Sample { label: String::from("first") };
+    let pointer = &raw mut slot;
+    unsafe { std::ptr::write(pointer, Sample { label: String::from("second") }) };
+    println!("written");
+    unsafe { *pointer = Sample { label: String::from("third") } };
+    println!("assigned");
+}
+```
+
+:::details Hint
+
+Line up the three verbs against the table in the lesson: which one reads the destination, and which one drops it?
+
+:::
+
+:::details Solution
+
+1. Reasoning: `ptr::write` overwrites without reading or dropping, so `first` is never dropped. Assignment then drops the value currently in the slot, which is `second`. At scope end the slot holds `third`, which drops normally.
+
+2. Expected output:
+
+```text
+written
+drop second
+assigned
+drop third
+```
+
+3. Answers:
+   1. `first`'s destructor never runs.
+   2. Its `String` heap buffer is leaked — the allocation is never reclaimed.
+   3. None of this is undefined behaviour. Leaking is safe, and skipping a destructor is safe; the language explicitly permits both. It is a resource bug, not a memory-safety bug.
+
+4. Notes: this is exactly why `write` is correct for uninitialized memory and wrong for replacing a live owned value. If you want the old value, use `ptr::replace`, which moves it out and drops nothing — then you own it and must dispose of it. If you want the old value dropped, plain assignment is the right verb.
+
+:::
+
+## Exercise 5 ★★★ — Two different failures (error diagnosis)
+
+**Fragment 1** does not compile:
+
+```rust
+fn main() {
+    let reading: f64 = 21.5;
+    let pointer = &raw const reading;
+    println!("{}", *pointer);
+}
+```
+
+**Fragment 2** compiles. Do not run it.
+
+:::danger Do not run
+
+Fragment 2 dereferences a one-past-the-end pointer. That is undefined behaviour and has no diagnostic. It is printed for audit only.
+
+:::
+
+```rust
+let readings = [7.0, 21.5, -3.0];
+let end = unsafe { readings.as_ptr().add(3) };
+let value = unsafe { *end };
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain why the compiler accepts fragment 2 but rejects fragment 1.
+3. Repair fragment 1 as a complete program with its acceptance output.
+4. Describe the sound way to visit every element without ever loading the end pointer.
+
+:::details Hint
+
+One failure is about *permission to perform the operation*. The other is about *whether the operation's precondition holds*. Only the first is checkable by the compiler.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: dereferencing a raw pointer is an unsafe action and requires an `unsafe` block. The compiler rejects the expression and points at the dereference.
+   2. Fragment 2: a load must be inside the allocation's valid range. One past the end is in bounds for arithmetic and comparison, but it is not dereferenceable, so the read is undefined behaviour.
+
+2. The compiler checks whether an unsafe action is *marked*, never whether its precondition is *true*. Fragment 2 is correctly marked and falsely claimed. That gap is the entire risk of `unsafe`.
+
+3. Repair for fragment 1:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let reading: f64 = 21.5;
+    let pointer = &raw const reading;
+    // SAFETY: `pointer` derives from `reading`, a live, initialized local
+    // aligned for f64; nothing mutates it.
+    println!("{}", unsafe { *pointer });
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+4. The sound walk keeps the end pointer as a *bound*, never as a source: advance a cursor from the base while `cursor != end`, dereferencing only inside the loop body, exactly as Exercise 3 does. Equivalently, index with `i < len` and use `base.add(i)`. The invariant is that every load happens strictly before the end.
+
+:::
+
+## Exercise 6 ★★★ — The program that works and leaks (debugging)
+
+This program compiles, runs, prints the right answer, and exits successfully. It still has a defect.
+
+```rust
+fn main() {
+    let readings = Box::new([7.0, 21.5, -3.0]);
+    let pointer = Box::into_raw(readings);
+    // SAFETY: `pointer` came from Box::into_raw and the allocation is live.
+    let total: f64 = unsafe { (*pointer).iter().sum() };
+    println!("total {total}");
+}
+```
+
+1. What is wrong, and why is there no diagnostic?
+2. Give the corrected program and its output.
+3. What would happen if `Box::from_raw` were called twice on this pointer? Describe it; do not write a runnable version.
+4. What would happen if the pointer were read after a single `Box::from_raw`?
+
+:::details Hint
+
+`Box::into_raw` transfers ownership out of the box. Ask who owns the allocation at the end of `main`.
+
+:::
+
+:::details Solution
+
+1. The allocation is never reclaimed. `Box::into_raw` consumed the box and handed out the pointer; nothing ever took ownership back, so the heap buffer leaks. There is no diagnostic because leaking memory is **safe** — the language permits it, and `mem::forget` and `Box::leak` do the same thing on purpose.
+
+2. Correction — take ownership back exactly once:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let readings = Box::new([7.0, 21.5, -3.0]);
+    let pointer = Box::into_raw(readings);
+    // SAFETY: `pointer` came from Box::into_raw and the allocation is live.
+    let total: f64 = unsafe { (*pointer).iter().sum() };
+    println!("total {total}");
+    // SAFETY: `pointer` is the same value Box::into_raw returned, it has
+    // not been freed, and this is the only Box::from_raw call on it.
+    let reclaimed = unsafe { Box::from_raw(pointer) };
+    println!("reclaimed {}", reclaimed[0]);
+}
+```
+
+Expected output:
+
+```text
+total 25.5
+reclaimed 7
+```
+
+3. Two `Box::from_raw` calls build two owning boxes over one allocation. Both drop, so the value is destroyed twice and the allocator is handed the same block twice — a double free, which is undefined behaviour. Do not run it.
+
+4. After the single `from_raw`, the rebuilt box owns the allocation and frees it when it drops. Reading through the old pointer afterwards is a use after free — also undefined behaviour, also silent.
+
+5. Notes: the discipline is one-to-one. Every `into_raw` owes exactly one `from_raw`, on the same pointer value, before which the pointer may be used and after which it may not. If you never needed to hand ownership out, do not call `into_raw` at all — dereference the box normally and let it drop.
+
+:::
+
+## Exercise 7 ★★★★ — Reverse in place, soundly (abstraction)
+
+Implement `fn reverse_in_place(values: &mut [f64])` using `std::ptr::swap` and raw pointer arithmetic. Requirements:
+
+1. The signature stays **safe** and the function is sound for every input, including an empty slice and a one-element slice.
+2. No second allocation, no `Clone`, no indexing that could panic.
+3. Every `unsafe` block carries a `SAFETY:` comment stating why both pointers are in bounds and distinct.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    reverse_in_place(&mut readings);
+    println!("{readings:?}");
+
+    let mut doubled = [14.0, 43.0, -6.0];
+    reverse_in_place(&mut doubled);
+    println!("{doubled:?}");
+
+    let mut empty: [f64; 0] = [];
+    reverse_in_place(&mut empty);
+    println!("{empty:?}");
+
+    let mut single = [7.0];
+    reverse_in_place(&mut single);
+    println!("{single:?}");
+}
+```
+
+prints exactly:
+
+```text
+[-3.0, 21.5, 7.0]
+[-6.0, 43.0, 14.0]
+[]
+[7.0]
+```
+
+:::details Hint
+
+Swap element `i` with element `len - 1 - i`, and stop at the middle. Ask what `len / 2` evaluates to for lengths 0 and 1.
+
+:::
+
+:::details Solution
+
+1. Reasoning: iterate `i` over `0..len / 2` and pair it with `j = len - 1 - i`. For every such `i`, both indices are strictly less than `len` and `i != j`, so both pointers are in bounds and point at distinct elements. Integer division makes the loop body run zero times for lengths 0 and 1, so the degenerate cases need no special branch and no subtraction can underflow.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+fn reverse_in_place(values: &mut [f64]) {
+    let base = values.as_mut_ptr();
+    let len = values.len();
+    let mut i = 0;
+    while i < len / 2 {
+        let j = len - 1 - i;
+        // SAFETY: i < len / 2 and j = len - 1 - i, so both indices are
+        // less than len and i != j. Both pointers derive from the same
+        // live slice, are aligned for f64, and point at distinct
+        // initialized elements. No reference into the slice is live here.
+        unsafe { std::ptr::swap(base.add(i), base.add(j)) };
+        i += 1;
+    }
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    reverse_in_place(&mut readings);
+    println!("{readings:?}");
+
+    let mut doubled = [14.0, 43.0, -6.0];
+    reverse_in_place(&mut doubled);
+    println!("{doubled:?}");
+
+    let mut empty: [f64; 0] = [];
+    reverse_in_place(&mut empty);
+    println!("{empty:?}");
+
+    let mut single = [7.0];
+    reverse_in_place(&mut single);
+    println!("{single:?}");
+}
+```
+
+3. Notes:
+   1. `len / 2` is doing real work. Writing `while i < len` would swap every pair twice and restore the original order; writing `while i <= len / 2` would swap the middle element with itself for odd lengths — harmless here, but the bound would be wrong for even lengths.
+   2. `swap` permits overlapping regions, so distinctness is not strictly required by its contract; it is required by the *algorithm*, and stating it makes the proof readable.
+   3. The safe alternative is `values.reverse()`, which the standard library already provides. This exercise is about writing the proof, not about replacing a library method — the same argument as the unchecked-sum examples in the previous page.
+   4. `as_mut_ptr` borrows the slice mutably for the call; the raw pointer derived from it is used while no reference into the slice is live, which is what makes the writes legal.
+
+:::
+
+## Exercise 8 ★★★★ — A tagged pointer that cannot dangle (integrated, open-ended)
+
+Build `Tagged<'a>`, holding a `*const f64` whose lowest address bit is a flag. Requirements:
+
+1. `Tagged::new(value: &'a f64, flagged: bool)` builds it; `is_flagged(&self) -> bool` reads the flag; `value(&self) -> f64` reads the reading. All three are **safe**.
+2. The type must not be usable after the borrowed `f64` is gone. A raw pointer carries no lifetime, so supply one.
+3. Use the strict-provenance methods, never an integer-to-pointer cast.
+4. Check the alignment precondition explicitly rather than assuming it.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let reading = 21.5;
+    let plain = Tagged::new(&reading, false);
+    let marked = Tagged::new(&reading, true);
+    println!("{} {}", plain.is_flagged(), plain.value());
+    println!("{} {}", marked.is_flagged(), marked.value());
+}
+```
+
+prints exactly:
+
+```text
+false 21.5
+true 21.5
+```
+
+Then argue: is the tagging worth it here, and what would you store instead in ordinary application code?
+
+:::details Hint
+
+A `PhantomData<&'a f64>` field makes the struct borrow the value for `'a` without storing a reference. The borrow checker then keeps the target alive for you.
+
+:::
+
+:::details Solution
+
+1. Reasoning: two hazards must be closed. The tag breaks alignment, so the tagged pointer must never be dereferenced — untag before reading, with `map_addr`, which preserves provenance. And the pointer must not outlive its target, so the struct carries a lifetime parameter and a `PhantomData<&'a f64>` marker; the shared borrow it represents also guarantees nothing mutates the value while the `Tagged` exists.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::marker::PhantomData;
+use std::mem::align_of;
+
+struct Tagged<'a> {
+    pointer: *const f64,
+    marker: PhantomData<&'a f64>,
+}
+
+impl<'a> Tagged<'a> {
+    fn new(value: &'a f64, flagged: bool) -> Tagged<'a> {
+        assert!(align_of::<f64>() > 1, "f64 must leave a low bit free");
+        let base = value as *const f64;
+        let pointer = if flagged { base.map_addr(|a| a | 1) } else { base };
+        Tagged { pointer, marker: PhantomData }
+    }
+
+    fn is_flagged(&self) -> bool {
+        self.pointer.addr() & 1 == 1
+    }
+
+    fn value(&self) -> f64 {
+        let untagged = self.pointer.map_addr(|a| a & !1);
+        // SAFETY: `untagged` carries the address and provenance of the
+        // shared reference this value was built from. The PhantomData
+        // keeps that borrow live for 'a, so the f64 is alive, initialized
+        // and aligned, and cannot be mutated while the borrow lives.
+        unsafe { *untagged }
+    }
+}
+
+fn main() {
+    let reading = 21.5;
+    let plain = Tagged::new(&reading, false);
+    let marked = Tagged::new(&reading, true);
+    println!("{} {}", plain.is_flagged(), plain.value());
+    println!("{} {}", marked.is_flagged(), marked.value());
+}
+```
+
+3. Notes:
+   1. Without the marker field the lifetime parameter would be unused and the struct would compile with no connection to the target — a dangling read waiting to happen. The marker is what makes the borrow checker enforce the relationship.
+   2. The alignment check is a documented panic, not undefined behaviour. On any target where `f64` had alignment 1 the trick would be impossible, and the constructor says so instead of corrupting an address.
+   3. `is_flagged` needs no `unsafe`: reading the address is safe, and only dereferencing is not.
+   4. The struct holds a raw pointer, so it is automatically neither `Send` nor `Sync`. That is the correct default and the safe-abstractions page owns the argument for changing it.
+
+4. Is it worth it? Almost certainly not here. A separate `bool` field costs one byte plus padding and removes the alignment precondition, the untagging step and the entire `unsafe` block. Tagging earns its keep when a pointer is stored in enormous quantity, or must fit an existing word-sized slot — inside a concurrent data structure, for example. Valid variants: store the flag in a `Cell<bool>` beside an unmodified pointer; use the high bits instead if the platform's address space leaves them free, which is a target-dependent claim you would have to justify. What is not valid: dropping the marker, or dereferencing the tagged pointer directly.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate what a reference guarantees from what a raw pointer leaves to you;
+- [ ] create a pointer three ways and say which form claims the least;
+- [ ] read a one-past-the-end walk and identify the character that would break it;
+- [ ] predict which destructor `ptr::write` skips and what that leaks;
+- [ ] distinguish a missing `unsafe` mark from a false safety claim;
+- [ ] find a leak that produces no diagnostic and repair the ownership transfer;
+- [ ] write a sound in-place algorithm over pointer arithmetic with a stated proof; and
+- [ ] build a tagged pointer that keeps its provenance and cannot outlive its target.
