@@ -1,0 +1,577 @@
+---
+title: Uninitialized Memory
+description: MaybeUninit and the assume-init obligation, ManuallyDrop and inhibited destruction, NonNull's non-null guarantee, which types have no valid zero pattern, and where transmute's obligation actually lands.
+page_id: 13.05.01
+location: Part 13 · Unsafe Rust and Systems Programming → 5 · Uninit/Vec
+tier: Advanced
+Prerequisites: 13.04.01 — Safe Abstractions
+time: "~60 min lesson + ~70 min exercises"
+format: Code and obligations — most of the wrapper's surface is safe; the unsafe is concentrated in one claim
+---
+
+# Uninitialized Memory
+
+A `Vec` with capacity 8 and length 3 owns eight slots and has initialized three. The other five are real memory holding nothing meaningful, and every safe operation on the vector must pretend they do not exist. That gap — allocated but not yet valid — is what this page is about. Rust's answer is a wrapper that tells the compiler "do not assume anything about these bytes", plus a small set of doors that turn the assumption back on once you have earned it. Three types carry the whole story: `MaybeUninit` for storage that may be empty, `ManuallyDrop` for a value whose destructor you will run yourself, and `NonNull` for a pointer that has promised not to be null. The next page builds a vector on exactly these three.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why an uninitialized integer is already undefined behaviour, not merely a garbage number.
+2. Use `MaybeUninit` to reserve storage, install values with the safe `write`, and discharge one `assume_init` claim.
+3. Distinguish `assume_init`, `assume_init_ref`, `assume_init_mut` and `assume_init_drop` by ownership.
+4. Initialize an array element by element without a per-element `unsafe` block.
+5. Say which types have no valid all-zero pattern, and why `bool` and `char` are not among them.
+6. Explain why `ManuallyDrop` is not an uninitialized-memory tool, and use `take` and `into_inner` correctly.
+7. Use `NonNull` for the non-null guarantee, and say what it does not guarantee.
+8. State `transmute`'s obligation and prefer a named or checked conversion when one exists.
+
+:::note What you will run
+
+Every program here is complete and sound. Type it into your own project and run it with `cargo run` — the only command reminder on this page. Notice how little `unsafe` appears: the wrapper's writing surface is **safe**, and the unsafety is concentrated in the single claim that storage is initialized. Two fragments in the exercises are explicitly marked do not run; nothing in the lesson is. No code on this page was compiled or run by the author, so every printed number is hand-derived.
+
+:::
+
+## 1. Why uninitialized memory exists
+
+Three situations force it, and all three are things you have already used:
+
+1. **Growth.** A vector allocates room for more elements than it holds. Initializing the spare slots would mean inventing values of the element type — impossible for a type with no default, and wasteful for one that owns a buffer.
+2. **Out-parameters.** A foreign function or a system call fills a buffer you supply. It cannot hand you a Rust value, because the value does not exist until the call returns.
+3. **Fixed-capacity storage.** An array-backed collection wants `N` slots of storage with a runtime count of how many are live. That is precisely the shape the next page builds.
+
+The traditional answers are all worse. C lets you declare a buffer and read it before writing, which is undefined behaviour with no marker anywhere. A garbage-collected runtime zero-fills everything, which costs time and forces every element type to have a meaningful zero. Rust's earlier answer, `mem::uninitialized`, was a function that simply produced a value of any type from nothing — and it was unsound in a way no caller could fix, because the compiler assumes every value is valid. It is deprecated, and the replacement is a *type* rather than a function.
+
+That is the design insight worth carrying: the problem was never "how do I get raw bytes". It was "how do I tell the compiler not to assume validity here". A function returning `T` cannot say that. A wrapper can.
+
+## 2. Mental model: initialization is a validity claim
+
+The compiler assumes every value of type `T` is *valid* for `T`. That is not a nicety; it is an assumption the optimizer uses to delete checks and shrink layouts. Producing an invalid value is immediate undefined behaviour.
+
+`MaybeUninit<T>` is a union with **no validity requirements at all**: any sequence of bytes of the right length is a valid `MaybeUninit<T>`, initialized or not. It is guaranteed to have the same size, alignment and ABI as `T`. So it costs nothing in layout, and it removes the assumption — which is exactly the trade you want.
+
+```mermaid
+flowchart TD
+    U["uninit: storage reserved, no validity claim"] --> W["write: install a value, do not read the old bytes"]
+    W --> I["initialized: the bytes are a valid T"]
+    I --> R["assume_init_ref: borrow it, wrapper still owns it"]
+    I --> A["assume_init: move it out, wrapper no longer owns it"]
+    R --> D["wrapper drops, and never drops the contents"]
+    U --> X["assume_init here: undefined behaviour, no diagnostic"]
+    I --> Y["assume_init_read twice: two owners of one value"]
+```
+
+Two consequences of "the wrapper never drops the contents" deserve emphasis, because they are the source of most real bugs here:
+
+1. **Dropping a `MaybeUninit<T>` never runs `T`'s destructor.** If you initialized it and then let it go out of scope without taking the value out or dropping it in place, you have leaked. Leaking is safe; it is still a bug.
+2. **The claim is about validity, not about bit patterns.** This is the point people get wrong: `MaybeUninit::<i32>::uninit().assume_init()` is undefined behaviour *even though every bit pattern is a valid `i32`*. Uninitialized memory has no fixed value — reading the same uninitialized byte twice may give different answers — so an integer read from it is already invalid. "Integers accept any bits" is not a defence.
+
+Padding is the one exception. The gaps between a struct's fields do not have to be initialized before you assume the struct is initialized, and those bytes are lost when the value is copied anyway.
+
+There is also a layout cost worth knowing. Because every bit pattern is valid for `MaybeUninit<T>`, the compiler cannot apply niche optimization through it. The standard library's own documentation asserts `size_of::<Option<bool>>()` is 1 and `size_of::<Option<MaybeUninit<bool>>>()` is 2. Wrapping is not always free at the *outer* type.
+
+## 3. `MaybeUninit`: write, read, assume
+
+The writing surface is safe. `write` installs a value and returns a mutable reference to it; it does not read or drop whatever was there before, which is exactly what uninitialized storage needs.
+
+Program A initializes a struct field by field, the way you would when the fields come from different sources.
+
+`src/main.rs` — Program A
+
+```rust
+use std::mem::{size_of, MaybeUninit};
+
+struct Reading {
+    value: f64,
+    valid: bool,
+}
+
+fn main() {
+    let mut slot: MaybeUninit<Reading> = MaybeUninit::uninit();
+    let base = slot.as_mut_ptr();
+
+    // SAFETY: `base` points at `slot`'s reserved storage, aligned for
+    // Reading. The raw borrow creates no reference to the uninitialized
+    // field, and `write` installs a value without reading the old bytes.
+    unsafe {
+        (&raw mut (*base).value).write(21.5);
+        (&raw mut (*base).valid).write(true);
+    }
+
+    // SAFETY: both fields have been written, so every field of Reading
+    // holds a valid value. Padding does not have to be initialized.
+    let reading = unsafe { slot.assume_init() };
+    println!("{} {}", reading.value, reading.valid);
+
+    println!("option bool {}", size_of::<Option<bool>>());
+    println!("option maybe {}", size_of::<Option<MaybeUninit<bool>>>());
+}
+```
+
+Expected output — Program A. The last two lines are the values the standard library's documentation asserts:
+
+```text
+21.5 true
+option bool 1
+option maybe 2
+```
+
+The raw borrow is doing real work. `&mut (*base).value` would create a mutable reference to an uninitialized `bool` — undefined behaviour before any write happens. `&raw mut` creates a pointer and claims nothing, which is why it is the only correct spelling here.
+
+Once the storage *is* initialized, there are four doors out, and they differ by ownership:
+
+| # | Door | Receiver | Returns | Drops the contents later |
+| --- | --- | --- | --- | --- |
+| 1 | `assume_init` | `self` | `T` | yes, the returned value owns it |
+| 2 | `assume_init_ref` | `&self` | `&T` | no — you must still dispose of it |
+| 3 | `assume_init_mut` | `&mut self` | `&mut T` | no — same obligation |
+| 4 | `assume_init_drop` | `&mut self` | nothing | it runs the destructor now |
+
+All four are `unsafe` and all four carry the same claim: the contents are initialized. None of them can be used to *initialize* — `assume_init_mut` in particular is a door for reading and modifying an already-valid value, not a way to write into empty storage.
+
+`src/main.rs` — Program B
+
+```rust
+use std::mem::MaybeUninit;
+
+fn main() {
+    let mut slot = MaybeUninit::new(21.5_f64);
+
+    // SAFETY: `new` installed a valid f64, so the storage is initialized.
+    let borrowed: &f64 = unsafe { slot.assume_init_ref() };
+    println!("borrowed {borrowed}");
+
+    // SAFETY: still initialized. The exclusive borrow's last use is above
+    // the next line, so it does not overlap the move out.
+    let exclusive: &mut f64 = unsafe { slot.assume_init_mut() };
+    *exclusive += 12.0;
+
+    // SAFETY: initialized throughout; the value is taken out exactly once.
+    let owned = unsafe { slot.assume_init() };
+    println!("owned {owned}");
+}
+```
+
+Expected output — Program B:
+
+```text
+borrowed 21.5
+owned 33.5
+```
+
+`MaybeUninit::new` is the safe constructor that starts initialized. It is the right choice whenever you have a value already and merely want the wrapper's storage semantics.
+
+One more asymmetry to remember: `as_ptr` gives a `*const T`, and *writing* through it is undefined behaviour unless the contents live in an `UnsafeCell`. Use `as_mut_ptr` for writing. The two accessors are not interchangeable.
+
+## 4. Initializing an array
+
+An array of `N` elements is the case where the wrapper earns its keep, because it turns `N` unsafe writes into one unsafe claim.
+
+The house form uses the safe conversion from `MaybeUninit<[T; N]>` to a mutable slice of `MaybeUninit<T>`. Each element write is then ordinary safe code, and only the final assumption is `unsafe`.
+
+`src/main.rs` — Program C
+
+```rust
+use std::mem::{size_of, MaybeUninit};
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut block: MaybeUninit<[f64; 3]> = MaybeUninit::uninit();
+
+    let slots: &mut [MaybeUninit<f64>] = block.as_mut();
+    for (slot, value) in slots.iter_mut().zip(readings) {
+        slot.write(value * 2.0);
+    }
+
+    // SAFETY: every one of the three slots was written in the loop above,
+    // so the whole array is initialized.
+    let doubled = unsafe { block.assume_init() };
+    println!("{doubled:?}");
+    let total: f64 = doubled.iter().sum();
+    println!("total {total}");
+    println!("same size {}", size_of::<MaybeUninit<[f64; 3]>>() == size_of::<[f64; 3]>());
+}
+```
+
+Expected output — Program C, all three lines guaranteed:
+
+```text
+[14.0, 43.0, -6.0]
+total 51
+same size true
+```
+
+The type annotation on `slots` is not decoration: there are two conversions available, one to an array of wrappers and one to a slice of them, and the annotation picks the slice.
+
+Two other stable spellings exist and you will read both. An array of wrappers can be built directly with an inline const in the repeat expression — `[const { MaybeUninit::uninit() }; N]` — which also works when `N` is a const parameter; the whole array is then converted with `transmute` once every element is written. And `From` conversions move between `MaybeUninit<[T; N]>` and `[MaybeUninit<T>; N]` in both directions. The element-wise extractor that would avoid the transmute is still nightly, named in the warning at the end of this page.
+
+:::important Partial initialization needs a plan, not a hope
+
+If a loop can stop early — a panic, an error, a `break` — then only a prefix is initialized. Track that count, and dispose of exactly the initialized prefix. Dropping the wrapper does nothing, so an early exit leaks rather than corrupting memory. That is the safe failure mode, and it is the reason the next page's collection keeps a length field beside its buffer.
+
+:::
+
+## 5. `mem::zeroed` and the types with no valid zero
+
+Zero-filling is a common initialization strategy, and it is sound for many types. The obligation is precise: **the all-zero bit pattern must be a valid value of the type**. Getting that list wrong is immediate undefined behaviour.
+
+The list is shorter than people expect, and two popular entries on the folk list do not belong there.
+
+| # | Type | All-zero pattern | Why |
+| --- | --- | --- | --- |
+| 1 | integers and floats | valid | zero is a value of every numeric type |
+| 2 | `bool` | valid | zero is `false` |
+| 3 | `char` | valid | zero is U+0000, a scalar value |
+| 4 | `&T`, `&mut T`, `Box<T>` | invalid | a reference or box must be non-null |
+| 5 | `fn` pointer | invalid | must be non-null |
+| 6 | `NonNull<T>`, `NonZero` integers | invalid | zero is exactly what they exclude |
+| 7 | `!` and its alias | invalid | no value of the type exists |
+| 8 | an enum with no zero discriminant | invalid | the discriminant must be a declared one |
+
+Rows 2 and 3 are the correction worth remembering. `bool` is unsafe to produce from a *garbage* byte, because 2 is not a valid `bool`; it is perfectly safe to produce from *zero*. `char` is unsafe from a surrogate, not from zero.
+
+There are also two doors to a zeroed value, and they place the obligation differently.
+
+`src/main.rs` — Program D
+
+```rust
+use std::mem::{size_of, MaybeUninit};
+
+fn main() {
+    // SAFETY: the all-zero pattern is a valid u32, a valid bool (false)
+    // and a valid char (U+0000).
+    let count: u32 = unsafe { std::mem::zeroed() };
+    let flag: bool = unsafe { std::mem::zeroed() };
+    let letter: char = unsafe { std::mem::zeroed() };
+    println!("{count} {flag} {}", letter as u32);
+
+    let staged = MaybeUninit::<u32>::zeroed();
+    // SAFETY: the same claim, made here rather than inside the constructor.
+    println!("staged {}", unsafe { staged.assume_init() });
+    println!("same size {}", size_of::<MaybeUninit<u32>>() == size_of::<u32>());
+}
+```
+
+Expected output — Program D:
+
+```text
+0 false 0
+staged 0
+same size true
+```
+
+`mem::zeroed` is `unsafe` because it produces a `T` and therefore makes the validity claim immediately. `MaybeUninit::zeroed` is **safe**: it produces a wrapper with no validity requirements, and the claim moves to `assume_init`. Same bytes, different place for the obligation — and the wrapper version is the one to prefer, because the claim ends up next to the code that knows the type.
+
+## 6. `ManuallyDrop`: inhibiting a destructor
+
+`ManuallyDrop<T>` stops the compiler from running `T`'s destructor. It is zero-cost and guaranteed to have the same layout **and the same bit validity** as `T`.
+
+That last part is the distinction to hold onto: `ManuallyDrop` is *not* an uninitialized-memory tool. A `ManuallyDrop<&mut T>` must still hold a valid reference; zero-filling one is undefined behaviour just as it would be for a bare reference. If your storage may be empty, you want `MaybeUninit`.
+
+Reading through the wrapper is **safe** — it derefs to `T`. That is convenient and dangerous in equal measure: a wrapper whose contents have already been dropped must never be reachable from safe code, because safe code can read it.
+
+`src/main.rs` — Program E
+
+```rust
+use std::mem::ManuallyDrop;
+
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let mut held = ManuallyDrop::new(Tag("held"));
+    println!("read {}", (*held).0);
+
+    // SAFETY: `held` is never used again after this call, so the value is
+    // moved out exactly once and cannot be dropped twice.
+    let released = unsafe { ManuallyDrop::take(&mut held) };
+    println!("took {}", released.0);
+    drop(released);
+
+    let wrapped = ManuallyDrop::new(Tag("returned"));
+    let owned = ManuallyDrop::into_inner(wrapped);
+    println!("owned {}", owned.0);
+    println!("end of main");
+}
+```
+
+Expected output — Program E:
+
+```text
+read held
+took held
+drop held
+owned returned
+end of main
+drop returned
+```
+
+Three doors, three contracts:
+
+| # | Door | Safe | What it does | The obligation |
+| --- | --- | --- | --- | --- |
+| 1 | `into_inner(slot)` | yes | takes the wrapper by value, returns `T` | none — ownership is proved |
+| 2 | `take(&mut slot)` | no | moves `T` out, leaves the wrapper usable | never use the wrapper again |
+| 3 | `drop(&mut slot)` | no | runs the destructor in place | never use it again, never drop twice |
+
+Prefer `into_inner` whenever you own the wrapper: it is safe, and it makes duplication impossible. `take` exists for the case where you only have `&mut` — most often inside a `Drop` implementation that needs to move a field out.
+
+Note what `drop` does *not* do: it leaves the bytes alone, so the compiler still believes the wrapper holds a valid `T`. The documentation calls the result a zombie value. That is why the wrapper must become unreachable from safe code immediately afterwards.
+
+:::warning Do not reach for `ManuallyDrop` to control drop order
+
+Field order already gives you a guarantee: struct fields drop in declaration order, locals in reverse declaration order. Reorder the declarations. Using `ManuallyDrop` to reorder cleanup is unsafe, hard to get right under unwinding, and unnecessary for the ordinary case.
+
+:::
+
+## 7. `NonNull`: the non-null guarantee
+
+`NonNull<T>` is a raw pointer that has promised not to be null. That is its entire added guarantee — it is still not guaranteed aligned, still not guaranteed to point at live memory, and still carries no lifetime.
+
+The promise buys two things. It lets the type participate in niche optimization, so `Option<NonNull<T>>` needs no extra tag. And it makes the type **covariant** in `T`, where a bare `*mut T` is invariant — which is why it is the natural header field for an owning collection.
+
+`src/main.rs` — Program F
+
+```rust
+use std::ptr::NonNull;
+
+fn main() {
+    let mut reading: f64 = 21.5;
+    let pointer = NonNull::new(&raw mut reading).expect("raw borrow is never null");
+    println!("aligned {}", pointer.is_aligned());
+
+    // SAFETY: `pointer` came from a raw borrow of `reading`, a live,
+    // initialized local aligned for f64. No reference into `reading` is
+    // live here, and this is the only access.
+    unsafe { pointer.write(-3.0) };
+    println!("{reading}");
+
+    let null: *mut f64 = std::ptr::null_mut();
+    println!("new none {}", NonNull::new(null).is_none());
+
+    let shared = NonNull::from(&reading);
+    println!("from a reference {}", shared.is_aligned());
+
+    let placeholder: NonNull<f64> = NonNull::dangling();
+    println!("placeholder null {}", placeholder.as_ptr().is_null());
+    println!("placeholder aligned {}", placeholder.is_aligned());
+}
+```
+
+Expected output — Program F, every line guaranteed:
+
+```text
+aligned true
+-3
+new none true
+from a reference true
+placeholder null false
+placeholder aligned true
+```
+
+Four constructors, four levels of certainty:
+
+| # | Constructor | Safe | Fails when | Use it for |
+| --- | --- | --- | --- | --- |
+| 1 | `NonNull::new(ptr)` | yes, returns `Option` | the pointer is null | checking a pointer from elsewhere |
+| 2 | `NonNull::from(&x)` / `from(&mut x)` | yes, infallible | never | a reference you already hold |
+| 3 | `NonNull::new_unchecked(ptr)` | no | never checks | named only — the claim is yours |
+| 4 | `NonNull::dangling()` | yes | never | an aligned placeholder before allocation |
+
+`dangling` is the one that pairs with the next page. A collection that has not allocated yet still needs a non-null, aligned pointer for its header, and this produces one without allocating. It is **not** an initialization sentinel: its address may coincide with a real allocation's, so track "have I allocated" in a separate field.
+
+And the auto traits: `NonNull<T>` is explicitly neither `Send` nor `Sync`, because the data it refers to may be aliased. A struct holding one inherits neither, which is the correct default until you have written the argument the safe-abstractions page requires.
+
+## 8. `transmute` and the checked doors
+
+`transmute` reinterprets a value's bytes as another type. The compiler checks that the two types have the same size. It checks nothing else. Everything interesting is your obligation: the source must be initialized, and the resulting bit pattern must be a valid value of the destination type.
+
+Here is a sound use — a round trip through the integer representation of a float, where every bit pattern is valid on both sides.
+
+`src/main.rs` — Program G
+
+```rust
+fn main() {
+    let value: f64 = 21.5;
+
+    // SAFETY: f64 and u64 have the same size, and every bit pattern is a
+    // valid u64.
+    let bits: u64 = unsafe { std::mem::transmute(value) };
+
+    // SAFETY: `bits` came from a valid f64, so the pattern is a valid f64.
+    let back: f64 = unsafe { std::mem::transmute(bits) };
+
+    println!("round trip {}", back == value);
+    println!("agrees with to_bits {}", bits == value.to_bits());
+}
+```
+
+Expected output — Program G:
+
+```text
+round trip true
+agrees with to_bits true
+```
+
+The second line is the point. A named conversion does this job, says what it means, and cannot be got wrong — and the `unnecessary_transmutes` lint exists precisely to point at cases like this. Prefer `to_bits` and `from_bits`.
+
+The general rule for byte reinterpretation: reach for a named conversion first, a checked crate second, and `transmute` last. `bytemuck` and `zerocopy` exist to discharge the validity obligation mechanically, by requiring traits that assert "every bit pattern is valid" or "the zero pattern is valid" — the same properties this page has been reasoning about by hand.
+
+There is one transmute-shaped trap worth naming because it looks obviously fine. Converting `&mut T` into `&mut MaybeUninit<T>` is layout-compatible and still **unsound** if it reaches safe code, because safe code can then write `uninit()` through it and leave a live `T` holding invalid bytes. Layout compatibility is not permission.
+
+## 9. Engineering notes
+
+**Count your unsafe blocks, and be suspicious if there are many.** A correctly shaped initialization routine has safe writes and one final claim. If every element write is its own `unsafe` block, you are probably using raw pointers where the wrapper's safe surface would do.
+
+**Track initialization outside the storage.** A length, a count, a bitmask — anything but the bytes themselves. Neither a dangling pointer nor a zero byte is a reliable "not yet initialized" marker, and the documentation for both placeholder constructors says so.
+
+**Dispose of exactly what you initialized.** In a `Drop` implementation, drop the initialized prefix in place; the wrapper will not do it for you. For a type with no destructor this is a no-op, and you should write it anyway, because the element type will change one day.
+
+**Beware derived traits over a `ManuallyDrop` field.** Deriving `Debug`, `Clone`, `PartialEq` or `Hash` on a struct whose wrapper may already have been dropped generates safe code that reads a zombie value. The hazard is the *public safe API*, not the derive itself.
+
+**The heap door exists too.** `Box::<T>::new_uninit()` gives you uninitialized heap storage, `write` fills it, and an `unsafe` conversion turns it into `Box<T>`. There is also a safe `Box::write` that fills and converts in one step, which the optimizer can sometimes turn into a direct write to the heap.
+
+| # | Item | What it is | Status |
+| --- | --- | --- | --- |
+| 1 | `mem::DropGuard` | a guard that drops a pointed-to value on scope exit | named only |
+| 2 | `UnsafeCell::replace` | replaces the contents through a shared reference | named only |
+| 3 | `Pin::new_unchecked`, `get_unchecked_mut`, `map_unchecked_mut` | the unchecked pinning doors | named, never written here |
+| 4 | `MaybeUninit::array_assume_init` | element-wise array extraction | nightly |
+| 5 | `<[MaybeUninit<T>]>::write_filled` | fill a whole slice of wrappers | in stabilization review |
+| 6 | `Box::new_uninit_in`, `Box::new_zeroed_in` | allocator-aware uninitialized boxes | in stabilization review |
+
+:::warning The unstable surface around uninitialized memory
+
+Several conveniences are still nightly or in review: the element-wise array extractor, the wrapper-to-byte-slice views, the transpose between an array of wrappers and a wrapper around an array, filling a whole slice of wrappers at once, and casting a pointer to and from its maybe-uninitialized pointee. Do not write them on stable. Everything used on this page is stable, and the array section shows the stable spelling for each case.
+
+:::
+
+The pinning doors are named rather than written because their obligation is the drop guarantee from the pinning page: pinned storage must not be invalidated or reused before the value's destructor runs. That is a different obligation from initialization, and mixing the two in one example teaches neither well.
+
+## 10. Common misconceptions
+
+:::warning An uninitialized integer is fine, because integers accept any bit pattern
+
+It is undefined behaviour. Uninitialized memory has no fixed value, so reading it twice may give different answers, and the compiler assumes a value is valid and stable. "Any bits are valid" is a statement about *initialized* integers.
+
+:::
+
+:::warning `ManuallyDrop` is how you hold uninitialized data
+
+It is not. `ManuallyDrop<T>` has the same bit validity as `T`, so its contents must always be a valid `T`. It inhibits a destructor; it does not relax validity. `MaybeUninit<T>` is the type for storage that may be empty.
+
+:::
+
+:::warning `bool` and `char` have no valid all-zero pattern
+
+Both do. Zero is `false`, and zero is U+0000. The types with no valid zero are references, boxes, function pointers, `NonNull`, the non-zero integers, uninhabited types, and enums whose discriminants skip zero.
+
+:::
+
+:::warning `assume_init_mut` is how you write into empty storage
+
+It produces a mutable reference, which asserts validity before you have established it. Use `write`, or a raw borrow plus `ptr::write`. The reference-taking doors are for storage that is already initialized.
+
+:::
+
+:::warning Dropping the wrapper cleans up whatever I put in it
+
+It never does. Dropping a `MaybeUninit<T>` does not run `T`'s destructor. Take the value out, or drop it in place, or accept a leak — and leaking is safe, which is why nothing warns you.
+
+:::
+
+:::warning `NonNull` guarantees the pointer is usable
+
+It guarantees non-null and nothing else. Alignment, liveness, initialization and aliasing are all still yours to establish. It is also neither `Send` nor `Sync`.
+
+:::
+
+## 11. Summary
+
+- The compiler assumes every value is valid for its type. `MaybeUninit<T>` is the wrapper that removes that assumption, at the same size, alignment and ABI as `T`.
+- Uninitialized memory has no fixed value, so assuming initialization even for an integer is undefined behaviour. Padding is the exception and need not be initialized.
+- `write` is safe and does not read or drop the old contents. `assume_init`, `assume_init_ref`, `assume_init_mut` and `assume_init_drop` are the unsafe doors, differing by ownership; none of them can initialize.
+- Dropping a wrapper never drops its contents. Track initialization outside the storage and dispose of exactly the initialized part.
+- Arrays: convert to a mutable slice of wrappers, write each element safely, then make one claim. Partial initialization needs a tracked count.
+- `mem::zeroed` is unsafe because it claims validity immediately; `MaybeUninit::zeroed` is safe and moves the claim to the assumption. References, boxes, function pointers, `NonNull`, non-zero integers, uninhabited types and zero-skipping enums have no valid zero; `bool` and `char` do.
+- `ManuallyDrop` inhibits a destructor and keeps `T`'s validity requirement. `into_inner` is safe; `take` and `drop` are unsafe and make the wrapper unusable.
+- `NonNull` promises non-null, is covariant, enables niche optimization, and is neither `Send` nor `Sync`. `dangling` supplies an aligned placeholder, not a sentinel.
+- `transmute` checks size and nothing else. Prefer a named conversion, then a checked crate.
+
+### Self-check
+
+1. Why is `MaybeUninit::<u32>::uninit().assume_init()` undefined behaviour?
+
+:::details Solution
+
+1. Uninitialized memory has no fixed value — reading the same byte twice may differ.
+2. The compiler assumes a value is valid and stable, so producing an uninitialized integer breaks that assumption immediately.
+3. "Every bit pattern is a valid `u32`" applies to initialized values, not to uninit storage.
+
+:::
+
+2. Which of `write`, `assume_init`, `assume_init_ref` and `MaybeUninit::zeroed` need `unsafe`?
+
+:::details Solution
+
+1. `write` is safe — it installs a value and claims nothing about the old bytes.
+2. `MaybeUninit::zeroed` is safe — the wrapper has no validity requirement.
+3. `assume_init` and `assume_init_ref` are unsafe: both assert the contents are a valid `T`.
+
+:::
+
+3. You write a `String` into a wrapper twice, then assume once. What happens?
+
+:::details Solution
+
+1. The second `write` overwrites without dropping, so the first `String`'s buffer leaks.
+2. The assumption yields the second value, which drops normally.
+3. No undefined behaviour — leaking is safe. To avoid it, take or drop the old value first, or assign through the reference `write` returned, which does drop.
+
+:::
+
+4. Why can `assume_init_mut` not be used to initialize storage?
+
+:::details Solution
+
+1. It returns `&mut T`, and creating that reference asserts the contents are already a valid `T`.
+2. The assertion is false before initialization, so the reference itself is undefined behaviour.
+3. Use `write`, or a raw borrow of the field plus `ptr::write`, which make no validity claim.
+
+:::
+
+5. Name three types with no valid all-zero pattern, and one that people wrongly add to the list.
+
+:::details Solution
+
+1. `&T` and `Box<T>` — must be non-null.
+2. `NonNull<T>` and the non-zero integers — zero is exactly what they exclude.
+3. `!` — no value exists at all. An enum whose discriminants start at 1 also qualifies.
+
+Wrongly added: `bool` (zero is `false`) and `char` (zero is U+0000). Both are valid at zero.
+
+:::
+
+6. `ManuallyDrop` and `MaybeUninit` are both zero-cost wrappers. When do you choose each?
+
+:::details Solution
+
+1. `MaybeUninit<T>` when the storage may hold no valid `T` — it removes the validity assumption.
+2. `ManuallyDrop<T>` when the contents are always a valid `T` but you will run the destructor yourself.
+3. They compose: a collection's buffer is often uninitialized storage whose live elements are taken out manually.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: `MaybeUninit`](https://doc.rust-lang.org/std/mem/union.MaybeUninit.html) — the primary source: the initialization invariant, the layout guarantee, the field-by-field and array patterns, and the padding exception.
+- [std: `ManuallyDrop`](https://doc.rust-lang.org/std/mem/struct.ManuallyDrop.html) — the bit-validity guarantee, the three doors, drop-order guidance and the public-API hazard.
+- [std: `NonNull`](https://doc.rust-lang.org/std/ptr/struct.NonNull.html) — the constructors, the pointer-method surface, and the explicit negative `Send` and `Sync` impls.
+- [std: `mem::zeroed`](https://doc.rust-lang.org/std/mem/fn.zeroed.html) — the all-zero validity requirement and the types it excludes.
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the invalid-value list and the narrow permission to read uninitialized memory.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — validity, alignment, and `NonNull` described as non-zero and covariant.

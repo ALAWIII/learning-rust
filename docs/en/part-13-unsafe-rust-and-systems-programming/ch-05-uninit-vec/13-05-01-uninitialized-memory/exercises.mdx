@@ -1,0 +1,525 @@
+---
+title: "Exercises: Uninitialized Memory"
+description: Seven exercises on the assume-init obligation, predicting skipped destructors, diagnosing an invalid reference, finding a leak, and building a fixed-capacity buffer over uninitialized storage.
+page_id: 13.05.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 5 · Uninit/Vec
+tier: Advanced
+Prerequisites: 13.05.01 lesson — Uninitialized Memory
+time: "~70 min"
+format: Code and obligations — every program is sound unless it is explicitly marked do not run
+---
+
+# Exercises: Uninitialized Memory
+
+Seven problems, rising difficulty: vocabulary → building an array → reading a destructor trace → predicting a skipped drop → diagnosing two failures → finding a leak → a fixed-capacity buffer that rehearses the next page.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks. Exercise 5 contains one fragment that does not compile and one marked **do not run** — read those, do not execute them. Every other program here is sound and terminates.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Safe door or unsafe claim (comprehension)
+
+For each call, say whether it requires `unsafe`, and what the caller must establish if it does.
+
+| # | Call |
+| --- | --- |
+| 1 | `MaybeUninit::<f64>::uninit()` |
+| 2 | `MaybeUninit::<f64>::zeroed()` |
+| 3 | `slot.write(21.5)` |
+| 4 | `slot.assume_init()` |
+| 5 | `slot.assume_init_mut()` |
+| 6 | `std::mem::zeroed::<u32>()` |
+| 7 | `ManuallyDrop::into_inner(wrapped)` |
+| 8 | `ManuallyDrop::take(&mut wrapped)` |
+
+Then answer true or false:
+
+1. An uninitialized `u32` is acceptable because every bit pattern is a valid `u32`.
+2. `bool` has no valid all-zero pattern.
+3. Dropping a `MaybeUninit<String>` runs the `String`'s destructor.
+4. `ManuallyDrop<&mut T>` may hold a null pointer.
+
+:::details Hint
+
+Sort by what the call *produces*: a wrapper claims nothing, a `T` or a reference claims validity. Then check the zero-pattern rows against the lesson's table.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Call | Unsafe | Caller must establish |
+| --- | --- | --- | --- |
+| 1 | `uninit()` | no | nothing |
+| 2 | `MaybeUninit::zeroed()` | no | nothing |
+| 3 | `write` | no | nothing |
+| 4 | `assume_init` | yes | contents are a valid `T` |
+| 5 | `assume_init_mut` | yes | contents are already a valid `T` |
+| 6 | `mem::zeroed::<u32>()` | yes | all-zero is valid for `u32` |
+| 7 | `into_inner` | no | nothing — ownership is proved |
+| 8 | `take` | yes | the wrapper is never used again |
+
+2. True/false:
+   1. **False.** Uninitialized memory has no fixed value; producing it as a `u32` is immediate undefined behaviour.
+   2. **False.** Zero is `false`, which is valid.
+   3. **False.** The wrapper never drops its contents; the `String` leaks.
+   4. **False.** `ManuallyDrop` keeps `T`'s bit validity, so a null reference inside one is undefined behaviour.
+
+3. Why it matters: the wrapper's whole design is to move the claim to one place. Knowing which calls carry it tells you where to look during review.
+
+:::
+
+## Exercise 2 ★ — Two slots, one claim (syntax)
+
+Write a complete program that reserves storage for a two-element array of `f64` with `MaybeUninit`, converts it to a mutable slice of wrappers, writes `7.0` and `21.5` into the two slots, then assumes initialization once and prints the array and its sum. Every element write must be **safe**; only the final assumption may be `unsafe`.
+
+Acceptance — exact output:
+
+```text
+[7.0, 21.5]
+total 28.5
+```
+
+:::details Hint
+
+The conversion you want produces `&mut [MaybeUninit<f64>]`, so annotate the binding. Then a plain `for` loop over `iter_mut()` with the two values is enough.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the wrapper around the whole array converts to a slice of per-element wrappers. Each `write` is safe, and after both writes the entire array is initialized, which is exactly what the single `assume_init` claims.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::MaybeUninit;
+
+fn main() {
+    let values = [7.0, 21.5];
+    let mut block: MaybeUninit<[f64; 2]> = MaybeUninit::uninit();
+
+    let slots: &mut [MaybeUninit<f64>] = block.as_mut();
+    for (slot, value) in slots.iter_mut().zip(values) {
+        slot.write(value);
+    }
+
+    // SAFETY: both slots were written in the loop above, so the whole
+    // two-element array is initialized.
+    let pair = unsafe { block.assume_init() };
+    println!("{pair:?}");
+    let total: f64 = pair.iter().sum();
+    println!("total {total}");
+}
+```
+
+3. Notes:
+   1. The annotation disambiguates between the array-of-wrappers and slice-of-wrappers conversions.
+   2. `zip` stops at the shorter side, so the loop cannot write past the array — the lengths agree here, and the bounds check would catch a mismatch anyway.
+   3. Writing through `as_ptr` would be undefined behaviour; the slice conversion and `as_mut_ptr` are the writing doors.
+
+:::
+
+## Exercise 3 ★★ — Read the cleanup (code reading)
+
+Predict the exact output, then say which value's destructor runs where.
+
+```rust
+use std::mem::ManuallyDrop;
+
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let wrapped = ManuallyDrop::new(Tag("outer"));
+    let inner = ManuallyDrop::new(Tag("inner"));
+    let a = ManuallyDrop::into_inner(wrapped);
+    println!("converted");
+    let mut b = inner;
+    // SAFETY: `b` is never used again after this call.
+    let c = unsafe { ManuallyDrop::take(&mut b) };
+    println!("taken");
+    drop(c);
+    drop(a);
+    println!("end");
+}
+```
+
+:::details Hint
+
+`into_inner` hands back an owning value. `take` hands back an owning value too, and leaves a wrapper that must never be touched again. Neither wrapper drops anything by itself.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `into_inner` converts `wrapped` into the owning `a`. `take` moves the contents out of `b` into `c`, leaving `b` empty of meaning. Both explicit `drop` calls run destructors immediately, in the order written. Nothing drops at scope end: `a` and `c` were already dropped, and `b` is a wrapper whose contents were taken.
+
+2. Expected output:
+
+```text
+converted
+taken
+drop inner
+drop outer
+end
+```
+
+3. Notes:
+   1. `drop inner` precedes `drop outer` because the `drop` calls are written in that order — explicit drops run where you write them, not at scope end.
+   2. If either `drop` call were removed, that value would leak silently. The wrapper would not rescue it.
+   3. Reading `b` after the `take` — even through the safe `Deref` — would be undefined behaviour. That is why `take` is unsafe and why the comment matters.
+
+:::
+
+## Exercise 4 ★★ — Which drop is skipped (prediction)
+
+Predict the exact output, then answer the three questions.
+
+```rust
+use std::mem::MaybeUninit;
+
+struct Label(String);
+
+impl Drop for Label {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    let mut slot: MaybeUninit<Label> = MaybeUninit::uninit();
+    slot.write(Label(String::from("first")));
+    slot.write(Label(String::from("second")));
+    // SAFETY: written above.
+    let owned = unsafe { slot.assume_init() };
+    println!("held {}", owned.0);
+}
+```
+
+1. Which destructor never runs, and what resource leaks?
+2. Is any of this undefined behaviour?
+3. Give two ways to avoid the leak without removing the second write.
+
+:::details Hint
+
+`write` overwrites without reading or dropping. The reference it returns, however, behaves like any other mutable reference.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the first `write` installs `first`. The second overwrites it without dropping, so `first`'s destructor never runs. `assume_init` yields `second`, which drops at scope end after the print.
+
+2. Expected output:
+
+```text
+held second
+drop second
+```
+
+3. Answers:
+   1. `first`'s destructor never runs; its `String` heap buffer leaks.
+   2. No. Leaking is safe, and skipping a destructor is safe. This is a resource bug, not a memory-safety bug.
+   3. Two repairs: assign through the returned reference — `let place = slot.write(Label(String::from("first"))); *place = Label(String::from("second"));` — because assignment through a mutable reference drops the old value; or take the old value out with `assume_init` before the second write and drop it explicitly.
+
+4. Note the asymmetry worth remembering: `write` skips the destructor, but the `&mut T` it returns does not. That is deliberate, and it is the safe path for replacing a value you already installed.
+
+:::
+
+## Exercise 5 ★★★ — Two different failures (error diagnosis)
+
+**Fragment 1** does not compile:
+
+```rust
+use std::mem::MaybeUninit;
+
+fn main() {
+    let mut slot = MaybeUninit::<f64>::uninit();
+    slot.write(21.5);
+    let value = *slot.as_ptr();
+    println!("{value}");
+}
+```
+
+**Fragment 2** compiles. Do not run it.
+
+:::danger Do not run
+
+Fragment 2 creates a mutable reference to uninitialized storage. That is undefined behaviour and has no diagnostic. It is printed for audit only.
+
+:::
+
+```rust
+use std::mem::MaybeUninit;
+
+let mut slot = MaybeUninit::<bool>::uninit();
+unsafe { *slot.assume_init_mut() = true };
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain why fragment 2 is wrong even though the very next thing it does is write a valid value.
+3. Repair fragment 1 as a complete program with its acceptance output.
+4. Give the correct way to do what fragment 2 was attempting.
+
+:::details Hint
+
+One failure is a missing mark. The other is a claim made too early — and a reference makes its claim the instant it exists.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: dereferencing a raw pointer is an unsafe action and requires an `unsafe` block. `as_ptr` hands back `*const f64`, so the dereference is rejected outside one.
+   2. Fragment 2: `assume_init_mut` asserts the contents are already a valid `bool`. They are not, so creating the reference is undefined behaviour before the assignment runs.
+
+2. The claim is made when the reference is *created*, not when it is used. Writing a valid value afterwards does not retroactively make the reference valid — the compiler was already entitled to assume validity at the moment the reference came into existence.
+
+3. Repair for fragment 1:
+
+`src/main.rs`
+
+```rust
+use std::mem::MaybeUninit;
+
+fn main() {
+    let mut slot = MaybeUninit::<f64>::uninit();
+    slot.write(21.5);
+    // SAFETY: `write` installed a valid f64, so the storage is initialized.
+    let value = unsafe { slot.assume_init() };
+    println!("{value}");
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+4. The correct spelling is `slot.write(true);` — safe, no reference created, no claim about the old bytes. If you need a raw pointer for a field-level write, use `as_mut_ptr` with a raw borrow and `ptr::write`, never a reference.
+
+:::
+
+## Exercise 6 ★★★ — The program that works and leaks (debugging)
+
+This program compiles, runs, prints the right answer and exits successfully. It still has a defect.
+
+```rust
+use std::mem::MaybeUninit;
+
+fn reading() -> f64 {
+    let mut slot: MaybeUninit<String> = MaybeUninit::uninit();
+    slot.write(String::from("21.5"));
+    // SAFETY: written above, so the storage holds a valid String.
+    let text = unsafe { slot.assume_init_ref() };
+    text.parse::<f64>().expect("not a number")
+}
+
+fn main() {
+    println!("{}", reading());
+}
+```
+
+1. What is wrong, and why is there no diagnostic?
+2. Give the corrected function and the program's output.
+3. Name a second repair that keeps the borrow, and say when you would prefer it.
+4. What would happen if the `String` were replaced by `f64`?
+
+:::details Hint
+
+The borrow door leaves ownership with the wrapper. Ask what the wrapper does when it goes out of scope.
+
+:::
+
+:::details Solution
+
+1. The `String` is never disposed of. `assume_init_ref` borrows without taking ownership, so the value still belongs to the wrapper — and dropping a wrapper never runs its contents' destructor. The heap buffer leaks. There is no diagnostic because leaking is safe.
+
+2. Correction — take ownership so the value drops normally:
+
+`src/main.rs`
+
+```rust
+use std::mem::MaybeUninit;
+
+fn reading() -> f64 {
+    let mut slot: MaybeUninit<String> = MaybeUninit::uninit();
+    slot.write(String::from("21.5"));
+    // SAFETY: written above, so the storage holds a valid String. Taking it
+    // out transfers ownership, and the String drops when this frame ends.
+    let text = unsafe { slot.assume_init() };
+    text.parse::<f64>().expect("not a number")
+}
+
+fn main() {
+    println!("{}", reading());
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+3. Second repair: keep the borrow and add `unsafe { slot.assume_init_drop() };` after the parse. Prefer that when the value is large and moving it would cost a copy, or when you only have `&mut` access to the wrapper — inside a `Drop` implementation, for example.
+
+4. With `f64` the leak disappears, because `f64` owns nothing and has no destructor. The code would be correct by accident. That is exactly why the habit matters: the element type of a real collection is a parameter, and it will not always be `Copy`.
+
+:::
+
+## Exercise 7 ★★★★ — A fixed-capacity buffer (integrated, open-ended)
+
+Build `Fixed<const N: usize>`, a stack buffer holding up to `N` readings, over an array of `MaybeUninit<f64>`. Requirements:
+
+1. `new()` allocates nothing and initializes nothing. `push(value) -> bool` returns `false` when full and never overwrites a live element.
+2. `len()` and `as_slice()` are **safe**, and `as_slice()` exposes exactly the initialized prefix.
+3. A `Drop` implementation disposes of exactly the initialized elements.
+4. Every `unsafe` block carries a `SAFETY:` comment naming the facts that discharge it.
+5. Sound for `N` equal to zero and for a buffer that is never pushed to.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let mut buffer: Fixed<3> = Fixed::new();
+    println!("{}", buffer.push(7.0));
+    println!("{}", buffer.push(21.5));
+    println!("{}", buffer.push(-3.0));
+    println!("{}", buffer.push(12.0));
+    println!("{:?}", buffer.as_slice());
+    let total: f64 = buffer.as_slice().iter().sum();
+    println!("len {} total {total}", buffer.len());
+}
+```
+
+prints exactly:
+
+```text
+true
+true
+true
+false
+[7.0, 21.5, -3.0]
+len 3 total 25.5
+```
+
+Then argue: where does the invariant live, who could break it, and what changes when the element type owns a heap buffer?
+
+:::details Hint
+
+An array of wrappers can be built with an inline const in the repeat expression, which works with a const parameter. Then `push` is an ordinary indexed `write` — safe, and bounds-checked.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the invariant is "the first `len` slots are initialized, and `len` is at most `N`". `new` establishes it with `len` zero; `push` preserves it by refusing at capacity and writing before incrementing. Both fields are private, so no code outside this module can break it — the containment argument from the safe-abstractions page.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::MaybeUninit;
+use std::slice;
+
+struct Fixed<const N: usize> {
+    slots: [MaybeUninit<f64>; N],
+    len: usize,
+}
+
+impl<const N: usize> Fixed<N> {
+    fn new() -> Fixed<N> {
+        Fixed {
+            slots: [const { MaybeUninit::uninit() }; N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, value: f64) -> bool {
+        if self.len == N {
+            return false;
+        }
+        self.slots[self.len].write(value);
+        self.len += 1;
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        // SAFETY: the first `len` slots were written and are still
+        // initialized. len <= N keeps the range inside this one array, the
+        // elements are contiguous and aligned for f64, and MaybeUninit has
+        // the same layout as its contents. The returned borrow is tied to
+        // &self, so nothing can mutate or drop them while it lives.
+        unsafe { slice::from_raw_parts(self.slots.as_ptr().cast::<f64>(), self.len) }
+    }
+}
+
+impl<const N: usize> Drop for Fixed<N> {
+    fn drop(&mut self) {
+        // SAFETY: exactly the first `len` slots are initialized, so each is
+        // dropped once here. The wrappers themselves never drop anything.
+        unsafe {
+            std::ptr::drop_in_place(slice::from_raw_parts_mut(
+                self.slots.as_mut_ptr().cast::<f64>(),
+                self.len,
+            ));
+        }
+    }
+}
+
+fn main() {
+    let mut buffer: Fixed<3> = Fixed::new();
+    println!("{}", buffer.push(7.0));
+    println!("{}", buffer.push(21.5));
+    println!("{}", buffer.push(-3.0));
+    println!("{}", buffer.push(12.0));
+    println!("{:?}", buffer.as_slice());
+    let total: f64 = buffer.as_slice().iter().sum();
+    println!("len {} total {total}", buffer.len());
+}
+```
+
+3. Notes:
+   1. `push` contains **no `unsafe` at all**: indexing is bounds-checked and `write` is safe. The unchecked work is confined to the slice view and the destructor.
+   2. Writing before incrementing matters. If the order were reversed, a panic between the two would leave `len` counting a slot that was never initialized, and `as_slice` would read it.
+   3. For `N` equal to zero the loop-free `push` always returns `false`, and `as_slice` builds an empty slice from an aligned non-null pointer — which is legal, and is why the zero-capacity case needs no special branch.
+   4. With `f64` the destructor does nothing observable. Write it anyway: replace `f64` with `String` and omitting it leaks every element. That replacement is the worthwhile extension.
+
+4. Discussion and valid variants:
+   1. The invariant lives in two private fields, so the answer to "who could break it" is "code in this module" — a finite, readable set. A public `len` would make the answer "anyone", and `as_slice` would become unsound.
+   2. A `pop` returning `Option<f64>` is the natural next method: read the last live slot out, then decrement. Read before decrementing, for the same reason `push` writes before incrementing.
+   3. Valid alternatives: wrap the whole array in one `MaybeUninit<[f64; N]>` and convert to a slice of wrappers per operation; store a bitmask instead of a length if you need holes; or use `arrayvec`, which is this design already audited. What is not valid is tracking initialization by inspecting the bytes — no bit pattern means "empty".
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] say which wrapper calls are safe and which carry the initialization claim;
+- [ ] reserve array storage, write every element safely and assume once;
+- [ ] read a `ManuallyDrop` trace and place each destructor exactly;
+- [ ] predict which destructor `write` skips and repair the leak two ways;
+- [ ] distinguish a missing `unsafe` mark from a reference created too early;
+- [ ] find a leak that produces no diagnostic and choose between taking and dropping in place; and
+- [ ] build a fixed-capacity buffer whose invariant lives in private fields and whose destructor handles exactly the live prefix.
