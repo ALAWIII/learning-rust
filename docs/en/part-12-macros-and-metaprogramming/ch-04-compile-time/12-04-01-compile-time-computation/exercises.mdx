@@ -1,0 +1,723 @@
+---
+title: "Exercises: Compile-time Computation"
+description: Eight exercises on const contexts, predicting compile-time versus run-time failure, writing const functions, reading a counted const loop, diagnosing three const rejections, debugging a capacity check, building a compile-time table, and asserting the readings contract.
+page_id: 12.04.01 · exercises
+location: Part 12 · Macros and Metaprogramming → 4 · Compile-time
+tier: Advanced
+Prerequisites: 12.04.01 lesson — Compile-time Computation
+time: "~80 min"
+format: Code and prediction — every program is complete and single-file
+---
+
+# Exercises: Compile-time Computation
+
+Eight problems, rising difficulty: which positions are const contexts → predicting failure
+timing → writing a const function → reading a counted const loop → three const rejections →
+a capacity check that fails differently in each context → a compile-time table → the
+readings contract asserted as a whole.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given
+in `text` blocks; compare by eye. Fragments marked as not compiling are there to name a rule
+— read the rule before trying to run them. Where a value depends on the compilation target,
+the exercise says so; assert the relationship instead of the absolute value.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which positions force evaluation (comprehension)
+
+For each row, answer "const context" or "not a const context", and say what follows.
+
+| # | Position |
+| --- | --- |
+| 1 | The length in `[f64; 3]` |
+| 2 | The count in `[0.0; 4]` |
+| 3 | The initializer of a `const` item |
+| 4 | The initializer of a `static` item |
+| 5 | The argument in `FixedReadings<3>` |
+| 6 | The body of `const { ... }` |
+| 7 | The initializer of a `let` inside `main` |
+| 8 | An enum variant's explicit discriminant |
+
+Then answer: which of the eight guarantees that overflow is a compile error, and what does
+row 7 guarantee instead?
+
+:::details Hint
+
+Five kinds of position are const contexts. A `let` is not one of them, however constant its
+initializer looks.
+
+:::
+
+:::details Solution
+
+1. **Const context.** An array type's length.
+2. **Const context.** An array repeat expression's count.
+3. **Const context.** A constant's initializer.
+4. **Const context.** A static's initializer.
+5. **Const context.** A const generic argument.
+6. **Const context.** A `const` block.
+7. **Not a const context.** The expression may be folded, but that is not promised.
+8. **Const context.** An enum discriminant's initializer.
+
+Notes:
+
+1. Rows 1 to 6 and 8 guarantee compile-time evaluation, so overflow and out-of-bounds in them are compile errors in every profile.
+2. Row 7 guarantees nothing about timing. Constant expressions outside a const context *may* be evaluated at compile time; do not build a correctness argument on the compiler choosing to.
+3. If you need the guarantee at an expression position without declaring an item, row 6 is the tool.
+
+:::
+
+## Exercise 2 ★★ — When does it fail (prediction)
+
+For each row, say whether the result is a compile error, a run-time panic, a wrapped value,
+or a stated policy — and in which profile.
+
+| # | Code | Context |
+| --- | --- | --- |
+| 1 | `const A: u8 = 250 + 10;` | any profile |
+| 2 | `let a: u8 = 250 + 10;` | dev |
+| 3 | `let a: u8 = 250 + 10;` | release, checks off |
+| 4 | `let a = const { 250u8 + 10u8 };` | release, checks off |
+| 5 | `let a = 250u8.wrapping_add(10);` | any profile |
+| 6 | `let a = 250u8.checked_add(10);` | any profile |
+| 7 | `const B: f64 = [7.0, 21.5, -3.0][3];` | any profile |
+
+Then write a single-file program printing rows 5 and 6, and give its exact output.
+
+:::details Hint
+
+A const context always checks. Run-time arithmetic follows the profile's overflow-check
+setting. A named method states its own policy regardless of profile.
+
+:::
+
+:::details Solution
+
+Reasoning: the deciding question is whether the expression sits in a const context. If it
+does, the evaluator checks completely. If not, the profile decides — unless the method names
+a policy.
+
+| # | Result |
+| --- | --- |
+| 1 | Compile error — overflow in a const context |
+| 2 | Run-time panic — overflow checks are on in dev |
+| 3 | Wrapped value `4`, with a warning about the unconditional overflow |
+| 4 | Compile error — the `const` block is a const context, so the profile is irrelevant |
+| 5 | `4` — `wrapping_add` keeps the low bits, never panics |
+| 6 | `None` — `checked_add` reports overflow as a value |
+| 7 | Compile error — out-of-bounds in a const context |
+
+Code:
+
+```rust
+fn main() {
+    let a: u8 = 250;
+    let b: u8 = 10;
+    println!("wrapping {}", a.wrapping_add(b));
+    println!("checked {:?}", a.checked_add(b));
+}
+```
+
+Expected output:
+
+```text
+wrapping 4
+checked None
+```
+
+Notes:
+
+1. Row 4 is the point of the `const` block: it moves the guarantee to an expression position, so a release build cannot silently wrap.
+2. Rows 5 and 6 are contracts in every profile because the method names the policy. Prefer them over relying on a profile setting.
+3. Row 3's warning is the compiler noticing an unconditional overflow; the value is still the wrapped one when checks are off.
+
+:::
+
+## Exercise 3 ★★ — A const function (syntax)
+
+Write `const fn power(base: u32, exp: u32) -> u32` computing `base` raised to `exp` with a
+counted loop. Declare a constant from it and also call it at run time.
+
+Requirements: no trait methods, no `for`, no recursion needed. `power(x, 0)` must be `1`.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    println!("{K}");
+    println!("{}", power(3, 0));
+    println!("{}", power(5, 3));
+    println!("{}", power(2, 10));
+}
+```
+
+prints exactly:
+
+```text
+1024
+1
+125
+1024
+```
+
+where `K` is a constant computed as `power(2, 10)`.
+
+:::details Hint
+
+Start the accumulator at the multiplicative identity and loop while a counter is below the
+exponent. Both the accumulator and the counter are mutable locals, which a const body allows.
+
+:::
+
+:::details Solution
+
+Reasoning: exponentiation by repeated multiplication is a counted loop, which is exactly the
+shape a const body accepts. Starting at `1` makes the zero-exponent case fall out without a
+branch.
+
+Code:
+
+```rust
+const fn power(base: u32, exp: u32) -> u32 {
+    let mut result = 1;
+    let mut i = 0;
+    while i < exp {
+        result *= base;
+        i += 1;
+    }
+    result
+}
+
+const K: u32 = power(2, 10);
+
+fn main() {
+    println!("{K}");
+    println!("{}", power(3, 0));
+    println!("{}", power(5, 3));
+    println!("{}", power(2, 10));
+}
+```
+
+Notes:
+
+1. `K` is computed by the compiler; the three calls in `main` run the same body at run time. Identical results, because a const function outside a const context behaves as if not const.
+2. `result *= base` is a compound assignment, a listed constant-expression form. No trait method is involved because `u32`'s operators are built in.
+3. This is repeated multiplication, not fast exponentiation — `exp` multiplications. A logarithmic version is a valid variant; it needs the same forms plus a halving step.
+4. Overflow is a compile error for `K` and a profile-dependent event for the run-time calls. If a caller might pass a large exponent, take `checked_mul` at run time or document the bound.
+
+:::
+
+## Exercise 4 ★★★ — Read the counted loop (code reading)
+
+Predict the full output before running anything, and say what each function is allowed to do
+that a non-const function could not.
+
+```rust
+const fn digit_sum(mut n: u32) -> u32 {
+    let mut sum = 0;
+    while n > 0 {
+        sum += n % 10;
+        n /= 10;
+    }
+    sum
+}
+
+const fn label(sum: u32) -> &'static str {
+    match sum {
+        0 => "zero",
+        1..=10 => "small",
+        _ => "large",
+    }
+}
+
+const S: u32 = digit_sum(1234);
+
+fn main() {
+    println!("{S}");
+    println!("{}", label(S));
+    println!("{}", digit_sum(0));
+    println!("{}", label(digit_sum(999)));
+}
+```
+
+Follow-ups: why does the loop terminate for every input, and why is returning `&'static str`
+allowed here?
+
+:::details Hint
+
+Each iteration divides `n` by ten, so it strictly decreases toward zero. A string literal
+already has static storage.
+
+:::
+
+:::details Solution
+
+Reasoning: `digit_sum` peels decimal digits with remainder and division; `label` branches on
+the total with a `match`. Both use only listed constant-expression forms, and `S` is computed
+by the compiler.
+
+Expected output:
+
+```text
+10
+small
+0
+large
+```
+
+Notes:
+
+1. `1234` gives `1 + 2 + 3 + 4 = 10`, which falls in `1..=10`, so `small`. `999` gives `27`, so `large`. Zero gives `0`, so `zero` — and the loop body never runs.
+2. **Termination:** `n /= 10` strictly decreases a non-negative integer, so it reaches zero in finitely many steps. That matters doubly in a const context, where a non-terminating evaluation would be rejected rather than allowed to hang the build.
+3. **`&'static str` is allowed** because a string literal has static storage; returning one allocates nothing and needs no destructor. Returning an owned `String` would need allocation, which a const context cannot do.
+4. A mutable *parameter* (`mut n`) is a mutable binding, which the block form permits. Nothing about the function's signature stops it being const.
+
+:::
+
+## Exercise 5 ★★★ — Three const rejections (error diagnosis)
+
+Each fragment fails to compile. Name the rule, in prose, without inventing an error code,
+and give the repair.
+
+1. A non-const callee:
+
+```rust
+fn double(x: u32) -> u32 {
+    x * 2
+}
+
+const D: u32 = double(21);
+```
+
+2. A `for` loop in a const body:
+
+```rust
+const fn total(readings: &[f64; 3]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+```
+
+3. A computed array length:
+
+```rust
+struct Wider<const N: usize> {
+    values: [f64; N + 1],
+}
+```
+
+For each, say whether the restriction is about the callee, the expression form, or the
+generic-parameter rule.
+
+:::details Hint
+
+One is fixed by adding a keyword, one by changing the loop shape, one by changing where the
+extra capacity is recorded.
+
+:::
+
+:::details Solution
+
+1. **The callee.** A const context may only call const functions. Constant arguments are not enough. Repair — mark the function const:
+
+```rust
+const fn double(x: u32) -> u32 {
+    x * 2
+}
+
+const D: u32 = double(21);
+
+fn main() {
+    println!("{D}");
+}
+```
+
+2. **The expression form.** `for` is not a constant-expression form; it desugars through `IntoIterator`, whose methods are not const-callable. Repair — count with `while` and index:
+
+```rust
+const fn total(readings: &[f64; 3]) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < 3 {
+        sum += readings[i];
+        i += 1;
+    }
+    sum
+}
+
+const T: f64 = total(&[7.0, 21.5, -3.0]);
+
+fn main() {
+    println!("{T}");
+}
+```
+
+3. **The generic-parameter rule.** An array type length must be a single const generic parameter or an expression mentioning no generic parameters; `N + 1` is neither. Repair — carry the used length separately and size the storage by the parameter itself:
+
+```rust
+struct Wider<const N: usize> {
+    values: [f64; N],
+    len: usize,
+}
+
+impl<const N: usize> Wider<N> {
+    const fn new() -> Wider<N> {
+        Wider {
+            values: [0.0; N],
+            len: 0,
+        }
+    }
+}
+
+fn main() {
+    let w: Wider<4> = Wider::new();
+    println!("{}", w.values.len() == 4);
+    println!("{}", w.len);
+}
+```
+
+Notes:
+
+1. Expected outputs, in order: `42`, `25.5`, then `true` and `0`.
+2. Fragment 3's repair changes the design, not just the syntax: if you genuinely need `N + 1` slots, ask the caller for that capacity as the parameter. The unstable generic-const-expression feature is the other door, and it is not available.
+3. Fragment 2's repair is not a downgrade. Indexing a fixed array with a `usize` is a listed form, and the counted loop is the same algorithm.
+
+:::
+
+## Exercise 6 ★★★ — The capacity check that fails twice (debugging)
+
+This buffer has one defect. It behaves differently depending on where it is used.
+
+```rust
+struct Buffer<const N: usize> {
+    values: [u32; N],
+    len: usize,
+}
+
+impl<const N: usize> Buffer<N> {
+    const fn new() -> Buffer<N> {
+        Buffer {
+            values: [0; N],
+            len: 0,
+        }
+    }
+
+    const fn push(&mut self, value: u32) -> bool {
+        if self.len <= N {
+            self.values[self.len] = value;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+```
+
+1. Name the defect precisely.
+2. Say what happens when the third push into a `Buffer<2>` is evaluated **in a const context**, and what happens when it runs **at run time** in a release build.
+3. Give the repair, and the acceptance output for three pushes into a `Buffer<2>` followed by its length.
+
+Acceptance after repair — the three pushes report `true`, `true`, `false`, and the length is
+`2`.
+
+:::details Hint
+
+Valid indices are `0..N`. Ask which value of `len` the condition admits that indexing does
+not.
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. **The defect.** `self.len <= N` admits `len == N`, and then `self.values[self.len]` indexes one past the end. The guard must be `self.len < N`.
+2. **In a const context** the out-of-bounds index is a **compile error** — the evaluator refuses it, in every profile. **At run time** it is a bounds-check panic; overflow checks being off in release does not disable bounds checks.
+3. **The repair:**
+
+```rust
+struct Buffer<const N: usize> {
+    values: [u32; N],
+    len: usize,
+}
+
+impl<const N: usize> Buffer<N> {
+    const fn new() -> Buffer<N> {
+        Buffer {
+            values: [0; N],
+            len: 0,
+        }
+    }
+
+    const fn push(&mut self, value: u32) -> bool {
+        if self.len < N {
+            self.values[self.len] = value;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+const FULL: Buffer<2> = {
+    let mut b = Buffer::new();
+    b.push(7);
+    b.push(21);
+    b
+};
+
+fn main() {
+    let mut b: Buffer<2> = Buffer::new();
+    println!("{}", b.push(7));
+    println!("{}", b.push(21));
+    println!("{}", b.push(-3i32 as u32));
+    println!("{}", b.len);
+    println!("{}", FULL.len);
+}
+```
+
+Expected output:
+
+```text
+true
+true
+false
+2
+2
+```
+
+Notes:
+
+1. The same defect is a build failure in one context and a panic in the other. That is the checking asymmetry from the lesson, and it is an argument for exercising const code in a const context — the compiler proves the paths it evaluates.
+2. Bounds checks are **not** controlled by the overflow-check setting. Turning overflow checks off in release does not make out-of-bounds indexing wrap or go unchecked.
+3. Reporting failure as `false` rather than panicking is what lets the const initializer above stay valid: a full buffer is an ordinary outcome, not a broken invariant.
+4. Valid variants: return `Result<(), &'static str>` to name the reason; or expose a `capacity` associated constant so callers can check before pushing. What is not valid is leaving the guard as `<=` and relying on the caller.
+
+:::
+
+## Exercise 7 ★★★★ — A compile-time table (algorithmic)
+
+Write `const fn squares<const N: usize>() -> [u32; N]` returning the first `N` positive
+squares, and a `const fn` summing such a table.
+
+Requirements: no allocation, no trait methods, no `for`. The empty table must work and sum to
+`0`.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    println!("{TABLE:?}");
+    println!("{}", sum(&TABLE));
+    let empty: [u32; 0] = squares();
+    println!("{empty:?}");
+    println!("{}", sum(&empty));
+    println!("{}", squares::<3>()[2]);
+}
+```
+
+prints exactly:
+
+```text
+[1, 4, 9, 16, 25]
+55
+[]
+0
+9
+```
+
+where `TABLE` is a constant of type `[u32; 5]`.
+
+Then state one reason to generate a much larger table with a build script instead.
+
+:::details Hint
+
+Start from `[0; N]` — a repeat count may be a bare const parameter — then fill it with a
+counted loop. The index is `usize`; the value needs a cast.
+
+:::
+
+:::details Solution
+
+Reasoning: build a zeroed array of the requested length, then overwrite each slot with the
+square of its 1-based position. Summing is the same counted loop over the length parameter.
+
+Code:
+
+```rust
+const fn squares<const N: usize>() -> [u32; N] {
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        let n = (i + 1) as u32;
+        out[i] = n * n;
+        i += 1;
+    }
+    out
+}
+
+const fn sum<const N: usize>(values: &[u32; N]) -> u32 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < N {
+        total += values[i];
+        i += 1;
+    }
+    total
+}
+
+const TABLE: [u32; 5] = squares();
+
+fn main() {
+    println!("{TABLE:?}");
+    println!("{}", sum(&TABLE));
+    let empty: [u32; 0] = squares();
+    println!("{empty:?}");
+    println!("{}", sum(&empty));
+    println!("{}", squares::<3>()[2]);
+}
+```
+
+Notes:
+
+1. `[0; N]` is legal because the repeat count is a bare const parameter and `0` is `Copy`. With `N == 0` the loop body never runs, so the empty table needs no special case.
+2. `(i + 1) as u32` is a numeric cast, a listed constant-expression form. The index stays `usize`, as indexing requires.
+3. `squares::<3>()` supplies the const argument explicitly; the result is a temporary array, and indexing it at run time is ordinary Rust. The first five squares sum to `55`.
+4. **Why a build script for a large table:** const evaluation is bounded and costs compile time on every build that evaluates it. A build script computes once, writes the table as source, and the crate includes it — the right tool when the table is large or depends on external data.
+5. Valid variants: return the table plus its sum as a tuple; make the sum a separate constant so callers need not recompute it; or take the exponent as a second const parameter. What is not valid is `.iter().map(...).collect()` — every one of those is a trait method.
+
+:::
+
+## Exercise 8 ★★★★ — The readings contract at compile time (integrated, open-ended)
+
+Build the const-capable readings API and prove the contract with one whole-output comparison.
+
+Requirements:
+
+1. `const fn total<const N: usize>(readings: &[f64; N]) -> f64` and `const fn mean<const N: usize>(readings: &[f64; N]) -> Option<f64>`, with `mean` returning `None` for an empty table.
+2. Constants for the canonical datum's total and mean.
+3. A run-time `fn runtime_total(readings: &[f64]) -> f64` taking a slice, kept for dynamic data.
+4. The program below prints exactly the six lines given.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    println!("{TOTAL}");
+    println!("{MEAN:?}");
+    println!("{}", total(&SUBSET));
+    println!("agree {}", TOTAL == runtime_total(&READINGS));
+    println!("{:?}", mean(&EMPTY));
+    println!("{}", runtime_total(&READINGS));
+}
+```
+
+prints exactly:
+
+```text
+25.5
+Some(8.5)
+28.5
+agree true
+None
+25.5
+```
+
+Then decide, and justify in one or two sentences each:
+
+1. Why the const function takes `&[f64; N]` while the run-time one takes `&[f64]`, and when the narrower parameter is worth it.
+2. Why the two implementations use different loop forms.
+3. What you gain by hoisting the sum into a constant even if the run-time cost were negligible.
+
+:::details Hint
+
+The const parameter is usable directly as the loop bound. `Some` and `None` are variant
+constructors, which count as const functions.
+
+:::
+
+:::details Solution
+
+Reasoning: the const-capable pair takes the length in the type so no method call is needed to
+find it; the run-time function keeps the slice parameter that serves arrays, vectors and
+sub-slices. Both compute the same sum, and the constant is checked completely by the
+evaluator.
+
+Code:
+
+```rust
+const READINGS: [f64; 3] = [7.0, 21.5, -3.0];
+const SUBSET: [f64; 2] = [7.0, 21.5];
+const EMPTY: [f64; 0] = [];
+
+const fn total<const N: usize>(readings: &[f64; N]) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < N {
+        sum += readings[i];
+        i += 1;
+    }
+    sum
+}
+
+const fn mean<const N: usize>(readings: &[f64; N]) -> Option<f64> {
+    if N == 0 {
+        None
+    } else {
+        Some(total(readings) / N as f64)
+    }
+}
+
+const TOTAL: f64 = total(&READINGS);
+const MEAN: Option<f64> = mean(&READINGS);
+
+fn runtime_total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    println!("{TOTAL}");
+    println!("{MEAN:?}");
+    println!("{}", total(&SUBSET));
+    println!("agree {}", TOTAL == runtime_total(&READINGS));
+    println!("{:?}", mean(&EMPTY));
+    println!("{}", runtime_total(&READINGS));
+}
+```
+
+Notes:
+
+1. **Why two parameter shapes.** A const context cannot call `<[T]>::len` as a trait-free operation it is guaranteed to have, so the length must come from the type; the slice parameter is the better public API for run-time data because one signature serves every contiguous source. The narrower parameter is worth it exactly when you need the value at compile time — and you keep the wider one for everything else.
+2. **Why two loop forms.** `for` desugars through `IntoIterator`, whose methods are not const-callable, so the const version counts with `while` and indexes. The run-time version has no such restriction and reads more directly. Same algorithm, different available forms.
+3. **What hoisting buys.** A proof. In a const context, overflow and out-of-bounds are compile errors in every profile, so the canonical total is verified by the build rather than hoped for at run time. The saved cycles are a bonus.
+4. Valid variants: add a `const fn` returning both total and mean as a tuple; keep the mean as a run-time-only function if no constant needs it; or add a `const fn` that validates the datum's length with a compile-time assertion. What is not valid is asserting a target-dependent value, or calling a trait method inside either const body.
+5. The canonical contract is untouched: the datum, sum `25.5`, mean `8.5`, two-element subset `28.5`, and `None` for an empty table. `Display` renders the empty sum as `0`; `Debug` keeps the trailing `.0` inside `Some`.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the five const contexts and distinguish them from constant expressions;
+- [ ] write a `const fn` with mutable locals, a counted loop, branches and nested const calls;
+- [ ] explain why `for`, trait methods and capturing closures are unavailable in a const body;
+- [ ] predict which arithmetic and indexing failures are compile errors and which are profile-dependent;
+- [ ] choose between a `const` item, a `static` item and a `const` block;
+- [ ] use a const generic parameter to size a field and bound a loop, and state the computed-length restriction;
+- [ ] diagnose a non-const callee, a `for` loop in a const body and a computed array length;
+- [ ] build a compile-time table and say when a build script is the better tool; and
+- [ ] hoist the readings sum and mean into constants while keeping the run-time slice API and every printed value.

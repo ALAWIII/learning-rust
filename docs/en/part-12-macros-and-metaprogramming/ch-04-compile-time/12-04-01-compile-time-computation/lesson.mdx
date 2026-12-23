@@ -1,0 +1,793 @@
+---
+title: Compile-time Computation
+description: const fn and what its body may do, const contexts versus constant expressions, const items and const blocks, compile-time failure as a compile error, const generics beyond array lengths, and the limits that are not promises.
+page_id: 12.04.01
+location: Part 12 · Macros and Metaprogramming → 4 · Compile-time
+tier: Advanced
+Prerequisites: "12.03.01 — Build Scripts and cfg"
+time: "~55 min lesson + ~80 min exercises"
+format: Code and traces — you predict which computation happens at compile time, then run it
+---
+
+# Compile-time Computation
+
+The last three pages moved work to compile time by generating **code**. This page moves work
+to compile time by computing **values**. A `const fn` is an ordinary function with one extra
+permission: the compiler may run it while compiling, and the result becomes a number in the
+binary rather than a loop that runs on your user's machine.
+
+Two promises make this worth learning. A value computed in a const context is checked
+completely — overflow and out-of-bounds are compile errors there, in **every** profile,
+including the optimized one where the same arithmetic at run time would silently wrap. And
+the computation costs nothing at run time, because it already happened.
+
+One restriction shapes everything else: a const context may only use expression forms the
+evaluator understands. That excludes trait method calls, which is why the `const fn` you
+write looks like Rust from before iterators — `while` instead of `for`, indexing instead of
+`.iter().sum()`. This page is precise about where that line falls.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Name the const contexts and distinguish a const context from a constant expression.
+2. Write a `const fn` using the forms the evaluator accepts, and explain why `for` and trait methods are unavailable.
+3. Choose between a `const` item, a `static` item and a `const` block.
+4. Predict which arithmetic failures are compile errors and which are run-time events.
+5. Use a const generic parameter beyond an array length, and state the restriction on computed lengths.
+6. Separate what const evaluation guarantees from what it merely happens to do.
+
+:::note What you will run
+
+Every program on this page is complete and single-file. Type it into your own project and
+run it with `cargo run` — the only command reminder on this page. Nothing here uses
+`unsafe`. Several fragments are labelled as **not compiling**; they name a rule and are not
+followed by corrected twins. Where a value depends on the compilation target rather than the
+language, the page says so at that line.
+
+:::
+
+## 1. Why compute at compile time
+
+The readings datum has been summed at run time since Part 02. That was correct: the sum
+depends on data, and data arrives at run time. But the *canonical* datum is a constant, and
+so is its sum. Recomputing it on every call is work with a known answer.
+
+**`src/main.rs`** — Program A
+
+```rust
+const READINGS: [f64; 3] = [7.0, 21.5, -3.0];
+
+const fn total(readings: &[f64; 3]) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < 3 {
+        sum += readings[i];
+        i += 1;
+    }
+    sum
+}
+
+const TOTAL: f64 = total(&READINGS);
+
+fn main() {
+    println!("compile time {TOTAL}");
+    println!("run time {}", total(&READINGS));
+    println!("same {}", TOTAL == total(&READINGS));
+}
+```
+
+Expected output:
+
+```text
+compile time 25.5
+run time 25.5
+same true
+```
+
+One function, two evaluation times. `TOTAL` is computed by the compiler; the second call
+runs the same body on your machine. They agree because a `const fn` called outside a const
+context behaves **exactly** as if it were not `const` — that is a language rule, not an
+optimization you have to hope for.
+
+Three things this buys, and one it does not:
+
+| # | Gain | Why |
+| --- | --- | --- |
+| 1 | No run-time cost for a known answer | The value is in the binary, not computed |
+| 2 | Complete checking of that computation | Overflow and out-of-bounds are compile errors in a const context |
+| 3 | Values usable where the language demands constants | Array lengths, const generic arguments, discriminants |
+| 4 | Not a general speed lever | Work whose inputs arrive at run time still happens at run time |
+
+In C you would reach for a preprocessor macro or a `constexpr` in C++; in Python you would
+compute at import time and hope nobody mutates it. Rust's version is checked by the same
+type system and the same arithmetic rules as the rest of the language, and the result is
+immutable by construction.
+
+The hardcoded `3` in Program A is a ceiling, exactly as the fixed array was a ceiling before
+`Vec`. Section 6 removes it with a const generic parameter.
+
+## 2. Mental model: contexts and expressions
+
+Two different questions, and confusing them is the most common source of surprise.
+
+A **const context** is a position whose expression *must* be evaluated at compile time.
+There are five:
+
+| # | Const context |
+| --- | --- |
+| 1 | An array type's length |
+| 2 | An array repeat expression's count |
+| 3 | The initializer of a constant, a static, or an enum discriminant |
+| 4 | A const generic argument |
+| 5 | A `const` block |
+
+A **constant expression** is a form the evaluator accepts. The Reference lists them; this
+table groups them:
+
+| # | Group | Forms |
+| --- | --- | --- |
+| 1 | Values | Literals, const parameters, paths to functions and constants |
+| 2 | Aggregates | Tuples, arrays, struct expressions, field access, grouping |
+| 3 | Blocks | `let` including mutable bindings, assignment, compound assignment, expression statements |
+| 4 | Access | Array and slice indexing with a `usize` index, ranges, dereferences, borrows |
+| 5 | Operators | Built-in arithmetic, comparison, logical and lazy-boolean operators on integers, floats, `bool` and `char`; casts except pointer-to-address and function-pointer-to-address |
+| 6 | Control flow | `loop`, `while`, `if`, `match` |
+| 7 | Calls | Const functions and const methods, including tuple-struct and tuple-variant constructors |
+| 8 | Closures | Only closures that capture nothing |
+
+Two hard rules sit over the whole list. No destructor may run during evaluation. And a
+recursive constant — one whose initializer refers to itself — is rejected.
+
+Now the gaps, which are what you will actually hit:
+
+| # | Not available | Why |
+| --- | --- | --- |
+| 1 | `for` loops | Not a listed form; `for` desugars through `IntoIterator`, whose methods are not const |
+| 2 | Any trait method call | Const traits do not exist on stable; `.iter()`, `.sum()`, `Default::default()` are all out |
+| 3 | Operators on a generic bounded type | `T: Add` resolves to a trait method, which is the previous row |
+| 4 | Capturing closures | Only non-capturing closures are constant expressions |
+| 5 | `async` anything | A const function may not be `async` |
+
+Rows 1 to 3 are one fact wearing three hats: **anything that desugars into a trait call is
+out of reach**. That is why the const code on this page indexes arrays and counts with
+`while`. It is not a style preference; it is the current boundary.
+
+:::important Outside a const context, evaluation is permitted but not promised
+
+The Reference is explicit: expressions in const contexts are *always* evaluated at compile
+time; outside them, constant expressions *may* be but are not guaranteed to be. So
+`let x = 2 + 3;` may or may not be folded — do not build a correctness argument on the
+compiler choosing to fold it. If you need the guarantee, write a const context.
+
+:::
+
+## 3. `const fn`: what the body may do
+
+A const function's body may only use constant expressions, and its parameter and return
+types must be compatible with a const context. Within that, it is surprisingly ordinary:
+mutable locals, loops, branches and nested const calls all work.
+
+**`src/main.rs`** — Program B
+
+```rust
+const fn square(x: u32) -> u32 {
+    x * x
+}
+
+const fn sum_of_squares(limit: u32) -> u32 {
+    let mut total = 0;
+    let mut i = 1;
+    while i <= limit {
+        total += square(i);
+        i += 1;
+    }
+    total
+}
+
+const fn classify(total: u32) -> &'static str {
+    match total {
+        0 => "empty",
+        1..=1000 => "small",
+        _ => "large",
+    }
+}
+
+const SQUARES_100: u32 = sum_of_squares(100);
+
+fn main() {
+    println!("{SQUARES_100}");
+    println!("{}", classify(SQUARES_100));
+    println!("{}", sum_of_squares(10));
+    println!("{}", classify(sum_of_squares(10)));
+}
+```
+
+Expected output:
+
+```text
+338350
+large
+385
+small
+```
+
+Four capabilities on display, all from the table in §2:
+
+1. **Mutable locals and compound assignment.** `let mut total` and `total += ...` are listed forms. A const function is not a functional-programming exercise.
+2. **`while` with a counter.** The loop form the evaluator accepts. The bound comes from a parameter, so the same body serves any limit.
+3. **Calling another const function.** `square(i)` is a const call inside a const body — composition works.
+4. **`match` with range patterns.** Branching is a listed form, and a string literal is a `&'static str`, so returning one needs no allocation.
+
+The sum of squares to 100 is `338350`, computed by the compiler. The same function called
+with 10 computes `385` at run time. Nothing about the function changed.
+
+What a const function may **not** do is worth stating as a checklist, because the error
+messages point at the symptom rather than the rule:
+
+| # | Restriction | Consequence |
+| --- | --- | --- |
+| 1 | Body limited to constant expressions | No trait methods, no `for`, no I/O |
+| 2 | May not be `async` | Const and async do not combine |
+| 3 | Parameter and return types must be const-compatible | Types whose construction or destruction needs run-time work are out |
+| 4 | No destructor may run during evaluation | Build fixed-size data, not heap-owning collections |
+
+Row 4 is the practical reason the examples on this page use arrays. A growable collection
+needs allocation and eventual destruction; a const context has neither.
+
+## 4. `const` items, `static` items, and `const` blocks
+
+Three spellings, three meanings. The distinction is *value versus place versus position*.
+
+**`src/main.rs`** — Program C
+
+```rust
+const LIMIT: u32 = 100;
+static LABEL: &str = "readings";
+
+fn main() {
+    println!("{LIMIT} {LABEL}");
+    const LOCAL: u32 = LIMIT * 2;
+    println!("{LOCAL}");
+    let block = const { LIMIT + 1 };
+    println!("{block}");
+    let runtime = LIMIT + 1;
+    println!("{runtime}");
+    println!("same {}", block == runtime);
+}
+```
+
+Expected output:
+
+```text
+100 readings
+200
+101
+101
+same true
+```
+
+| # | Form | What it names | Address | Where allowed |
+| --- | --- | --- | --- | --- |
+| 1 | `const NAME: T = ...;` | A value | No promised single address | Any scope where items are allowed |
+| 2 | `static NAME: T = ...;` | A place | One fixed address for the whole program | Any scope where items are allowed |
+| 3 | `const { ... }` | Nothing — it is an expression | Not applicable | Wherever an expression is allowed |
+
+A `const` is a name for a value. Each use produces that value; there is no one location you
+can point at and call "the constant". A `static` is a name for storage: it exists once, at
+one address, for the whole run, and borrowing it gives a `'static` reference. Both
+initializers are const contexts, so both are fully checked.
+
+The `const` block is the odd one out and the most useful addition. It is an **expression**
+that forces compile-time evaluation wherever you write it — no item declaration, no name.
+That is how you get the compile-time guarantee for one computation inside a function without
+hoisting it to module scope.
+
+Two consequences worth knowing:
+
+1. **A `const` item's type is required.** There is no inference across an item boundary; the annotation is part of the contract.
+2. **Mutable statics need `unsafe` to access**, which is why they belong to the unsafe Part and appear nowhere here. A shared static is safe to read; interior mutability through a static is a synchronization question, not a compile-time one.
+
+## 5. Compile-time failure is a compile error
+
+This is the section that changes how you write constants. In a const context, the evaluator
+does not tolerate the failures a run-time computation would tolerate.
+
+The Reference states it directly: behaviours such as out-of-bounds indexing or overflow are
+**compiler errors** if the value must be evaluated at compile time. Otherwise they are
+warnings, and will likely panic at run time.
+
+Three rejections, each naming a different rule.
+
+**`src/main.rs`** — rejected fragment 1, overflow in a const context
+
+```rust
+const TOO_BIG: u8 = 250 + 10;
+```
+
+The addition exceeds `u8`. Trimmed diagnostic — paraphrased and flagged; the wording is
+current compiler behaviour, not a promise:
+
+```sh
+error: evaluation of constant value failed: attempt to compute an addition which would overflow
+```
+
+**`src/main.rs`** — rejected fragment 2, out-of-bounds in a const context
+
+```rust
+const READINGS: [f64; 3] = [7.0, 21.5, -3.0];
+const BAD: f64 = READINGS[3];
+```
+
+Index 3 does not exist in a three-element array. The evaluator reports the out-of-bounds
+access while compiling, not while running.
+
+**`src/main.rs`** — rejected fragment 3, a non-const call in a const context
+
+```rust
+fn runtime_total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+const TOTAL: f64 = runtime_total(&[7.0, 21.5, -3.0]);
+```
+
+`runtime_total` is not a const function, so the evaluator cannot call it. Note that the
+arguments being constant is not enough — the *callee* must be const too.
+
+Now the contrast that makes the rule matter. The same arithmetic at run time depends on the
+profile: overflow checks are on in dev and test, off in release by default. So the wrapping
+behaviour is available explicitly, in every profile:
+
+**`src/main.rs`** — Program D
+
+```rust
+fn main() {
+    let a: u8 = 250;
+    let b: u8 = 10;
+    println!("wrapping {}", a.wrapping_add(b));
+    println!("checked {:?}", a.checked_add(b));
+    println!("saturating {}", a.saturating_add(b));
+}
+```
+
+Expected output:
+
+```text
+wrapping 4
+checked None
+saturating 255
+```
+
+All three lines are contracts in every profile, because each method names its own overflow
+policy. What you cannot do is rely on the *profile* to decide: a `const` context always
+checks, and a release build's run-time arithmetic does not.
+
+:::important The checking asymmetry is the feature
+
+Moving a computation into a const context upgrades its failures from "maybe a panic, maybe
+a silent wrap" to "the build stops". That is a reason to hoist a computation into a constant
+even when the run-time cost is irrelevant: you are buying a proof, not a speedup.
+
+:::
+
+A `const` block extends that proof to any expression. `const { 250u8 + 10u8 }` fails to
+compile for the same reason fragment 1 does — the block is a const context, so the addition
+is checked, in release too.
+
+## 6. Const generics beyond array lengths
+
+A const generic parameter takes a constant *value* rather than a type. You have used one
+since arrays: `[f64; N]`. The parameter is not limited to that position — it can size a
+struct's field, bound a loop, and drive an entire fixed-capacity collection with no
+allocation.
+
+**`src/main.rs`** — Program E
+
+```rust
+struct FixedReadings<const N: usize> {
+    values: [f64; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedReadings<N> {
+    const fn new() -> FixedReadings<N> {
+        FixedReadings {
+            values: [0.0; N],
+            len: 0,
+        }
+    }
+
+    const fn push(&mut self, value: f64) -> bool {
+        if self.len < N {
+            self.values[self.len] = value;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    const fn total(&self) -> f64 {
+        let mut sum = 0.0;
+        let mut i = 0;
+        while i < self.len {
+            sum += self.values[i];
+            i += 1;
+        }
+        sum
+    }
+
+    const fn is_full(&self) -> bool {
+        self.len == N
+    }
+}
+
+const CANONICAL: FixedReadings<3> = {
+    let mut readings = FixedReadings::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    readings
+};
+
+fn main() {
+    println!("{}", CANONICAL.total());
+    println!("{}", CANONICAL.is_full());
+    let mut small: FixedReadings<2> = FixedReadings::new();
+    println!("{}", small.push(7.0));
+    println!("{}", small.push(21.5));
+    println!("{}", small.push(-3.0));
+    println!("{}", small.total());
+}
+```
+
+Expected output:
+
+```text
+25.5
+true
+true
+true
+false
+28.5
+```
+
+Five details make this work, and each is a rule from §2 or §3:
+
+1. **`[0.0; N]` is legal** because an array repeat count may be a single const generic parameter. The value is `Copy`, as a repeat expression requires.
+2. **`&mut self` in a const function is allowed.** Mutable references in const contexts are stable; the borrow here is of a local inside the const context, which is the permitted case.
+3. **`push` reports failure as a value**, not a panic. In a const context a panic would be a compile error; returning `false` lets the caller decide, which is the recoverability axis applied at compile time.
+4. **The whole `CANONICAL` value is built by the compiler** — a block with mutable bindings and method calls, all const. No allocation, no run-time construction.
+5. **`FixedReadings<2>` rejects the third push** and keeps the first two, so its total is the two-element subset's `28.5`.
+
+The parameter types are restricted: a const parameter may be an integer, `char` or `bool`.
+A struct value cannot be a const argument on stable.
+
+And there is a restriction on *computed* lengths that catches everyone once. An array type
+length, an array repeat count, and a const generic argument must each be either a single
+const generic parameter or an expression that mentions no generic parameters at all.
+
+**`src/main.rs`** — rejected fragment 4, a computed length
+
+```rust
+struct Wider<const N: usize> {
+    values: [f64; N + 1],
+}
+```
+
+`N + 1` mentions a generic parameter and is not a bare parameter, so it is rejected. This is
+the restriction that makes "one more slot than `N`" a design problem rather than a
+one-character edit — and the reason the unstable feature for generic const expressions
+exists.
+
+## 7. The readings sum at compile time
+
+The upgrade. The run-time function stays; a const-capable one joins it.
+
+| # | Before | After | What changes |
+| --- | --- | --- | --- |
+| 1 | `total(readings: &[f64])` | `const fn total<const N: usize>(readings: &[f64; N])` | Callable in a const context |
+| 2 | Sum computed on each call | `const TOTAL` computed once by the compiler | The value is in the binary |
+| 3 | `mean` returns `Option<f64>` | `const fn mean` returning the same | Same contract, const-capable |
+| 4 | `for value in readings` | `while i < N` with indexing | `for` is not a constant-expression form |
+| 5 | Canonical values `25.5` and `8.5` | Unchanged | Contracts preserved byte-for-byte |
+| 6 | Slice parameter accepts any length | Array parameter fixes the length in the type | The cost of const-capability |
+
+Row 6 deserves honesty. The slice parameter is the better API for run-time data — one
+signature serving arrays, vectors and sub-slices. The array parameter is *narrower*, and
+that is the price of letting the compiler know the length without calling a method. Keep
+both: the const one for constants, the slice one for everything else.
+
+**`src/main.rs`** — Program F
+
+```rust
+const READINGS: [f64; 3] = [7.0, 21.5, -3.0];
+
+const fn total<const N: usize>(readings: &[f64; N]) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < N {
+        sum += readings[i];
+        i += 1;
+    }
+    sum
+}
+
+const fn mean<const N: usize>(readings: &[f64; N]) -> Option<f64> {
+    if N == 0 {
+        None
+    } else {
+        Some(total(readings) / N as f64)
+    }
+}
+
+const TOTAL: f64 = total(&READINGS);
+const MEAN: Option<f64> = mean(&READINGS);
+
+fn runtime_total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    println!("{TOTAL}");
+    println!("{MEAN:?}");
+    println!("agree {}", TOTAL == runtime_total(&READINGS));
+    let empty: [f64; 0] = [];
+    println!("{:?}", mean(&empty));
+    println!("{}", total(&empty));
+}
+```
+
+Expected output:
+
+```text
+25.5
+Some(8.5)
+agree true
+None
+0
+```
+
+Four points:
+
+1. **`N` replaces the hardcoded length.** The const parameter is usable directly as the loop bound, because a const parameter is itself a constant expression.
+2. **`Option` construction is const.** `Some` and `None` are enum variant constructors, which the Reference counts among const functions. So the absence-versus-failure contract survives into compile time unchanged.
+3. **`N as f64` is a permitted cast.** Numeric casts are constant expressions; the excluded casts are pointer-to-address and function-pointer-to-address.
+4. **The two implementations agree**, and the last line prints `0` because an empty sum is the additive identity — `Display` renders `0.0` as `0`.
+
+The `for` loop in `runtime_total` and the `while` loop in `total` are the same algorithm. The
+difference is not taste: one runs where trait methods are available, the other where they
+are not.
+
+## 8. Limits, and what is not promised
+
+Const evaluation is an interpreter inside the compiler, and it has boundaries. Sorting them
+into rules and non-rules is the last skill on this page.
+
+| # | Statement | Status |
+| --- | --- | --- |
+| 1 | A const context is always evaluated at compile time | Language rule |
+| 2 | Overflow and out-of-bounds in a const context are compile errors | Language rule |
+| 3 | A const function called outside a const context behaves as if not `const` | Language rule |
+| 4 | Evaluation happens in the **target** environment, not the host's | Language rule |
+| 5 | The evaluator bounds how much work one constant may do | A limit exists; its value is an implementation detail |
+| 6 | Whether a constant expression outside a const context gets folded | Not promised |
+| 7 | How much compile time a large constant costs | Not promised; measure if it matters |
+
+Row 4 is the one to remember when cross-compiling. A constant computed from `usize` reflects
+the *target's* pointer width, not the machine running the compiler.
+
+**`src/main.rs`** — Program G
+
+```rust
+const POINTER_BITS: u32 = usize::BITS;
+const POINTER_BYTES: usize = POINTER_BITS as usize / 8;
+
+fn main() {
+    println!("pointer bits {POINTER_BITS}");
+    println!("pointer bytes {POINTER_BYTES}");
+    println!("consistent {}", POINTER_BYTES * 8 == POINTER_BITS as usize);
+}
+```
+
+Expected output on a 64-bit target — the first two lines are **target-dependent
+observations**, the third is a contract on every target:
+
+```text
+pointer bits 64
+pointer bytes 8
+consistent true
+```
+
+Row 5 is a limit, not a number to design against. A constant that requires an enormous
+amount of interpretation will be rejected rather than allowed to hang the build. Do not
+treat the threshold as a budget; if a table is large enough to worry about, generate it with
+a build script instead, which is the previous page's tool for exactly that job.
+
+:::warning The unstable doors are named, never written
+
+Three features would widen this page and are **not** stable: constant trait implementations
+(`const_trait_impl`), which would let a bounded generic type use its operators and let `for`
+work; non-primitive const parameter types (`adt_const_params`); and computed const generic
+expressions (`generic_const_exprs`), which would make `[f64; N + 1]` legal. They are named so
+you recognise them in other people's code and in error messages. Nothing on this page uses
+them, and no feature attribute appears anywhere in this Part.
+
+:::
+
+## 9. Engineering notes
+
+**Hoist a computation to buy a proof, not just speed.** A `const` context checks overflow
+and bounds in every profile. If a value is derivable at compile time, making it a constant
+turns a class of run-time failure into a build failure.
+
+**Keep a run-time twin when the API needs it.** The slice-taking function is the better
+public API for dynamic data. The array-taking const function is the better tool for
+constants. Two small functions beat one compromised signature.
+
+**Count with `while`, index with `usize`.** Until const traits exist, that is the loop shape
+that compiles. Write it once, clearly, and do not apologize for it — the constraint is the
+language's, not yours.
+
+**Report failure as a value inside const code.** A panic in a const context stops the build.
+That is sometimes exactly what you want for an invariant, and sometimes wrong for an
+ordinary "the buffer is full". `push` returning `bool` lets the caller choose.
+
+**Prefer a const block over hoisting for one-off proofs.** `const { ... }` gives the
+guarantee at the expression, without adding a module-level name nobody else needs.
+
+**Use `const` for values and `static` for places.** If you need one address, a `'static`
+borrow, or identity, you want a static. Otherwise a constant is simpler and has no
+initialization-order questions.
+
+**Generate large tables with a build script instead.** Const evaluation is bounded and
+costs compile time. A build script computes once, writes a file, and the crate includes it —
+the division of labour the previous page established.
+
+**Do not assert target-dependent constants in tests.** Assert the relationship, as Program
+G does, or supply the expected value per target.
+
+## 10. Common misconceptions
+
+:::warning A const fn always runs at compile time
+
+It runs at compile time when called **from a const context**. Called anywhere else it is an
+ordinary function call, with ordinary run-time cost. The `const` keyword grants permission;
+the context decides.
+
+:::
+
+:::warning You can use for loops and iterator methods in a const fn
+
+`for` desugars through `IntoIterator`, and trait methods are not const-callable on stable.
+Neither is `.iter().sum()`, `Default::default()`, nor `+` on a generic type bounded by `Add`.
+Use `while` and indexing.
+
+:::
+
+:::warning Overflow in a constant is just a warning, like at run time
+
+In a const context it is a **compile error**, in every profile. The profile-dependent
+behaviour belongs to run-time arithmetic only. That asymmetry is the reason to hoist.
+
+:::
+
+:::warning A const item is a memory location you can take the address of
+
+A `const` names a value; each use produces the value, with no promised single address. A
+`static` names one place with a fixed address for the whole program. If you need identity or
+a `'static` borrow, you want the static.
+
+:::
+
+:::warning `[T; N + 1]` is a small extension of `[T; N]`
+
+An array length or const generic argument must be a single const parameter or mention no
+generic parameters. `N + 1` is neither, so it is rejected. The feature that would allow it is
+unstable.
+
+:::
+
+:::warning Const evaluation uses the machine running the compiler
+
+It uses the **target**. A constant derived from `usize` reflects the target's pointer width,
+which differs from the host's whenever you cross-compile. Assert relationships, not absolute
+widths.
+
+:::
+
+## 11. Summary
+
+- A const context is a position that must be evaluated at compile time: array type lengths, array repeat counts, initializers of constants, statics and discriminants, const generic arguments, and `const` blocks.
+- A constant expression is a form the evaluator accepts. Blocks with mutable locals, assignment, `while`, `loop`, `if`, `match`, indexing, numeric casts, non-capturing closures and const calls are in; trait methods, `for`, capturing closures and `async` are out.
+- No destructor may run during evaluation, which is why const code builds fixed-size data rather than heap-owning collections.
+- A `const fn` called outside a const context behaves exactly as if not `const`. Outside a const context, folding is permitted but not promised.
+- Overflow and out-of-bounds in a const context are compile errors in every profile. That checking asymmetry is a reason to hoist a computation even when speed is irrelevant.
+- `const` names a value with no promised address; `static` names one place for the whole program; a `const` block forces compile-time evaluation at an expression position.
+- A const generic parameter may be an integer, `char` or `bool`, and can size fields and bound loops. An array length or const generic argument must be a bare const parameter or reference no generics.
+- Evaluation happens in the target environment. The evaluator's work limit exists but its value is an implementation detail; large tables belong in a build script.
+- The readings sum `25.5` and mean `8.5` are now compile-time constants, and the run-time slice function stays for dynamic data.
+
+### Self-check
+
+A `const fn` is called from `main` with run-time arguments. When does it execute, and what
+does the `const` keyword buy at that call?
+
+:::details Solution
+
+1. At run time, as an ordinary call.
+2. Nothing at that call site — the keyword grants permission to call it from a const context, and the context decides when evaluation happens.
+3. Its behaviour is identical to the same function without `const`, which is a language rule rather than an optimization.
+
+:::
+
+Why does `while i < N { ... }` compile in a const function when `for v in readings { ... }`
+does not?
+
+:::details Solution
+
+1. `while` is a listed constant-expression form; `for` is not.
+2. `for` desugars through `IntoIterator` and `Iterator::next`, which are trait methods and not const-callable on stable.
+3. Indexing an array with a `usize` is a listed form, so the counted loop needs no trait.
+
+:::
+
+`const A: u8 = 250 + 10;` and `let a: u8 = 250 + 10;` in a release build. What happens to
+each?
+
+:::details Solution
+
+1. The constant is a compile error: overflow in a const context is rejected in every profile.
+2. The run-time addition is not checked by default in release, so it wraps — and the compiler may warn about the unconditional overflow.
+3. Use `wrapping_add`, `checked_add` or `saturating_add` when you want a stated policy rather than a profile-dependent one.
+
+:::
+
+You need one address for a configuration value, borrowable for the whole program. `const` or
+`static`?
+
+:::details Solution
+
+1. `static`. It names one place with a fixed address for the whole run, and borrowing it yields a `'static` reference.
+2. A `const` names a value; each use produces the value, with no promised single address.
+3. Both initializers are const contexts, so both are fully checked.
+
+:::
+
+Why is `struct Wider<const N: usize> { values: [f64; N + 1] }` rejected?
+
+:::details Solution
+
+1. An array type length must be either a single const generic parameter or an expression referencing no generic parameters.
+2. `N + 1` mentions a generic parameter and is not a bare parameter, so it satisfies neither branch.
+3. The unstable feature for generic const expressions would allow it; on stable, carry the extra capacity as a separate parameter or a runtime length field.
+
+:::
+
+A constant computes `usize::BITS`. You build on a 64-bit host for a 32-bit target. What value
+does the constant hold, and what should a test assert?
+
+:::details Solution
+
+1. 32 — evaluation happens in the target environment, not the host's.
+2. Assert a relationship that holds on every target, such as bytes times eight equalling bits.
+3. Asserting the absolute width makes the test host-dependent, which is the same class of mistake as asserting a build path.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Reference: Constant evaluation](https://doc.rust-lang.org/reference/const_eval.html) — the primary source: the constant-expression list, the five const contexts, the outer-generic-parameter restriction, the compile-error rule for overflow and out-of-bounds, and the const-function restrictions.
+- [The Reference: Conditional compilation](https://doc.rust-lang.org/reference/conditional-compilation.html) — the neighbouring mechanism, for code that should not exist rather than values computed ahead of time.
+- [The Cargo Book: Build Scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) — the tool for tables too large for the evaluator, and for facts that depend on the filesystem.
+- [std: env!](https://doc.rust-lang.org/std/macro.env.html) — reading a build-time value as a constant, the bridge between the two halves of this Part.
+- [std: compile_error!](https://doc.rust-lang.org/std/macro.compile_error.html) — rejecting a program with a message you chose, the compile-time counterpart of a failed constant.
