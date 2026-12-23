@@ -1,0 +1,536 @@
+---
+title: "Exercises: Memory Layout"
+description: Eight exercises on layout guarantees versus observations, computing repr(C) offsets portably, packed-field access, and choosing a representation you can defend.
+page_id: 13.03.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 3 · Layout
+tier: Advanced
+Prerequisites: 13.03.01 lesson — Memory Layout
+time: "~75 min"
+format: Code and measurements — assert guarantees, print observations, and never hardcode a target's numbers
+---
+
+# Exercises: Memory Layout
+
+Eight problems, rising difficulty: vocabulary → measuring → computing offsets → predicting a representation's effect → diagnosing an illegal reference → debugging a test that asserts an optimization → a portable layout audit → choosing and defending representations.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks. Where a number depends on the target, the exercise says so and gives the alternative. Exercise 5's fragment does not compile — read it, do not run it. Every other program here is sound and terminates, and none prints an address.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or observation (comprehension)
+
+For each statement, say whether it is a language guarantee, a `repr` guarantee, or an observation, and name what makes it so.
+
+| # | Statement |
+| --- | --- |
+| 1 | `align_of::<T>()` is a power of two |
+| 2 | `size_of::<u32>() == 4` |
+| 3 | `align_of::<f64>() == 8` |
+| 4 | A `repr(C)` struct's fields appear in declaration order |
+| 5 | A default-representation struct's fields appear in declaration order |
+| 6 | `size_of::<Option<&u8>>() == size_of::<&u8>()` |
+| 7 | A `repr(transparent)` wrapper has its field's size |
+| 8 | A pointer to a slice carries a length |
+
+:::details Hint
+
+Ask two questions of each row: does the language promise it, or did a representation hint promise it? If neither, you measured it.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Statement | Status | Why |
+| --- | --- | --- | --- |
+| 1 | power-of-two alignment | language guarantee | an invariant of every type |
+| 2 | `u32` is four bytes | language guarantee | fixed-width primitive |
+| 3 | `f64` alignment 8 | observation | target-dependent; 4 on some targets |
+| 4 | `repr(C)` declaration order | `repr` guarantee | that is what the hint buys |
+| 5 | default declaration order | neither | the compiler may reorder |
+| 6 | option-of-reference size equality | observation | niche optimization, not a promise |
+| 7 | transparent wrapper size | `repr` guarantee | layout equivalence is promised |
+| 8 | slice pointer carries a length | language guarantee | the metadata half of a fat pointer |
+
+2. Why it matters: every remaining exercise asks you to write an assertion. Only rows in the first two categories may appear inside one.
+
+:::
+
+## Exercise 2 ★ — Measure without assuming (syntax)
+
+Write a complete program that, for `u8`, `f64` and `[f64; 3]`, checks that the alignment is a power of two and that the size is a multiple of the alignment, then prints one line per type reporting only those two checks. It must also check that the array's size is exactly three times the element's size.
+
+Acceptance — exact output, identical on every target:
+
+```text
+u8 ok true
+f64 ok true
+array ok true
+array exact true
+```
+
+:::details Hint
+
+`usize::is_power_of_two` is the check you want. Print the booleans, not the measurements — that is what makes the acceptance portable.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the two invariants and the array rule hold on every target, so a program that prints only those results has one acceptance table rather than one per architecture.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::{align_of, size_of};
+
+fn invariants<T>(name: &str) {
+    let ok = align_of::<T>().is_power_of_two() && size_of::<T>() % align_of::<T>() == 0;
+    println!("{name} ok {ok}");
+}
+
+fn main() {
+    invariants::<u8>("u8");
+    invariants::<f64>("f64");
+    invariants::<[f64; 3]>("array");
+    println!(
+        "array exact {}",
+        size_of::<[f64; 3]>() == 3 * size_of::<f64>()
+    );
+}
+```
+
+3. Notes:
+   1. The array check is a guarantee, not a coincidence: an array is exactly `N` elements with no padding between them.
+   2. Printing the raw measurements would be fine as an observation, but then the acceptance block would need a per-target variant. Choosing what to print is part of writing a portable test.
+   3. `align_of::<u8>()` is 1 everywhere, so the first line is the least interesting — it is there to show the check runs for a one-byte type too.
+
+:::
+
+## Exercise 3 ★★ — Compute the offsets (code reading)
+
+Assume a target where `align_of::<u32>() == 4` and `align_of::<f64>() == 8`.
+
+```rust
+#[repr(C)]
+struct Header {
+    kind: u8,
+    count: u32,
+    value: f64,
+}
+```
+
+1. Give each field's offset, the struct's alignment and its size.
+2. Say how many padding bytes there are and where.
+3. Give the same four numbers for a target where both alignments are 4.
+4. Which of your answers would change if the `repr(C)` were removed?
+
+:::details Hint
+
+Walk the fields in order. Each one starts at the next multiple of its own alignment that is at or after the end of the previous field.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `kind` occupies byte 0. `count` needs alignment 4, so it starts at 4 and ends at 8. `value` needs alignment 8 and 8 is already a multiple, so it starts at 8 and ends at 16. The struct's alignment is the largest field alignment, 8, and 16 is already a multiple of it.
+
+2. Answers for alignment 8:
+
+| # | Field | Offset | Size |
+| --- | --- | --- | --- |
+| 1 | `kind` | 0 | 1 |
+| 2 | `count` | 4 | 4 |
+| 3 | `value` | 8 | 8 |
+
+Alignment 8, size 16. Padding: three bytes between `kind` and `count`, none elsewhere.
+
+3. With both alignments 4: offsets 0, 4, 8; alignment 4; size 12. Padding: the same three bytes after `kind`, and no tail.
+
+4. Without `repr(C)`, **all** of it becomes an observation. The compiler may reorder the fields, and the only remaining guarantees are that the size is at least 13 and is a multiple of the struct's alignment.
+
+:::
+
+## Exercise 4 ★★ — What packing changes (prediction)
+
+Predict the exact output. Say which lines are guaranteed and which are observations.
+
+```rust
+use std::mem::{align_of, size_of};
+
+struct Loose {
+    tag: u8,
+    value: f64,
+}
+
+#[repr(C, packed)]
+struct Tight {
+    tag: u8,
+    value: f64,
+}
+
+fn main() {
+    println!("tight size {}", size_of::<Tight>());
+    println!("tight align {}", align_of::<Tight>());
+    println!("loose at least {}", size_of::<Loose>() >= 9);
+    println!("loose multiple {}", size_of::<Loose>() % align_of::<Loose>() == 0);
+    println!("tight smaller {}", size_of::<Tight>() < size_of::<Loose>());
+}
+```
+
+:::details Hint
+
+Packing removes padding and the alignment guarantee together. The last line compares a guaranteed number with an observed one.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `Tight` has no padding, so its size is 1 + 8 = 9 and its alignment is 1. `Loose` must hold at least nine bytes and round up to its alignment, which is at least `f64`'s.
+
+2. Expected output, on a target where `f64` has alignment 8:
+
+```text
+tight size 9
+tight align 1
+loose at least true
+loose multiple true
+tight smaller true
+```
+
+3. Classification:
+   1. Lines 1 and 2 are **guaranteed** by the representation.
+   2. Lines 3 and 4 are **guaranteed** by the two invariants — they are written as relationships precisely so they hold everywhere.
+   3. Line 5 is an **observation**. It is true wherever `Loose` needs padding, which is every target where `f64` has alignment greater than 1; but it is a comparison against a size the language does not fix, so it belongs in the observation column.
+
+4. Note what packing costs: `&tight.value` is now illegal. Exercise 5 is that error.
+
+:::
+
+## Exercise 5 ★★★ — The reference you may not create (error diagnosis)
+
+This program does not compile.
+
+```rust
+#[repr(C, packed)]
+struct Tight {
+    tag: u8,
+    value: f64,
+}
+
+fn main() {
+    let record = Tight { tag: 1, value: 21.5 };
+    let reference = &record.value;
+    println!("{reference}");
+}
+```
+
+1. Name the rule it breaks, in prose. Do not invent an error code.
+2. Explain why the rule exists even when the field happens to land on an aligned address in a particular run.
+3. Give a complete repaired program that prints the value, with its `SAFETY:` comment.
+4. Say what would be wrong with creating the reference inside an `unsafe` block instead.
+
+:::details Hint
+
+A reference carries an alignment promise the moment it exists. A raw borrow carries none — but then only some accesses may be used on it.
+
+:::
+
+:::details Solution
+
+1. Rule: a reference must be aligned for its pointee type. A packed field has no alignment guarantee, so the compiler rejects taking a reference to it. The diagnostic points at the borrow.
+
+2. The promise is made when the reference is *created*, not when it is used. An accidental aligned address in one run does not make the program correct: the next build, target or stack layout may differ, and the compiler is entitled to assume alignment when optimizing through the reference.
+
+3. Repair:
+
+`src/main.rs`
+
+```rust
+#[repr(C, packed)]
+struct Tight {
+    tag: u8,
+    value: f64,
+}
+
+fn main() {
+    let record = Tight { tag: 1, value: 21.5 };
+    let field = &raw const record.value;
+    // SAFETY: `field` is derived from a live, initialized field of `record`.
+    // It may be unaligned, so only read_unaligned may be used on it.
+    println!("{}", unsafe { field.read_unaligned() });
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+4. Wrapping the borrow in `unsafe` does not help. `unsafe` does not make an invalid reference valid — it only marks that you have taken responsibility for the conditions, and here the condition is false. The repair is to stop creating a reference at all, not to assert harder.
+
+:::
+
+## Exercise 6 ★★★ — The test that asserts an optimization (debugging)
+
+This program compiles and panics on current compilers.
+
+```rust
+use std::mem::size_of;
+
+fn main() {
+    let reference = size_of::<&f64>();
+    let optional = size_of::<Option<&f64>>();
+    assert_eq!(optional, 2 * reference, "option should add a tag word");
+    println!("reference {reference} optional {optional}");
+}
+```
+
+1. What prints before the panic, and what is the panic's message?
+2. Explain the defect. Is this undefined behaviour?
+3. Give the corrected program, asserting only what the language promises, and its output.
+4. Would the original assertion be safe to keep if it passed on your machine today?
+
+:::details Hint
+
+The assertion encodes a layout the compiler is free to choose. Ask what niche optimization does to an option holding a non-null pointer.
+
+:::
+
+:::details Solution
+
+1. Nothing prints — the assertion runs before the `println!`. The panic reports the assertion failure with the two operands and the supplied message `option should add a tag word`. The transcript is trimmed and paraphrased; the wording and location depend on your toolchain and file.
+
+2. The defect is asserting an implementation choice. A reference is never null, so the compiler can encode `None` in that unused pattern and add no tag at all. This is **not** undefined behaviour: an assertion failure is a defined panic, which is exactly why it is a safe thing to be wrong about.
+
+3. Correction — assert the guarantee, print the observation:
+
+`src/main.rs`
+
+```rust
+use std::mem::size_of;
+
+fn main() {
+    let reference = size_of::<&f64>();
+    let optional = size_of::<Option<&f64>>();
+    assert!(optional >= reference, "an option must be able to hold its payload");
+    println!("reference {reference} optional {optional}");
+    println!("niche used {}", optional == reference);
+}
+```
+
+Expected output, on a 64-bit target — the two sizes and the comparison are observations:
+
+```text
+reference 8 optional 8
+niche used true
+```
+
+4. No. An assertion that passes today freezes today's compiler behaviour into your test suite. It will fail on a legitimate target or a future version, and the failure will look like a regression when nothing broke. Assert the promise; report the choice.
+
+:::
+
+## Exercise 7 ★★★★ — A layout audit that passes everywhere (abstraction)
+
+Write `fn audit(record: &Record) -> bool` for this type, plus a `main` that exercises it:
+
+```rust
+#[repr(C)]
+struct Record {
+    tag: u8,
+    value: f64,
+    flag: u8,
+}
+```
+
+Requirements:
+
+1. Compute the field offsets at run time using raw borrows and address subtraction. Create no references to fields and dereference nothing.
+2. Check every relationship that `repr(C)` guarantees, expressed in terms of the target's alignments and sizes — no literal offsets or sizes.
+3. Return a single boolean, and print it for three different `Record` values.
+4. Explain why the function needs no `unsafe`.
+
+Acceptance — exact output, identical on every target:
+
+```text
+audit true
+audit true
+audit true
+```
+
+:::details Hint
+
+Four relationships: the first field is at zero, each later field is at the previous end rounded up to its own alignment, the struct's alignment is the largest field alignment, and the size is a multiple of it.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `repr(C)` fixes the algorithm, so the audit recomputes it from the target's measurements and compares. Raw borrows create no reference and perform no load, so nothing here needs `unsafe` — the only unsafe act would be dereferencing, and the audit never does.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(C)]
+struct Record {
+    tag: u8,
+    value: f64,
+    flag: u8,
+}
+
+fn round_up(offset: usize, align: usize) -> usize {
+    ((offset + align - 1) / align) * align
+}
+
+fn audit(record: &Record) -> bool {
+    let base = (&raw const *record).addr();
+    let tag = (&raw const record.tag).addr() - base;
+    let value = (&raw const record.value).addr() - base;
+    let flag = (&raw const record.flag).addr() - base;
+
+    let expect_value = round_up(tag + size_of::<u8>(), align_of::<f64>());
+    let expect_flag = round_up(value + size_of::<f64>(), align_of::<u8>());
+    let align = align_of::<Record>();
+
+    tag == 0
+        && value == expect_value
+        && flag == expect_flag
+        && align == align_of::<f64>()
+        && size_of::<Record>() % align == 0
+        && size_of::<Record>() >= flag + size_of::<u8>()
+}
+
+fn main() {
+    let a = Record { tag: 1, value: 21.5, flag: 2 };
+    let b = Record { tag: 0, value: -3.0, flag: 0 };
+    let c = Record { tag: 255, value: 7.0, flag: 255 };
+    println!("audit {}", audit(&a));
+    println!("audit {}", audit(&b));
+    println!("audit {}", audit(&c));
+}
+```
+
+3. Notes:
+   1. `round_up` is the whole of the `repr(C)` algorithm in one line, and writing it is what makes the audit independent of the target.
+   2. The alignment check uses `align_of::<f64>()` because that is the largest field alignment here. If a later edit adds a field with a bigger alignment, that line must change — which is a useful signal, not a fragility.
+   3. `&raw const *record` takes the address of the place the parameter refers to, without creating a new reference to a field. Nothing is loaded, so no validity obligation arises.
+   4. A version asserting `size_of::<Record>() == 24` would be shorter and wrong on a legitimate target. That is the difference between an audit and a snapshot.
+
+:::
+
+## Exercise 8 ★★★★ — Three shapes, three representations (integrated, open-ended)
+
+For each scenario, choose a representation, justify it, and name what it costs:
+
+1. A reading record that a C program will read from shared memory.
+2. A `Celsius` newtype wrapping `f64` that must be passable wherever an `f64` is.
+3. A buffer a device reads, which the hardware requires to start on a 64-byte boundary.
+
+Then implement scenario 1 as a `#[repr(C)]` struct with a `tag: u8`, a `value: f64` and a `flag: u8`, and print its size and its `value` offset **as observations**, alongside a boolean reporting whether the portable relationships hold.
+
+Acceptance — this `main` shape:
+
+```rust
+fn main() {
+    let record = Reading { tag: 1, value: 21.5, flag: 2 };
+    // your prints here
+}
+```
+
+must print, on a target where `f64` has alignment 8:
+
+```text
+size 24
+value offset 8
+portable true
+```
+
+and on a target where it has alignment 4:
+
+```text
+size 16
+value offset 4
+portable true
+```
+
+Several designs are valid for the prose answers; defend yours.
+
+:::details Hint
+
+Only one of the three scenarios needs a fixed field order. Only one needs an address boundary. The third needs neither — it needs an equivalence.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the representation follows from who else reads the bytes. A foreign reader needs a fixed order; a wrapper needs equivalence; hardware needs an address. Asking for more than the scenario needs costs you padding, alignment freedom, or the compiler's packing.
+
+2. Choices:
+   1. **`repr(C)`.** The C reader has its own field offsets, and only a fixed order makes them agree. Cost: padding the compiler could otherwise remove, and a layout frozen against future field edits.
+   2. **`repr(transparent)`.** One stored field, and the requirement is exactly layout equivalence. Cost: nothing at run time; the constraint is that you may not add a second stored field later.
+   3. **`repr(align(64))`.** The requirement is an address boundary, not a field order. Cost: tail padding up to 64 bytes per value, and no change to how the fields are arranged.
+
+3. Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(C)]
+struct Reading {
+    tag: u8,
+    value: f64,
+    flag: u8,
+}
+
+fn main() {
+    let record = Reading { tag: 1, value: 21.5, flag: 2 };
+    let base = &raw const record;
+    let value_offset = (&raw const record.value).addr() - base.addr();
+    let flag_offset = (&raw const record.flag).addr() - base.addr();
+    let align = align_of::<f64>();
+
+    let portable = value_offset == align
+        && flag_offset == align + size_of::<f64>()
+        && align_of::<Reading>() == align
+        && size_of::<Reading>() % align == 0;
+
+    println!("size {}", size_of::<Reading>());
+    println!("value offset {value_offset}");
+    println!("portable {portable}");
+}
+```
+
+4. Notes and valid variants:
+   1. Combining hints is legitimate when the requirements combine: `repr(C, align(64))` for a record that is both foreign-read and hardware-aligned. Say which requirement each part answers.
+   2. `repr(packed)` is the wrong answer for scenario 1 even though it minimises bytes. A C reader expects C padding, not none — packing would move the fields out from under it.
+   3. For scenario 3, an alignment hint on the type is not the whole story if the buffer is heap-allocated: the allocator must also honour the boundary. That is the allocators page's problem, and naming the gap is part of a good answer here.
+   4. What is not valid in any scenario: choosing a representation by measuring what the default happened to produce. That is an observation, and the foreign reader did not agree to it.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate language guarantees, `repr` guarantees and observations for any layout claim;
+- [ ] measure size and alignment and assert only the two invariants;
+- [ ] compute `repr(C)` offsets by hand for a stated set of alignments;
+- [ ] predict what packing changes and what it costs;
+- [ ] diagnose an illegal reference to a packed field and repair it with a raw borrow;
+- [ ] debug a test that asserts niche optimization and replace it with the real guarantee;
+- [ ] write a layout audit that passes on every target; and
+- [ ] choose a representation for a foreign reader, a wrapper or a hardware boundary, and defend the cost.

@@ -1,0 +1,635 @@
+---
+title: Memory Layout
+description: Size, alignment and padding; what the default representation permits and what each repr guarantees; niches, fat pointers, statics and unions — with every number labelled as a guarantee or an observation.
+page_id: 13.03.01
+location: Part 13 · Unsafe Rust and Systems Programming → 3 · Layout
+tier: Advanced
+Prerequisites: 13.02.01 — Raw Pointers
+time: "~60 min lesson + ~75 min exercises"
+format: Code and measurements — programs assert the guarantees and print the observations separately
+---
+
+# Memory Layout
+
+Every type has a size, an alignment, and a decision about where its fields sit. For most of this book that decision belonged to the compiler, and you were right not to care. It stops being private the moment bytes leave your program: a struct handed to C, a record written to a file, a buffer a device reads. This page is about the three measurements, what the default representation actually promises — which is much less than people assume — and the four hints that replace assumptions with guarantees. It also settles five things earlier pages named and deferred: fat pointers, static items, field reordering, niche optimization and transparent wrappers.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain size, alignment and padding, and state the two invariants every type satisfies.
+2. Say what the default representation guarantees and what it merely permits.
+3. Compute `repr(C)` field offsets from field sizes and alignments, on any target.
+4. Use `repr(transparent)` to make a newtype's layout equivalence a guarantee.
+5. Explain why a reference to a packed field is illegal and repair it with a raw borrow.
+6. Distinguish niche optimization and fat-pointer width as observations, not promises.
+7. Separate `const`, `static` and `static mut`, and access a mutable static without creating a reference.
+8. Read a union safely by knowing which field's validity rules apply.
+
+:::note What you will run
+
+Every program here is complete and sound. Type it into your own project and run it with `cargo run` — the only command reminder on this page. Each program **asserts the guarantees** and **prints the observations**, so it passes on every target even where the printed numbers differ. Where a number depends on the target, the page says so and gives the alternative expectation. No address, host triple or padding byte value is ever asserted. Nothing here was compiled in the author's environment, so every printed number is hand-derived.
+
+:::
+
+## 1. Why layout is your business now
+
+Three situations force the question:
+
+1. **Another reader interprets the bytes.** A C function, a file format, a network peer. It has its own idea of where field two starts, and nothing in Rust's default representation agrees with it.
+2. **Hardware imposes an address rule.** A device register or a DMA engine may require a buffer aligned to a particular boundary.
+3. **You are measuring cost.** Whether a struct is 16 bytes or 24 changes how many fit in a cache line — the performance page later in the book owns that argument, but it rests on this one.
+
+The fair comparison: in C, the layout rules are part of the language and largely predictable, which is why C structs are the lingua franca of binary interfaces. In Rust, the default representation deliberately reserves freedom so the compiler can pack fields efficiently. That freedom is a feature until you need predictability — and then you ask for it explicitly, with a representation hint, rather than by inspecting what today's compiler happened to do.
+
+The rule that governs the whole page: **a layout you observed is not a layout you may rely on.** Only a guarantee lets you compute an offset.
+
+## 2. Mental model: size, alignment, padding
+
+Three measurements, all in bytes:
+
+- **Alignment** — the boundary a value of the type must start on. It is always a power of two.
+- **Size** — the storage one value occupies, including any internal gaps. It is always a multiple of the alignment.
+- **Padding** — the bytes that are neither a field nor usable data: gaps inserted to satisfy alignment, plus any tail bytes needed to round the size up.
+
+Those two invariants are the whole model. Alignment being a power of two is why rounding up is cheap; size being a multiple of alignment is why an array of the type can lay elements back to back with no extra gaps.
+
+`src/main.rs` — Program A
+
+```rust
+use std::mem::{align_of, size_of};
+
+fn report<T>(name: &str) {
+    let size = size_of::<T>();
+    let align = align_of::<T>();
+    assert!(align.is_power_of_two());
+    assert_eq!(size % align, 0);
+    println!("{name}: size {size} align {align}");
+}
+
+fn main() {
+    report::<u8>("u8");
+    report::<u16>("u16");
+    report::<u32>("u32");
+    report::<f64>("f64");
+    report::<[f64; 3]>("[f64; 3]");
+    report::<()>("unit");
+}
+```
+
+Expected output — Program A, on a target where the natural alignments apply. The **size** column for the fixed-width primitives and the array is guaranteed; every **alignment** is a target-dependent observation. The two assertions are the guarantees, and they hold everywhere.
+
+```text
+u8: size 1 align 1
+u16: size 2 align 2
+u32: size 4 align 4
+f64: size 8 align 8
+[f64; 3]: size 24 align 8
+unit: size 0 align 1
+```
+
+On a target where `f64` has alignment 4, the `f64` line reads `size 8 align 4` and the array line reads `size 24 align 4`. Both are correct; the size did not change, because an array is exactly `N` copies of its element with no padding between them.
+
+Two consequences worth carrying:
+
+1. A zero-sized type still has an alignment. The unit type occupies no storage, but a pointer to it must still be aligned — which is why the previous page's aligned placeholder exists.
+2. Padding bytes are not data. The language permits reading uninitialized memory in exactly two places — inside a union and in padding — and that permission is narrow. It does not make padding a place to store anything, and it does not make a byte view of a struct a portable serialization format.
+
+## 3. The default representation
+
+Rust's default representation — often written `repr(Rust)` — makes **no promise about field order**. The compiler may reorder fields to minimise padding, and it may change that choice between versions, targets or optimization settings.
+
+That has a consequence people find surprising: you cannot demonstrate reordering by comparing two structs with the same fields in different declaration orders, because the compiler is free to optimize both.
+
+`src/main.rs` — Program B
+
+```rust
+use std::mem::{align_of, size_of};
+
+struct Declared {
+    flag: u8,
+    value: f64,
+    tag: u8,
+}
+
+struct Regrouped {
+    flag: u8,
+    tag: u8,
+    value: f64,
+}
+
+fn main() {
+    let a = size_of::<Declared>();
+    let b = size_of::<Regrouped>();
+    println!("declared {a} regrouped {b}");
+    println!("same {}", a == b);
+
+    assert!(a >= 10);
+    assert!(b >= 10);
+    assert_eq!(a % align_of::<Declared>(), 0);
+    assert_eq!(b % align_of::<Regrouped>(), 0);
+}
+```
+
+Expected output — Program B, on a target where `f64` has alignment 8. Both numbers and the comparison are **observations**.
+
+```text
+declared 16 regrouped 16
+same true
+```
+
+`same true` is the interesting result. A human laying out `Declared` in declaration order would need 24 bytes; the compiler groups the two one-byte fields and needs 16. Writing them pre-grouped, as `Regrouped` does, changes nothing — because declaration order was never a promise in the first place.
+
+What *is* guaranteed: each struct is at least the sum of its field sizes, and each size is a multiple of its alignment. Those are the assertions, and they are all a portable test may check about a default-representation struct.
+
+:::important Never compute an offset into a default-representation struct
+
+If you find yourself writing "the second field is at byte 8", you have assumed a layout the language did not promise. Either ask for `repr(C)`, or ask the compiler for the offset rather than computing it.
+
+:::
+
+## 4. `repr(C)` and `repr(transparent)`
+
+These two hints trade the compiler's freedom for guarantees you can build on.
+
+**`repr(C)`** lays fields out in declaration order, each at the next offset that satisfies its alignment, gives the struct the largest of its field alignments, and rounds the size up to that alignment. That is enough to compute every offset — on any target, as long as you compute it from that target's alignments rather than hardcoding numbers.
+
+`src/main.rs` — Program C
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(C)]
+struct Record {
+    tag: u8,
+    value: f64,
+    flag: u8,
+}
+
+fn main() {
+    let record = Record { tag: 1, value: 21.5, flag: 2 };
+    let base = &raw const record;
+    let value_offset = (&raw const record.value).addr() - base.addr();
+    let flag_offset = (&raw const record.flag).addr() - base.addr();
+    let align = align_of::<f64>();
+
+    println!("value offset {value_offset}");
+    println!("flag offset {flag_offset}");
+    println!("size {}", size_of::<Record>());
+    println!("align {}", align_of::<Record>());
+
+    assert_eq!(value_offset, align);
+    assert_eq!(flag_offset, align + 8);
+    assert_eq!(align_of::<Record>(), align);
+    assert_eq!(size_of::<Record>() % align, 0);
+}
+```
+
+Expected output — Program C, where `f64` has alignment 8:
+
+```text
+value offset 8
+flag offset 16
+size 24
+align 8
+```
+
+Where `f64` has alignment 4 the same program prints `4`, `12`, `16`, `4`. Both are correct, and **the assertions pass on both**, because they were written in terms of the target's alignment rather than a literal.
+
+The offsets come from raw borrows and address subtraction — no reference is created and nothing is dereferenced, so no `unsafe` is needed. Here is the layout those numbers describe, for the alignment-8 case:
+
+| # | Field | Offset | Size | Padding after |
+| --- | --- | --- | --- | --- |
+| 1 | `tag` | 0 | 1 | 7 |
+| 2 | `value` | 8 | 8 | 0 |
+| 3 | `flag` | 16 | 1 | 7 (tail) |
+
+Total 24, alignment 8. For alignment 4 the offsets are 0, 4, 12, the gaps are 3, 0 and 3, and the total is 16. The padding column is a consequence of the rule, not a claim about what those bytes contain.
+
+**`repr(transparent)`** is the opposite shape: a wrapper with exactly one field that carries storage, guaranteed to have the same layout as that field. This is the hint that makes the newtype pattern free at the binary level, and it is what the advanced-types page promised when it said a transparent wrapper's layout equivalence is a guarantee rather than an observation.
+
+`src/main.rs` — Program D
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(transparent)]
+struct Celsius(f64);
+
+impl Celsius {
+    fn new(value: f64) -> Option<Celsius> {
+        if value.is_finite() {
+            Some(Celsius(value))
+        } else {
+            None
+        }
+    }
+
+    fn get(&self) -> f64 {
+        self.0
+    }
+}
+
+fn main() {
+    let reading = Celsius::new(21.5).expect("finite reading");
+    println!("{}", reading.get());
+    println!("same size {}", size_of::<Celsius>() == size_of::<f64>());
+    println!("same align {}", align_of::<Celsius>() == align_of::<f64>());
+}
+```
+
+Expected output — Program D, all three lines guaranteed:
+
+```text
+21.5
+same size true
+same align true
+```
+
+The upgrade over the plain newtype is precise, and it is worth stating as a mapping rather than a replacement:
+
+| # | Plain newtype | With `repr(transparent)` |
+| --- | --- | --- |
+| 1 | Type identity and its invariant | unchanged |
+| 2 | Smart constructor and accessors | unchanged |
+| 3 | Layout equal to the field in practice | layout equal to the field **by guarantee** |
+| 4 | Passing it across a binary boundary | now a documented, supported thing to do |
+
+Rows 1 and 2 are why you wrote the newtype; row 3 is what the hint adds. Zero-sized marker fields alongside the single stored field are permitted and do not change the answer.
+
+## 5. `repr(packed)` and `repr(align)`
+
+Two hints pulling in opposite directions.
+
+**`repr(packed)`** removes all padding and sets alignment to 1. Fields sit at the running sum of the preceding sizes. The cost is that a field may now be **unaligned**, and a reference to an unaligned value is undefined behaviour the instant it is created — even if you never read through it. The compiler rejects `&record.value` on a packed struct outright.
+
+The repair is the raw borrow operator, followed by an access that does not require alignment.
+
+`src/main.rs` — Program E
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(C, packed)]
+struct Packed {
+    tag: u8,
+    value: f64,
+}
+
+fn main() {
+    let record = Packed { tag: 1, value: 21.5 };
+    println!("size {}", size_of::<Packed>());
+    println!("align {}", align_of::<Packed>());
+
+    let base = &raw const record;
+    let field = &raw const record.value;
+    println!("offset {}", field.addr() - base.addr());
+
+    // SAFETY: `field` is derived from a live, initialized field of `record`.
+    // It may be unaligned, so only read_unaligned may be used on it.
+    println!("value {}", unsafe { field.read_unaligned() });
+}
+```
+
+Expected output — Program E, all four lines guaranteed by the representation:
+
+```text
+size 9
+align 1
+offset 1
+value 21.5
+```
+
+Nine bytes: one for the tag, eight for the value, no gaps. Note what the program does *not* claim — it never asserts that the field's address is unaligned. Whether `record` happens to land on an 8-byte boundary is an accident of stack placement, and the field is one byte past it either way. The rule is that alignment is **not guaranteed**, which is exactly why a reference is illegal and `read_unaligned` is required.
+
+**`repr(align(N))`** raises alignment to at least `N`, padding the size up to match. It changes no field order and removes nothing.
+
+`src/main.rs` — Program F
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(align(16))]
+struct Aligned {
+    value: u32,
+}
+
+fn main() {
+    println!("size {}", size_of::<Aligned>());
+    println!("align {}", align_of::<Aligned>());
+    println!("padded {}", size_of::<Aligned>() > size_of::<u32>());
+
+    assert_eq!(align_of::<Aligned>(), 16);
+    assert_eq!(size_of::<Aligned>() % 16, 0);
+}
+```
+
+Expected output — Program F, guaranteed:
+
+```text
+size 16
+align 16
+padded true
+```
+
+Four bytes of data, sixteen bytes of storage. That is the trade: you buy an address guarantee with wasted space. Reach for it when something outside your program requires the boundary, not as a general speed hint — the performance page owns that measurement.
+
+## 6. Niches and fat pointers
+
+Two layout facts you will observe constantly and may never rely on.
+
+**Niche optimization.** Some types have bit patterns that no valid value uses. A reference is never null, so `Option<&T>` can encode `None` as the all-zero pattern instead of adding a tag byte. The compiler does this; the language does not promise it. It is an implementation detail, exactly as the enums page said when it introduced the term.
+
+**Fat pointers.** A pointer to a slice carries an address and a length; a pointer to a trait object carries an address and a vtable pointer. That much is guaranteed — it is what makes a dynamically sized type usable behind a pointer. The *width* of the resulting pointer, and the order of its two halves, are not.
+
+`src/main.rs` — Program G
+
+```rust
+use std::mem::{align_of_val, size_of, size_of_val};
+
+fn main() {
+    let thin = size_of::<*const f64>();
+    let slice = size_of::<*const [f64]>();
+    let object = size_of::<*const dyn std::fmt::Debug>();
+    println!("thin {thin} slice {slice} object {object}");
+
+    let reference = size_of::<&f64>();
+    let optional = size_of::<Option<&f64>>();
+    println!("reference {reference} optional {optional} same {}", reference == optional);
+
+    let readings = [7.0, 21.5, -3.0];
+    let view: &[f64] = &readings;
+    println!("view bytes {} align {}", size_of_val(view), align_of_val(view));
+
+    let wide: *const [f64] = view as *const [f64];
+    let narrow: *const f64 = wide as *const f64;
+    // SAFETY: `narrow` keeps the address and provenance of `wide`, which
+    // points at the first element of a live, initialized, aligned array.
+    println!("first {}", unsafe { *narrow });
+}
+```
+
+Expected output — Program G, on a 64-bit target where `f64` has alignment 8. Every size on the first three lines is an **observation**; `view bytes 24` and `first 7` are guaranteed.
+
+```text
+thin 8 slice 16 object 16
+reference 8 optional 8 same true
+view bytes 24 align 8
+first 7
+```
+
+Three separate lessons in one trace:
+
+1. `same true` is the niche optimization at work. A portable program may assert that `Option<&T>` is at least as large as `&T`; it may not assert equality, and it may certainly not assume a separate tag byte.
+2. `size_of_val` and `align_of_val` measure a *value*, following the metadata for a dynamically sized type. For the three-element view that is 24 bytes. For a trait object they report the erased concrete type's measurements — which is how a vtable-based drop knows how much to free.
+3. Casting a wide pointer to a thin one **discards the metadata** and keeps the address. That is a legal cast and a sound read here, because the address still points at the first element. Going the other way — inventing a length or a vtable — is not something a cast can do for you.
+
+## 7. `static`, `const` and `static mut`
+
+Three storage stories that look similar in a declaration and behave nothing alike.
+
+| # | Form | What it names | Address | Mutation |
+| --- | --- | --- | --- | --- |
+| 1 | `const` | a value | none promised; uses may be duplicated | never |
+| 2 | `static` | one place for the whole program | one fixed address | never |
+| 3 | `static mut` | one place for the whole program | one fixed address | unsafe, and globally reasoned about |
+
+`src/main.rs` — Program H
+
+```rust
+const TOTAL: f64 = 25.5;
+static SEED: f64 = 25.5;
+static mut RUNNING: f64 = 0.0;
+
+fn main() {
+    println!("total {TOTAL}");
+
+    let first = &raw const SEED;
+    let second = &raw const SEED;
+    println!("static is one place {}", std::ptr::addr_eq(first, second));
+
+    let writer = &raw mut RUNNING;
+    // SAFETY: this program is single-threaded, no reference to RUNNING exists
+    // anywhere, and the pointer is used for one write.
+    unsafe { *writer = 7.0 };
+
+    let reader = &raw const RUNNING;
+    // SAFETY: same reasoning; one read, no aliases.
+    println!("running {}", unsafe { *reader });
+}
+```
+
+Expected output — Program H, all three lines guaranteed:
+
+```text
+total 25.5
+static is one place true
+running 7
+```
+
+The static comparison is guaranteed because a static is one place. The same comparison on `TOTAL` would prove nothing: a constant has no promised address, so two uses may or may not land on the same storage. That is not a defect to measure — it is the difference between a value and a place.
+
+For the mutable static, the obligation is not alignment and liveness. It is **exclusivity across the whole program**: no other thread, no signal handler, no reentrant call touching it during the access. Taking a *reference* to a `static mut` is instantaneous undefined behaviour even if the reference is never used, and edition 2024 denies it by default — including references created invisibly by a formatting macro or a method call. The raw borrow operators are the sanctioned route, and they are what this program uses.
+
+Because that argument is global, a mutable static is the last tool to reach for. An atomic, a lock, or a once-initialized cell makes the same state checkable locally, and the atomics page later in this Part is where that argument gets its full treatment.
+
+## 8. Unions
+
+A union is one piece of storage with several named views. All fields start at offset zero; the size is the largest field's size rounded up to the largest alignment. Writing a field is safe. **Reading one is unsafe**, because the compiler cannot know which view is currently meaningful.
+
+`src/main.rs` — Program I
+
+```rust
+use std::mem::size_of;
+
+#[repr(C)]
+union Reading {
+    value: f64,
+    bytes: [u8; 8],
+}
+
+fn main() {
+    let reading = Reading { value: 21.5 };
+    println!("size {}", size_of::<Reading>());
+
+    // SAFETY: `value` is the field that was written, and every bit pattern
+    // is a valid f64, so reading it back is valid.
+    println!("value {}", unsafe { reading.value });
+
+    // SAFETY: `bytes` spans the same storage, and every bit pattern is a
+    // valid [u8; 8], so this read is valid whichever field was written.
+    let bytes = unsafe { reading.bytes };
+    let nonzero = bytes.iter().filter(|b| **b != 0).count();
+    println!("nonzero bytes {nonzero}");
+}
+```
+
+Expected output — Program I. The size is guaranteed by the representation; the count is hand-derived from the binary64 encoding of `21.5` and is independent of byte order.
+
+```text
+size 8
+value 21.5
+nonzero bytes 3
+```
+
+Both reads are sound, for different reasons, and the difference is the whole lesson:
+
+1. Reading `value` is sound because it is the field that was written. Reading a *different* field is only sound when the stored bits happen to form a valid value of that field's type.
+2. Reading `bytes` is sound regardless, because every bit pattern is a valid `[u8; 8]`. That is not true of `bool`, `char`, a reference, or any type with a restricted set of valid values — reading one of those from the wrong bits produces an invalid value, which is immediate undefined behaviour with no diagnostic.
+
+Union fields are restricted to types that need no destructor: `Copy` types, or a wrapper that inhibits dropping, which the next page covers. Unions exist mainly to describe storage another language also describes; if you want a value that is one of several alternatives *and* keeps track of which, that is an enum, and the tag is the thing the union does not have.
+
+## 9. Engineering notes
+
+**Ask what guarantees you need before choosing a hint.** The decision is short:
+
+```mermaid
+flowchart TD
+    A["Does another language or a file format read these bytes?"] -->|"yes"| B["repr(C): declaration order, computable offsets"]
+    A -->|"no"| C["Is this a single-field wrapper that must match its field?"]
+    C -->|"yes"| D["repr(transparent): same layout as the field"]
+    C -->|"no"| E["Does something outside the program require an address boundary?"]
+    E -->|"yes"| F["repr(align(N)): raise alignment, pad the size"]
+    E -->|"no"| G["Must every byte be accounted for, with no gaps?"]
+    G -->|"yes"| H["repr(packed): no padding, alignment 1, unaligned fields"]
+    G -->|"no"| I["Default representation: let the compiler pack it"]
+```
+
+The comparison behind those branches:
+
+| # | Representation | Field order | Padding | Alignment | Guarantee |
+| --- | --- | --- | --- | --- | --- |
+| 1 | default | unspecified | compiler's choice | at least each field's | nothing about offsets |
+| 2 | `repr(C)` | declaration order | inserted per field alignment | largest field alignment | offsets computable on any target |
+| 3 | `repr(transparent)` | the single stored field | none added | the field's | same layout as the field |
+| 4 | `repr(packed)` | declaration order | none | 1 | offsets are the running sum of sizes |
+| 5 | `repr(align(N))` | unchanged | tail padding to `N` | at least `N` | alignment raised, never lowered |
+
+**Write layout tests as relationships, not literals.** `assert_eq!(size_of::<Record>(), 24)` is a test that fails on a legitimate target. `assert_eq!(value_offset, align_of::<f64>())` tests the same property and passes everywhere. Program C is the pattern.
+
+**Do not serialize by copying struct bytes.** Padding is not data, field order under the default representation is not fixed, and byte order is a target property. A serialization format describes fields explicitly — which is what the serialization page's derive machinery does — and a `repr(C)` struct is for a binary interface, not for a file you want to read in five years.
+
+**Reach for a checked conversion before reinterpreting bytes.** `bytemuck` and `zerocopy` exist to discharge byte-reinterpretation obligations mechanically, and the compiler warns when a named conversion would do the same job as a transmute. The next page covers the uninitialized-memory side of the same problem.
+
+**Keep the representation next to the type.** A hint is part of the type's contract. If a struct crosses a boundary, its representation and the boundary's expectations belong in the same doc comment, so a later edit that adds a field has to confront both.
+
+## 10. Common misconceptions
+
+:::warning Struct fields are laid out in declaration order
+
+Not under the default representation. The compiler may reorder them, and comparing two structs with permuted fields will not reveal it, because it may reorder both. Declaration order is a `repr(C)` guarantee, not a Rust one.
+
+:::
+
+:::warning `size_of` gives the same number everywhere
+
+Fixed-width primitive sizes are guaranteed; alignments are not, and a struct's size follows from its alignment. Assert relationships, or state the per-target expectations explicitly. A literal size in a test is a portability bug.
+
+:::
+
+:::warning `Option<&T>` is a pointer plus a tag byte
+
+Usually it is not, because of niche optimization — but that is an implementation choice. The guarantee is only that it can hold a `&T`. Never build a layout assumption on the absence of a tag.
+
+:::
+
+:::warning A packed struct just saves memory
+
+It also removes the alignment guarantee, which makes every reference to its fields illegal. The saving is real; so is the new obligation to use raw borrows and unaligned accesses everywhere you touch it.
+
+:::
+
+:::warning A fat pointer is two words wide
+
+It carries an address plus metadata, and that is the guarantee. The width and the order of the halves are not promised. Measure them if you are curious; do not compute with them.
+
+:::
+
+:::warning Reading a union field is fine if the program printed the right answer last time
+
+Reading the wrong view produces an invalid value for types with restricted bit patterns, which is immediate undefined behaviour with no diagnostic. Soundness comes from knowing which field was written, or from the target type accepting every pattern.
+
+:::
+
+## 11. Summary
+
+- Alignment is a power of two; size is a multiple of alignment. Those two invariants are the model, and they are what a portable test asserts.
+- The default representation promises nothing about field order or offsets. Padding is not data, and a byte copy of a struct is not a serialization format.
+- `repr(C)` gives declaration order and computable offsets — compute them from the target's alignments, never from literals.
+- `repr(transparent)` makes a single-field wrapper's layout equivalence a guarantee, which is what turns a newtype into a boundary-safe type.
+- `repr(packed)` removes padding and the alignment guarantee together; use raw borrows plus unaligned accesses. `repr(align(N))` buys an address boundary with tail padding.
+- Niche optimization and fat-pointer width are observations. The guarantees are that `Option<&T>` can hold a reference, and that a wide pointer carries metadata.
+- `const` names a value with no promised address; `static` names one place; `static mut` adds a global exclusivity obligation, and edition 2024 denies references to it.
+- A union is one storage with several views. Writing is safe, reading is unsafe, and a read is sound only when the stored bits are valid for the field you read.
+
+### Self-check
+
+1. Name the two invariants every type's size and alignment satisfy.
+
+:::details Solution
+
+1. Alignment is a power of two.
+2. Size is a multiple of alignment.
+
+Together they let an array lay elements back to back with no extra gaps, and they are the only size facts a portable test may assert about a default-representation type.
+
+:::
+
+2. Two structs hold the same three fields in different declaration orders and report the same size. What does that tell you?
+
+:::details Solution
+
+1. Nothing about whether reordering happened. The compiler may reorder both.
+2. Under the default representation, declaration order was never a promise.
+3. To get a fixed order you must ask for `repr(C)`; to learn an offset you must ask the compiler rather than compute it.
+
+:::
+
+3. A `repr(C)` struct starts with a `u8` followed by an `f64`. Where does the `f64` start?
+
+:::details Solution
+
+1. At `align_of::<f64>()` on the target — the first multiple of that alignment at or after offset 1.
+2. That is 8 where `f64` has alignment 8, and 4 where it has alignment 4.
+3. Writing the answer as `align_of::<f64>()` rather than a literal is what makes the claim portable.
+
+:::
+
+4. Why is `&packed.value` rejected, and what replaces it?
+
+:::details Solution
+
+1. A reference must be aligned for its type, and a packed field carries no alignment guarantee. Creating the reference would be undefined behaviour immediately.
+2. Replace it with `&raw const packed.value`, which creates no reference and makes no alignment claim.
+3. Then read with `read_unaligned`, the access that does not require alignment.
+
+:::
+
+5. Is `size_of::<Option<&T>>() == size_of::<&T>()` a guarantee?
+
+:::details Solution
+
+1. No. It is niche optimization, an implementation choice.
+2. The guarantee is that the option can hold a reference, so its size is at least the reference's.
+3. A test asserting equality is asserting today's compiler behaviour, not the language.
+
+:::
+
+6. You write one field of a union and read a different one. When is that sound?
+
+:::details Solution
+
+1. When the stored bits form a valid value of the field you read — for example reading a `[u8; 8]` view, since every pattern is valid there.
+2. Never for a type with a restricted value set unless you know the bits satisfy it: a `bool` that is not 0 or 1, a surrogate `char`, a null reference.
+3. Producing an invalid value is immediate undefined behaviour, and it has no diagnostic.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The Reference's chapters on type layout, static items and unions are the primary sources for the rules summarised here.
+
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — places based on misaligned pointers, the invalid-value list, and the narrow permission to read uninitialized memory in padding and unions.
+- [Reference: Operator expressions](https://doc.rust-lang.org/reference/expressions/operator-expr.html) — the raw borrow operators with their packed-struct example, and the pointer-cast rules including metadata discarding.
+- [std: pointer primitive](https://doc.rust-lang.org/std/primitive.pointer.html) — the method surface used here, and a packed-field raw borrow in its own examples.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — alignment requirements, the unaligned-access exceptions, and the allocation size limits behind fat-pointer validity.
+- [Edition Guide: `static_mut_refs`](https://doc.rust-lang.org/edition-guide/rust-2024/static-mut-references.html) — the deny-by-default level, implicit references, and the raw-borrow repair.
+- [The Book, ch. 20.1: Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html) — tutorial framing for statics, mutable statics and unions.
