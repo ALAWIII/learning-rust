@@ -1,0 +1,595 @@
+---
+title: "Exercises: Safe Abstractions"
+description: Eight exercises on publishing and discharging safety contracts, proving disjointness, diagnosing a broken invariant, and writing the argument behind a manual Send impl.
+page_id: 13.04.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 4 · Safe abstractions
+tier: Advanced
+Prerequisites: 13.04.01 lesson — Safe Abstractions
+time: "~75 min"
+format: Code and arguments — every program is sound unless it is explicitly marked do not run
+---
+
+# Exercises: Safe Abstractions
+
+Eight problems, rising difficulty: vocabulary → writing a contract → reading a proof → predicting cell behaviour → diagnosing a borrow rejection → debugging a broken invariant → building a disjoint-access abstraction → auditing a published type.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks. Exercise 5's fragment does not compile and Exercise 6's is marked **do not run** — read those, do not execute them. Every other program here is sound and terminates.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which heading, which side (comprehension)
+
+For each item, say whether it needs a `# Safety` doc section, a `SAFETY:` comment above a block, both, or neither — and who does the proving.
+
+| # | Item |
+| --- | --- |
+| 1 | `unsafe fn read_at(values: &[f64], i: usize) -> f64` |
+| 2 | The call site of that function inside a safe wrapper |
+| 3 | `unsafe trait SplitPoint` |
+| 4 | `unsafe impl SplitPoint for Halve` |
+| 5 | A safe `fn total(values: &[f64]) -> f64` with a plain loop |
+| 6 | A safe function that panics when its argument is out of range |
+
+:::details Hint
+
+Sort by direction first: is the item asking someone for a proof, or supplying one? Then ask whether the item is on the safe side at all.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Item | Heading | Prover |
+| --- | --- | --- | --- |
+| 1 | `unsafe fn` | `# Safety` | every caller |
+| 2 | its call site | `SAFETY:` comment | the wrapper's author |
+| 3 | `unsafe trait` | `# Safety` | every implementor |
+| 4 | `unsafe impl` | `SAFETY:` comment | the impl's author |
+| 5 | safe loop | neither | nobody — no unchecked operation |
+| 6 | panicking safe function | `# Panics` | nobody — the panic is defined |
+
+2. Notes:
+   1. Rows 1 and 3 define obligations; rows 2 and 4 discharge them. That is the duality, and the two comment forms mirror it.
+   2. Row 6 is the trap: a panic is a defined outcome, so it belongs in `# Panics`, never `# Safety`. A safe function with a `# Safety` section is a design smell.
+   3. Row 4's comment is often omitted in real code and should not be: it is where you say *why this type* satisfies the trait's property.
+
+:::
+
+## Exercise 2 ★ — Write the contract, then pay it (syntax)
+
+Write `unsafe fn set(values: &mut [f64], index: usize, value: f64)` with a `# Safety` section and an inner `unsafe` block, plus a **safe** wrapper `fn try_set(values: &mut [f64], index: usize, value: f64) -> bool` that discharges the contract and returns `false` instead of failing.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    println!("{}", try_set(&mut readings, 1, 43.0));
+    println!("{}", try_set(&mut readings, 3, 0.0));
+    println!("{readings:?}");
+}
+```
+
+prints exactly:
+
+```text
+true
+false
+[7.0, 43.0, -3.0]
+```
+
+:::details Hint
+
+The `# Safety` section states a condition in terms the caller can check. The wrapper checks exactly that condition, then writes a `SAFETY:` comment naming the check.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the unchecked write needs `index < values.len()`. The wrapper establishes it with a comparison before the call, so the wrapper is sound for every input and the unsafe function's obligation is real but paid.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+/// Overwrites the reading at `index`.
+///
+/// # Safety
+///
+/// `index` must be less than `values.len()`.
+unsafe fn set(values: &mut [f64], index: usize, value: f64) {
+    unsafe { *values.get_unchecked_mut(index) = value; }
+}
+
+fn try_set(values: &mut [f64], index: usize, value: f64) -> bool {
+    if index >= values.len() {
+        return false;
+    }
+    // SAFETY: the check above proves index < values.len().
+    unsafe { set(values, index, value) };
+    true
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    println!("{}", try_set(&mut readings, 1, 43.0));
+    println!("{}", try_set(&mut readings, 3, 0.0));
+    println!("{readings:?}");
+}
+```
+
+3. Notes:
+   1. `get_unchecked_mut` is the mutable counterpart of the unchecked index; its condition is the same in-bounds requirement.
+   2. The assignment drops the old value, which is correct here because the destination is initialized — `f64` has no destructor anyway.
+   3. Returning `bool` rather than `Option<()>` is a style choice; `Option` or `Result` would be equally sound. What is not sound is skipping the check and documenting it instead.
+
+:::
+
+## Exercise 3 ★★ — Read the proof (code reading)
+
+Predict the exact output, then name which line discharges each of the three clauses in the `SAFETY:` comment.
+
+```rust
+use std::slice;
+
+fn halves(values: &mut [f64]) -> (&mut [f64], &mut [f64]) {
+    let len = values.len();
+    let mid = len / 2;
+    let base = values.as_mut_ptr();
+    // SAFETY: base is non-null, aligned and valid for len elements in one
+    // allocation; mid <= len; the two ranges are disjoint.
+    unsafe {
+        (
+            slice::from_raw_parts_mut(base, mid),
+            slice::from_raw_parts_mut(base.add(mid), len - mid),
+        )
+    }
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    let (left, right) = halves(&mut readings);
+    println!("left {left:?}");
+    println!("right {right:?}");
+    left[0] += 7.0;
+    right[0] += 3.0;
+    println!("{readings:?}");
+}
+```
+
+1. Which line establishes "non-null and aligned"? Which establishes `mid <= len`? Which establishes disjointness?
+2. Why is there no `assert!` here, unlike the lesson's version?
+3. What would change if `mid` were `len / 2 + 1` on a one-element slice?
+
+:::details Hint
+
+`mid` is computed, not supplied. Ask what integer division guarantees about `len / 2` for every `len`, including zero.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `mid = len / 2` is at most `len` for every `len`, so the bound holds by construction. For three elements `mid` is 1, giving `[7.0]` and `[21.5, -3.0]`. The mutations then produce 14.0 and 24.5.
+
+2. Expected output:
+
+```text
+left [7.0]
+right [21.5, -3.0]
+[14.0, 24.5, -3.0]
+```
+
+3. Answers:
+   1. `values.as_mut_ptr()` establishes non-null, aligned and valid-for-`len`; the expression `len / 2` establishes `mid <= len`; the arithmetic `0..mid` and `mid..len` establishes disjointness.
+   2. No assert is needed because `mid` is not caller-supplied. The bound is a property of integer division, so there is no input that could violate it — the strongest form of the proof.
+   3. With `len == 1`, `len / 2 + 1` is 1, which still equals `len` and stays in bounds. With `len == 0` it is 1, which exceeds `len`: the first range would claim one element of an empty allocation, and `len - mid` would underflow. That is undefined behaviour, and it is why a computed bound must be checked for *every* `len`, not the typical one.
+
+:::
+
+## Exercise 4 ★★ — Two cells, one question (prediction)
+
+Predict the exact output, then answer the three questions.
+
+```rust
+use std::cell::{Cell, UnsafeCell};
+
+fn main() {
+    let cell = Cell::new(7.0_f64);
+    cell.set(cell.get() + 14.0);
+    println!("{}", cell.get());
+
+    let raw = UnsafeCell::new(7.0_f64);
+    // SAFETY: single-threaded, and no reference into the cell is live while
+    // the pointer returned by `get` is used.
+    unsafe { *raw.get() += 14.0 };
+    println!("{}", raw.into_inner());
+}
+```
+
+1. Which of `Cell<f64>`, `UnsafeCell<f64>` and `Mutex<f64>` is `Sync`?
+2. Why does the `UnsafeCell` line need `unsafe` while the `Cell` line does not?
+3. What could you call on `raw` if you held `&mut` to it, and would that need `unsafe`?
+
+:::details Hint
+
+`Cell` never hands out a reference to its contents. That is not a runtime check — it is an API shape.
+
+:::
+
+:::details Solution
+
+1. Reasoning: both cells start at 7.0 and add 14.0, giving 21.0. `Display` on `f64` omits the trailing `.0`.
+
+2. Expected output:
+
+```text
+21
+21
+```
+
+3. Answers:
+   1. Only `Mutex<f64>`. Neither `Cell` nor `UnsafeCell` is `Sync` — single-threaded interior mutability is a different problem from cross-thread sharing.
+   2. `Cell::set` takes the value whole and never lends a reference, so the aliasing question cannot arise; the discipline is in the API. `UnsafeCell::get` hands you a raw pointer and enforces nothing, so the obligation is yours and the operation is `unsafe`.
+   3. `get_mut`, which returns `&mut f64` and is **safe** — holding `&mut` already proves exclusivity. `into_inner` is likewise safe because it takes ownership.
+
+4. Note what this means for design: if you can arrange to hold `&mut` or own the value, you do not need `unsafe` at all. Most uses of `UnsafeCell` in application code are a sign that `Cell` or `RefCell` was the right tool.
+
+:::
+
+## Exercise 5 ★★★ — Two mutable borrows of one slice (error diagnosis)
+
+This program does not compile.
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    let left = &mut readings[0..1];
+    let right = &mut readings[1..3];
+    left[0] *= 2.0;
+    right[0] *= 2.0;
+    println!("{readings:?}");
+}
+```
+
+1. Name the rule it breaks, in prose. Do not invent an error code.
+2. Explain why the checker rejects it even though the ranges plainly do not overlap.
+3. Give a repaired program using only safe Rust, and its output.
+4. Say when you would reach for a raw-pointer wrapper instead of the safe repair.
+
+:::details Hint
+
+The checker reasons about the slice as one place. Disjointness of two index ranges is not something it tracks.
+
+:::
+
+:::details Solution
+
+1. Rule: a value may have at most one live mutable borrow, and no shared borrow while a mutable one is live. Both `left` and `right` mutably borrow `readings`, and both are used afterwards, so the borrows overlap.
+
+2. The analysis is conservative — sound, not complete. It sees one place borrowed twice; it does not reason about whether two index ranges happen to be disjoint. That is exactly the gap a safe abstraction fills: the library proves disjointness once, inside `split_at_mut`, and exposes a signature the checker can accept.
+
+3. Repair:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    let (left, right) = readings.split_at_mut(1);
+    left[0] *= 2.0;
+    right[0] *= 2.0;
+    println!("{readings:?}");
+}
+```
+
+Expected output:
+
+```text
+[14.0, 43.0, -3.0]
+```
+
+4. Almost never for this shape. `split_at_mut` covers contiguous splits and `get_disjoint_mut` covers arbitrary indices, both already audited. Write your own only when the shape genuinely differs — a split policy the library does not offer, or an invariant tied to your own type — and then write the `SAFETY:` comment in full.
+
+:::
+
+## Exercise 6 ★★★ — The safe method that breaks everything (debugging)
+
+The lesson's `NonEmpty` type guarantees it is never empty, and its `first` relies on that. Someone adds this method.
+
+:::danger Do not run
+
+Calling `clear` and then `first` reads element zero of an empty vector. That is undefined behaviour and has no diagnostic. The fragment is printed for audit only.
+
+:::
+
+```rust
+impl NonEmpty {
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+}
+```
+
+1. What is wrong, and why does the compiler accept it?
+2. Where does the undefined behaviour actually happen — in `clear` or in `first`? Explain the split.
+3. Give a repaired API that lets a caller take the readings out, without ever creating an empty `NonEmpty`. Write the method and a `main` exercising it.
+4. Name two other repairs and their trade-offs.
+
+:::details Hint
+
+The invariant is "never empty". A consuming method cannot leave a broken value behind, because it leaves no value behind.
+
+:::
+
+:::details Solution
+
+1. `clear` empties the vector, breaking the invariant that `first`'s unchecked read depends on. The compiler accepts it because `Vec::clear` is safe and `self.values` is accessible inside the module — nothing in the type system records the invariant.
+
+2. The undefined behaviour happens in `first`, at the unchecked read; the *bug* is in `clear`. This is soundness being non-local: the unsafe block was correct when written and became incorrect because of a safe method added later. It is why the review unit is the module.
+
+3. Repair — make the exit consuming:
+
+`src/main.rs`
+
+```rust
+pub struct NonEmpty {
+    values: Vec<f64>,
+}
+
+impl NonEmpty {
+    pub fn new(first: f64) -> NonEmpty {
+        NonEmpty { values: vec![first] }
+    }
+
+    pub fn push(&mut self, value: f64) {
+        self.values.push(value);
+    }
+
+    pub fn into_values(self) -> Vec<f64> {
+        self.values
+    }
+
+    pub fn first(&self) -> f64 {
+        // SAFETY: the invariant is that `values` is never empty. `new`
+        // establishes it, `push` preserves it, and the only exit consumes
+        // the whole value, so no empty NonEmpty can exist.
+        unsafe { *self.values.get_unchecked(0) }
+    }
+}
+
+fn main() {
+    let mut readings = NonEmpty::new(7.0);
+    readings.push(21.5);
+    println!("first {}", readings.first());
+    let values = readings.into_values();
+    println!("{values:?}");
+}
+```
+
+Expected output:
+
+```text
+first 7
+[7.0, 21.5]
+```
+
+4. Other repairs:
+   1. Make `first` return `Option<f64>` and drop the invariant entirely. Safest and simplest, at the cost of every caller handling a case that cannot occur — and it removes the reason the type exists.
+   2. Keep `clear` but have it reset to a supplied value: `pub fn reset(&mut self, first: f64)`. Preserves the invariant and the unchecked read, and changes the meaning of the operation.
+
+   What is not a repair: adding `debug_assert!(!self.values.is_empty())` to `first`. It is compiled out when debug assertions are off, so it cannot stand between the contract and undefined behaviour.
+
+:::
+
+## Exercise 7 ★★★★ — Two distinct elements, soundly (abstraction)
+
+Implement `fn two_mut(values: &mut [f64], i: usize, j: usize) -> Option<(&mut f64, &mut f64)>`. Requirements:
+
+1. The signature stays **safe** and the function is sound for every input.
+2. It returns `None` when the indices are equal or either is out of range — no panic, no undefined behaviour.
+3. Every `unsafe` block carries a `SAFETY:` comment naming the facts that discharge it.
+4. No second allocation and no `Clone`.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    if let Some((a, b)) = two_mut(&mut readings, 0, 2) {
+        *a *= 2.0;
+        *b *= 2.0;
+    }
+    println!("{readings:?}");
+    println!("{}", two_mut(&mut readings, 1, 1).is_none());
+    println!("{}", two_mut(&mut readings, 0, 3).is_none());
+    println!("{}", two_mut(&mut readings, usize::MAX, 0).is_none());
+}
+```
+
+prints exactly:
+
+```text
+[14.0, 21.5, -6.0]
+true
+true
+true
+```
+
+:::details Hint
+
+Distinctness is a separate clause from being in bounds. Two in-bounds indices can still name the same element, and two `&mut` to one element is undefined behaviour.
+
+:::
+
+:::details Solution
+
+1. Reasoning: three rejections — equal indices, `i` out of range, `j` out of range — establish that both pointers are in bounds and non-overlapping. Only then may two mutable references be created. The equality check is the clause people omit.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+fn two_mut(values: &mut [f64], i: usize, j: usize) -> Option<(&mut f64, &mut f64)> {
+    if i == j || i >= values.len() || j >= values.len() {
+        return None;
+    }
+    let base = values.as_mut_ptr();
+    // SAFETY: i and j are distinct and both less than values.len(), so
+    // base.add(i) and base.add(j) are in bounds of the slice's single
+    // allocation, aligned for f64, initialized, and non-overlapping. The
+    // signature ties both borrows to the input borrow, and no other
+    // reference into the slice is live while they are.
+    unsafe { Some((&mut *base.add(i), &mut *base.add(j))) }
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    if let Some((a, b)) = two_mut(&mut readings, 0, 2) {
+        *a *= 2.0;
+        *b *= 2.0;
+    }
+    println!("{readings:?}");
+    println!("{}", two_mut(&mut readings, 1, 1).is_none());
+    println!("{}", two_mut(&mut readings, 0, 3).is_none());
+    println!("{}", two_mut(&mut readings, usize::MAX, 0).is_none());
+}
+```
+
+3. Notes:
+   1. `usize::MAX` needs no special handling: it is simply not less than the length, so the range check rejects it before any arithmetic happens. Never compute `i + 1` or similar before validating.
+   2. The library door is `get_disjoint_mut([i, j])`, which performs the same checks and returns a `Result`. Prefer it in real code; this exercise is about writing the proof.
+   3. Creating two `&mut` to the *same* element is undefined behaviour even if you never write through them — the references themselves are the violation. That is why distinctness belongs in the guard, not in a comment.
+
+:::
+
+## Exercise 8 ★★★★ — Audit a published window (integrated, open-ended)
+
+Here is a type intended to borrow a slice and hand out copies of its elements. It compiles.
+
+:::danger Do not run
+
+The type has no connection to the lifetime of the data it points at. Using it after the source is gone is undefined behaviour. It is printed for audit only.
+
+:::
+
+```rust
+struct ReadingWindow {
+    pointer: *const f64,
+    len: usize,
+}
+```
+
+1. Name the defect and give a safe-code scenario that triggers undefined behaviour. Describe it; do not write a runnable version.
+2. Repair the type so it cannot outlive its source, keeping `new`, `len` and `get` **safe**. Write the full program.
+3. Write the `SAFETY:` comment for `get`, naming every clause.
+4. Argue whether your repaired type is `Send`, and whether it is `Sync`. Several defensible answers exist for the second; defend yours.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let window = ReadingWindow::new(&readings);
+    println!("len {}", window.len());
+    println!("{:?}", window.get(1));
+    println!("{:?}", window.get(3));
+}
+```
+
+prints exactly:
+
+```text
+len 3
+Some(21.5)
+None
+```
+
+:::details Hint
+
+A raw pointer carries no lifetime. A `PhantomData<&'a f64>` field makes the struct borrow the data for `'a` without storing a reference — the marker records the relationship, and the borrow checker enforces it.
+
+:::
+
+:::details Solution
+
+1. Defect: nothing ties the pointer to the source's lifetime. A safe caller can build a window from a `Vec`'s contents, drop the `Vec`, and then call `get` — a use after free, reachable entirely from safe code, with no diagnostic. The type is unsound because its safe signature promises more than its fields deliver.
+
+2. Repair:
+
+`src/main.rs`
+
+```rust
+use std::marker::PhantomData;
+
+struct ReadingWindow<'a> {
+    pointer: *const f64,
+    len: usize,
+    marker: PhantomData<&'a f64>,
+}
+
+impl<'a> ReadingWindow<'a> {
+    fn new(values: &'a [f64]) -> ReadingWindow<'a> {
+        ReadingWindow {
+            pointer: values.as_ptr(),
+            len: values.len(),
+            marker: PhantomData,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, index: usize) -> Option<f64> {
+        if index >= self.len {
+            return None;
+        }
+        // SAFETY: index < self.len, and self.len is the length of the slice
+        // this window was built from. The PhantomData keeps that shared
+        // borrow live for 'a, so the elements are alive, initialized and
+        // aligned for f64, and cannot be mutated while the borrow lives.
+        // The pointer is derived from that slice, so the access stays inside
+        // its single allocation.
+        Some(unsafe { *self.pointer.add(index) })
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let window = ReadingWindow::new(&readings);
+    println!("len {}", window.len());
+    println!("{:?}", window.get(1));
+    println!("{:?}", window.get(3));
+}
+```
+
+3. The comment's clauses, each dischargeable: the bound from the guard; liveness, initialization and immutability from the marker's borrow; alignment and single-allocation from `as_ptr` on a slice. Note that the *bound* is checked at run time while the *lifetime* is checked at compile time — two different mechanisms doing two different jobs.
+
+4. Auto traits:
+   1. **`Send`:** defensible to assert. The window is a read-only view; moving it to another thread moves the only handle, and the source slice is still borrowed for `'a`, so the borrow checker prevents the source being dropped or mutated meanwhile. A shared reference to `f64` is itself `Send`, so the view is no less transferable than the borrow it stands for. Write that argument above the `unsafe impl Send`.
+   2. **`Sync`:** also defensible here, because `get` only reads and `f64` is `Sync` — concurrent readers cannot race. But the argument must be made explicitly, and it stops holding the moment you add any mutation through `&self`. The conservative default is to leave both alone until a caller actually needs them.
+   3. What is not defensible: asserting either because "it compiles" or "the tests pass". Neither is an argument about all possible uses.
+
+5. Valid variants: store `&'a [f64]` directly and drop the raw pointer entirely — the simplest sound design, and the one to ship unless you have a reason not to. The raw-pointer version earns its keep only when the view must be split or offset in ways a plain reference cannot express. Naming that trade-off is part of a good answer.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] say which heading belongs on which item, and who does the proving;
+- [ ] write a `# Safety` section and discharge it at a call site with a `SAFETY:` comment;
+- [ ] read a disjointness proof and name the line that establishes each clause;
+- [ ] predict cell behaviour and say which interior-mutability types are `Sync`;
+- [ ] diagnose a two-mutable-borrow rejection and repair it with the library's safe door;
+- [ ] find the safe method that breaks an invariant, and repair the API rather than the symptom;
+- [ ] build a disjoint-access abstraction sound for equal and out-of-range indices; and
+- [ ] audit a published type, repair its lifetime connection, and argue its auto traits.

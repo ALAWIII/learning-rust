@@ -1,0 +1,620 @@
+---
+title: Safe Abstractions
+description: Invariants as the unit of reasoning, the published Safety contract, privacy as the blast radius, UnsafeCell as the only legal mutation door, and the written argument behind an unsafe trait or a manual Send impl.
+page_id: 13.04.01
+location: Part 13 · Unsafe Rust and Systems Programming → 4 · Safe abstractions
+tier: Advanced
+Prerequisites: 13.03.01 — Memory Layout
+time: "~60 min lesson + ~75 min exercises"
+format: Code and arguments — every unsafe block is justified by an invariant you can point at
+---
+
+# Safe Abstractions
+
+The previous three pages were about individual operations: what `unsafe` claims, what a raw pointer must satisfy, what a representation guarantees. This page is about the thing you actually ship. Nobody wants a crate full of `unsafe` blocks callers must audit; they want a safe API whose soundness somebody has already established. That is what the standard library is — `Vec`, `RefCell`, `Mutex` and `split_at_mut` are safe surfaces over audited unsafe cores. Here you learn to build one: state the invariant, publish the contract, contain the blast radius with privacy, and write the argument that licenses each `unsafe` line. Along the way this page discharges a promise the interior-mutability page made: `UnsafeCell`, the primitive underneath `Cell` and `RefCell`, finally opened.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State a type's invariant and name every piece of code that could break it.
+2. Write a `# Safety` section beside `# Panics` and `# Errors`, and say which side of the contract each belongs to.
+3. Build a safe function over an unsafe core whose proof holds for every input.
+4. Explain why privacy, not the `unsafe` keyword, is the boundary that contains an invariant.
+5. Use `UnsafeCell` correctly and explain why it removes `Sync` but not `Send`.
+6. Define an `unsafe trait`, seal it, and build a safe generic function on its contract.
+7. Write the argument for a manual `Send` impl, and explain why `Sync` needs a different one.
+8. Run a soundness checklist against a safe abstraction before shipping it.
+
+:::note What you will run
+
+Every program here is complete and sound. Type it into your own project and run it with `cargo run` — the only command reminder on this page. No program dereferences an invalid pointer, shares an unsynchronized cell across threads, or hangs. Two fragments in the exercises are explicitly marked do not run; nothing in the lesson is. Nothing was compiled in the author's environment, so every printed number is hand-derived and no diagnostic transcript appears.
+
+:::
+
+## 1. Why a safe abstraction is the point
+
+An `unsafe` block is a claim, and claims need auditing. If every caller has to audit them, you have not built a library — you have distributed homework. The alternative is to do the audit once, inside a module, and expose a surface that cannot be misused.
+
+Three things make that possible, and none of them is the `unsafe` keyword:
+
+1. **An invariant** — a property every value of your type satisfies, which the unsafe code is allowed to assume.
+2. **A boundary** — privacy, so only code you can see is permitted to establish or preserve that property.
+3. **A published contract** — for the obligations you genuinely cannot discharge internally, written down where the person who must discharge them will read it.
+
+The fair comparison is with C again, but sharper this time. A C library also has invariants — "this pointer is non-null", "this count matches the allocation" — and it documents them in prose. What it lacks is a boundary: any caller can write to any struct field, so the invariant is a convention. Rust gives you private fields and a checker that enforces them, which turns the convention into a guarantee about *who could possibly have broken it*. That is the whole engineering advantage, and it is available in safe Rust too. `unsafe` just raises the stakes.
+
+## 2. Mental model: the invariant is the unit of reasoning
+
+Do not reason about `unsafe` blocks. Reason about invariants, then check that each block's obligation follows from one.
+
+An invariant is a statement about every value of a type at every moment a caller can observe it. "This length is at most the capacity." "This pointer came from `Box::into_raw` and has not been reclaimed." "This slice has at least one element." The unsafe code inside the type is entitled to assume it; every method is obliged to preserve it.
+
+The critical question is not "is this block correct" but **"who could make this invariant false?"**
+
+| # | Where the invariant lives | Who can break it | What contains it |
+| --- | --- | --- | --- |
+| 1 | A private field | code in the same module | privacy |
+| 2 | A public field | anyone | nothing — do not rely on it |
+| 3 | An `unsafe trait` contract | any implementor | sealing, or accepting the risk |
+| 4 | A documented `unsafe fn` contract | any caller | a narrow API, or a safe wrapper |
+
+Row 2 is the one that ruins designs. A `pub len: usize` beside a private buffer means your `get_unchecked` is unsound the moment anybody assigns to `len`, and the compiler will not complain because assigning to a public `usize` is perfectly safe code.
+
+Soundness is also **non-local**. The unsafe block reads a field; the field was written by a safe method three screens away; the correctness of the block depends on that method. This is why the unit of review is the module, not the block.
+
+## 3. The published contract
+
+Rust's documentation conventions give you three headings, and they are not interchangeable.
+
+| # | Section | Written on | States |
+| --- | --- | --- | --- |
+| 1 | `# Safety` | an `unsafe fn`, an `unsafe trait` | conditions the compiler will not check |
+| 2 | `# Panics` | any function | inputs that cause a defined panic |
+| 3 | `# Errors` | a fallible function | conditions reported as `Err` |
+
+The direction differs by item. On an `unsafe fn`, `# Safety` says what **callers** must establish. On an `unsafe trait`, it says what **implementors** must guarantee. Both are the defining side of the duality from the first page of this Part, and both are obligations the compiler declines to check.
+
+At the other end, a `SAFETY:` comment sits above a specific `unsafe` block and says how *this* caller discharged *this* obligation. The doc section is the question; the comment is the answer. Write them as a pair and review them as a pair.
+
+:::important A safe function has no `# Safety` section
+
+If you are writing one, you have a design decision to make, not a documentation task. Either move the check inside so no caller can violate it, or make the function `unsafe` and mean it. A safe signature with a prose warning is the unsound shape the first page of this Part demonstrated.
+
+:::
+
+Two habits that make contracts reviewable. First, state the condition in terms the caller can check — "`index` must be less than `values.len()`", not "the index must be valid". Second, if the condition mentions a private field, the function cannot be public: no caller can establish something they cannot see.
+
+## 4. Building a safe wrapper: disjoint halves
+
+The canonical safe abstraction is a function the borrow checker cannot prove but you can: handing out two mutable views into one buffer. The checker sees one slice borrowed twice. You can see that the ranges do not overlap.
+
+Program A is that function, written over the readings datum.
+
+`src/main.rs` — Program A
+
+```rust
+use std::slice;
+
+/// Splits `readings` into two disjoint mutable halves at `mid`.
+///
+/// # Panics
+///
+/// Panics if `mid` is greater than `readings.len()`.
+fn split_readings(readings: &mut [f64], mid: usize) -> (&mut [f64], &mut [f64]) {
+    let len = readings.len();
+    assert!(mid <= len, "split point is out of range");
+    let base = readings.as_mut_ptr();
+
+    // SAFETY: `base` comes from a live `&mut [f64]`, so it is non-null,
+    // aligned for f64, and valid for reads and writes of `len` elements in
+    // one allocation, all initialized. The assert gives mid <= len, so
+    // 0..mid and mid..len are both inside that allocation and disjoint.
+    // The signature ties both returned borrows to the input borrow, and no
+    // other reference into the slice is live while they are.
+    unsafe {
+        (
+            slice::from_raw_parts_mut(base, mid),
+            slice::from_raw_parts_mut(base.add(mid), len - mid),
+        )
+    }
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    let (left, right) = split_readings(&mut readings, 1);
+    for value in left.iter_mut() {
+        *value *= 2.0;
+    }
+    for value in right.iter_mut() {
+        *value *= 2.0;
+    }
+    println!("left {}", left[0]);
+    println!("right {right:?}");
+    println!("{readings:?}");
+}
+```
+
+Expected output — Program A:
+
+```text
+left 14
+right [43.0, -6.0]
+[14.0, 43.0, -6.0]
+```
+
+Read the `SAFETY:` comment as a checklist, because that is what it is. Six clauses, each dischargeable by pointing at a line: non-null and aligned from `as_mut_ptr`; in-bounds from the assert; initialized because the input was a live slice; disjoint by arithmetic; one allocation because a slice is one allocation; and the aliasing rule satisfied because the signature makes the two borrows children of the one input borrow.
+
+The `assert!` is doing real work. It converts an arbitrary `usize` into a proven bound, which is what makes the function sound for **every** input rather than for the inputs you pictured. That is the difference between this and the unsound function from the first page of this Part: the check is inside, so no caller can omit it.
+
+The final `println!` reads `readings` by name, and it compiles because both returned borrows have had their last use by then. The borrow checker is still doing its job on the safe side of the boundary — the `unsafe` block bought you the split, not an exemption.
+
+Before writing this yourself, check whether the library already has it. It does.
+
+`src/main.rs` — Program B
+
+```rust
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0];
+    let (left, right) = readings.split_at_mut(1);
+    left[0] += 7.0;
+    right[1] += 3.0;
+    println!("{readings:?}");
+
+    if let Ok([first, last]) = readings.get_disjoint_mut([0, 2]) {
+        *first += 1.0;
+        *last += 1.0;
+    }
+    println!("{readings:?}");
+}
+```
+
+Expected output — Program B:
+
+```text
+[14.0, 21.5, 0.0]
+[15.0, 21.5, 1.0]
+```
+
+`split_at_mut` is the contiguous case; `get_disjoint_mut` takes arbitrary indices, checks them, and returns a `Result` — the value-shaped door for "those overlap" or "that is out of range". Program A exists to show the proof, not to replace either. Reach for your own wrapper when the shape genuinely differs, and then write the comment.
+
+## 5. Privacy is the blast radius
+
+An invariant is only as strong as the set of code that can write the fields it depends on. Program C makes that concrete: a collection that is never empty, whose `first` is unchecked because it cannot be.
+
+`src/main.rs` — Program C
+
+```rust
+pub struct NonEmpty {
+    values: Vec<f64>,
+}
+
+impl NonEmpty {
+    pub fn new(first: f64) -> NonEmpty {
+        NonEmpty { values: vec![first] }
+    }
+
+    pub fn push(&mut self, value: f64) {
+        self.values.push(value);
+    }
+
+    pub fn pop(&mut self) -> Option<f64> {
+        if self.values.len() == 1 {
+            return None;
+        }
+        self.values.pop()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn first(&self) -> f64 {
+        // SAFETY: the invariant is that `values` is never empty. `new`
+        // establishes it, `push` preserves it, `pop` refuses at one element,
+        // and the field is private, so no other code can empty it.
+        unsafe { *self.values.get_unchecked(0) }
+    }
+}
+
+fn main() {
+    let mut readings = NonEmpty::new(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    println!("first {}", readings.first());
+    println!("len {}", readings.len());
+    println!("{:?}", readings.pop());
+    println!("{:?}", readings.pop());
+    println!("{:?}", readings.pop());
+    println!("len {}", readings.len());
+    println!("first {}", readings.first());
+}
+```
+
+Expected output — Program C:
+
+```text
+first 7
+len 3
+Some(-3.0)
+Some(21.5)
+None
+len 1
+first 7
+```
+
+The `SAFETY:` comment does not argue about indices. It argues about **the invariant and who maintains it**, which is the only argument that scales. Add a method tomorrow and the comment tells you exactly what to check: does it preserve non-emptiness?
+
+Now the hazard, in prose because it must not be run. Suppose someone adds a safe `clear` method that empties the vector. It contains no `unsafe`. It type-checks. And it makes `first` read element zero of an empty vector — undefined behaviour, reachable from safe code, with no diagnostic. The bug is in the safe method, and the crash is in the unsafe one.
+
+That is why the field is private. Inside a module, "who could break this" has a finite answer you can read. Make the field public and the answer becomes "anyone", which is not an answer you can audit.
+
+## 6. `UnsafeCell`: the only legal door
+
+The interior-mutability page named this type and deferred it. Here it is.
+
+The rule from the language is precise: memory reachable through a shared reference is immutable — **except** the bytes inside an `UnsafeCell`. That exception is the entire mechanism. Without it, mutating through `&self` is undefined behaviour no matter how carefully you do it; with it, the compiler stops assuming immutability for that storage.
+
+`UnsafeCell` enforces nothing. It opens the exception and hands you a raw pointer. The discipline is yours.
+
+`src/main.rs` — Program D
+
+```rust
+use std::cell::UnsafeCell;
+
+struct SharedTotal {
+    total: UnsafeCell<f64>,
+}
+
+impl SharedTotal {
+    fn new() -> SharedTotal {
+        SharedTotal { total: UnsafeCell::new(0.0) }
+    }
+
+    fn add(&self, value: f64) {
+        // SAFETY: the cell is the sanctioned exception to shared-reference
+        // immutability. This program is single-threaded, `get` returns a
+        // non-null aligned pointer to an initialized f64, and no reference
+        // into the cell is live while the pointer is used.
+        unsafe { *self.total.get() += value; }
+    }
+
+    fn total(&self) -> f64 {
+        // SAFETY: same reasoning; one read, no aliasing reference live.
+        unsafe { *self.total.get() }
+    }
+
+    fn get_mut_total(&mut self) -> &mut f64 {
+        self.total.get_mut()
+    }
+
+    fn into_total(self) -> f64 {
+        self.total.into_inner()
+    }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let mut shared = SharedTotal::new();
+    for value in readings {
+        shared.add(value);
+    }
+    println!("total {}", shared.total());
+    *shared.get_mut_total() += 12.0;
+    println!("after push {}", shared.total());
+    println!("owned {}", shared.into_total());
+}
+```
+
+Expected output — Program D:
+
+```text
+total 25.5
+after push 37.5
+owned 37.5
+```
+
+Three doors, three different contracts:
+
+| # | Method | Receiver | Returns | Unsafe to use |
+| --- | --- | --- | --- | --- |
+| 1 | `get` | `&self` | `*mut T` | yes — you must prove no aliasing reference is live |
+| 2 | `get_mut` | `&mut self` | `&mut T` | no — exclusivity is already proved |
+| 3 | `into_inner` | `self` | `T` | no — ownership is already proved |
+
+Rows 2 and 3 are the reminder that most of the time you do not need `unsafe` at all. If you hold `&mut` or own the value, the borrow checker has already done the work.
+
+The auto-trait consequence matters more than the method table. `UnsafeCell<T>` is **never `Sync`**, and it is `Send` when `T` is. So `SharedTotal` can be moved to another thread but cannot be shared with one — which is exactly right, because `add` has no synchronization whatsoever. The type system has refused the dangerous operation on your behalf, without you writing anything.
+
+That is also the honest answer to "why not just use `UnsafeCell` everywhere": you would be taking on the obligation `Cell` and `RefCell` discharge for you.
+
+| # | Type | Discipline it adds | Cost | `Sync` |
+| --- | --- | --- | --- | --- |
+| 1 | `UnsafeCell<T>` | none — the raw exception | none | no |
+| 2 | `Cell<T>` | never lends a reference; whole-value get/set/replace/take | none | no |
+| 3 | `RefCell<T>` | runtime borrow tracking; guards or `try` doors | a counter and a check | no |
+| 4 | `Mutex<T>` | mutual exclusion across threads | blocking and a guard | yes, when `T: Send` |
+
+None of the first three is `Sync`. Single-threaded interior mutability and cross-thread sharing are different problems, and the fourth row is the one that solves the second.
+
+## 7. `unsafe trait`: contracts across types
+
+An `unsafe trait` states a property the compiler cannot verify; an `unsafe impl` asserts it. The interesting part is what you can build on top: a **safe** generic function whose soundness rests entirely on the contract.
+
+Program E does that, and seals the trait so nobody outside the module can supply a lying implementation.
+
+`src/main.rs` — Program E
+
+```rust
+mod seal {
+    /// A split point for a buffer of a given length.
+    ///
+    /// # Safety
+    ///
+    /// `split_point(len)` must return a value less than or equal to `len`,
+    /// for every `len`.
+    pub unsafe trait SplitPoint {
+        fn split_point(len: usize) -> usize;
+    }
+}
+
+pub trait Policy: seal::SplitPoint {}
+
+pub struct Halve;
+
+unsafe impl seal::SplitPoint for Halve {
+    fn split_point(len: usize) -> usize {
+        len / 2
+    }
+}
+
+impl Policy for Halve {}
+
+fn split_with<P: Policy>(values: &mut [f64]) -> (&mut [f64], &mut [f64]) {
+    let len = values.len();
+    let mid = <P as seal::SplitPoint>::split_point(len);
+    let base = values.as_mut_ptr();
+
+    // SAFETY: the SplitPoint contract promises mid <= len, so 0..mid and
+    // mid..len are disjoint ranges inside the slice's single allocation,
+    // both aligned and initialized. The signature ties both borrows to the
+    // input borrow.
+    unsafe {
+        (
+            std::slice::from_raw_parts_mut(base, mid),
+            std::slice::from_raw_parts_mut(base.add(mid), len - mid),
+        )
+    }
+}
+
+fn main() {
+    let mut readings = [7.0, 21.5, -3.0, 12.0];
+    let (left, right) = split_with::<Halve>(&mut readings);
+    println!("left {left:?}");
+    println!("right {right:?}");
+}
+```
+
+Expected output — Program E:
+
+```text
+left [7.0, 21.5]
+right [-3.0, 12.0]
+```
+
+`split_with` has a safe signature and contains an `unsafe` block, and it is sound **only because every implementor of `SplitPoint` keeps the promise**. A single `unsafe impl` returning `len + 1` would make it read out of bounds, with no `unsafe` at any call site.
+
+Sealing is what closes that door. `Policy` is public, but its supertrait lives in a private module, so downstream code cannot name the supertrait and therefore cannot implement `Policy` at all. The set of implementors is exactly the set you can read. That is the API-design page's sealed-trait pattern doing a soundness job rather than an evolution job — and it is the same containment argument as §5, one level up.
+
+If you deliberately leave an `unsafe trait` open, that is a legitimate choice, but say so in its documentation: you are declaring that soundness depends on implementors you will never see.
+
+## 8. Manual `Send` and `Sync`
+
+The concurrency page established that these are auto traits derived structurally. A type holding a raw pointer gets neither, because raw pointers are neither. Overriding that is an `unsafe impl`, and it needs a written argument — not a comment saying "this is fine", but a claim about every possible use.
+
+Program F owns a heap value through a raw pointer and moves it to another thread.
+
+`src/main.rs` — Program F
+
+```rust
+struct Owned {
+    pointer: *mut f64,
+}
+
+impl Owned {
+    fn new(value: f64) -> Owned {
+        Owned { pointer: Box::into_raw(Box::new(value)) }
+    }
+
+    fn get(&self) -> f64 {
+        // SAFETY: the pointer came from Box::into_raw, the allocation stays
+        // live until Drop, and no reference to the pointee is handed out.
+        unsafe { *self.pointer }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: exactly one Box::from_raw for the one Box::into_raw, on the
+        // same pointer value, and the pointer is never used afterwards.
+        drop(unsafe { Box::from_raw(self.pointer) });
+    }
+}
+
+// SAFETY: Owned uniquely owns its allocation. No other handle to it exists,
+// `get` copies the value out rather than lending a reference, and Drop
+// reclaims it exactly once. Moving the owner to another thread moves the only
+// access path with it, so no two threads can reach the allocation at once.
+unsafe impl Send for Owned {}
+
+fn main() {
+    let owned = Owned::new(25.5);
+    let handle = std::thread::spawn(move || owned.get() * 2.0);
+    let doubled = handle.join().expect("worker failed");
+    println!("{doubled}");
+}
+```
+
+Expected output — Program F:
+
+```text
+51
+```
+
+The argument has three parts, and a reviewer should demand all three: **uniqueness** (one owner, no clones), **no lending** (`get` returns a copy, so no reference can escape to another thread), and **exactly-once cleanup**. Remove any one and the impl becomes unsound.
+
+Notice what was *not* written: `unsafe impl Sync for Owned`. That is a different claim — that `&Owned` may be used from several threads at once — and this type does not support it. Two threads calling `get` concurrently would only read, which happens to be harmless here, but the moment you add a `set` through `&self` the claim collapses. The honest way to get `Sync` is to build on something that already has it: a mutex, an atomic, or the runtime's own synchronization. Asserting it by hand is how data races enter a Rust program.
+
+| # | Claim | What you must argue |
+| --- | --- | --- |
+| 1 | `Send` | moving the value transfers every access path; no alias survives elsewhere |
+| 2 | `Sync` | concurrent use through `&self` is race-free — usually because something inside already synchronizes |
+| 3 | Neither | the default for a raw-pointer field, and correct until you have an argument |
+
+## 9. Engineering notes
+
+**Run the checklist before shipping.** These are the questions a reviewer asks, in order.
+
+| # | Question | If the answer is no |
+| --- | --- | --- |
+| 1 | Is the invariant written down where the type is defined? | write it first |
+| 2 | Can any code outside this module break it? | make the field private |
+| 3 | Does every method preserve it, including the ones added later? | review each against the comment |
+| 4 | Does each `unsafe` block name the fact that discharges it? | add the `SAFETY:` comment |
+| 5 | Does each `unsafe fn` and `unsafe trait` publish its condition? | add the `# Safety` section |
+| 6 | Is the abstraction sound for *every* safe input, not the tested ones? | move the check inside |
+| 7 | Does it stay sound when a caller leaks, forgets or never drops the value? | remove the reliance on cleanup |
+
+Row 7 is the one people forget. Safe callers can `mem::forget` your guard, leak it with a reference cycle, exit the process, or abort. Types may not rely on `Drop` for soundness — the destructor is a convenience you offer, never a premise you assume.
+
+**A debug assertion is not a safety check.** `debug_assert!` is compiled out when debug assertions are off, so it cannot be the thing standing between a contract and undefined behaviour. Use it to catch violations early in testing; use a real check, or an `unsafe fn` with a published contract, for the release build.
+
+**A marker prevents nothing by itself.** The pinning page made this point about `PhantomPinned`, and it generalises: a zero-sized marker records an intent, it does not enforce one. The enforcement is private fields plus an API that only exposes the safe operations. A marker without that is documentation.
+
+**Prefer a narrower API to a documented obligation.** Every condition you delete is a condition nobody can get wrong. Taking `&[f64]` instead of a pointer and a length removes a contract; returning `Option` instead of requiring an in-range index removes another; sealing a trait removes a whole class of them.
+
+**Keep the unsafe surface small and private.** A private `unsafe fn` has exactly the callers on your screen. A public one has every caller who will ever exist. When a helper must be public, that is the moment to write the `# Safety` section properly, because you will not be there to explain it.
+
+**Tools raise confidence, not proof.** Miri interprets the paths your tests actually run and models a subset of the rules. A clean run is evidence. The proof is still the argument you wrote next to the block, and advanced testing in practice belongs to a later Part.
+
+## 10. Common misconceptions
+
+:::warning My function has no `unsafe` in it, so it cannot cause a soundness bug
+
+It can break an invariant that unsafe code elsewhere depends on, and that is the most common way soundness fails. The safe `clear` in §5 contains no `unsafe` and makes an unchecked read undefined behaviour. Review the module, not the block.
+
+:::
+
+:::warning `UnsafeCell` is `Cell` without the runtime checks
+
+`Cell` has no runtime checks either — it never lends references. What `Cell` and `RefCell` add is *discipline*: a whole-value interface, or a tracked borrow. `UnsafeCell` adds nothing; it only opens the compiler's immutability exception and hands you a pointer.
+
+:::
+
+:::warning Writing a `# Safety` section makes an `unsafe fn` safe to call
+
+It publishes the obligation. The caller still has to discharge it, and nothing checks that they did. A beautifully documented `unsafe fn` called with a bad index is exactly as undefined as an undocumented one.
+
+:::
+
+:::warning `unsafe impl Send` is a formality once it compiles
+
+It is a claim about every possible use of the type, including uses you have not written. Uniqueness, no lending, exactly-once cleanup — if any of those stops being true after a later edit, the impl is unsound and the compiler will say nothing.
+
+:::
+
+:::warning Adding `PhantomPinned` stops the value from moving
+
+It opts the type out of `Unpin`; it does not fence anything. The prevention comes from private fields and an API that never hands out a move-capable path. The same is true of every marker you add for safety reasons.
+
+:::
+
+:::warning The tests pass, so the abstraction is sound
+
+Tests sample inputs. Soundness is quantified over all safe callers, including ones that pass `usize::MAX`, forget your guard, or implement your trait badly. Tests raise confidence; only the argument establishes soundness.
+
+:::
+
+## 11. Summary
+
+- Build safe surfaces, not audited call sites. The invariant, the boundary and the published contract are what make that possible.
+- Reason about invariants and ask who could break each one. A private field has a finite, readable answer; a public field has none.
+- `# Safety` publishes an obligation — on an `unsafe fn` for callers, on an `unsafe trait` for implementors. `SAFETY:` comments discharge one at a specific block. `# Panics` and `# Errors` are separate, safe-side contracts.
+- A safe wrapper is sound when the check lives inside it, so no input a safe caller can supply breaks it. `split_at_mut` and `get_disjoint_mut` already exist; write your own only when the shape differs.
+- Soundness is non-local: a safe method can break an invariant that an unsafe block relies on. Privacy is the boundary that contains it.
+- `UnsafeCell` is the only legal exception to shared-reference immutability. It enforces nothing, is never `Sync`, and is `Send` when its contents are. `Cell`, `RefCell` and `Mutex` add the discipline.
+- An `unsafe trait` lets a safe generic function rest on implementors' promises. Seal it with a private supertrait to keep the set of implementors readable.
+- `Send` and `Sync` are separate claims needing separate arguments. Build on existing synchronization rather than asserting `Sync` by hand.
+
+### Self-check
+
+1. A type has a private buffer and a `pub len: usize`. Why is its unchecked indexing unsound?
+
+:::details Solution
+
+1. Any caller can assign to `len`, and assigning to a public `usize` is safe code.
+2. The unchecked read's proof was "index is below `len`, and `len` matches the buffer" — the second half is no longer guaranteed.
+3. Make the field private and expose a `len()` accessor, so only your module can write it.
+
+:::
+
+2. Where does a `# Safety` section belong, and what does it say on an `unsafe trait`?
+
+:::details Solution
+
+1. On an `unsafe fn` or an `unsafe trait` — the defining side of the duality.
+2. On a trait it states what every **implementor** must guarantee, not what callers must do.
+3. A safe function has no `# Safety` section; needing one means the check should move inside or the function should be `unsafe`.
+
+:::
+
+3. Why does `split_readings` need the assert even though every caller in your program passes a valid `mid`?
+
+:::details Solution
+
+1. Soundness is over all safe callers, not the ones that exist today.
+2. The assert converts an arbitrary `usize` into a proven bound *inside* the function, where no caller can skip it.
+3. Without it the signature would be safe and the function unsound — the shape the first page of this Part warned about.
+
+:::
+
+4. `UnsafeCell<f64>` is `Send` but not `Sync`. What does that let you do, and what does it prevent?
+
+:::details Solution
+
+1. You may move the cell to another thread — the only access path travels with it.
+2. You may not share `&UnsafeCell<f64>` across threads, because mutation through a shared reference has no synchronization.
+3. That refusal is automatic and correct: it is the type system preventing exactly the data race the raw pointer would otherwise allow.
+
+:::
+
+5. A safe generic function is sound because every implementor of an `unsafe trait` keeps its promise. How do you make that set of implementors readable?
+
+:::details Solution
+
+1. Seal the trait: give it a supertrait that lives in a private module.
+2. Downstream code cannot name the supertrait, so it cannot implement the public trait at all.
+3. The set of implementors is then exactly the code in your module — the same containment argument as a private field.
+
+:::
+
+6. You wrote `unsafe impl Send` for a type owning a raw pointer. Name the three parts of the argument.
+
+:::details Solution
+
+1. Uniqueness: one owner, no cloned handles, so moving it transfers every access path.
+2. No lending: accessors copy values out rather than handing references that could outlive the move.
+3. Exactly-once cleanup: one reclaim per acquisition, on the same pointer, with no use afterwards.
+
+`Sync` is a separate claim about concurrent shared access and does not follow from any of these.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The standard library's `cell` module documentation is the primary source for `UnsafeCell`'s surface.
+
+- [Reference: The `unsafe` keyword](https://doc.rust-lang.org/reference/unsafe-keyword.html) — the defining and discharging duality, and the requirement that unsafe functions and traits document their extra safety conditions.
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the aliasing rules with their explicit `UnsafeCell` exception, and the definition of soundness.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — shared-reference provenance permitting reads only, except inside `UnsafeCell`, and the pointer-to-reference conversion rules.
+- [std: slice primitive](https://doc.rust-lang.org/std/primitive.slice.html) — `split_at_mut`, `get_disjoint_mut` and the unchecked counterpart's overlap condition.
+- [The Book, ch. 20.1: Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html) — tutorial framing for safe abstractions over unsafe code and for manual `Send` and `Sync`.
+- [Nomicon: Working with Unsafe](https://doc.rust-lang.org/nomicon/working-with-unsafe.html) — why soundness is non-local and why privacy is the only bullet-proof scope boundary.
