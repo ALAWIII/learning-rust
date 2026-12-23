@@ -1,0 +1,719 @@
+---
+title: Vec from Scratch
+description: Capstone 4a — a safe growable buffer over an unsafe core, with its invariant written down, every unsafe block justified, and a test suite that checks the properties rather than the accidents.
+page_id: 13.05.02
+location: Part 13 · Unsafe Rust and Systems Programming → 5 · Uninit/Vec
+tier: Advanced
+Prerequisites: 13.05.01 — Uninitialized Memory
+time: "~70 min lesson + ~80 min exercises"
+format: One package printed inline — a library, its invariant suite, and a proof for every unsafe block
+---
+
+# Vec from Scratch
+
+You have used `Vec` since the collections chapter, and since then you have learned what it is actually made of: a raw pointer with provenance, a layout the allocator understands, storage that is allocated before it is initialized, and a destructor that must run exactly once per element. This page assembles those into a working collection. The result is not a replacement for `Vec` — it is deliberately smaller, and its growth strategy is visible rather than hidden. What it gives you is the thing the standard library cannot show you from the outside: **the invariant, written down, with every `unsafe` block pointing at the clause that justifies it.**
+
+Learning objectives. After this page and its exercises you can:
+
+1. State a growable buffer's invariant as numbered clauses and check each method against it.
+2. Use `Layout`, `alloc`, `realloc` and `dealloc` with their obligations discharged.
+3. Explain why zero capacity and zero-sized elements must never allocate.
+4. Order the writes and the count updates so a panic cannot expose an uninitialized slot.
+5. Build `as_slice`, `Deref` and `DerefMut` on one audited unsafe block each.
+6. Write a `Drop` that drops the live prefix and then frees the buffer, exactly once.
+7. Justify `unsafe impl Send` and `unsafe impl Sync` with the right bounds.
+8. Test the properties that must hold, not the capacity values your strategy happens to produce.
+
+:::note What you will run
+
+This page is one package, printed entirely inline: a library and its integration tests. Create the files as shown and run `cargo test` — the only command reminder on this page. The suite asserts invariants and the canonical readings totals; the capacity trace it checks is a property of *our* growth strategy, not a promise about `Vec`. Nothing here was compiled or run by the author, so every number is hand-derived and the test summary shown is trimmed and paraphrased. Every `unsafe` block is sound and carries its justification; no program on this page exhibits undefined behaviour or hangs.
+
+:::
+
+## 1. Why build a `Vec` you already have
+
+Not to ship it. Three reasons make the rebuild worth a page:
+
+1. **It is the smallest complete safe abstraction.** One allocation, one count, one invariant, and every operation you have learned appears exactly once: a raw borrow, pointer arithmetic, a write into uninitialized storage, a read that moves out, a slice built from parts, and a destructor.
+2. **It makes the invisible decisions visible.** `Vec`'s growth factor is an implementation choice the documentation deliberately declines to promise. Writing your own forces you to pick one, and to see that the *guarantees* survive whichever you pick.
+3. **It is where soundness gets tested.** A collection is the classic place where a safe method breaks an invariant that an unsafe block relies on. You will write the invariant first, then check every method against it — the discipline from the safe-abstractions page, applied to something with real consequences.
+
+The comparison worth making is with C. In C you would write almost exactly this code, and every caller would have to know that `realloc` may move the buffer, that the count must be updated after the write, and that the element destructors — if there were any — must run before the free. Rust does not remove those obligations. It confines them to a module, and then the borrow checker enforces the consequence at every call site: a reference into the buffer cannot survive a `push`. That is the whole trade, and you have already seen the compile error it produces.
+
+:::important The Nomicon is a reference here, not a source
+
+The Rustonomicon has a well-known chapter that builds a `Vec`. This page is written independently: different invariant wording, different method set, different growth policy, different tests. Read that chapter afterwards for a second treatment — it is cited in Further reading, not followed.
+
+:::
+
+## 2. Mental model: a header, a buffer, an invariant
+
+The value is a small header. It owns one heap allocation, and the allocation is larger than the initialized part.
+
+```mermaid
+flowchart TD
+    H["MyVec header: pointer, len 3, cap 4"] --> B["one heap allocation"]
+    B --> S0["slot 0: 7.0, initialized"]
+    B --> S1["slot 1: 21.5, initialized"]
+    B --> S2["slot 2: -3.0, initialized"]
+    B --> S3["slot 3: allocated, uninitialized"]
+    H --> G["push when len equals cap: reallocate a larger block"]
+    G --> N["new block, elements copied by the allocator, old block freed"]
+    N --> I["a reference into the old block would now dangle"]
+```
+
+Two counts, and the gap between them is the whole problem. Slots `0..len` hold values. Slots `len..cap` are real memory holding nothing you may read. Every method must preserve that, and the destructor must know exactly where the boundary is.
+
+Write the invariant down before any code. These are the clauses the rest of the page cites by number:
+
+| # | Clause |
+| --- | --- |
+| 1 | `pointer` is non-null and aligned for `T` |
+| 2 | `len` is at most `cap` |
+| 3 | slots `0..len` hold initialized values of `T` |
+| 4 | if `cap` is non-zero and `T` is not zero-sized, `pointer` is a live allocation made with `Layout::array::<T>(cap)` and not yet freed |
+| 5 | if `T` is zero-sized, no allocation is owned and `cap` is `usize::MAX` |
+
+Clause 1 is why the header stores `NonNull<T>` rather than `*mut T`: the non-null promise is carried by the type, and the placeholder constructor supplies an aligned non-null pointer before anything is allocated. Clause 5 is why a vector of unit values can hold a thousand elements without touching the allocator.
+
+Notice what is *not* in the list: any particular capacity value, any growth factor, any field order. Those are choices. The invariant is the contract; the strategy is a policy you can change without touching a single `unsafe` block.
+
+## 3. The package, the header and the empty vector
+
+One package, a library and its tests. No binary — the acceptance surface is the test suite.
+
+File tree — the `v-scratch` package:
+
+```sh
+v-scratch/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── src/
+│   └── lib.rs
+└── tests/
+    └── vec.rs
+```
+
+`Cargo.toml` — the package manifest:
+
+```toml
+[package]
+name = "v-scratch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+```
+
+`rust-toolchain.toml` — the project pin:
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+The library is printed in four parts. Concatenate them in order into one file; the split is presentational, and a real crate would usually keep one inherent `impl` block rather than three.
+
+`src/lib.rs` — part 1 of 4: imports, the type, its invariant, and the empty vector
+
+```rust
+use std::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
+use std::mem::size_of;
+use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
+use std::slice;
+
+/// A growable contiguous buffer owning one heap allocation.
+///
+/// Invariants, upheld by every method:
+///
+/// 1. `pointer` is non-null and aligned for `T`.
+/// 2. `len` is at most `cap`.
+/// 3. Slots `0..len` hold initialized values of `T`.
+/// 4. If `cap` is non-zero and `T` is not zero-sized, `pointer` is a live
+///    allocation made with `Layout::array::<T>(cap)` and not yet freed.
+/// 5. If `T` is zero-sized, no allocation is owned and `cap` is `usize::MAX`.
+pub struct MyVec<T> {
+    pointer: NonNull<T>,
+    len: usize,
+    cap: usize,
+}
+
+impl<T> MyVec<T> {
+    pub fn new() -> MyVec<T> {
+        MyVec {
+            pointer: NonNull::dangling(),
+            len: 0,
+            cap: if size_of::<T>() == 0 { usize::MAX } else { 0 },
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+}
+```
+
+`new` contains no `unsafe` at all. `NonNull::dangling()` gives a non-null, correctly aligned pointer to nothing, which satisfies clause 1 without allocating — and clause 4 is vacuous because `cap` is zero. This is the same guarantee `Vec::new()` makes, arrived at by the same route.
+
+All three fields are private. That is not style: clause 2 is what makes `push`'s write in bounds, and a public `len` would let any safe caller break it. The blast radius is this module.
+
+## 4. Allocation and growth
+
+The allocator's surface is four items, and the obligations are precise.
+
+| # | Item | Role | Caller must establish |
+| --- | --- | --- | --- |
+| 1 | `Layout::array::<T>(n)` | computes the layout for `n` elements | nothing — it is safe and returns a `Result` |
+| 2 | `alloc(layout)` | allocates a block, or returns null | the layout's size is non-zero |
+| 3 | `realloc(ptr, layout, new_size)` | resizes a block, possibly moving it | `ptr` is a live allocation made with `layout`; `new_size` is non-zero and within the layout limits |
+| 4 | `dealloc(ptr, layout)` | frees a block | `ptr` is a live allocation made with exactly `layout`, freed once |
+
+Two details carry most of the weight. First, **the layout must match**. The allocator is handed the same size and alignment on the way out as on the way in; a mismatched `dealloc` is undefined behaviour, not an error return. Second, **a zero-sized layout is not allowed** by these functions. That is exactly why clauses 4 and 5 exist: zero capacity and zero-sized elements take a different path entirely.
+
+The layout constructor is the safe door that keeps you honest. It rejects a request whose size would overflow the allocation limits, so an absurd capacity becomes a `Result` you handle rather than a wrapped number you allocate.
+
+`src/lib.rs` — part 2 of 4: reserving room and growing
+
+```rust
+impl<T> MyVec<T> {
+    pub fn with_capacity(n: usize) -> MyVec<T> {
+        let mut buffer = MyVec::new();
+        if size_of::<T>() == 0 || n == 0 {
+            return buffer;
+        }
+        let layout = Layout::array::<T>(n).expect("capacity overflows the layout");
+        // SAFETY: `T` is not zero-sized and `n` is non-zero, so the layout's
+        // size is non-zero, which is what `alloc` requires.
+        let raw = unsafe { alloc(layout) };
+        let Some(pointer) = NonNull::new(raw.cast::<T>()) else {
+            handle_alloc_error(layout);
+        };
+        buffer.pointer = pointer;
+        buffer.cap = n;
+        buffer
+    }
+
+    fn grow(&mut self) {
+        if size_of::<T>() == 0 {
+            return;
+        }
+        let new_cap = if self.cap == 0 {
+            4
+        } else {
+            self.cap.checked_mul(2).expect("capacity overflows the layout")
+        };
+        let new_layout = Layout::array::<T>(new_cap).expect("capacity overflows the layout");
+        let raw = if self.cap == 0 {
+            // SAFETY: `new_cap` is at least 4 and `T` is not zero-sized, so
+            // the layout's size is non-zero.
+            unsafe { alloc(new_layout) }
+        } else {
+            let old_layout = Layout::array::<T>(self.cap).expect("capacity was valid");
+            // SAFETY: invariant 4 says the pointer is a live allocation made
+            // with exactly `old_layout`. The new size is non-zero, validated
+            // by `Layout::array`, and larger than the old size.
+            unsafe {
+                realloc(self.pointer.as_ptr().cast::<u8>(), old_layout, new_layout.size())
+            }
+        };
+        let Some(pointer) = NonNull::new(raw.cast::<T>()) else {
+            handle_alloc_error(new_layout);
+        };
+        self.pointer = pointer;
+        self.cap = new_cap;
+    }
+}
+```
+
+Four things to read carefully:
+
+1. **The null check is not optional.** These functions report exhaustion by returning null rather than by panicking. The standard library's guidance is to call `handle_alloc_error` rather than write your own `panic!`, because that is the hook a program can configure.
+2. **`realloc` may move the block.** When it does, the old pointer is dead and the elements have been copied byte for byte. That is why the header's pointer is replaced immediately, and why no reference into the buffer may be live across a `push`.
+3. **The growth policy is two lines.** Start at four, then double. Both are choices. Doubling gives amortized constant-time `push`; starting at four avoids allocating for one or two elements. Neither is a language or library guarantee, and you may change them without touching an `unsafe` block.
+4. **Overflow is checked twice** — once by `checked_mul` on the count, once by the layout constructor on the byte size. A capacity that cannot be represented is a defined panic, never a wrapped allocation.
+
+:::tip There is a second allocator door
+
+The functions above are the classic global-allocator interface. The stable `Allocator` trait, with `Global` and `System` as implementations and the `_in` constructors on `Box` and `Vec`, is the newer door: it returns a `Result` instead of a null pointer, and it permits zero-sized allocations. It is the next chapter's subject. This page uses the classic functions precisely so the layout arithmetic stays visible.
+
+:::
+
+## 5. `push`, `pop` and the initialized prefix
+
+The two mutating operations are where ordering matters more than syntax.
+
+`src/lib.rs` — part 3 of 4: the elements and the views
+
+```rust
+impl<T> MyVec<T> {
+    pub fn push(&mut self, value: T) {
+        if self.len == self.cap {
+            self.grow();
+        }
+        assert!(self.len < self.cap, "capacity overflow");
+        // SAFETY: the assert gives `len < cap`, so slot `len` lies inside the
+        // allocation; for a zero-sized `T` the byte offset is zero. The
+        // pointer is non-null and aligned for `T` by invariant 1. `write`
+        // installs the value without reading or dropping the uninitialized
+        // slot, and no reference into the buffer is live here.
+        unsafe { self.pointer.as_ptr().add(self.len).write(value) };
+        self.len += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        // SAFETY: `len` was non-zero, so the new `len` indexes an initialized
+        // slot inside the allocation. Decrementing first removes the slot
+        // from the live prefix, so neither a second `pop` nor `Drop` can read
+        // it again. `read` moves the value out bitwise.
+        Some(unsafe { self.pointer.as_ptr().add(self.len).read() })
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.as_slice().get(index)
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: invariants 1 to 4 give a non-null, aligned pointer to one
+        // allocation whose first `len` slots are initialized. The layout
+        // check bounded the total size by the allocation limits. The
+        // returned borrow is tied to `&self`, so nothing can mutate or free
+        // the buffer while it lives.
+        unsafe { slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: as for `as_slice`, plus exclusivity: `&mut self` means no
+        // other reference to the buffer is live, so the returned mutable
+        // slice is the only access path.
+        unsafe { slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len) }
+    }
+}
+```
+
+**Write, then count.** `push` installs the value before incrementing `len`. Reverse those two lines and the invariant is broken between them: clause 3 would claim an initialized slot that is still garbage. Nothing panics between the two lines in this version — but the moment a real implementation does anything fallible there, the reversed order becomes a live bug. Write the safe order even when the unsafe one happens to survive.
+
+**Count, then read.** `pop` decrements before reading, for the mirror-image reason. Once `len` drops, that slot is outside the live prefix, so `Drop` will not touch it and a second `pop` cannot reach it. The value is now owned by the caller, exactly once.
+
+**`write` and `read`, not assignment.** Assignment through a raw pointer drops the old value — on an uninitialized slot that is a destructor call on garbage. `write` does not read the destination at all. `read` moves out without leaving a hole the type system knows about, which is why the count must move first.
+
+**One unsafe block per view.** `get` contains none: it delegates to the slice, whose own `get` is safe and bounds-checked. That is the shape to aim for — audit two functions, and every read-only operation inherits their proof.
+
+## 6. Slices, `Deref` and the borrow checker
+
+`MyVec` is a smart pointer: it owns a buffer and its whole purpose is to give access to it. That is exactly the case where `Deref` is the right tool, as opposed to a domain newtype where it would leak an API.
+
+`src/lib.rs` — part 4 of 4: coercion, defaults, cleanup and the thread markers
+
+```rust
+impl<T> Deref for MyVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> DerefMut for MyVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> Default for MyVec<T> {
+    fn default() -> MyVec<T> {
+        MyVec::new()
+    }
+}
+
+impl<T> Drop for MyVec<T> {
+    fn drop(&mut self) {
+        // SAFETY: exactly the first `len` slots are initialized, so dropping
+        // that slice in place runs each element's destructor once. The
+        // buffer itself is not touched by this call.
+        unsafe { ptr::drop_in_place(self.as_mut_slice()) };
+        if self.cap != 0 && size_of::<T>() != 0 {
+            let layout = Layout::array::<T>(self.cap).expect("capacity was valid");
+            // SAFETY: invariant 4 says the pointer is a live allocation made
+            // with exactly this layout. This is the only `dealloc` for it,
+            // and the elements have already been dropped above.
+            unsafe { dealloc(self.pointer.as_ptr().cast::<u8>(), layout) };
+        }
+    }
+}
+
+// SAFETY: `MyVec` uniquely owns its buffer and its elements. Moving the vector
+// to another thread moves the only access path with it, and no alias survives
+// elsewhere, so the transfer is safe exactly when the elements are.
+unsafe impl<T: Send> Send for MyVec<T> {}
+
+// SAFETY: a shared reference to `MyVec` only ever yields `&[T]`, so shared
+// access is shared access to the elements. That is race-free exactly when
+// `T: Sync`. Mutation needs `&mut self`, which the borrow checker keeps
+// exclusive.
+unsafe impl<T: Sync> Sync for MyVec<T> {}
+```
+
+`Drop` has two jobs in a fixed order: **drop the live prefix, then free the block**. Not the whole capacity — the spare slots hold nothing, and running a destructor on them is undefined behaviour. Not the block first — the elements must still be readable when their destructors run. And the guard skips the free entirely for the two cases that never allocated.
+
+The two marker impls are the argument from the safe-abstractions page, instantiated. `Send` needs uniqueness: one owner, no cloned handles, so moving the vector moves every access path. `Sync` needs the shared surface to be read-only, which it is — `Deref` yields `&[T]` and nothing else. The bounds are not decoration: `MyVec<Rc<f64>>` is correctly neither, because `Rc` is neither.
+
+What you get for free is the entire slice API. Indexing, iteration, `sort_by`, `windows`, `iter().sum()` — all of it arrives through `Deref`, written once and audited once. And the borrow checker's protection comes with it: holding `&v[0]` across `v.push(...)` is rejected, for exactly the reason the diagram shows.
+
+## 7. The invariant suite
+
+Tests for an unsafe abstraction check *properties*, not accidents. The suite below asserts the clauses, the ownership accounting, and the canonical readings totals. It also pins our growth trace — legitimate, because that trace is our own policy, not a library promise.
+
+`tests/vec.rs` — the integration suite:
+
+```rust
+use std::cell::Cell;
+use std::rc::Rc;
+use v_scratch::MyVec;
+
+struct Counted {
+    drops: Rc<Cell<usize>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+#[test]
+fn empty_vector_allocates_nothing() {
+    let mut v: MyVec<f64> = MyVec::new();
+    assert_eq!(v.capacity(), 0);
+    assert!(v.is_empty());
+    assert_eq!(v.as_slice(), &[] as &[f64]);
+    assert_eq!(v.pop(), None);
+    v.push(7.0);
+    assert!(v.capacity() > 0);
+}
+
+#[test]
+fn readings_round_trip() {
+    let mut readings = MyVec::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    assert_eq!(readings.as_slice(), &[7.0, 21.5, -3.0]);
+    let total: f64 = readings.iter().sum();
+    assert_eq!(total, 25.5);
+    assert_eq!(readings.pop(), Some(-3.0));
+    readings.push(-3.0);
+    readings.push(12.0);
+    let total: f64 = readings.iter().sum();
+    assert_eq!(total, 37.5);
+}
+
+#[test]
+fn with_capacity_reserves_room() {
+    let mut v: MyVec<f64> = MyVec::with_capacity(4);
+    assert!(v.capacity() >= 4);
+    let start = v.capacity();
+    for value in [7.0, 21.5, -3.0, 12.0] {
+        v.push(value);
+    }
+    assert_eq!(v.capacity(), start);
+    v.push(0.5);
+    assert!(v.capacity() > start);
+}
+
+#[test]
+fn growth_follows_our_strategy() {
+    let mut v: MyVec<f64> = MyVec::new();
+    let mut seen = Vec::new();
+    for value in 0..9 {
+        v.push(value as f64);
+        assert!(v.capacity() >= v.len());
+        seen.push(v.capacity());
+    }
+    assert_eq!(seen, vec![4, 4, 4, 4, 8, 8, 8, 8, 16]);
+    assert_eq!(v.len(), 9);
+}
+
+#[test]
+fn zero_sized_elements_never_allocate() {
+    let mut v: MyVec<()> = MyVec::new();
+    assert_eq!(v.capacity(), usize::MAX);
+    for _ in 0..1000 {
+        v.push(());
+    }
+    assert_eq!(v.len(), 1000);
+    assert_eq!(v.as_slice().len(), 1000);
+    assert_eq!(v.capacity(), usize::MAX);
+}
+
+#[test]
+fn drop_runs_each_element_once() {
+    let drops = Rc::new(Cell::new(0));
+    {
+        let mut v = MyVec::new();
+        for _ in 0..3 {
+            v.push(Counted { drops: Rc::clone(&drops) });
+        }
+        assert_eq!(drops.get(), 0);
+    }
+    assert_eq!(drops.get(), 3);
+}
+
+#[test]
+fn pop_hands_ownership_back() {
+    let drops = Rc::new(Cell::new(0));
+    let mut v = MyVec::new();
+    for _ in 0..3 {
+        v.push(Counted { drops: Rc::clone(&drops) });
+    }
+    let taken = v.pop();
+    assert_eq!(drops.get(), 0);
+    assert!(taken.is_some());
+    drop(taken);
+    assert_eq!(drops.get(), 1);
+    drop(v);
+    assert_eq!(drops.get(), 3);
+}
+
+#[test]
+fn deref_exposes_slice_methods() {
+    let mut v = MyVec::new();
+    for value in [21.5, -3.0, 7.0] {
+        v.push(value);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(&*v, &[-3.0, 7.0, 21.5]);
+    assert_eq!(v[1], 7.0);
+    assert_eq!(v.get(3), None);
+    assert_eq!(v.iter().count(), 3);
+}
+
+#[test]
+fn thread_safety_markers() {
+    assert_send::<MyVec<f64>>();
+    assert_sync::<MyVec<f64>>();
+    assert_send::<MyVec<String>>();
+    assert_sync::<MyVec<String>>();
+}
+```
+
+Expected output — the suite summary, trimmed and paraphrased. The per-test lines are omitted because their order is not a contract; only the counts are:
+
+```sh
+running 9 tests
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+The two ownership tests are the ones worth writing yourself. A destructor count is the only observable evidence that `Drop` visits the live prefix exactly once, and that `pop` transfers ownership rather than copying it. A collection that leaks or double-frees can pass every value assertion you write; these two catch it.
+
+Here is the growth trace the strategy test pins, hand-derived from the two lines in `grow`:
+
+| # | Push number | `len` after | `cap` after | Reallocated |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1 | 4 | yes, first allocation |
+| 2 | 2–4 | 2–4 | 4 | no |
+| 3 | 5 | 5 | 8 | yes |
+| 4 | 6–8 | 6–8 | 8 | no |
+| 5 | 9 | 9 | 16 | yes |
+
+That happens to match what current standard-library vectors produce for this element type, which is a useful cross-check and not a promise. Change the first allocation to 1 and the trace changes; every invariant still holds.
+
+## 8. Upgrading the readings pipeline
+
+The readings functions you have carried since the collections chapter take `&[f64]`. That decision pays off here: they do not change at all.
+
+| # | With `Vec<f64>` | With `MyVec<f64>` | What changes |
+| --- | --- | --- | --- |
+| 1 | `Vec::new()` | `MyVec::new()` | the type name only |
+| 2 | `push`, `pop`, `len`, `is_empty` | same names, same signatures | our bodies, same contract |
+| 3 | `as_slice()` | `as_slice()` | one audited unsafe block instead of the library's |
+| 4 | `total(&readings)` | unchanged | `Deref` supplies `&[f64]` |
+| 5 | `mean(&readings)` | unchanged | same |
+| 6 | growth factor hidden | growth factor in `grow` | now a visible policy |
+| 7 | allocator chosen by the library | global allocator functions | the other door is the next chapter |
+
+The method-level before and after is one line, and it is the whole point of borrowing at function boundaries:
+
+`src/lib.rs` — excerpt, the consumer side of the boundary (illustrative, not part of the file above)
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+```
+
+Both accept `&readings` where `readings: MyVec<f64>`, because `Deref` coerces `&MyVec<f64>` to `&[f64]` at the argument position. The canonical results are unchanged: total `25.5`, mean `8.5`, and `37.5` after pushing `12.0`. Nothing about the analyzer, the report, or any printed message moves.
+
+What you may *not* do is swap `MyVec` in for `Vec` everywhere and expect identical behaviour. `MyVec` has no `reserve`, no `insert`, no `IntoIterator` by value, no `Clone`, and its capacity numbers are its own. The upgrade is a demonstration that the borrowed contract holds — not a claim of equivalence.
+
+## 9. Engineering notes
+
+**Write the invariant as a doc comment on the type.** Not in a blog post, not in your head. Every `SAFETY:` comment then cites a clause by number, and a reviewer can check the citation without reconstructing your reasoning.
+
+**Keep every field private.** Clause 2 is load-bearing for `push`, and clause 3 for `as_slice` and `Drop`. A public `len` or `cap` makes both unsound from safe code. If a caller needs to set the length, that is an `unsafe fn` with a published `# Safety` section, not a setter.
+
+**Order the count and the access correctly, every time.** Write before incrementing; decrement before reading. The rule is that the invariant must hold at every point where control could leave the function — including a panic you did not plan for.
+
+**Cache the layout if you care about the cost.** `Drop` and `grow` recompute `Layout::array` from `cap`, which is infallible by the invariant but is still work. A production implementation stores the layout, or uses an allocator that carries it. That is a performance decision, and the performance chapter owns the measurement.
+
+**Prefer the checked allocator door in new code.** The `Allocator` trait returns a `Result` rather than a null pointer and permits zero-sized layouts, which removes two of the guards on this page. The next chapter covers it; this page used the classic functions to keep the arithmetic in view.
+
+**What this page deliberately leaves out.** `Clone`, `IntoIterator` by value, `insert` and `remove`, `reserve`, draining, and panic safety inside a `Clone` bound. Each is a real exercise in the same discipline, and several are in the exercises. A collection that ships needs all of them plus a much larger suite.
+
+| # | Tool or item | Role | Availability |
+| --- | --- | --- | --- |
+| 1 | `cargo +nightly miri test` | interprets the suite and reports many UB violations | nightly component |
+| 2 | `handle_alloc_error` | the configurable allocation-failure door | stable |
+| 3 | `Allocator`, `Global`, `System` | the checked allocator trait and its implementations | stable, next chapter |
+| 4 | `Layout::array` | the safe constructor that rejects oversized requests | stable |
+
+Miri is the tool people reach for after writing a collection, and it is worth running — but it only examines paths your tests execute, and a clean run is evidence rather than a proof. The proof is the invariant plus the eight comments citing it.
+
+## 10. Common misconceptions
+
+:::warning The buffer is `cap` elements, so `Drop` should drop `cap` elements
+
+Only `len` of them are initialized. Running a destructor on the spare slots is undefined behaviour. Drop the live prefix, then free the whole block.
+
+:::
+
+:::warning `realloc` grows the block in place, so old references stay valid
+
+It may move the block. When it does, the old pointer is dead and every reference into it dangles. The borrow checker rejects holding one across `push` precisely because the contract permits this.
+
+:::
+
+:::warning Incrementing `len` before the write is fine, nothing can fail between them
+
+It breaks the invariant at the point where control could leave. Today nothing panics there; tomorrow something will. Write the value first and let the count follow.
+
+:::
+
+:::warning A zero-sized element type still needs a buffer
+
+It needs none. The byte offset of every slot is zero, so the placeholder pointer is enough, and the capacity is a sentinel rather than a real allocation. The allocator functions must not be handed a zero-sized layout at all.
+
+:::
+
+:::warning `MyVec<T>` is `Send` because it owns its data
+
+Ownership is the argument, not the conclusion. It is `Send` when `T: Send`, because moving the vector moves the elements too. `MyVec<Rc<f64>>` is correctly neither `Send` nor `Sync`.
+
+:::
+
+:::warning The tests pass, so the collection is sound
+
+The value assertions would pass on a version that leaks every element. The destructor-count tests are what catch that, and neither kind covers paths the suite never runs. Soundness is the invariant plus the audit; the tests raise confidence.
+
+:::
+
+## 11. Summary
+
+- A growable buffer is a header owning one allocation, with an invariant stating which slots are initialized and which allocation the pointer came from.
+- Write the invariant first, keep every field private, and make each `SAFETY:` comment cite a clause.
+- `Layout::array` is the safe constructor that rejects oversized requests. `alloc` needs a non-zero size; `realloc` and `dealloc` need the matching layout and a live block.
+- Zero capacity and zero-sized elements never allocate; the aligned non-null placeholder carries the header until then.
+- `push` writes then increments; `pop` decrements then reads. `write` does not drop the destination, `read` moves out bitwise.
+- `as_slice` and `as_mut_slice` are one audited block each; `Deref` and `DerefMut` hand the whole slice API to callers, and the borrow checker keeps references from surviving a relocation.
+- `Drop` drops the live prefix, then frees the block once, skipping both cases that never allocated.
+- `Send` needs uniqueness and `T: Send`; `Sync` needs a read-only shared surface and `T: Sync`.
+- Test properties and ownership counts. The capacity trace is your policy, not a library promise.
+
+### Self-check
+
+1. Which invariant clause makes `push`'s write in bounds, and what would break it?
+
+:::details Solution
+
+1. Clause 2, `len <= cap`, together with the assert that `len < cap` after growth.
+2. A public `len` field would let safe code set it past the capacity, and the write would land outside the allocation.
+3. Privacy is what keeps the clause true; the assert is what turns it into a local proof.
+
+:::
+
+2. Why must `alloc` never be handed a zero-sized layout, and which two cases produce one?
+
+:::details Solution
+
+1. The global-allocator functions require a non-zero size; a zero-sized request is undefined behaviour.
+2. Zero capacity, and a zero-sized element type at any capacity.
+3. Both take the early-return path, which is why the header can exist without an allocation.
+
+:::
+
+3. `pop` decrements `len` before reading. What goes wrong if it reads first?
+
+:::details Solution
+
+1. Between the read and the decrement, the slot is both owned by the returned value and still inside the live prefix.
+2. A panic in that window would let `Drop` destroy the same value again — a double free.
+3. Decrementing first removes it from the prefix before ownership leaves.
+
+:::
+
+4. What does `Drop` do, in order, and what does it skip?
+
+:::details Solution
+
+1. Drop the initialized prefix in place, so each element's destructor runs once.
+2. Then free the block with the layout matching the capacity.
+3. Skip the free when the capacity is zero or the element type is zero-sized — neither ever allocated.
+
+:::
+
+5. Why is `Sync` bounded on `T: Sync` rather than `T: Send`?
+
+:::details Solution
+
+1. A shared reference to the vector only yields `&[T]`, so concurrent access is concurrent shared access to the elements.
+2. That is race-free exactly when `T: Sync`, which is the definition of the marker.
+3. `Send` is the separate claim about moving the whole value, and it is bounded on `T: Send`.
+
+:::
+
+6. Your suite asserts every value correctly but the collection leaks each element. Which test catches it?
+
+:::details Solution
+
+1. A destructor-count test: push elements holding a shared counter, let the vector drop, assert the count.
+2. Value assertions cannot see a skipped destructor, because leaking is safe.
+3. The companion test pops one element and checks the count moves by exactly one at each step.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: `alloc` module](https://doc.rust-lang.org/std/alloc/index.html) — the global-allocator functions, `Layout`, and the guidance to signal failure through `handle_alloc_error`.
+- [std: `Allocator`](https://doc.rust-lang.org/std/alloc/trait.Allocator.html) — the checked door: its safety vocabulary, its zero-sized allowance, and the equivalence rules an implementor must honour.
+- [std: `Vec`](https://doc.rust-lang.org/std/vec/struct.Vec.html) — the guarantees this rebuild reproduces, and the growth strategy it deliberately declines to promise.
+- [std: `NonNull`](https://doc.rust-lang.org/std/ptr/struct.NonNull.html) — the placeholder constructor and the pointer-method surface the header uses.
+- [std: `MaybeUninit`](https://doc.rust-lang.org/std/mem/union.MaybeUninit.html) — the initialization invariant behind the spare slots.
+- [Nomicon: Implementing Vec](https://doc.rust-lang.org/nomicon/vec/vec.html) — a second, independent treatment of the same problem, cited for comparison and not followed here.

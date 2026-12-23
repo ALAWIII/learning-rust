@@ -1,0 +1,646 @@
+---
+title: "Exercises: Vec from Scratch"
+description: Seven exercises on the buffer invariant, predicting growth and destructor counts, diagnosing an ordering defect, finding a leak, and extending the collection with shifting operations.
+page_id: 13.05.02 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 5 · Uninit/Vec
+tier: Advanced
+Prerequisites: 13.05.02 lesson — Vec from Scratch
+time: "~80 min"
+format: Code and proofs — every program is sound unless it is explicitly marked do not run
+---
+
+# Exercises: Vec from Scratch
+
+Seven problems, rising difficulty: the invariant → predicting growth → predicting destructor counts → diagnosing two failures → finding a leak → adding cleanup operations → adding shifting operations.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo test` where the exercise is written as a test, or `cargo run` where it is a program. Expected output is given in `text` blocks. Exercise 4 contains one fragment that does not compile and one marked **do not run** — read those, do not execute them. Every other program here is sound and terminates.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which clause, which door (comprehension)
+
+For each operation, name the invariant clause it relies on and whether it needs `unsafe`.
+
+| # | Operation |
+| --- | --- |
+| 1 | `MyVec::new()` |
+| 2 | `push` writing into slot `len` |
+| 3 | `pop` reading slot `len - 1` |
+| 4 | `as_slice` |
+| 5 | `get` |
+| 6 | `Drop` freeing the block |
+
+Then answer true or false:
+
+1. `MyVec::<()>::new()` allocates a small buffer.
+2. `Drop` should drop `cap` elements.
+3. `realloc` guarantees the block stays at the same address.
+4. `MyVec<Rc<f64>>` is `Send`.
+
+:::details Hint
+
+Two of the six need no `unsafe` at all, for different reasons. And the clauses are numbered in the lesson's table — cite them by number.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Operation | Clauses | Unsafe |
+| --- | --- | --- | --- |
+| 1 | `new` | establishes 1, 2, 3, 5 | no |
+| 2 | `push` write | 1, 2, 4 | yes |
+| 3 | `pop` read | 1, 2, 3 | yes |
+| 4 | `as_slice` | 1, 2, 3, 4 | yes |
+| 5 | `get` | inherits from `as_slice` | no |
+| 6 | `Drop` free | 4 | yes |
+
+2. True/false:
+   1. **False.** A zero-sized element type never allocates; the capacity is a sentinel.
+   2. **False.** Only the first `len` slots are initialized; dropping the rest is undefined behaviour.
+   3. **False.** It may move the block, which is why references cannot survive a `push`.
+   4. **False.** `Rc` is neither `Send` nor `Sync`, so the bound is not satisfied.
+
+3. Why it matters: `new` needs no `unsafe` because it establishes the invariant rather than relying on it, and `get` needs none because it delegates to an already-audited view. Those are the two ways to shrink an unsafe surface.
+
+:::
+
+## Exercise 2 ★★ — Predict the growth (prediction)
+
+Our policy is: first allocation gives capacity 4, later growth doubles. Predict the exact output.
+
+```rust
+use v_scratch::MyVec;
+
+fn main() {
+    let mut v: MyVec<f64> = MyVec::with_capacity(3);
+    let mut seen = Vec::new();
+    for value in 0..7 {
+        v.push(value as f64);
+        seen.push(v.capacity());
+    }
+    println!("{seen:?}");
+    println!("len {}", v.len());
+}
+```
+
+Then say which parts of your answer are properties of the policy and which would still hold if the policy changed.
+
+:::details Hint
+
+`with_capacity(3)` requests exactly three. Walk `len` and `cap` side by side and double from wherever you are.
+
+:::
+
+:::details Solution
+
+1. Reasoning: capacity starts at 3. Pushes at lengths 0, 1, 2 fit. The push at length 3 hits `len == cap`, so `grow` doubles to 6. Pushes at lengths 4 and 5 fit. The push at length 6 doubles to 12.
+
+2. Expected output:
+
+```text
+[3, 3, 3, 6, 6, 6, 12]
+len 7
+```
+
+3. Notes:
+   1. Every number here is a property of *our* policy. A different first-allocation size or a different multiplier changes all of them.
+   2. What survives any policy: capacity is never below length, capacity never decreases across a push, and a reallocation happens exactly when `len == cap` at the moment of the push.
+   3. Those three are what a portable test asserts. The exact trace is worth pinning in your own crate's suite, because there the policy is your contract.
+
+:::
+
+## Exercise 3 ★★ — Count the destructors (prediction)
+
+Predict the exact output.
+
+```rust
+use std::cell::Cell;
+use std::rc::Rc;
+use v_scratch::MyVec;
+
+struct Counted {
+    drops: Rc<Cell<usize>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+fn main() {
+    let drops = Rc::new(Cell::new(0));
+    let mut v = MyVec::new();
+    for _ in 0..4 {
+        v.push(Counted { drops: Rc::clone(&drops) });
+    }
+    println!("after pushes {}", drops.get());
+    let a = v.pop();
+    println!("after pop {}", drops.get());
+    drop(a);
+    println!("after dropping the popped value {}", drops.get());
+    v.push(Counted { drops: Rc::clone(&drops) });
+    drop(v);
+    println!("after dropping the vector {}", drops.get());
+}
+```
+
+:::details Hint
+
+`pop` transfers ownership; it does not destroy anything. Count who owns each element at each line.
+
+:::
+
+:::details Solution
+
+1. Reasoning: four elements are pushed, none destroyed. `pop` moves one out into `a`, still alive. Dropping `a` destroys it. The push brings the live count back to four. Dropping the vector destroys all four.
+
+2. Expected output:
+
+```text
+after pushes 0
+after pop 0
+after dropping the popped value 1
+after dropping the vector 5
+```
+
+3. Notes:
+   1. The final count is five, not four — five elements were created in total, and each is destroyed exactly once.
+   2. If `Drop` visited the whole capacity rather than the live prefix, the count would be wrong or the program would exhibit undefined behaviour.
+   3. If `pop` read before decrementing, the popped slot would still be in the prefix and the vector's destructor would destroy it a second time.
+
+:::
+
+## Exercise 4 ★★★ — Two different failures (error diagnosis)
+
+**Fragment 1** does not compile:
+
+```rust
+use v_scratch::MyVec;
+
+fn main() {
+    let mut v = MyVec::new();
+    v.push(7.0);
+    let first = &v[0];
+    v.push(21.5);
+    println!("{first}");
+}
+```
+
+**Fragment 2** compiles. Do not run it.
+
+:::danger Do not run
+
+Fragment 2 increments the count before installing the value. Between the two lines the invariant claims an initialized slot that holds garbage, and any read of it is undefined behaviour with no diagnostic. It is printed for audit only.
+
+:::
+
+```rust
+// inside push, with the write and the count reversed
+self.len += 1;
+unsafe { self.pointer.as_ptr().add(self.len - 1).write(value) };
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain why fragment 1 is rejected even when the second push would not reallocate.
+3. Repair fragment 1 two ways, and give the output of each.
+4. Explain what fragment 2 exposes and give the correct ordering.
+
+:::details Hint
+
+One failure is the borrow checker enforcing a contract. The other is an invariant broken between two statements that individually look fine.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: a value may have at most one live mutable borrow and no shared borrow while one is live. `first` borrows the buffer shared; `push` needs `&mut self`; `first` is used afterwards, so the borrows overlap.
+   2. Fragment 2: the invariant that slots `0..len` are initialized. Incrementing first makes that claim false for one slot until the write completes.
+
+2. The checker reasons from `push`'s contract, which permits reallocation, not from today's capacity. It is conservative — sound, not complete. A `push` that happens to fit is still a `push` that may move the block.
+
+3. Repairs — copy the value out, or end the borrow before the push:
+
+`src/main.rs`
+
+```rust
+use v_scratch::MyVec;
+
+fn main() {
+    let mut v = MyVec::new();
+    v.push(7.0);
+    let first = v[0];
+    v.push(21.5);
+    println!("{first}");
+    println!("{:?}", v.as_slice());
+}
+```
+
+`src/main.rs`
+
+```rust
+use v_scratch::MyVec;
+
+fn main() {
+    let mut v = MyVec::new();
+    v.push(7.0);
+    let first = &v[0];
+    println!("{first}");
+    v.push(21.5);
+    println!("{:?}", v.as_slice());
+}
+```
+
+Both print:
+
+```text
+7
+[7.0, 21.5]
+```
+
+4. Fragment 2 exposes an uninitialized slot to every reader of the invariant: `as_slice`, `get`, `pop` and `Drop` all trust the count. If anything panics between the two lines — an allocation failure in a later version, a bounds assert, a hook — the destructor runs on garbage. The correct ordering is write first, then increment, so the invariant holds at every point control could leave.
+
+:::
+
+## Exercise 5 ★★★ — The collection that leaks (debugging)
+
+This program compiles, runs, prints the right values and exits successfully. It has a defect that no value assertion can see.
+
+```rust
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::cell::Cell;
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::slice;
+
+struct Counted {
+    drops: Rc<Cell<usize>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+struct Leaky {
+    pointer: NonNull<Counted>,
+    len: usize,
+    cap: usize,
+}
+
+impl Leaky {
+    fn with_capacity(n: usize) -> Leaky {
+        let layout = Layout::array::<Counted>(n).expect("capacity overflows the layout");
+        let raw = unsafe { alloc(layout) };
+        let Some(pointer) = NonNull::new(raw.cast::<Counted>()) else {
+            handle_alloc_error(layout);
+        };
+        Leaky { pointer, len: 0, cap: n }
+    }
+
+    fn push(&mut self, value: Counted) {
+        assert!(self.len < self.cap, "capacity overflow");
+        unsafe { self.pointer.as_ptr().add(self.len).write(value) };
+        self.len += 1;
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for Leaky {
+    fn drop(&mut self) {
+        let layout = Layout::array::<Counted>(self.cap).expect("capacity was valid");
+        unsafe { dealloc(self.pointer.as_ptr().cast::<u8>(), layout) };
+    }
+}
+
+fn main() {
+    let drops = Rc::new(Cell::new(0));
+    {
+        let mut v = Leaky::with_capacity(4);
+        for _ in 0..3 {
+            v.push(Counted { drops: Rc::clone(&drops) });
+        }
+        println!("len {}", v.len());
+    }
+    println!("drops {}", drops.get());
+}
+```
+
+1. What prints, and what is wrong?
+2. Why is there no diagnostic?
+3. Give the corrected `Drop` and the program's new output.
+4. Would this defect be undefined behaviour if the elements held a `String` instead of a counter?
+
+:::details Hint
+
+The buffer is freed. Ask what happened to the values inside it before that.
+
+:::
+
+:::details Solution
+
+1. It prints `len 3` then `drops 0`. The destructor frees the allocation without running any element's destructor, so all three counters are never incremented and every resource the elements owned is leaked.
+
+2. Leaking is safe. The language permits it, `mem::forget` does it deliberately, and nothing warns. The values are gone and the memory is reclaimed — which is exactly why the bug is invisible to a value assertion.
+
+3. Correction — drop the live prefix first:
+
+`src/main.rs`
+
+```rust
+impl Drop for Leaky {
+    fn drop(&mut self) {
+        // SAFETY: exactly the first `len` slots are initialized, so dropping
+        // that slice in place runs each element's destructor once.
+        unsafe {
+            std::ptr::drop_in_place(slice::from_raw_parts_mut(self.pointer.as_ptr(), self.len));
+        }
+        let layout = Layout::array::<Counted>(self.cap).expect("capacity was valid");
+        // SAFETY: the pointer is a live allocation made with exactly this
+        // layout, and this is the only dealloc for it.
+        unsafe { dealloc(self.pointer.as_ptr().cast::<u8>(), layout) };
+    }
+}
+```
+
+New output:
+
+```text
+len 3
+drops 3
+```
+
+4. No — it would still be a leak, not undefined behaviour. A `String`'s heap buffer would simply never be freed. The undefined-behaviour version of this bug is the *opposite* mistake: dropping the whole capacity, which runs destructors on uninitialized slots.
+
+:::
+
+## Exercise 6 ★★★★ — Cleanup operations (abstraction)
+
+Add `truncate(n)` and `clear()` to a buffer. Requirements:
+
+1. `truncate(n)` drops elements past `n` and sets the length to `n`; if `n` is at least the current length it does nothing.
+2. `clear()` empties the buffer and keeps the capacity.
+3. Both are **safe** and sound for every input, including `n` equal to zero and an already-empty buffer.
+4. Every `unsafe` block carries a `SAFETY:` comment.
+
+Acceptance — with the counting element from Exercise 5 and this `main`:
+
+```rust
+fn main() {
+    let drops = Rc::new(Cell::new(0));
+    let mut v = Leaky::with_capacity(8);
+    for _ in 0..5 {
+        v.push(Counted { drops: Rc::clone(&drops) });
+    }
+    v.truncate(2);
+    println!("len {} drops {}", v.len(), drops.get());
+    v.truncate(9);
+    println!("len {} drops {}", v.len(), drops.get());
+    v.clear();
+    println!("len {} drops {} cap {}", v.len(), drops.get(), v.cap);
+}
+```
+
+prints exactly:
+
+```text
+len 2 drops 3
+len 2 drops 3
+len 0 drops 5 cap 8
+```
+
+:::details Hint
+
+Set the length down first, then drop the tail you just excluded — the same ordering rule as `pop`, applied to a range.
+
+:::
+
+:::details Solution
+
+1. Reasoning: shortening the live prefix is what makes the tail safe to destroy. Once `len` is `n`, slots `n..old_len` are outside the invariant, so nothing else will touch them and we may drop them exactly once. Doing it in the other order would leave a window where the invariant claims values that are already destroyed.
+
+2. Code — the two methods, added to the buffer's `impl` block:
+
+`src/main.rs`
+
+```rust
+    fn truncate(&mut self, n: usize) {
+        if n >= self.len {
+            return;
+        }
+        let old_len = self.len;
+        self.len = n;
+        // SAFETY: slots `n..old_len` were initialized and are now outside the
+        // live prefix, so nothing else will read or drop them. The range lies
+        // inside the allocation because old_len <= cap. Each is dropped once.
+        unsafe {
+            let tail = slice::from_raw_parts_mut(self.pointer.as_ptr().add(n), old_len - n);
+            std::ptr::drop_in_place(tail);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.truncate(0);
+    }
+```
+
+3. Notes:
+   1. `clear` is `truncate(0)`, which is why the capacity is untouched — the buffer is never freed, matching the guarantee that a vector does not shrink on its own.
+   2. The early return covers `n == len` and `n > len` in one comparison, so no subtraction can underflow.
+   3. `truncate` on an empty buffer returns immediately; `n` equal to zero on an empty buffer likewise. No special cases needed.
+   4. A version that dropped the tail *before* setting `len` would be correct only if nothing could panic in between. Element destructors can panic. Set the count first.
+
+:::
+
+## Exercise 7 ★★★★ — Shifting operations (integrated, open-ended)
+
+Here is a compact `f64` buffer with the invariant already established. Add `insert(index, value)` and `remove(index)`.
+
+`src/main.rs`
+
+```rust
+use std::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
+use std::ptr::{self, NonNull};
+use std::slice;
+
+struct Buffer {
+    pointer: NonNull<f64>,
+    len: usize,
+    cap: usize,
+}
+
+impl Buffer {
+    fn new() -> Buffer {
+        Buffer { pointer: NonNull::dangling(), len: 0, cap: 0 }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.cap == 0 { 4 } else { self.cap * 2 };
+        let layout = Layout::array::<f64>(new_cap).expect("capacity overflows the layout");
+        let raw = if self.cap == 0 {
+            // SAFETY: new_cap is at least 4 and f64 is not zero-sized.
+            unsafe { alloc(layout) }
+        } else {
+            let old = Layout::array::<f64>(self.cap).expect("capacity was valid");
+            // SAFETY: the pointer is a live allocation made with `old`, and
+            // the new size is non-zero and validated by Layout::array.
+            unsafe { realloc(self.pointer.as_ptr().cast::<u8>(), old, layout.size()) }
+        };
+        let Some(pointer) = NonNull::new(raw.cast::<f64>()) else {
+            handle_alloc_error(layout);
+        };
+        self.pointer = pointer;
+        self.cap = new_cap;
+    }
+
+    fn push(&mut self, value: f64) {
+        if self.len == self.cap {
+            self.grow();
+        }
+        // SAFETY: len < cap after growth, the pointer is aligned and non-null,
+        // and write does not read the uninitialized slot.
+        unsafe { self.pointer.as_ptr().add(self.len).write(value) };
+        self.len += 1;
+    }
+
+    fn as_slice(&self) -> &[f64] {
+        // SAFETY: the first `len` slots are initialized inside one allocation,
+        // and the borrow is tied to &self.
+        unsafe { slice::from_raw_parts(self.pointer.as_ptr(), self.len) }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let layout = Layout::array::<f64>(self.cap).expect("capacity was valid");
+            // SAFETY: the pointer is a live allocation with this layout, freed once.
+            unsafe { dealloc(self.pointer.as_ptr().cast::<u8>(), layout) };
+        }
+    }
+}
+
+fn main() {
+    let mut b = Buffer::new();
+    for value in [7.0, 21.5, -3.0] {
+        b.push(value);
+    }
+    // your insert and remove calls here
+}
+```
+
+Requirements:
+
+1. `insert(index, value)` accepts `index <= len`, shifts the tail right, and panics with `index out of bounds` otherwise.
+2. `remove(index)` accepts `index < len`, returns the removed value, shifts the tail left, and panics with the same message otherwise.
+3. Both are **safe**, preserve order, and keep the invariant at every point.
+4. Use the copy operation whose contract permits overlapping regions, and say why the other one is wrong here.
+
+Acceptance — with these calls in `main`:
+
+```rust
+    b.insert(1, 12.0);
+    println!("{:?}", b.as_slice());
+    let removed = b.remove(0);
+    println!("{removed}");
+    println!("{:?}", b.as_slice());
+    println!("len {}", b.len());
+```
+
+the program prints exactly:
+
+```text
+[7.0, 12.0, 21.5, -3.0]
+7
+[12.0, 21.5, -3.0]
+len 3
+```
+
+Several designs are valid for the shifting; defend yours.
+
+:::details Hint
+
+The source and destination ranges overlap by construction — you are moving a tail one slot within the same buffer. That rules out one of the two copy functions.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `insert` grows first if needed, then moves the tail `[index..len]` one slot right and writes into the hole. `remove` reads the value out, moves the tail `[index+1..len]` one slot left, and shortens the count. Both ranges live inside one allocation and overlap, so the overlapping copy is the only correct choice.
+
+2. Code — the two methods:
+
+`src/main.rs`
+
+```rust
+    fn insert(&mut self, index: usize, value: f64) {
+        assert!(index <= self.len, "index out of bounds");
+        if self.len == self.cap {
+            self.grow();
+        }
+        // SAFETY: index <= len, so base is in bounds or one past the last
+        // element. The copy moves `len - index` elements one slot right;
+        // both ranges lie inside the allocation because len < cap after
+        // growth, and `copy` permits overlap. `write` then fills the hole,
+        // which is outside the live prefix until the count is raised.
+        unsafe {
+            let base = self.pointer.as_ptr().add(index);
+            ptr::copy(base, base.add(1), self.len - index);
+            base.write(value);
+        }
+        self.len += 1;
+    }
+
+    fn remove(&mut self, index: usize) -> f64 {
+        assert!(index < self.len, "index out of bounds");
+        self.len -= 1;
+        // SAFETY: index < the old len, so the slot is initialized and in
+        // bounds. `read` moves it out after the count dropped, so it is
+        // outside the live prefix. The copy then moves the remaining
+        // `len - index` elements one slot left; both ranges are inside the
+        // allocation and `copy` permits their overlap.
+        unsafe {
+            let base = self.pointer.as_ptr().add(index);
+            let value = base.read();
+            ptr::copy(base.add(1), base, self.len - index);
+            value
+        }
+    }
+```
+
+3. Notes:
+   1. `copy_nonoverlapping` is wrong here: the source and destination ranges overlap by all but one element, and its contract forbids that. The violation would be silent.
+   2. `insert` accepts `index == len`, which appends: the copy moves zero elements and the write lands at the end. `remove` does not accept `index == len`, because there is nothing there to return.
+   3. `remove` decrements before reading, for the same reason `pop` does — the value must leave the live prefix before ownership transfers.
+   4. Both are O(n) because of the shift. If order does not matter, a swap-with-last removal is O(1), which is the trade the collections chapter named.
+
+4. Valid variants: shift with an explicit loop of `read`/`write` pairs (correct, slower, more code to audit); use `copy_within` on `as_mut_slice()` for the shift and keep `unsafe` only for the hole (fewer unsafe lines, and the better choice in real code). What is not valid: copying with the non-overlapping function, or raising the count before the hole is filled.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the invariant clause each operation relies on and which operations need no `unsafe`;
+- [ ] predict a capacity trace from a stated growth policy and separate it from the portable properties;
+- [ ] count destructors across push, pop and drop, and explain the total;
+- [ ] diagnose a borrow-across-growth rejection and an ordering defect that breaks the invariant;
+- [ ] find a leak that no value assertion can see and repair the destructor;
+- [ ] add `truncate` and `clear` with the count set before the tail is dropped; and
+- [ ] add `insert` and `remove` with the overlapping copy and a stated proof for each block.
