@@ -1,0 +1,601 @@
+---
+title: "Exercises: What unsafe Means"
+description: Eight exercises on the unsafe duality, writing and checking safety proofs, diagnosing an unsound safe function, and separating a defined panic from undefined behaviour.
+page_id: 13.01.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 1 · unsafe meaning
+tier: Advanced
+Prerequisites: 13.01.01 lesson — What unsafe Means
+time: "~75 min"
+format: Code and proofs — every program is complete and sound unless it is explicitly marked do not run
+---
+
+# Exercises: What unsafe Means
+
+Eight problems, rising difficulty: vocabulary → the smallest sound block → reading a proof → predicting a lint → diagnosing an unsound signature → debugging a defined panic → building a safe wrapper → publishing and auditing a contract.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Two items are **not** runnable: Exercise 4's fragment does not compile, and Exercise 5's fragment is undefined behaviour and is marked do not run. Read those; do not execute them. Every other program here is sound.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which side proves it (comprehension)
+
+For each form, state whether it **defines** an obligation or **discharges** one, and name who does the proving.
+
+| # | Form |
+| --- | --- |
+| 1 | `unsafe fn` |
+| 2 | `unsafe { }` |
+| 3 | `unsafe trait` |
+| 4 | `unsafe impl` |
+| 5 | `unsafe extern` |
+| 6 | an attribute wrapped in `unsafe(..)` |
+
+Then answer true or false:
+
+1. `unsafe` disables the borrow checker inside the block.
+2. Creating a raw pointer requires `unsafe`.
+3. A safe function must be sound for every input a safe caller can construct.
+4. A program with undefined behaviour always crashes.
+
+:::details Hint
+
+Sort by direction: does the form *ask* someone for a proof, or *supply* one? The Reference's `unsafe` keyword page lists both groups explicitly.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Form | Direction | Prover |
+| --- | --- | --- | --- |
+| 1 | `unsafe fn` | defines | every caller |
+| 2 | `unsafe { }` | discharges | the block's author |
+| 3 | `unsafe trait` | defines | every implementor |
+| 4 | `unsafe impl` | discharges | the impl's author |
+| 5 | `unsafe extern` | discharges | the declaration's author, asserting the signatures are correct |
+| 6 | wrapped attribute | discharges | the item's author |
+
+2. True/false:
+   1. **False.** Every reference borrow is still checked; `unsafe` unlocks operations, it disables no analysis.
+   2. **False.** Creating a raw pointer is safe. Dereferencing one is the unsafe action.
+   3. **True.** That is the definition of soundness for a safe signature.
+   4. **False.** UB has no required symptom at all — it may appear to work.
+
+3. Why it matters: every remaining exercise asks you to locate the proof. Knowing which side owns it is how you find it.
+
+:::
+
+## Exercise 2 ★ — The smallest sound block (syntax)
+
+Write a complete program that binds `21.5` as an `f64` local, creates a raw pointer to it with a raw borrow operator, reads through the pointer inside an `unsafe` block, and prints the value and whether it equals the original. Add a `SAFETY:` comment naming the facts that make the read valid.
+
+Acceptance — exact output:
+
+```text
+21.5
+same true
+```
+
+:::details Hint
+
+`&raw const` creates the pointer in safe code. The block is an expression, so `let copy = unsafe { ... };` is the natural shape.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the pointer is derived from a live, initialized, aligned local, and the read covers exactly that local's bytes. Nothing mutates it. That is the whole proof, and it fits in one sentence.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let reading: f64 = 21.5;
+    let pointer = &raw const reading;
+    // SAFETY: pointer is derived from `reading`, a live, initialized local
+    // aligned for f64; the read covers exactly its bytes and nothing mutates it.
+    let copy = unsafe { *pointer };
+    println!("{copy}");
+    println!("same {}", copy == reading);
+}
+```
+
+3. Notes:
+   1. The type annotation is optional — `21.5` defaults to `f64` — but it makes the alignment claim explicit.
+   2. `*pointer` copies the value because `f64` is `Copy`; nothing is moved out of the local.
+   3. Reading through the pointer and reading `reading` by name are both reads, so no aliasing rule is broken.
+
+:::
+
+## Exercise 3 ★★ — Find the proof (code reading)
+
+Predict the exact output, then answer: which line discharges the obligation, and what would change if the clamp on the second line were deleted?
+
+```rust
+fn sum_of_first(readings: &[f64], count: usize) -> f64 {
+    let count = count.min(readings.len());
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < count {
+        sum += unsafe { *readings.get_unchecked(i) };
+        i += 1;
+    }
+    sum
+}
+
+fn main() {
+    let doubled = [14.0, 43.0, -6.0];
+    println!("{}", sum_of_first(&doubled, 2));
+    println!("{}", sum_of_first(&doubled, 3));
+    println!("{}", sum_of_first(&doubled, 10));
+    println!("{}", sum_of_first(&doubled, 0));
+}
+```
+
+:::details Hint
+
+The clamp and the loop condition work together. Neither alone is enough.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `count` becomes `min(requested, len)`, so `i < count` implies `i < readings.len()` on every iteration. The sums are `14 + 43 = 57`, then `57 - 6 = 51`, then the clamped `10` behaves as `3`, then the empty range adds nothing.
+
+2. Expected output:
+
+```text
+57
+51
+51
+0
+```
+
+3. Notes:
+   1. The proof is the **pair**: the clamp establishes `count <= len`, the loop condition establishes `i < count`. The `SAFETY:` comment should name both.
+   2. Delete the clamp and the third call reads index `3` and beyond in a three-element slice — undefined behaviour, with no diagnostic and no guaranteed symptom.
+   3. The signature stays safe either way, which is exactly why deleting the clamp makes the function *unsound* rather than merely broken.
+
+:::
+
+## Exercise 4 ★★ — Predict the lint (prediction)
+
+This fragment does not compile as written.
+
+```rust
+#![deny(unsafe_op_in_unsafe_fn)]
+
+unsafe fn read_at(readings: &[f64], index: usize) -> f64 {
+    *readings.get_unchecked(index)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let value = unsafe { read_at(&readings, 1) };
+    println!("{value}");
+}
+```
+
+1. Describe the rule it breaks, in prose. Do not invent an error code.
+2. What happens at each of the three lint levels — `allow`, `warn`, `deny` — and which is the edition-2024 default?
+3. Does the caller's `unsafe` block in `main` help? Explain.
+4. Give the minimal repair to the function, and the program's output after it.
+
+:::details Hint
+
+The caller's block and the callee's body are two different regions with two different obligations.
+
+:::
+
+:::details Solution
+
+1. Rule: inside an `unsafe fn` body, an unsafe operation must sit in its own `unsafe` block when `unsafe_op_in_unsafe_fn` is enabled. The body's operation here has none, and the crate raised the lint to `deny`, so the compiler rejects it and points at the unguarded operation.
+
+2. Levels:
+   1. `allow` — compiles silently; the body is implicitly an unsafe region.
+   2. `warn` — compiles and reports a warning. This is the **edition-2024 default**.
+   3. `deny` — a hard error, which is what this fragment shows.
+
+3. No. The caller's block discharges the obligation to *call* `read_at` — it asserts the index is in range. It says nothing about the operations written inside the callee's body, which is a separate region with its own obligations.
+
+4. Repair — wrap the operation:
+
+`src/main.rs`
+
+```rust
+#![deny(unsafe_op_in_unsafe_fn)]
+
+/// Returns the reading at `index`.
+///
+/// # Safety
+///
+/// `index` must be less than `readings.len()`.
+unsafe fn read_at(readings: &[f64], index: usize) -> f64 {
+    unsafe { *readings.get_unchecked(index) }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let value = unsafe { read_at(&readings, 1) };
+    println!("{value}");
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+Notes: the `# Safety` section was missing too. The lint does not check for it — an undocumented `unsafe fn` compiles perfectly and is still a debt nobody can pay.
+
+:::
+
+## Exercise 5 ★★★ — Diagnose the signature (error diagnosis)
+
+:::danger Do not run
+
+The fragment below is undefined behaviour for an out-of-range index. It is printed for audit only. Do not execute it.
+
+:::
+
+```rust
+fn nth(readings: &[f64], index: usize) -> f64 {
+    unsafe { *readings.get_unchecked(index) }
+}
+```
+
+1. Name the rule it breaks and explain why the compiler accepts it.
+2. Write a call, using only safe code, that triggers undefined behaviour.
+3. Give three distinct repairs. For each, say whether the signature stays safe.
+4. Which repair would you ship in a public library, and why?
+
+:::details Hint
+
+The bug is not in the marked line. It is in what the signature promises.
+
+:::
+
+:::details Solution
+
+1. Rule: a safe function must be sound for every safe input. This one accepts any `usize` and performs an unchecked access, so a safe caller can produce undefined behaviour. The compiler accepts it because the block is well-formed — the operation is permitted and the claim is present. Nothing checks that the claim is true.
+
+2. A triggering call — safe code, no `unsafe` anywhere: `nth(&[7.0, 21.5, -3.0], 3)`. Do not run it.
+
+3. Three repairs:
+   1. **Check inside, return an `Option`.** Signature stays safe; the bad input becomes a value.
+
+`src/main.rs`
+
+```rust
+fn nth(readings: &[f64], index: usize) -> Option<f64> {
+    readings.get(index).copied()
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{:?}", nth(&readings, 1));
+    println!("{:?}", nth(&readings, 3));
+}
+```
+
+Expected output:
+
+```text
+Some(21.5)
+None
+```
+
+   2. **Publish the condition.** The signature becomes `unsafe`; callers must supply a proof.
+
+`src/main.rs`
+
+```rust
+/// Returns the reading at `index`.
+///
+/// # Safety
+///
+/// `index` must be less than `readings.len()`.
+unsafe fn nth(readings: &[f64], index: usize) -> f64 {
+    unsafe { *readings.get_unchecked(index) }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let index = 1;
+    assert!(index < readings.len(), "index {index} is out of range");
+    // SAFETY: the assert proves index < readings.len().
+    println!("{}", unsafe { nth(&readings, index) });
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+   3. **Clamp inside**, as the lesson's prefix-sum function does: `let index = index.min(readings.len().saturating_sub(1));`. Signature stays safe, but the semantics silently change — an out-of-range request now returns the last element, which is usually the wrong API.
+
+4. Ship repair 1. It removes the obligation entirely rather than documenting it, and `Option` is the vocabulary callers already expect for a lookup that may not exist. Repair 2 is right only when the check is measurably expensive on a hot path *and* the caller genuinely holds the proof. Repair 3 trades a safety bug for a correctness bug.
+
+:::
+
+## Exercise 6 ★★★ — A panic, not a catastrophe (debugging)
+
+This program is safe Rust. It prints one line and then panics.
+
+```rust
+fn sum_of_first(readings: &[f64], count: usize) -> f64 {
+    let count = count.min(readings.len());
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i <= count {
+        sum += readings[i];
+        i += 1;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", sum_of_first(&readings, 2));
+    println!("{}", sum_of_first(&readings, 3));
+}
+```
+
+1. What prints before the panic, and why is that value wrong?
+2. Find and fix the defect. Give the corrected function and the output for counts `2`, `3`, `99` and an empty slice with count `0`.
+3. If `readings[i]` were replaced by `unsafe { *readings.get_unchecked(i) }`, what would the same defect become, and what would the first call print?
+
+:::details Hint
+
+`count` is a length, not an index. Compare the loop condition with the valid index range.
+
+:::
+
+:::details Solution
+
+1. Reasoning: valid indices are `0..len`, but `i <= count` admits `i == count`. With `count == 2` the loop reads indices `0`, `1`, `2` — one element too many, still in bounds — so it prints `25.5` instead of `28.5`. With `count == 3` it reaches index `3`, which is out of bounds, and safe indexing panics.
+
+Output before the panic, trimmed and paraphrased; the location depends on your file:
+
+```text
+25.5
+thread 'main' panicked at src/main.rs:6:
+index out of bounds: the len is 3 but the index is 3
+```
+
+2. Fix — the condition becomes `i < count`:
+
+`src/main.rs`
+
+```rust
+fn sum_of_first(readings: &[f64], count: usize) -> f64 {
+    let count = count.min(readings.len());
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < count {
+        sum += readings[i];
+        i += 1;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", sum_of_first(&readings, 2));
+    println!("{}", sum_of_first(&readings, 3));
+    println!("{}", sum_of_first(&readings, 99));
+    println!("{}", sum_of_first(&[], 0));
+}
+```
+
+Expected output:
+
+```text
+28.5
+25.5
+25.5
+0
+```
+
+3. With an unchecked read the defect becomes **undefined behaviour** whenever `count == readings.len()`. The first call would read one element past the requested prefix — possibly a plausible number, possibly anything — and there would be no panic and no diagnostic. The second call would read past the allocation entirely.
+
+Notes: this is the whole reason the panic is worth celebrating. The safe version reported the bug at the exact line, with a message naming both numbers. The unchecked version reports nothing, and the wrong first value is the only clue you would ever get.
+
+:::
+
+## Exercise 7 ★★★★ — A safe window over an unchecked core (abstraction)
+
+Build `fn window_total(readings: &[f64], start: usize, count: usize) -> Option<f64>` on top of an `unsafe fn read_at`. Requirements:
+
+1. `read_at` is `unsafe`, documents its condition in a `# Safety` section, and uses an inner `unsafe` block.
+2. `window_total` has a **safe** signature and is sound for every input, including `start` or `count` equal to `usize::MAX`.
+3. It returns `None` when the window does not fit, and `Some(sum)` otherwise. An empty window sums to `0.0`.
+4. Every `unsafe` block carries a `SAFETY:` comment naming the facts that discharge it.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{:?}", window_total(&readings, 1, 2));
+    println!("{:?}", window_total(&readings, 0, 3));
+    println!("{:?}", window_total(&readings, 2, 2));
+    println!("{:?}", window_total(&readings, usize::MAX, 2));
+    println!("{:?}", window_total(&[], 0, 0));
+}
+```
+
+prints exactly:
+
+```text
+Some(18.5)
+Some(25.5)
+None
+None
+Some(0.0)
+```
+
+:::details Hint
+
+`start + count` can overflow before you ever compare it with the length. Reach for the checked arithmetic door from Part 02, and let `?` return `None` for you.
+
+:::
+
+:::details Solution
+
+1. Reasoning: compute `end = start.checked_add(count)?` first, so an overflowing request becomes `None` rather than a wrapped small number. Then one comparison, `end <= readings.len()`, establishes the bound for every index the loop will use. The proof is established once, before the loop, and cannot be invalidated inside it.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+/// Returns the reading at `index`.
+///
+/// # Safety
+///
+/// `index` must be less than `readings.len()`.
+unsafe fn read_at(readings: &[f64], index: usize) -> f64 {
+    unsafe { *readings.get_unchecked(index) }
+}
+
+fn window_total(readings: &[f64], start: usize, count: usize) -> Option<f64> {
+    let end = start.checked_add(count)?;
+    if end > readings.len() {
+        return None;
+    }
+    let mut sum = 0.0;
+    let mut i = start;
+    while i < end {
+        // SAFETY: i < end and end <= readings.len(), so i is in bounds.
+        sum += unsafe { read_at(readings, i) };
+        i += 1;
+    }
+    Some(sum)
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{:?}", window_total(&readings, 1, 2));
+    println!("{:?}", window_total(&readings, 0, 3));
+    println!("{:?}", window_total(&readings, 2, 2));
+    println!("{:?}", window_total(&readings, usize::MAX, 2));
+    println!("{:?}", window_total(&[], 0, 0));
+}
+```
+
+3. Notes:
+   1. Without `checked_add`, `usize::MAX + 2` wraps in release and the bounds test would pass on a nonsense `end`. Overflow checks would catch it in dev — but a sound function may not depend on the profile.
+   2. `start > len` with `count == 0` gives `end == start > len`, so it returns `None`. That is a defensible contract; document whichever you choose.
+   3. `Debug` prints `Some(0.0)` with the trailing `.0`; `Display` would print `0`. The acceptance block uses `{:?}` deliberately.
+   4. The safe wrapper is the only public door. `read_at` could be private to the module, which shrinks the set of callers who must read its `# Safety` section to the code you can see on one screen.
+
+:::
+
+## Exercise 8 ★★★★ — Publish a contract, then audit it (integrated, open-ended)
+
+Write an `unsafe fn sum_raw(readings: &[f64], len: usize) -> f64` that sums the first `len` elements, with a `# Safety` section, and a safe `fn total(readings: &[f64]) -> f64` that calls it. Acceptance — this `main`:
+
+```rust
+fn main() {
+    println!("{}", total(&[7.0, 21.5, -3.0]));
+    println!("{}", total(&[14.0, 43.0, -6.0]));
+    println!("{}", total(&[]));
+}
+```
+
+prints exactly:
+
+```text
+25.5
+51
+0
+```
+
+Then answer:
+
+1. Who proves what, at each of the two boundaries?
+2. What happens if a caller passes a `len` larger than the slice? Be precise about the failure channel.
+3. Why is `total` sound for every safe input?
+4. The `len` parameter is redundant. Argue for or against removing it, and say what removing it does to the contract.
+
+Several designs are valid; defend yours.
+
+:::details Hint
+
+The slice already carries its length. Ask what the extra parameter buys you, and what it costs every caller.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `sum_raw` defines the condition `len <= readings.len()`; its caller must discharge it. `total` discharges it by passing the slice's own length, which satisfies the condition by construction, so `total` needs no condition of its own and can be safe.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+/// Sums the first `len` readings.
+///
+/// # Safety
+///
+/// `len` must be less than or equal to `readings.len()`.
+unsafe fn sum_raw(readings: &[f64], len: usize) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < len {
+        // SAFETY: the caller guarantees len <= readings.len(), and i < len.
+        unsafe { sum += *readings.get_unchecked(i) };
+        i += 1;
+    }
+    sum
+}
+
+fn total(readings: &[f64]) -> f64 {
+    // SAFETY: readings.len() <= readings.len() holds trivially.
+    unsafe { sum_raw(readings, readings.len()) }
+}
+
+fn main() {
+    println!("{}", total(&[7.0, 21.5, -3.0]));
+    println!("{}", total(&[14.0, 43.0, -6.0]));
+    println!("{}", total(&[]));
+}
+```
+
+3. Audit answers:
+   1. `sum_raw`'s caller proves `len <= readings.len()`. `total`'s callers prove nothing, because `total` is safe and carries the proof itself.
+   2. A larger `len` reads past the slice: **undefined behaviour**, not a panic. There is no diagnostic, no required symptom, and the optimizer may act on the assumption that it never happens.
+   3. `total` passes exactly `readings.len()`, so the condition holds for every slice a safe caller can supply, including the empty one. There is no input that reaches an out-of-bounds access.
+   4. Removing `len` is the better API. The slice already carries its length, so the parameter can only ever be right by accident or wrong by mistake. Deleting it deletes the `# Safety` section, the `unsafe` on the function, and the caller's obligation — the function becomes safe and the unchecked loop keeps its proof from the loop condition alone.
+
+4. Notes and valid variants:
+   1. Keeping `len` is defensible only if the function must sometimes sum a *prefix* — and then the honest signature is a safe one taking `&[f64]` already sliced to that prefix, or one that clamps.
+   2. A `debug_assert!(len <= readings.len())` inside `sum_raw` is a useful audit aid, but it is compiled out in release and is **not** a soundness argument. Never let a debug assertion be the only thing standing between a contract and UB.
+   3. The general principle worth carrying into the rest of this Part: the best safety contract is the one you designed away. Document the ones that remain, and keep the code that discharges them close enough to read in one screenful.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] classify each `unsafe` form as defining or discharging an obligation, and name the prover;
+- [ ] write the smallest sound `unsafe` block and state its justification in one sentence;
+- [ ] locate the facts that discharge an obligation in someone else's code;
+- [ ] predict what `unsafe_op_in_unsafe_fn` does at each level and repair a body that relies on the old behaviour;
+- [ ] identify an unsound safe signature and give three repairs with their trade-offs;
+- [ ] debug an off-by-one that panics, and explain what the same defect becomes with an unchecked read;
+- [ ] build a safe wrapper that stays sound for `usize::MAX` inputs by using checked arithmetic; and
+- [ ] publish a `# Safety` contract, discharge it at the call site, and argue for deleting it when it is redundant.

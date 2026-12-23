@@ -1,0 +1,585 @@
+---
+title: What unsafe Means
+description: unsafe as a proof obligation, not a permission switch — the actions it unlocks, the difference between safety and soundness, and why undefined behaviour has no diagnostic.
+page_id: 13.01.01
+location: Part 13 · Unsafe Rust and Systems Programming → 1 · unsafe meaning
+tier: Advanced
+Prerequisites: "12.04.01 — Compile-time Computation; refresh 03.05.01, 07.08.01, 08.05.01, 10.07.01"
+time: "~60 min lesson + ~75 min exercises"
+format: Code and proofs — every unsafe block on this page carries a written justification you can check
+---
+
+# What unsafe Means
+
+Every page so far has been written in a language where the compiler proves your memory accesses are valid. That proof is conservative: it rejects some programs that are actually fine, because it cannot see the reason they are fine. `unsafe` is how you supply the missing reason. It is not a switch that turns the checks off, and it is not a way to make code faster by default. It is a **claim** — "I have proved the conditions this operation requires" — attached to a region of code small enough to audit. This page is about what you are claiming, who has to prove what, and what happens when the claim is false.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain why `unsafe` exists and what it does **not** disable.
+2. List the operations that require `unsafe`, and distinguish the Reference's list from the older five-item framing.
+3. Read an `unsafe` block as a discharged obligation and an `unsafe fn` as a defined one.
+4. Write a `# Safety` contract and a matching `SAFETY:` comment, and check one against the other.
+5. Explain `unsafe_op_in_unsafe_fn` and why the house style writes the inner block anyway.
+6. Distinguish **safety** from **soundness**, and identify an unsound safe function.
+7. Explain why a panic is a defined failure and undefined behaviour is not, and why UB produces no diagnostic.
+8. State what safe code is still allowed to do to your type, and why your `unsafe` code may not rely on `Drop` running.
+
+:::note What you will run
+
+Every program on this page is complete and sound. Type it into your own project and run it with `cargo run` — that is the only command reminder on this page. Program A **panics on purpose**: a panic is a defined outcome, and seeing one beside the discussion of undefined behaviour is the point. Exactly one fragment on this page is marked **do not run**; it is there to be read and audited, never executed. Nothing here was compiled by the author's environment, so every printed number is hand-derived and every diagnostic is trimmed and paraphrased.
+
+:::
+
+## 1. Why `unsafe` exists
+
+Safe Rust is a proof system, and proofs have limits. Three situations come up constantly in real systems work:
+
+1. **The proof is true but not expressible.** Two halves of one slice do not overlap, so handing out a mutable reference to each is fine — but the borrow checker sees one slice borrowed twice. The standard library's `split_at_mut` is exactly this case, and it is implemented with `unsafe` inside a safe signature.
+2. **The other side does not speak Rust.** An operating system call, a C library, a memory-mapped device register. Nothing on the far side of that boundary obeys Rust's rules, so somebody has to assert that the crossing is correct.
+3. **A check is provably redundant.** You have already established that an index is in range, on a path the compiler cannot follow.
+
+Notice what is *not* on that list: "I want this to be faster". Removing a bounds check is a measurement question, not a reason. The optimizer already deletes checks it can prove redundant, and the version with `unsafe` is often the same machine code with a larger audit surface.
+
+The comparison with C is worth making precisely. In C, every pointer dereference is unchecked; the whole program is the audit surface. In Rust, the unchecked operations are confined to marked regions, and the rest of the program is still checked. `unsafe` does not make Rust C. It makes a small, labelled part of your Rust program carry the same responsibility a C programmer carries everywhere.
+
+The standard library is built this way too. `Vec`, `String`, `RefCell`, `Mutex`, the allocator plumbing — safe APIs over audited `unsafe` cores. You have been using `unsafe` code since Part 06. This Part is about writing it.
+
+## 2. Mental model: two languages, one rulebook
+
+Rust contains a safe language and an unsafe language. The unsafe one has **the same rules** plus a few extra permitted operations. That is the whole difference.
+
+| # | Still enforced inside `unsafe` | Why it matters |
+| --- | --- | --- |
+| 1 | Type checking | A `*const f64` is still not a `*const u8` without a cast |
+| 2 | The borrow checker on references | Any `&T` or `&mut T` you create is checked as usual |
+| 3 | Ownership, moves and drop | Values still move; destructors still run at scope end |
+| 4 | Lifetimes | Annotating nothing does not make a dangling reference legal |
+| 5 | Initialization tracking | You still cannot read a binding you never assigned |
+| 6 | Privacy, coherence, trait resolution | `unsafe` changes none of the module or trait rules |
+
+What `unsafe` unlocks is a specific, short list of operations — the next section. Everything else about the language is unchanged.
+
+The second half of the mental model is the failure channel. You already know two: a normal failure returned as `Result` or `Option`, and a panic for an unrecoverable situation. There is a third thing that is **not a channel at all**.
+
+Program A shows a defined failure. The check is ours, so the message is ours:
+
+`src/main.rs` — Program A
+
+```rust
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total {}", total(&readings));
+    let i = 3;
+    assert!(i < readings.len(), "index {i} is out of range");
+    println!("{}", readings[i]);
+}
+```
+
+Expected output — Program A, trimmed and paraphrased; the file and line depend on how you type it, and the backtrace note is omitted:
+
+```sh
+total 25.5
+thread 'main' panicked at src/main.rs:13:
+index 3 is out of range
+```
+
+That is a **defined** outcome. The language specifies what happens: the message is printed, the thread unwinds, destructors run, the process reports failure. You can test for it, catch it at a boundary, reason about it.
+
+Undefined behaviour is the opposite. It is not "a wrong value" and it is not "a crash". It means the language makes **no promise at all** — the compiler is entitled to assume it never happens and to optimize on that assumption. A program with UB may print a plausible number, delete the surrounding branch, or work for a year and fail after a compiler upgrade.
+
+:::important UB has no diagnostic
+
+There is no error code for undefined behaviour, no warning, no panic message. The compiler accepted your program; the runtime does not check. This is why `unsafe` code is audited by reading and by tools, not by running it once and seeing that it looked fine.
+
+:::
+
+## 3. The operations that require `unsafe`
+
+The Book presents five "unsafe superpowers", and that framing is a good memory aid. The Reference's Unsafety chapter is the authority, and it currently lists **eight** actions. Three of them are missing from the older five-item list, and two of those three are why edition 2024 writes `unsafe extern` and wraps certain attributes.
+
+| # | Action | Where it is taught in full |
+| --- | --- | --- |
+| 1 | Dereferencing a raw pointer | the next page |
+| 2 | Reading or writing a mutable static, or an unsafe external static | §8 here, layout page later |
+| 3 | Accessing a field of a `union`, other than assigning to it | the layout page |
+| 4 | Calling an `unsafe` function | §5 here |
+| 5 | Calling a safe function marked with a target feature from a function that does not enable the same features | named only |
+| 6 | Implementing an `unsafe` trait | §8 here, safe-abstractions page later |
+| 7 | Declaring an `extern` block | the FFI page |
+| 8 | Applying an unsafe attribute to an item | the FFI page |
+
+Actions 5, 7 and 8 are the ones the five-item framing omits. Action 7 is why an ordinary `extern` block no longer parses without `unsafe` in edition 2024; action 8 is why exporting a symbol is written as an attribute wrapped in `unsafe(..)`.
+
+Creating a raw pointer is **not** on the list. Only using one is. Program B is the smallest complete example: make a pointer in safe code, read through it in an `unsafe` block.
+
+`src/main.rs` — Program B
+
+```rust
+fn main() {
+    let reading: f64 = 21.5;
+    let pointer = &raw const reading;
+    let copy = unsafe { *pointer };
+    println!("{copy}");
+    println!("same {}", copy == reading);
+}
+```
+
+Expected output — Program B:
+
+```text
+21.5
+same true
+```
+
+The obligation, stated in full: `pointer` is derived from `reading`, a live local that is initialized and correctly aligned for `f64`; the read covers exactly the bytes of that local; nothing mutates it while the read happens. Every clause is checkable by looking at four lines. That is what a well-sized `unsafe` block looks like.
+
+`&raw const` is the raw borrow operator. It creates a pointer without creating an intermediate reference, which matters when a reference would itself be illegal — an unaligned field, for example. Raw pointers in full are the next page; here they are just the smallest way to make the idea concrete.
+
+## 4. Unsafe blocks: discharging an obligation
+
+An `unsafe` block is an assertion that the operations inside it have their conditions met. The block does not *make* them met. If you write the block and the condition is false, you have written a false claim, and the compiler will not argue with you.
+
+So the useful question at every block is: **what proves this?** Program C answers it with a loop condition.
+
+`src/main.rs` — Program C
+
+```rust
+fn total_unchecked(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < readings.len() {
+        // SAFETY: the loop condition proves i < readings.len(), so the
+        // index is in bounds for this slice.
+        sum += unsafe { *readings.get_unchecked(i) };
+        i += 1;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total {}", total_unchecked(&readings));
+    println!("empty {}", total_unchecked(&[]));
+}
+```
+
+Expected output — Program C:
+
+```text
+total 25.5
+empty 0
+```
+
+`get_unchecked` is the Reference's own example of a function with an extra safety condition: the index must be in bounds. Here the proof is one line above the claim, in the same screenful. That is the house form — a `SAFETY:` comment naming the fact that discharges the obligation, not a comment restating that the code is unsafe.
+
+Three things to notice:
+
+1. The block is an **expression**. It produces the value the dereference reads, and that value is added to `sum`. Blocks are expressions everywhere in Rust, including this one.
+2. The function's signature is **safe**. Callers need no `unsafe`, because the proof lives inside. This is a safe abstraction over an unsafe core, in miniature.
+3. This is not a performance recommendation. `for value in readings` is the idiomatic form and usually compiles to the same thing. The example exists to make the proof visible, not to sell you a speedup.
+
+:::tip Keep the block small
+
+Wrap the operation, not the function body. A block that spans forty lines forces a reviewer to check forty lines against every condition of every operation inside it. A block that spans one expression can be checked against the line above it.
+
+:::
+
+## 5. Unsafe functions and `unsafe_op_in_unsafe_fn`
+
+An `unsafe fn` is the other direction. It **defines** an obligation and pushes it onto every caller. The Reference calls these *extra safety conditions*: requirements the compiler does not check, which must hold for all callers and all inputs.
+
+| # | Form | Direction | Who does the proving |
+| --- | --- | --- | --- |
+| 1 | `unsafe fn` | defines | every caller |
+| 2 | `unsafe trait` | defines | every implementor |
+| 3 | `unsafe static` (external) | defines | every user |
+| 4 | `unsafe { }` | discharges | the author of the block |
+| 5 | `unsafe impl` | discharges | the author of the impl |
+| 6 | `unsafe extern` | discharges | the author of the declaration |
+| 7 | an attribute wrapped in `unsafe(..)` | discharges | the author of the item |
+
+Blocks and functions are logical duals. A function says "callers must establish P"; a block says "P holds here". An `unsafe fn` with no documented P is an unpayable debt — nobody can call it correctly, because nobody knows what to prove.
+
+Program D writes the contract down. The `# Safety` section is the published condition; the `SAFETY:` comment at the call site is the proof.
+
+`src/main.rs` — Program D
+
+```rust
+#![deny(unsafe_op_in_unsafe_fn)]
+
+/// Returns the reading at `index`.
+///
+/// # Safety
+///
+/// `index` must be less than `readings.len()`.
+unsafe fn read_at(readings: &[f64], index: usize) -> f64 {
+    unsafe { *readings.get_unchecked(index) }
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let index = 1;
+    assert!(index < readings.len(), "index {index} is out of range");
+    // SAFETY: the assert above proves index < readings.len().
+    let value = unsafe { read_at(&readings, index) };
+    println!("{value}");
+}
+```
+
+Expected output — Program D:
+
+```text
+21.5
+```
+
+Read the two comments as a pair. The doc comment states what the caller owes; the call-site comment states how this caller pays it. If you cannot write the second one, you should not be writing the first one's call.
+
+Now the inner `unsafe` block inside the `unsafe fn`. Historically an `unsafe fn` body was implicitly one big unsafe block. That conflated two different things — "calling me is unsafe" and "everything in my body is unchecked" — and it let unchecked operations spread through a long body unnoticed. The `unsafe_op_in_unsafe_fn` lint separates them.
+
+| # | Lint | Default in edition 2024 | What it reports |
+| --- | --- | --- | --- |
+| 1 | `unsafe_op_in_unsafe_fn` | warn | an unsafe operation in an `unsafe fn` body with no inner `unsafe` block |
+| 2 | `static_mut_refs` | deny | a shared or mutable reference to a `static mut` |
+| 3 | `unused_unsafe` | warn | an `unsafe` block containing no unsafe operation |
+| 4 | `unnecessary_transmutes` | warn | a `transmute` with a safer named alternative |
+
+Note that the first is **warn**, not deny. Your code still compiles without the inner block; you get a warning. The house rule is to write the inner block regardless, and Program D makes it enforceable by raising the lint to `deny` at the crate root. That is a one-line policy decision, and it is worth making in any crate that contains `unsafe`.
+
+Calling an `unsafe fn` from safe code without a block is a hard error, not a lint: the compiler rejects the call and points at the missing block. The Book's example of that rejection carries the code E0133; the wording is not a stability promise.
+
+## 6. Soundness versus safety
+
+These two words are not synonyms, and the difference is the central idea of this Part.
+
+- **Safe** is a property of a signature: calling this function requires no `unsafe` from the caller.
+- **Sound** is a property of an implementation: no caller, using only safe code, can make it produce undefined behaviour.
+
+The Reference states the criterion directly: `unsafe` code is sound if any safe code interacting with it cannot trigger undefined behaviour, and unsound if safe code can misuse it to do so. A safe function must therefore be sound for **every** input a safe caller can construct — not for the inputs you had in mind.
+
+Here is a function that compiles, is marked safe, and is unsound. It is the one fragment on this page you must not execute.
+
+:::danger Do not run: a safe signature that is unsound
+
+This fragment is printed to be audited. Running it with an out-of-range index is undefined behaviour, and undefined behaviour has no diagnostic. The rule it breaks: a safe function must be sound for every safe input, and this one delegates an unchecked index to its caller without asking for anything.
+
+`Do-not-run fragment — an unsound safe function`
+
+```rust
+fn nth(readings: &[f64], index: usize) -> f64 {
+    unsafe { *readings.get_unchecked(index) }
+}
+```
+
+Any safe caller can pass `3` for a three-element slice. No `unsafe` appears at the call site, so nothing in the caller's code signals danger — the bug is entirely inside a function that promised to be safe.
+
+:::
+
+The compiler accepts it because the block is well-formed: the operation inside is permitted, and the claim is syntactically present. Nothing checks whether the claim is *true*. That is the entire risk of `unsafe` in one example.
+
+A sound function carries its own proof. Program E is a different operation with a different shape — a prefix sum whose count is clamped inside the function, so there is no input a safe caller can supply that breaks it.
+
+`src/main.rs` — Program E
+
+```rust
+fn sum_of_first(readings: &[f64], count: usize) -> f64 {
+    let count = count.min(readings.len());
+    let mut sum = 0.0;
+    let mut i = 0;
+    while i < count {
+        // SAFETY: count <= readings.len() after the clamp, and i < count.
+        sum += unsafe { *readings.get_unchecked(i) };
+        i += 1;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", sum_of_first(&readings, 2));
+    println!("{}", sum_of_first(&readings, 3));
+    println!("{}", sum_of_first(&readings, 99));
+    println!("{}", sum_of_first(&[], 4));
+}
+```
+
+Expected output — Program E:
+
+```text
+28.5
+25.5
+25.5
+0
+```
+
+`count` may be `usize::MAX`; the clamp handles it. The slice may be empty; the loop body never runs. There is no panic path and no unchecked access. That is what "sound for every safe input" looks like in practice: not a comment promising care, but a construction that removes the bad case.
+
+The design rule follows directly. When you write `unsafe` inside a safe function, you are taking on the whole proof. When you cannot carry it, you have exactly two honest options: make the function `unsafe` and publish the condition in a `# Safety` section, or change the API so the bad input cannot be expressed. What you may not do is leave a safe signature over a proof you did not finish.
+
+## 7. What safe code may still do to your type
+
+Soundness has a second half that surprises people: you must reason about **every** safe caller, including callers who do things you would never do.
+
+Safe Rust is allowed to leak memory, deadlock, abort the process, overflow integers with the built-in operators, and never call your methods at all. None of those is undefined behaviour. Two of them are library functions you can call right now.
+
+`src/main.rs` — Program F
+
+```rust
+fn main() {
+    let readings = vec![7.0, 21.5, -3.0];
+    let leaked = Box::leak(readings.into_boxed_slice());
+    println!("total {}", leaked.iter().sum::<f64>());
+
+    let text = String::from("readings");
+    std::mem::forget(text);
+    println!("still running");
+}
+```
+
+Expected output — Program F:
+
+```text
+total 25.5
+still running
+```
+
+Both calls are safe. `Box::leak` hands back a reference valid for the rest of the program and never reclaims the allocation. `std::mem::forget` consumes a value and does not run its destructor. The memory is leaked; the program is fine.
+
+The consequence for you is stated in the [`forget` documentation](https://doc.rust-lang.org/std/mem/fn.forget.html): because forgetting a value is allowed, any `unsafe` code you write must allow for it. You cannot return a value and expect the caller to run its destructor. The Reference makes the same rule general: **types may not rely on `Drop` for soundness**.
+
+So an RAII guard may be *convenient* — it may restore a flag, close a handle, release a lock — but a design where skipping the destructor causes undefined behaviour is unsound before anyone writes a line of `unsafe`. A caller can forget the guard, leak it, exit the process, or abort. Plan for that: make the invariant hold even when cleanup never happens, or make the type impossible to construct in a state that needs cleanup to stay valid.
+
+:::note Leaking is safe; inhibiting a destructor is a design constraint
+
+Part 11 made the same point from the pinning side: leaking a value is sound, but reusing its storage before its destructor runs is not. The two rules are consistent — the language promises nothing about *whether* cleanup runs, and everything about *what you may do* if it has not.
+
+:::
+
+## 8. Unsafe traits and unsafe items
+
+The duality is not only about functions. An `unsafe trait` states a property the compiler cannot verify; an `unsafe impl` asserts that a type has it. Program G uses that to build a safe generic function on top of an unchecked one.
+
+`src/main.rs` — Program G
+
+```rust
+/// Marker: the all-zero bit pattern is a valid value of this type.
+///
+/// # Safety
+///
+/// Implementors must guarantee that a value of this type made entirely of
+/// zero bytes is a valid value. Types holding references, boxes, function
+/// pointers, `bool` or `char` must not implement this trait.
+unsafe trait ZeroIsValid {}
+
+unsafe impl ZeroIsValid for f64 {}
+unsafe impl ZeroIsValid for u32 {}
+
+fn zeroed<T: ZeroIsValid>() -> T {
+    // SAFETY: T: ZeroIsValid promises the all-zero pattern is valid for T.
+    unsafe { std::mem::zeroed() }
+}
+
+fn main() {
+    let reading: f64 = zeroed();
+    let count: u32 = zeroed();
+    println!("{reading} {count}");
+}
+```
+
+Expected output — Program G:
+
+```text
+0 0
+```
+
+`std::mem::zeroed` is `unsafe` because the all-zero byte pattern must be a valid value of the target type. It is valid for `f64` — that is `0.0` — and for `u32`. It is not valid for a reference or a function pointer, and using it there is immediate undefined behaviour.
+
+The interesting part is where the proof lives. `zeroed` is a **safe** function, and its soundness rests entirely on the trait's contract and on the two `unsafe impl` lines. Add a wrong impl — for a type whose zero pattern is invalid — and `zeroed` becomes unsound for that type, with no `unsafe` at any call site. An `unsafe impl` is not a formality; it is the load-bearing wall.
+
+This is also why `Send` and `Sync` are `unsafe` traits. The compiler derives them structurally for ordinary types, but a type holding a raw pointer gets neither automatically, because raw pointers are neither `Send` nor `Sync`. Asserting otherwise is a claim about your synchronization, and the safe-abstractions page owns that argument in full.
+
+The second item on the list is the mutable static. Program H accumulates the readings total into one, using raw borrow operators throughout.
+
+`src/main.rs` — Program H
+
+```rust
+static mut TOTAL: f64 = 0.0;
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    for value in readings {
+        let pointer = &raw mut TOTAL;
+        // SAFETY: this program is single-threaded, no reference to TOTAL
+        // exists anywhere, and the pointer is used for one write only.
+        unsafe { *pointer += value; }
+    }
+    let pointer = &raw const TOTAL;
+    // SAFETY: same reasoning; one read, no aliases.
+    let total = unsafe { *pointer };
+    println!("total {total}");
+}
+```
+
+Expected output — Program H:
+
+```text
+total 25.5
+```
+
+Taking a *reference* to a `static mut` is a different matter: it is instantaneous undefined behaviour even if the reference is never read or written, because upholding exclusivity for a global requires reasoning about the whole program. Edition 2024 makes `static_mut_refs` deny by default, so `&TOTAL` and `&mut TOTAL` are rejected outright — including references created invisibly by a formatting macro or a method call. The raw borrow operators are the sanctioned route, and they are what Program H uses.
+
+The obligation here is not just alignment and liveness. It is **exclusivity across the whole program**: no other thread, no signal handler, no reentrant call touching `TOTAL` while this access happens. That is a global argument, which is exactly why mutable statics are the last tool to reach for. An atomic, a mutex, or a once-initialized cell makes the same state checkable locally.
+
+## 9. Engineering notes
+
+**Write the proof before the block.** If you cannot state the fact that discharges the obligation in one sentence, you do not yet have a reason to write `unsafe`. The sentence becomes the `SAFETY:` comment.
+
+**Publish contracts in `# Safety`, discharge them in `SAFETY:`.** Two different comments with two different jobs. The doc section is for callers and appears in rendered documentation; the inline comment is for reviewers and lives next to the claim. The safe-abstractions page turns this into a full checklist.
+
+**Prefer eliminating the contract over documenting it.** An `unsafe fn` taking a slice and a length has a condition; one taking only a slice has none, because the length is already inside. Every condition you delete is a condition nobody can get wrong.
+
+**Audit the safe surface, not just the unsafe lines.** The unsound function in §6 has one `unsafe` line and the bug is in the *signature*. Reviews that only read the marked blocks miss the most common failure.
+
+**Reach for a checked crate before hand-rolling a transmute.** `bytemuck` and `zerocopy` exist to discharge byte-reinterpretation obligations mechanically; the layout and uninitialized-memory pages name where each fits. `unnecessary_transmutes` warns when a named conversion would do the same job.
+
+**Tools are a supplement, not a proof.** Miri interprets your program and detects many violations of the rules it understands. It is a nightly component, it only examines code that actually runs, and a clean run is not a soundness proof.
+
+| # | Tool or command | What it is for | Status |
+| --- | --- | --- | --- |
+| 1 | `rustup +nightly component add miri` | installs the interpreter component | nightly toolchain |
+| 2 | `cargo +nightly miri run` | interprets the binary and reports detected UB | nightly toolchain |
+| 3 | `cargo +nightly miri test` | interprets the test suite | nightly toolchain |
+| 4 | `#![deny(unsafe_op_in_unsafe_fn)]` | makes the inner-block rule enforced | stable, edition 2024 |
+| 5 | `#![deny(static_mut_refs)]` | already the edition-2024 default | stable |
+
+Advanced testing in practice — including Miri and loom as part of a suite — belongs to a later Part. Nothing on this page requires you to install anything.
+
+## 10. Common misconceptions
+
+:::warning `unsafe` turns off the borrow checker
+
+It does not. Types, lifetimes, ownership, moves and every borrow of a reference are checked exactly as before. `unsafe` permits a short list of operations; it disables no analysis.
+
+:::
+
+:::warning An `unsafe` block means the code is dangerous
+
+The block marks where a proof was supplied by hand. A correctly justified block is as safe as the rest of the program. Conversely, plenty of unsound code contains no `unsafe` at all at the call site — that is what §6 demonstrated.
+
+:::
+
+:::warning If it compiles and prints the right answer, it is correct
+
+Undefined behaviour has no diagnostic and no required symptom. A program with UB can print exactly what you hoped for on your machine, today, at this optimization level. "It worked when I ran it" is not evidence about `unsafe` code.
+
+:::
+
+:::warning `unsafe fn` means the body is unchecked, so I do not need inner blocks
+
+The body being implicitly unsafe is the historical behaviour, and edition 2024 warns about relying on it. Write the inner block: it keeps the unchecked region small and says which operations you actually reasoned about.
+
+:::
+
+:::warning A safe function can be a little bit unsound
+
+Soundness is quantified over all safe callers. One reachable input that produces undefined behaviour makes the function unsound, and every safe caller downstream is now inside the blast radius. There is no partial credit.
+
+:::
+
+:::warning My type's destructor will run, so I can rely on it
+
+`mem::forget`, `Box::leak`, process exit and abort are all available to safe callers. Types may not rely on `Drop` for soundness. Cleanup is a convenience you offer, never a premise you assume.
+
+:::
+
+## 11. Summary
+
+- `unsafe` is a proof obligation, not a permission switch. It unlocks a short list of operations and disables no other check.
+- The Reference lists eight unsafe actions; the familiar five-item framing omits the target-feature call rule, declaring an `extern` block, and applying an unsafe attribute.
+- `unsafe fn`, `unsafe trait` and `unsafe static` **define** conditions. `unsafe {}`, `unsafe impl`, `unsafe extern` and wrapped attributes **discharge** them. Every block should name its proof in a `SAFETY:` comment; every unsafe function should publish its condition in a `# Safety` section.
+- `unsafe_op_in_unsafe_fn` warns by default in edition 2024; `static_mut_refs` denies. Write the inner block anyway, and consider raising the first to `deny`.
+- **Safe** describes a signature; **sound** describes an implementation no safe caller can break. A safe function must be sound for every safe input.
+- A panic is defined and testable. Undefined behaviour is a void in the specification, with no diagnostic and no guaranteed symptom.
+- Safe code may leak, forget, abort and never call your methods. Your `unsafe` code must stay sound under all of it, which is why types may not rely on `Drop`.
+
+### Self-check
+
+1. Name three things `unsafe` does not disable.
+
+:::details Solution
+
+1. Type checking — a pointer to one type is still not a pointer to another without a cast.
+2. The borrow checker on references — every `&T` and `&mut T` you create is checked normally.
+3. Ownership, moves and destructors — values still move and still drop at scope end.
+
+Lifetimes, initialization tracking, privacy and coherence are also unchanged.
+
+:::
+
+2. Which side of the duality is `unsafe impl`, and what exactly is it claiming?
+
+:::details Solution
+
+1. It **discharges** an obligation: the trait is the defining side.
+2. It claims the implementing type satisfies the extra safety conditions the trait's documentation states.
+3. Nothing verifies the claim. A wrong `unsafe impl` makes every safe function built on that trait unsound for the type, with no `unsafe` at the call sites.
+
+:::
+
+3. An `unsafe fn` body has no inner `unsafe` block. What happens in edition 2024, and what changes if the crate denies the lint?
+
+:::details Solution
+
+1. Edition 2024 sets `unsafe_op_in_unsafe_fn` to **warn**, so the code compiles and reports a warning.
+2. Raising it to `deny` turns the same situation into a hard compile error.
+3. Either way the fix is the same: wrap the operation in `unsafe { }` so the unchecked region is explicit and small.
+
+:::
+
+4. A function has a safe signature and calls `get_unchecked` with a caller-supplied index. Is it unsound if every caller in your repository happens to pass a valid index?
+
+:::details Solution
+
+1. Yes. Soundness is quantified over all *possible* safe callers, not the ones that exist today.
+2. Any safe code can pass an out-of-range index, so the function can be misused into undefined behaviour without writing `unsafe`.
+3. The honest repairs are to check inside, to change the API so the bad index cannot be expressed, or to make the function `unsafe` and document the condition.
+
+:::
+
+5. Why is there no error code you can look up for undefined behaviour?
+
+:::details Solution
+
+1. Error codes describe mistakes the compiler detects. UB is precisely what the compiler assumed away.
+2. The program compiled; the runtime performs no check, so there is nothing to report.
+3. Detection is by reading the proof, by tools that interpret the program, and by tests — never by the absence of a diagnostic.
+
+:::
+
+6. Your type restores a flag in `Drop`, and its soundness depends on that flag being restored. Name two safe ways a caller can defeat you.
+
+:::details Solution
+
+1. `std::mem::forget(value)` consumes it without running the destructor.
+2. `Box::leak` (or a reference cycle) keeps the value alive forever, so the destructor never runs; `std::process::exit` and abort also skip it.
+3. The design is unsound before any `unsafe` is written. Make the invariant hold without cleanup, or make the state unreachable without a guard the API controls.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [Reference: The `unsafe` keyword](https://doc.rust-lang.org/reference/unsafe-keyword.html) — the primary source for the defining/discharging duality and for the behaviour of an `unsafe fn` body.
+- [Reference: Unsafety](https://doc.rust-lang.org/reference/unsafety.html) — the authoritative list of operations that require `unsafe`.
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the definition of soundness and the non-exhaustive list of undefined behaviours.
+- [Edition Guide: `unsafe_op_in_unsafe_fn`](https://doc.rust-lang.org/edition-guide/rust-2024/unsafe-op-in-unsafe-fn.html) — the lint's edition-2024 level and the reasoning behind the change.
+- [The Book, ch. 20.1: Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html) — tutorial framing, including the five-superpowers presentation and a first Miri session.
+- [Nomicon: What Unsafe Rust Can Do](https://doc.rust-lang.org/nomicon/what-unsafe-does.html) — the short list of extra abilities and the operations Rust still considers safe.
