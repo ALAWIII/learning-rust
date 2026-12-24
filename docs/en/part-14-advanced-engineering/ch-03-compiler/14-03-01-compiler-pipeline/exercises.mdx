@@ -1,0 +1,384 @@
+---
+title: "Exercises: Compiler Pipeline"
+description: "Eight exercises on the compilation stages, desugaring, MIR shape, the borrow-checker model, monomorphization counting, and locating a question at the right stage."
+page_id: 14.03.01 · exercises
+location: Part 14 · Advanced Engineering → 3 · Compiler
+tier: Advanced
+Prerequisites: 14.03.01 lesson — Compiler Pipeline
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Compiler Pipeline
+
+Eight problems, rising difficulty: vocabulary → writing a desugaring → predicting MIR blocks → reading two-phase borrows → diagnosing a borrow region → refactoring a generic seam → counting instantiations → planning an investigation.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. IR shapes are hand-derived schematics, never tool dumps. No exercise asserts a timing, a binary size, or an instruction count; the counting exercises count instantiations, which are a property of the source, not a measurement.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which stage owns it (comprehension)
+
+For each question, name the pipeline stage that answers it:
+
+| # | Question |
+| --- | --- |
+| 1 | What did this `for` loop become? |
+| 2 | Why does this expression have the wrong type? |
+| 3 | Why is this borrow rejected? |
+| 4 | Why is this generic function slow to compile? |
+| 5 | Why did the optimizer delete this computation? |
+| 6 | Why is this symbol undefined at link time? |
+
+:::details Hint
+
+Two are front-end, one is MIR, one is monomorphization, one is the back end, one is the linker.
+
+:::
+
+:::details Solution
+
+1. HIR (desugaring); expansion if a macro produced it.
+2. HIR / THIR (type checking).
+3. MIR (borrow checking on the lowered control-flow graph).
+4. Monomorphization (one copy per concrete type set).
+5. The back end / LLVM IR (unobserved-result elimination).
+6. Link (symbol names and the crate graph).
+
+:::
+
+## Exercise 2 ★ — Write the desugaring (syntax)
+
+Write `fn total_manual(readings: &[f64]) -> f64>` that sums without a `for` loop, using `IntoIterator::into_iter`, a `loop`, and a `match` on `Iterator::next`. Then write `fn total_for` with the ordinary `for` loop and assert the two agree on the canonical readings. Acceptance — exact output:
+
+```text
+for 25.5
+manual 25.5
+```
+
+:::details Hint
+
+`IntoIterator::into_iter(readings)` on a `&[f64]` yields a slice iterator; `next` gives `Option<&f64>`.
+
+:::
+
+:::details Solution
+
+Reasoning: the `for` sugar is `IntoIterator` plus `loop` plus `match`; writing it by hand shows the protocol the loop hides.
+
+Code:
+
+`src/main.rs`
+
+```rust
+fn total_for(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn total_manual(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    let mut iter = IntoIterator::into_iter(readings);
+    loop {
+        match Iterator::next(&mut iter) {
+            Some(value) => sum += *value,
+            None => break,
+        }
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let a = total_for(&readings);
+    let b = total_manual(&readings);
+    println!("for {a}");
+    println!("manual {b}");
+    assert_eq!(a, b);
+}
+```
+
+Notes: the two forms are semantically identical; the manual one is what HIR contains. `None => break` is the loop exit; the `match` on `next` is the whole protocol.
+
+:::
+
+## Exercise 3 ★★ — Predict the block sequence (prediction)
+
+Using the lesson's schematic MIR for `total` (blocks `bb0` init, `bb1` header calling `next` and branching, `bb2` exit, `bb3` body), predict the block sequence for an empty slice and for the canonical three-element slice. Then state which block is the loop header and which terminator ends each block.
+
+:::details Hint
+
+The header runs once per element plus once for the final `None`. The body runs once per element.
+
+:::
+
+:::details Solution
+
+Reasoning: `bb0` runs once; `bb1` runs once per element plus the final exit check; `bb3` runs once per element; `bb2` runs once at the end.
+
+1. Empty slice: `bb0, bb1, bb2`. The first `next` returns `None`, so the header branches straight to the exit.
+2. Three elements: `bb0, bb1, bb3, bb1, bb3, bb1, bb3, bb1, bb2`. Header and body alternate three times, then the fourth header check exits.
+3. `bb1` is the loop header. Terminators: `bb0` ends in `goto`, `bb1` in `switchInt`, `bb2` in `return`, `bb3` in `goto`. Every block ends in exactly one terminator.
+
+Notes: this is a prediction about the schematic, not a tool dump; real MIR has more blocks and storage markers. The shape — header, body, exit, one terminator per block — is the point.
+
+:::
+
+## Exercise 4 ★★ — Two-phase or conflict (code reading)
+
+For each fragment, say whether it compiles and why:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    v.push(v.len());
+    println!("{v:?}");
+}
+```
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let n = &v[0];
+    v.push(1);
+    println!("{n}");
+}
+```
+
+:::details Hint
+
+One mutable borrow is in argument position; the other is `let`-bound and used after the push.
+
+:::
+
+:::details Solution
+
+1. Compiles. `v.push(v.len())` reserves the mutable borrow during argument evaluation; `v.len()` creates a shared loan that ends when it returns the `usize`; the mutable borrow activates at the call. Two-phase reservation permits it. Output: `[1, 2, 3, 3]`.
+2. Rejected (E0502). `n` is a shared loan activated at the `let` and live until the `println!`; `v.push(1)` needs an exclusive borrow in between. The checker reasons from `push`'s contract, which permits relocation.
+
+Notes: the difference is *where* the mutable borrow is created — argument position reserves, a `let` activates. The repair for the second is to copy the value (`let n = v[0];`) or end the borrow before the push.
+
+:::
+
+## Exercise 5 ★★ — Name the live region (error diagnosis)
+
+This program does not compile. Name the rule, the loan's live region, and two repairs:
+
+`src/main.rs`
+
+```rust
+struct Config {
+    host: String,
+}
+
+fn main() {
+    let mut c = Config { host: "localhost".to_string() };
+    let h = &c.host;
+    c.host = "example.com".to_string();
+    println!("{h}");
+}
+```
+
+:::details Hint
+
+The shared loan is created at the `let` and used at the `println!`. The assignment needs exclusive access in between.
+
+:::
+
+:::details Solution
+
+Reasoning: `h` is a shared loan of `c.host`, live from the `let` to the `println!`. The assignment `c.host = ...` needs exclusive access to `c.host` while that loan is live — aliasing XOR mutability, reported at MIR as E0502.
+
+1. Rule: a shared loan and a mutating access may not overlap; the loan's region ends at its last use, which here is after the assignment.
+2. Repairs:
+
+`src/main.rs`
+
+```rust
+struct Config {
+    host: String,
+}
+
+fn main() {
+    let mut c = Config { host: "localhost".to_string() };
+    let h = c.host.clone();
+    c.host = "example.com".to_string();
+    println!("{h}");
+}
+```
+
+`src/main.rs`
+
+```rust
+struct Config {
+    host: String,
+}
+
+fn main() {
+    let mut c = Config { host: "localhost".to_string() };
+    let h = &c.host;
+    println!("{h}");
+    c.host = "example.com".to_string();
+}
+```
+
+Notes: the first clones the value so no loan survives the assignment; the second ends the loan at its last use before the assignment. Both print `localhost`. The fix is about the loan's region, not the declaration order.
+
+:::
+
+## Exercise 6 ★★★ — Refactor a generic seam to erasure (refactoring)
+
+The lesson's `show_static<S: Summarize>` is instantiated once per concrete type. Refactor the calling surface to a single `fn show(item: &dyn Summarize)` and keep the output identical. Acceptance — exact output:
+
+```text
+entries 7
+failures 1
+```
+
+Then state how the instantiation count changes.
+
+:::details Hint
+
+A trait object is a fat pointer; one function serves every implementor. The `Summarize` surface is dyn-compatible.
+
+:::
+
+:::details Solution
+
+Reasoning: erasure replaces per-type copies with one function and indirect calls. The output is unchanged because the semantics are unchanged.
+
+Code:
+
+`src/main.rs`
+
+```rust
+trait Summarize {
+    fn headline(&self) -> String;
+}
+
+struct Entries(usize);
+struct Failures(usize);
+
+impl Summarize for Entries {
+    fn headline(&self) -> String {
+        format!("entries {}", self.0)
+    }
+}
+
+impl Summarize for Failures {
+    fn headline(&self) -> String {
+        format!("failures {}", self.0)
+    }
+}
+
+fn show(item: &dyn Summarize) {
+    println!("{}", item.headline());
+}
+
+fn main() {
+    show(&Entries(7));
+    show(&Failures(1));
+}
+```
+
+Notes: the generic version had two instantiations of the calling function; the erased version has one, plus a vtable per concrete type. The trade is code size against indirect calls — a seam decision, not a default. The architecture page generalizes this into a workspace boundary.
+
+:::
+
+## Exercise 7 ★★★ — Count the instantiations (abstraction)
+
+How many monomorphized instantiations does this program produce for `pair_sum` and for `show`? Count distinct concrete type-argument sets, not call sites.
+
+`src/main.rs`
+
+```rust
+fn pair_sum<T: Copy + std::ops::Add<Output = T>>(a: T, b: T) -> T {
+    a + b
+}
+
+fn show<T: std::fmt::Display>(x: T) {
+    println!("{x}");
+}
+
+fn main() {
+    let _ = pair_sum(1i32, 2);
+    let _ = pair_sum(1i64, 2);
+    let _ = pair_sum(1.0f64, 2.0);
+    let _ = pair_sum(1i32, 3);
+    show(1i32);
+    show("x");
+    show(1i32);
+}
+```
+
+:::details Hint
+
+Two calls at the same concrete type share one instantiation. List the distinct types each generic is used at.
+
+:::
+
+:::details Solution
+
+Reasoning: monomorphization is per concrete type set, not per call. Deduplicate the type arguments.
+
+1. `pair_sum`: `i32`, `i64`, `f64` — the fourth call is `i32` again. **3 instantiations.**
+2. `show`: `i32`, `&str` — the third call is `i32` again. **2 instantiations.**
+3. Total: **5.**
+
+Notes: this is a property of the source, not a measurement — no binary size or compile time is asserted. The cost relationship is "more distinct type sets, more code to generate and optimize"; the actual size is an observation you would measure, never a number stated here.
+
+:::
+
+## Exercise 8 ★★★★ — Plan the investigation (integrated, open-ended)
+
+A teammate reports: "our generic report renderer makes release builds slow and the binary large, and I don't know where to look." Deliver a written investigation plan. Requirements:
+
+1. Name the stage you suspect and why.
+2. Name what you would count or inspect (no nightly flag as a step; reference forms only).
+3. Give one concrete change to try, with the trade it makes.
+4. State what you would assert in a test to keep the behaviour correct, and what you would *not* assert.
+
+:::details Hint
+
+The renderer is generic over many concrete types. The question is monomorphization cost; the seam decision is static versus erased.
+
+:::
+
+:::details Solution
+
+Reasoning: a generic instantiated at many concrete types multiplies code-generation work. The question lives at monomorphization and the back end, not at parsing or borrow checking.
+
+One valid plan:
+
+1. Stage: monomorphization (one copy per concrete type set) feeding the back end (each copy optimized separately). Suspect it because the renderer is generic and used at many types.
+2. Count the distinct concrete type sets the renderer is instantiated at (a source-level count, as in Exercise 7). Inspect an IR or assembly dump only as an observation, via the reference forms — never as a step, never as a contract.
+3. Change: introduce an erasure seam at the renderer boundary — take `&dyn Render` (or a boxed trait object) instead of a generic parameter, if the surface is dyn-compatible. Trade: one copy of the renderer plus indirect calls, against many specialized copies. Alternatively, reduce the number of distinct instantiations by normalizing inputs to fewer concrete types.
+4. Assert in a test that the rendered output is identical for the canonical inputs before and after the change — the report contract, byte-for-byte. Do not assert a binary size, a compile time, or an instruction count; those are observations about one build, not contracts.
+
+Notes: valid variants include keeping the generic and measuring first (the performance page's discipline), or moving the hot instantiation behind a non-generic inner function. What is not valid: asserting a speedup number, or pinning behaviour to the shape of an internal IR. The deliverable is the plan and the correctness assertion.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the pipeline stages and the question each owns;
+- [ ] write the `for` desugaring and explain the protocol it exposes;
+- [ ] predict a MIR block sequence and name each terminator;
+- [ ] distinguish two-phase reservation from a live `let`-bound loan;
+- [ ] diagnose a borrow region and repair it two ways;
+- [ ] refactor a generic seam to erasure and state the instantiation change;
+- [ ] count monomorphization instantiations from the source; and
+- [ ] plan an investigation that locates the stage and asserts behaviour at the source level.

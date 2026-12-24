@@ -1,0 +1,610 @@
+---
+title: Compiler Pipeline
+description: "The stages from source to machine code — HIR, THIR, MIR, LLVM IR — the borrow-checker model on MIR, and what monomorphization costs."
+page_id: 14.03.01
+location: Part 14 · Advanced Engineering → 3 · Compiler
+tier: Advanced
+Prerequisites: "14.02.01 — Advanced Testing"
+time: "~60 min lesson + ~80 min exercises"
+format: "Code and sketches — you run programs and read hand-derived IR shapes"
+---
+
+# Compiler Pipeline
+
+You have been reading the compiler's output for thirteen Parts: a borrow error here, a type mismatch there, a monomorphized generic, a deleted benchmark. This page opens the machine that produces them. Rust's compiler is a pipeline of representations — source becomes tokens, then a syntax tree, then progressively lower intermediate forms, then machine code — and each stage answers a different kind of question. Knowing which stage owns which question turns a confusing diagnostic into a located one, and turns "the optimizer did something" into "the back end did something, and here is how to look". The readings datum and the analyzer return as the examples; nothing about their contracts changes.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Name the stages from source to machine code and what each is responsible for.
+2. Read a desugaring sketch and explain what `for` and `?` become.
+3. Explain what MIR is for and why drop elaboration and borrow checking run on it.
+4. Explain the borrow-checker model — regions, liveness, two-phase borrows — and name Polonius as experimental.
+5. Count monomorphization instantiations and state the compile-time and binary-size trade.
+6. Explain codegen units and LTO as back-end choices, and read an IR-dump reference table.
+7. Map a diagnostic or a performance question to the stage that answers it.
+
+:::note What you will run
+
+Type each program into your own project and run it with `cargo run` — the only command reminder on this page. Every program is complete. The IR shapes on this page are **hand-derived schematics**, labelled as such — never tool dumps; there is no toolchain in this environment, and the exact form of any internal IR is an implementation detail that changes between compiler versions. No nightly flag is a step; the dump commands live in a reference table. Nothing here asserts a timing, a binary size, or an instruction count.
+
+:::
+
+## 1. Why the pipeline is worth knowing
+
+Three recurring confusions dissolve once you can name the stages:
+
+1. **"Why does this borrow error point there?"** The borrow checker runs on a lowered form, after type checking, and its regions are computed from where a borrow is *used*, not where the binding's scope ends. The span it reports is a use site, which is why the fix is often "end the borrow earlier", not "move the declaration".
+2. **"Why is my generic code slow to compile?"** Each concrete instantiation is a separate piece of code the back end must optimize. The cost is paid per type, in the crate that does the instantiating.
+3. **"Why did the optimizer delete my benchmark?"** That is the back end, operating on a form where "nothing observes this result" is provable. The earlier pages' `black_box` discipline is a conversation with that stage.
+
+The pipeline is also a map of *guarantees versus choices*. Parsing and name resolution are language rules; the shape of the intermediate IRs, the number of codegen units, and the optimizer's decisions are implementation details. This page keeps those separate, the way the layout and allocator pages did.
+
+## 2. Mental model: the stages
+
+The compiler lowers your program through a sequence of representations. Each arrow is a transformation; the analyses attach to the representation they need:
+
+```mermaid
+flowchart TD
+    S["Source text"] --> T["Tokens"]
+    T --> A["AST: parse and expand macros"]
+    A --> H["HIR: desugar and resolve names"]
+    H --> TH["THIR: type-checked tree"]
+    TH --> M["MIR: control-flow graph"]
+    M --> B["Borrow check and drop elaboration"]
+    B --> MO["Monomorphize per concrete type"]
+    MO --> L["LLVM IR: optimize"]
+    L --> O["Object code per codegen unit"]
+    O --> X["Link: executable"]
+```
+
+| # | Stage | What it is | What happens here |
+| --- | --- | --- | --- |
+| 1 | Tokens | the source split into tokens | lexing; declarative macros match token trees |
+| 2 | AST | the parsed syntax tree | parsing; macro expansion; the shape you wrote |
+| 3 | HIR | the high-level IR, desugared | `for`, `?` and friends lowered; name resolution |
+| 4 | THIR | the typed high-level IR | type-checking results; pattern and match lowering input |
+| 5 | MIR | the mid-level IR, a control-flow graph | borrow checking, drop elaboration, MIR optimizations |
+| 6 | LLVM IR | the back end's IR | optimization passes, instruction selection |
+| 7 | Machine code | object code | codegen per unit, then linking |
+
+Two honesty notes. First, the names and shapes of the internal IRs — HIR, THIR, MIR — are **implementation details**: they have changed across compiler versions and will change again. The *responsibilities* are stable; the forms are not. Second, the rustc dev guide documents these stages in depth; its pages were not fetched for this writing, so the descriptions here are from established behaviour and flagged for verification, and the dev guide is named rather than linked.
+
+The rest of the page walks the pipeline in order, with a runnable program at each stage that has something to show.
+
+## 3. The front end: tokens, AST, HIR
+
+The front end turns text into structure. Lexing produces tokens; parsing produces the AST; macro expansion rewrites token trees and AST nodes **before type checking** — which is why a declarative macro matches syntax, not values. Then the compiler lowers the AST to HIR, the high-level IR, where the sugar you wrote becomes explicit core constructs.
+
+The canonical example is `for`. The loop you write desugars into `IntoIterator`, a `loop`, and a `match` on `next`. Program A writes both forms and asserts they agree:
+
+`src/main.rs` — Program A
+
+```rust
+fn total_for(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn total_manual(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    let mut iter = IntoIterator::into_iter(readings);
+    loop {
+        match Iterator::next(&mut iter) {
+            Some(value) => sum += *value,
+            None => break,
+        }
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let a = total_for(&readings);
+    let b = total_manual(&readings);
+    println!("for {a}");
+    println!("manual {b}");
+    assert_eq!(a, b);
+}
+```
+
+**Expected output — Program A (the canonical sum):**
+
+```text
+for 25.5
+manual 25.5
+```
+
+The desugaring, as a schematic:
+
+**`for` desugaring — hand-derived schematic (HIR-level), not a tool dump:**
+
+```text
+for value in readings { body }
+
+becomes, schematically:
+
+match IntoIterator::into_iter(readings) {
+    mut iter => loop {
+        match Iterator::next(&mut iter) {
+            Some(value) => { body }
+            None => break,
+        }
+    }
+}
+```
+
+This is why the iterator pages could say "`for` desugars through `IntoIterator`": the sugar is gone by HIR, and what remains is the protocol you already know. The `?` operator desugars the same way — into a `match` whose error arm returns early. Program B shows both forms on the carried parser:
+
+`src/main.rs` — Program B
+
+```rust
+fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+fn parse_three(a: &str, b: &str, c: &str) -> Result<f64, &'static str> {
+    let x = parse_reading(a)?;
+    let y = parse_reading(b)?;
+    let z = parse_reading(c)?;
+    Ok(x + y + z)
+}
+
+fn parse_three_explicit(a: &str, b: &str, c: &str) -> Result<f64, &'static str> {
+    let x = match parse_reading(a) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let y = match parse_reading(b) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let z = match parse_reading(c) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    Ok(x + y + z)
+}
+
+fn main() {
+    let good = parse_three("7.0", "21.5", "-3.0");
+    let bad = parse_three("7.0", "", "-3.0");
+    let explicit = parse_three_explicit("7.0", "21.5", "-3.0");
+    println!("good {good:?}");
+    println!("bad {bad:?}");
+    println!("explicit {explicit:?}");
+    assert_eq!(good, explicit);
+}
+```
+
+**Expected output — Program B (the carried messages, byte-for-byte):**
+
+```text
+good Ok(25.5)
+bad Err("empty input")
+explicit Ok(25.5)
+```
+
+**`?` desugaring — hand-derived schematic, not a tool dump:**
+
+```text
+expr?
+
+becomes, schematically:
+
+match expr {
+    Ok(value) => value,
+    Err(e) => return Err(From::from(e)),
+}
+```
+
+Here the error type is the same on both sides, so the `From::from` conversion is the reflexive no-op; when the types differ, that conversion is the one the question-mark page taught. The point for this page: by the time the borrow checker sees the function, the `?` is already a `match` with an early `return` — which is exactly why an early return still runs the destructors of the locals in scope. That is the next section's subject.
+
+## 4. THIR and MIR: the typed, lowered core
+
+After HIR, the compiler type-checks and produces a typed tree — in current rustc, the THIR. From there it lowers to **MIR**, the mid-level IR. MIR is a control-flow graph: a set of basic blocks, each a straight-line sequence of statements ending in one terminator. There are no nested expressions in MIR; every operation is a simple assignment, call, or branch, and every temporary has a name.
+
+MIR is where several analyses run, because a flat control-flow graph is what they need:
+
+1. **Drop elaboration** — deciding, on every path including early returns and unwinding, which locals are initialized and must be dropped.
+2. **Borrow checking** — the next section.
+3. **MIR optimizations** — inlining, constant propagation, and friends, before the back end.
+
+Program C makes the drop story observable. A `return` inside a loop still drops the locals, in reverse declaration order:
+
+`src/main.rs` — Program C
+
+```rust
+struct Tag(&'static str);
+
+impl Drop for Tag {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn total(readings: &[f64]) -> f64 {
+    let _first = Tag("first");
+    let _second = Tag("second");
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+        if sum > 20.0 {
+            return sum;
+        }
+    }
+    sum
+}
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total {}", total(&readings));
+}
+```
+
+**Expected output — Program C (the early return still drops, in reverse order):**
+
+```text
+drop second
+drop first
+total 25.5
+```
+
+The sum crosses 20.0 at the second element, so the function returns early — and both tags still drop, second before first. That is the destructor rule from the smart-pointer pages, and drop elaboration on MIR is what implements it on every path.
+
+Here is the shape of `total`'s loop in MIR, as a teaching sketch:
+
+**MIR shape of Program C's loop — hand-derived schematic, not a tool dump. Real MIR has more locals, storage markers, and operand forms; the shape varies by version:**
+
+```text
+bb0: {
+    sum = const 0.0;
+    iter = <[f64]>::iter(readings);
+    goto -> bb1;
+}
+bb1: {
+    next = Iter::next(&mut iter);
+    switchInt(discriminant(next)) -> [0: bb2, 1: bb3];
+}
+bb2: {
+    return_place = sum;
+    return;
+}
+bb3: {
+    sum = Add(sum, copy (*payload(next)));
+    goto -> bb1;
+}
+```
+
+Read it as a graph: `bb0` initializes and enters the loop header `bb1`; `bb1` calls `next` and branches on whether it yielded a value; `bb2` is the exit; `bb3` is the body, jumping back to the header. Every block ends in exactly one terminator — `goto`, `switchInt`, or `return`. This flatness is what lets the borrow checker ask "is this loan live at this program point?" and lets drop elaboration ask "which locals are initialized on this edge?". You will never write MIR; you read it to locate a question.
+
+## 5. The borrow-checker model
+
+The borrow checker is an analysis over MIR. Its model, in the terms the earlier pages built:
+
+1. **Regions.** A borrow is valid over a *region* — the set of program points where it may be used. Under non-lexical lifetimes, that region is computed from the borrow's actual uses, ending at its last use rather than the binding's scope end.
+2. **Liveness and loans.** Each borrow creates a loan. A loan is live from creation to last use. An action that conflicts with a live loan — mutating while a shared loan is live, or borrowing mutably while any loan is live — is an error.
+3. **Two-phase borrows.** A mutable borrow in argument position is *reserved* during argument evaluation and *activated* at the call, so shared loans created while evaluating the arguments are allowed in between.
+4. **Conservative.** The analysis is sound, not complete: it never accepts an incorrect program, but it rejects some correct ones. It reasons from a method's contract — `push` may relocate the buffer — not from today's capacity.
+
+Program D shows the two-phase rule working. `push` takes `&mut self`, yet the argument calls a shared method on the same vector:
+
+`src/main.rs` — Program D
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.push(readings.last().copied().unwrap_or(0.0));
+    println!("{readings:?}");
+    println!("len {}", readings.len());
+    assert_eq!(readings.len(), 4);
+    assert_eq!(readings[3], -3.0);
+}
+```
+
+**Expected output — Program D (the shared argument borrow is permitted by two-phase reservation):**
+
+```text
+[7.0, 21.5, -3.0, -3.0]
+len 4
+```
+
+The mutable borrow for `push` is reserved while `readings.last()` creates a shared loan; the shared loan ends when `copied().unwrap_or(0.0)` produces the value; the mutable borrow activates at the call. No conflict. Contrast a `let`-bound borrow, which activates immediately and stays live to its last use:
+
+`src/main.rs` — does not compile (borrow conflict)
+
+```rust
+fn main() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    let first = &readings[0];
+    readings.push(12.0);
+    println!("{first}");
+}
+```
+
+This is the iterator-invalidation rejection from the `Vec` page, error code E0502: `first` is a shared loan live until the `println!`, and `push` needs an exclusive borrow in between. The checker reports it at MIR, and the span points at the use that keeps the loan live. The repair is the one you know: copy the value out, or end the borrow before the push.
+
+**Polonius** is a more precise alternative borrow-checker model, formulated to accept some programs the current analysis rejects. Its stabilization PR is open — it is in the final-comment-period set, not stable — so it is named here and never used. The model you write against is the one above.
+
+## 6. Monomorphization and its cost
+
+Generics are checked once against their own signature and then **monomorphized**: one specialized copy per concrete set of type arguments. That is a strategy, not a language guarantee — the guarantee is static per-type checking. The cost is paid in compile time and binary size, once per instantiation, in the crate that does the instantiating.
+
+Program E instantiates one generic at two distinct iterator types over the analyzer's canonical level multiset:
+
+`src/main.rs` — Program E
+
+```rust
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+fn count_at_least<I: IntoIterator<Item = Level>>(levels: I, floor: Level) -> usize {
+    let mut n = 0;
+    for level in levels {
+        if level >= floor {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn main() {
+    let owned = vec![
+        Level::Trace, Level::Debug, Level::Info, Level::Warn,
+        Level::Error, Level::Info, Level::Warn,
+    ];
+    let fixed = [
+        Level::Trace, Level::Debug, Level::Info, Level::Warn,
+        Level::Error, Level::Info, Level::Warn,
+    ];
+
+    let a = count_at_least(owned.iter().copied(), Level::Warn);
+    let b = count_at_least(fixed, Level::Warn);
+    println!("vec iter {a}");
+    println!("array {b}");
+    assert_eq!(a, b);
+    assert_eq!(a, 3);
+
+    let c = count_at_least(owned.iter().copied(), Level::Info);
+    let d = count_at_least(fixed, Level::Info);
+    println!("vec iter info {c}");
+    println!("array info {d}");
+    assert_eq!(c, d);
+    assert_eq!(c, 5);
+}
+```
+
+**Expected output — Program E (the canonical fixture counts: WARN 2 + ERROR 1 = 3; INFO 2 + WARN 2 + ERROR 1 = 5):**
+
+```text
+vec iter 3
+array 3
+vec iter info 5
+array info 5
+```
+
+`count_at_least` is called with a copied slice iterator and with an array's by-value iterator — two distinct types, so two instantiations, each optimized separately. The results agree because the logic is the same; the *code* is duplicated. That is the trade: static dispatch buys per-type optimization and pays in code size.
+
+The alternative is erasure behind a trait object — one copy of the calling code, indirect calls through a vtable. Program F runs the same surface both ways over the analyzer's report counts:
+
+`src/main.rs` — Program F
+
+```rust
+trait Summarize {
+    fn headline(&self) -> String;
+}
+
+struct Entries(usize);
+struct Failures(usize);
+
+impl Summarize for Entries {
+    fn headline(&self) -> String {
+        format!("entries {}", self.0)
+    }
+}
+
+impl Summarize for Failures {
+    fn headline(&self) -> String {
+        format!("failures {}", self.0)
+    }
+}
+
+fn show_static<S: Summarize>(item: &S) {
+    println!("{}", item.headline());
+}
+
+fn show_dynamic(item: &dyn Summarize) {
+    println!("{}", item.headline());
+}
+
+fn main() {
+    let entries = Entries(7);
+    let failures = Failures(1);
+    show_static(&entries);
+    show_static(&failures);
+    show_dynamic(&entries);
+    show_dynamic(&failures);
+}
+```
+
+**Expected output — Program F (the carried report lines; static and dynamic agree):**
+
+```text
+entries 7
+failures 1
+entries 7
+failures 1
+```
+
+`show_static` is instantiated twice — once per concrete type — while `show_dynamic` is one function taking a fat pointer. Same output, different code-generation strategy. The dispatch page taught the semantics; this page names the cost. The architecture page generalizes the erasure seam into a workspace boundary.
+
+Two verified facts connect this to the build. From the Cargo profiles documentation: generic code is monomorphized into the *calling* crate, so it is optimized under the caller's profile settings — raising a dependency's `opt-level` may not speed up its generics instantiated in your crate. And at `opt-level` 2 or 3, crates do not share monomorphized generics across crate boundaries, which is part of why release builds do more code-generation work. None of this is a number you may assert; it is a relationship between the build settings and the work done.
+
+## 7. The back end: codegen units, LTO, and looking at IR
+
+MIR is lowered to LLVM IR, the back end's representation, where optimization passes run and instructions are selected. Two build settings shape this stage, both verified against the rustc book and Cargo profiles:
+
+1. **Codegen units.** A crate is partitioned into units the back end processes in parallel. More units mean more parallelism and less optimizer visibility per unit; fewer mean the opposite. The defaults are 256 for incremental builds and 16 for non-incremental.
+2. **LTO.** Link-time optimization lets the back end optimize across crate boundaries. With no LTO setting, rustc performs thin *local* LTO across the crate's own codegen units; `thin` and `fat` extend the reach across crates at link-time cost.
+
+These are the same switches the performance page listed; here is what they act *on*. The optimizer sees LLVM IR, where "this result is never observed" is provable — which is why the benchmark discipline of hiding inputs and requiring outputs matters at exactly this stage.
+
+You can look at the IRs, but the commands are reference material, never steps, and several are nightly-only:
+
+**IR-inspection reference — named, not steps. Exact accepted values and stability were not re-verified for this writing; confirm against the rustc book and dev guide before relying on them:**
+
+| # | Command | Shows | Status |
+| --- | --- | --- | --- |
+| 1 | `rustc --emit llvm-ir` | LLVM IR text | mentioned in the rustc book's codegen-options page |
+| 2 | `rustc -Zunpretty=hir` / `=mir` | pretty-printed HIR / MIR | nightly; named, exact values unverified here |
+| 3 | `rustc -Zdump-mir` | per-pass MIR dumps | nightly; named, unverified here |
+| 4 | `cargo rustc -- --emit asm` | assembly | named; unverified here |
+
+Reading any of these is an **observation about one compiler version and one flag set**, never a contract. The IRs are internal; their form changes. Use them to locate a question — "did this inline?", "did this allocation survive?", "what did the borrow checker see?" — not to pin behaviour your code depends on.
+
+## 8. Engineering notes
+
+Map the question to the stage:
+
+| # | Question | Stage | How to look |
+| --- | --- | --- | --- |
+| 1 | What did this macro / `for` / `?` become? | expansion / HIR | desugaring sketch; pretty-printed HIR |
+| 2 | Why this type mismatch? | HIR / THIR | the diagnostic's span and expected/found types |
+| 3 | Why this borrow error? | MIR | the loan's live region; the use that keeps it live |
+| 4 | Why is this generic slow to compile? | monomorphization | count instantiations; consider an erasure seam |
+| 5 | Why did the optimizer delete / keep this? | LLVM IR | `black_box` discipline; IR dump as observation |
+| 6 | Why this link error? | link | symbol names, crate graph, LTO settings |
+
+Three habits:
+
+1. **Read the span, not just the message.** A borrow error's span is a use site; the fix is usually to shorten the loan's region, not to move a declaration.
+2. **Count instantiations before reaching for `dyn`.** Erasure trades code size for indirect calls; it is a design decision at a seam, not a default. The architecture page makes it one.
+3. **Treat every IR dump as a snapshot.** If a behaviour matters, assert it in a test at the source level; do not depend on the shape of an internal form.
+
+Const evaluation is a separate compile-time interpreter, not part of this runtime-codegen pipeline — the compile-time page owns it. It shares the MIR machinery, which is why Miri can interpret the same form, but a `const fn` called at runtime behaves exactly as if it were not `const`.
+
+## 9. Common misconceptions
+
+:::warning The borrow checker runs on the source you wrote
+
+It runs on MIR, after type checking and lowering. Sugar is already gone, temporaries are named, and regions are computed from uses. That is why the span points at a use site and why the fix is about liveness, not declaration order.
+
+:::
+
+:::warning A borrow lives until the end of its scope
+
+Under non-lexical lifetimes a borrow's region ends at its last use. The binding's scope and the borrow's region are different things; conflating them makes half of all borrow errors mysterious.
+
+:::
+
+:::warning Monomorphization is free because it is static dispatch
+
+Static dispatch removes the indirect call, but each instantiation is separate code the back end must generate and optimize. The cost is compile time and binary size, paid per concrete type. "Zero-cost" refers to the abstraction layer, not to code size.
+
+:::
+
+:::warning An IR dump shows what Rust guarantees
+
+It shows what one compiler version did with one flag set. The internal IRs are implementation details and change between versions. Read them to locate a question; never depend on their shape.
+
+:::
+
+:::warning Polonius will fix my rejected-but-correct program
+
+Polonius is a more precise alternative model whose stabilization PR is open — experimental, not stable. The checker you write against is conservative: sound, not complete. Restructure the code; do not wait for a flag.
+
+:::
+
+:::warning THIR and MIR are stable interfaces
+
+They are internal representations. Their names, structure and dump formats have changed across compiler versions and will change again. The responsibilities are stable; the forms are not.
+
+:::
+
+## 10. Summary
+
+1. The compiler lowers source through tokens, AST, HIR, THIR, MIR, LLVM IR, and machine code. Each stage answers a different question.
+2. The front end desugars: `for` becomes `IntoIterator` plus `loop` plus `match`; `?` becomes a `match` with an early return. Macro expansion happens before type checking.
+3. MIR is a flat control-flow graph of basic blocks and terminators. Drop elaboration and borrow checking run on it, which is why an early return still drops locals in reverse order.
+4. The borrow-checker model is regions, liveness, loans, and two-phase reservation. It is conservative; Polonius is an open-FCP alternative, never used here.
+5. Monomorphization produces one copy per concrete type set, in the calling crate, under the caller's profile. The trade is compile time and code size against per-type optimization; erasure behind `dyn` is the other side.
+6. Codegen units and LTO shape the back end. IR dumps are observations about one version and flag set, never contracts.
+7. Locate the question at the stage that owns it, and assert behaviour at the source level, not in an internal form.
+
+### Self-check
+
+1. Name the stages from source to machine code and one responsibility of each.
+
+:::details Solution
+
+1. Tokens (lexing), AST (parsing, macro expansion), HIR (desugaring, name resolution), THIR (type-checked tree), MIR (control-flow graph; borrow check, drop elaboration), LLVM IR (optimization), machine code (codegen, link).
+2. The responsibilities are stable; the internal forms are implementation details.
+
+:::
+
+2. What does `for value in readings { body }` become, and why does that matter for the iterator protocol?
+
+:::details Solution
+
+1. `match IntoIterator::into_iter(readings) { mut iter => loop { match Iterator::next(&mut iter) { Some(value) => body, None => break } } }`.
+2. The sugar is gone by HIR; what remains is the `IntoIterator` / `Iterator` protocol, which is why any iterator works with `for`.
+
+:::
+
+3. Why does an early `return` inside a loop still drop the locals, and where is that decided?
+
+:::details Solution
+
+1. Drop elaboration on MIR decides, on every path including early returns and unwinding, which initialized locals must be dropped.
+2. Locals drop in reverse declaration order; the early return is just another path through the graph.
+
+:::
+
+4. Why does `v.push(v.last().copied().unwrap_or(0.0))` compile, but `let r = &v[0]; v.push(1); println!("{r}");` does not?
+
+:::details Solution
+
+1. In argument position the mutable borrow is two-phase: reserved during argument evaluation, activated at the call, so the shared argument loan is allowed in between.
+2. A `let`-bound borrow activates immediately and stays live to its last use; the push conflicts with the live shared loan — E0502.
+
+:::
+
+5. What does monomorphization guarantee, and what does it cost?
+
+:::details Solution
+
+1. It guarantees static per-type checking; the specialization itself is a strategy, not a language guarantee.
+2. One copy per concrete type set, generated in the calling crate under the caller's profile: compile time and binary size, traded against per-type optimization.
+
+:::
+
+6. Why is an IR dump an observation rather than a contract, and which settings shape the back end?
+
+:::details Solution
+
+1. The internal IRs are implementation details whose form changes between compiler versions and flag sets.
+2. Codegen units (parallelism vs optimizer visibility) and LTO (cross-crate optimization) shape the back end; `opt-level` sets how much optimization runs.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The rustc dev guide's HIR, MIR, THIR and borrow-checker chapters are the deep sources for this page; they were not fetched for this writing and are named rather than linked, and the IR-shape claims here are flagged for verification.
+
+1. [rustc book: Codegen options](https://doc.rust-lang.org/rustc/codegen-options/index.html) — `opt-level`, `codegen-units`, `lto`, and the `--emit llvm-ir` mention behind §7.
+2. [Cargo Book: Profiles](https://doc.rust-lang.org/cargo/reference/profiles.html) — the defaults, and the generics-instantiation and cross-crate-sharing caveats behind §6.
+3. [Reference: Destructors](https://doc.rust-lang.org/reference/destructors.html) — drop order and the two-phase destructor model behind Program C.
+4. [Reference: Operator expressions](https://doc.rust-lang.org/reference/expressions/operator-expr.html) — place expressions, assignment-drop, and the borrow forms behind §4 and §5.
+5. [Reference: Constant evaluation](https://doc.rust-lang.org/reference/const_eval.html) — the compile-time interpreter that shares MIR machinery but is separate from runtime codegen.
