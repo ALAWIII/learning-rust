@@ -1,0 +1,412 @@
+---
+title: Data Representation
+description: The bits under the scalars you already know — binary and hex literals, two's complement, IEEE-754 fields, and UTF-8 — and which of those numbers are guaranteed.
+page_id: A.01.01
+location: Appendix A · How Computers Run Rust → 1 · Data Representation
+tier: Core
+Prerequisites: 14.06.01 — Release Engineering
+time: "~40 min lesson + ~40 min exercises"
+format: Code and bit tables — you inspect the bytes under values you already know
+---
+
+# Data Representation
+
+This appendix is optional background. It assumes the whole core — everything from the first program to release engineering — and explains the machine underneath the Rust you already write. It does not teach a new language feature. Where the integers page said "an `i8` holds −128 to 127", this page shows the bits that make that true; where the strings page said "a `str` is valid UTF-8", this page shows the bytes. Every claim here anchors back to something you have already used.
+
+The one habit this page drills is sorting **guarantees** from **observations**. Some numbers below are fixed by a standard or by the type itself and hold on every target. Others depend on the machine you happen to run on. The page marks which is which, because confusing the two is how portable code quietly breaks.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Read and write integer literals in binary, octal, and hexadecimal, and format any integer in any base.
+2. Derive a two's-complement bit pattern and predict a wrapping result without running the code.
+3. Split an `f64` into its sign, exponent, and significand, and explain why some decimals are exact and others are not.
+4. Encode a Unicode scalar value to UTF-8 by hand and read the byte dump of a string.
+5. Tell byte order apart from byte content, and pick the explicit-endian door for anything you serialize.
+6. State which representation numbers are standard-guaranteed and which are target-dependent observations.
+
+:::note What you will run
+
+Every program on this page is complete and std-only. Type it into your own project and run it with `cargo run` — that is the only command reminder here. Where a program prints a byte order or a width that depends on the target, the page flags that line as an observation; check the guaranteed lines exactly and treat the rest as something to verify on your own machine. Nothing here allocates, loops without a bound, or uses `unsafe`.
+
+:::
+
+## 1. Why the machine shows through
+
+You have written Rust for fourteen Parts without once needing to look at a raw bit. That is the point of the language: ownership, types, and the standard library keep the machine out of your way. But the machine is still there, and a handful of moments make it visible:
+
+- An `i8` addition wraps in release and panics in debug, and you want to know what "wraps" means at the bit level.
+- `0.1 + 0.2 != 0.3`, and you want to know why the floats page warned you about dyadic rationals.
+- Slicing a string at the wrong byte index panics, and you want to see the bytes that make index 2 an illegal cut.
+- You serialize a number to send over a wire, and you must decide which byte goes first.
+
+Each of those is a representation fact, not a Rust quirk. The targets you will meet in the specialization tracks, to be written — WebAssembly, embedded boards, bare metal — make these choices even more concrete, but you do not need them to understand this page. The machine you already have is enough.
+
+## 2. Mental model: a bit pattern plus a reading rule
+
+A value in memory is just a **bit pattern** — a fixed-width sequence of zeros and ones. The pattern alone does not tell you the value. The *type* tells you how to read it. The same eight bits mean different things depending on the reading rule you apply:
+
+| Bit pattern | Read as `u8` | Read as `i8` |
+| --- | --- | --- |
+| `0xCA` = `1100_1010` | 202 | −54 |
+| `0x00` = `0000_0000` | 0 | 0 |
+| `0xFF` = `1111_1111` | 255 | −1 |
+| `0x80` = `1000_0000` | 128 | −128 |
+
+Nothing in the bits changes between the two columns. Only the interpretation changes. This is why a same-width cast like `b as i8` is a no-op at the machine level: the Reference states that casting between two integers of the same size reinterprets the bits, because Rust uses two's complement for the signed reading. You will see Program A print exactly the `0xCA` row.
+
+Two reading rules are stricter than "any pattern is a number". A `bool` occupies one byte but has only two valid patterns, `0` and `1`; a `char` occupies four bytes and must be a Unicode scalar value. The uninitialized-memory page already met the consequence: producing a `bool` whose byte is `2`, or a `char` in the surrogate range, is not a wrong value but an invalid one. You do not need `unsafe` to use that fact here — just remember that "the bits" and "a valid value of the type" are not always the same set.
+
+## 3. Bases, literals, and byte order
+
+A base is a notation for the same pattern, not a different kind of number. Rust writes integer literals in four bases, each with a prefix, and allows underscores as visual separators:
+
+| Base | Prefix | Example | Value |
+| --- | --- | --- | --- |
+| Decimal | none | `202` | 202 |
+| Hexadecimal | `0x` | `0xCA` | 202 |
+| Octal | `0o` | `0o312` | 202 |
+| Binary | `0b` | `0b1100_1010` | 202 |
+
+Hexadecimal earns its place because one hex digit is exactly four bits — a *nibble* — so a byte is two hex digits. `0xCA` is `C` = `1100` and `A` = `1010`. Reading a byte dump in hex is reading two nibbles per byte, which is why every tool from debuggers to protocol specs uses it. A type suffix pins the width: `0xCAu8`, `202i32`.
+
+The formatting macros print any integer in any base. `{:b}` is binary, `{:x}` lower-hex, `{:o}` octal; the `#` flag adds the prefix (`{:#x}` gives `0x…`, `{:#b}` gives `0b…`), and a width with a leading `0` pads with zeros, counting the prefix in the width. So `{:#010b}` on a `u8` prints `0b` plus eight digits.
+
+Program A puts bases, the signed reading, and byte order in one place:
+
+`src/main.rs` — Program A
+
+```rust
+fn main() {
+    let b: u8 = 0b1100_1010;
+    println!("{b} {b:#x} {b:#o} {b:#010b}");
+    println!("same value: {} {} {}", 202u8, 0xCAu8, 0o312u8);
+    println!("bits in a u8: {}", u8::BITS);
+    println!("as signed: {}", b as i8);
+    println!("minus three: {}", (-3i8) as u8);
+    let word: u16 = 0xCAFE;
+    println!("big-endian: {:02X?}", word.to_be_bytes());
+    println!("little-endian: {:02X?}", word.to_le_bytes());
+    println!("native order: {:02X?}", word.to_ne_bytes());
+}
+```
+
+Expected output — Program A. The last line is an **observation** from a little-endian target; the two explicit-order lines above it are guaranteed:
+
+```text
+202 0xca 0o312 0b11001010
+same value: 202 202 202
+bits in a u8: 8
+as signed: -54
+minus three: 253
+big-endian: [CA, FE]
+little-endian: [FE, CA]
+native order: [FE, CA]
+```
+
+The first lines are the §2 table come to life: `0xCA` reads as 202 unsigned and −54 signed, and `(-3i8) as u8` is 253 — the two's-complement story §4 derives. `u8::BITS` is 8 on every target; that is a type guarantee, not a measurement.
+
+The last three lines are about **byte order**, also called *endianness*. A `u16` is two bytes, and the question is which byte sits at the lower address. Big-endian puts the most significant byte first (`CA FE`); little-endian puts the least significant byte first (`FE CA`). The method names tell you which you get: `to_be_bytes` and `to_le_bytes` are fixed by the standard library's contract and return the same order everywhere; `to_ne_bytes` returns the *native* order of the target, which is an observation. Most desktop and server targets today are little-endian, but you must not hardcode that. When you write bytes to a file or a socket, choose `to_be_bytes` or `to_le_bytes` explicitly so the reader on another machine agrees.
+
+:::important UTF-8 has no byte order
+
+Endianness is a property of multi-byte *integers*. A UTF-8 string is a sequence of single bytes in a defined order, so there is nothing to reverse — `to_be_bytes` has no meaning for text. Do not confuse "the bytes of a number" with "the bytes of a string"; §7 is about the second kind.
+
+:::
+
+## 4. Two's complement
+
+Signed integers use **two's complement**: the high bit carries a negative weight, and the remaining bits carry the usual positive weights. For an `i8`, the weights are −128, 64, 32, 16, 8, 4, 2, 1. Read `1111_1101` with those weights:
+
+| Bit | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Weight | −128 | 64 | 32 | 16 | 8 | 4 | 2 | 1 |
+| Contribution | −128 | 64 | 32 | 16 | 8 | 4 | 0 | 1 |
+
+The contributions sum to −3. That is the pattern Program A printed as `minus three: 253`: read the same eight bits as unsigned and you get 128+64+32+16+8+4+1 = 253. The shortcut is that for a negative value `v` in `n` bits, the unsigned reading is `2^n + v` — here 256 + (−3) = 253. This is exactly why `(-3i8) as u8` is 253 and `253u8 as i8` is −3: the cast reinterprets, it does not convert.
+
+Two consequences fall out of the weight table. First, there is one zero, not a positive and a negative zero, so the range is asymmetric: an `i8` spans −128 to 127, one more negative than positive. Second, arithmetic that crosses the range keeps the low `n` bits — that is what **wrapping** means. The integers page taught the `wrapping_*` methods; here is what they do at the bit level, hand-derived:
+
+| Expression | Mathematical result | Low 8 bits | Printed |
+| --- | --- | --- | --- |
+| `250u8.wrapping_add(10)` | 260 | 260 − 256 | 4 |
+| `0u8.wrapping_sub(1)` | −1 | 256 − 1 | 255 |
+| `(-128i8).wrapping_sub(1)` | −129 | wraps to +127 | 127 |
+
+These are guarantees: two's complement plus the documented wrapping semantics fix every row on every target. The width-and-range table below is likewise fixed by the Reference for the fixed-width types; only the pointer-sized pair varies:
+
+| Type | Bits | Minimum | Maximum |
+| --- | --- | --- | --- |
+| `u8` / `i8` | 8 | 0 / −128 | 255 / 127 |
+| `u16` / `i16` | 16 | 0 / −32768 | 65535 / 32767 |
+| `u32` / `i32` | 32 | 0 / −2147483648 | 4294967295 / 2147483647 |
+| `u64` / `i64` | 64 | 0 / −9223372036854775808 | 18446744073709551615 / 9223372036854775807 |
+| `u128` / `i128` | 128 | 0 / −2^127 | 2^128 − 1 / 2^127 − 1 |
+| `usize` / `isize` | pointer width | target-dependent | target-dependent |
+
+The 128-bit extremes are 39 digits; print `u128::MAX` to see them rather than memorize them. The `usize`/`isize` row is the one to watch: the Reference defines them as "the same number of bits as the platform's pointer type", so their width is an observation about your target, never a constant to assert.
+
+## 5. IEEE-754: sign, exponent, significand
+
+The floats page named IEEE-754 binary32 and binary64; here is the field layout those names refer to. Both formats split the bits into three fields:
+
+| Format | Rust type | Sign | Exponent | Stored significand | Precision | Bias |
+| --- | --- | --- | --- | --- | --- | --- |
+| binary32 | `f32` | 1 | 8 | 23 | 24 | 127 |
+| binary64 | `f64` | 1 | 11 | 52 | 53 | 1023 |
+
+The widths are fixed by the standard, and the Reference states that `f32` and `f64` *are* those formats — so this table is a guarantee, not an observation. Three ideas make it work:
+
+1. **Sign** is one bit: 0 for positive, 1 for negative. It is a true sign bit, which is why there is a distinct `-0.0`.
+2. **Exponent** is stored with a *bias* added, so the field is an unsigned number. For `f64` the bias is 1023; a stored exponent of 1027 means a real exponent of 4. The all-zeros and all-ones exponent patterns are reserved for zero, subnormals, infinity, and NaN.
+3. **Significand** stores the fractional bits after an *implicit leading 1*. A normal `f64` value is `1.fraction × 2^(exponent − bias)`. The leading 1 is not stored, which is why 52 stored bits give 53 bits of precision.
+
+Derive 21.5 by hand. In binary it is `10101.1`, which normalizes to `1.01011 × 2^4`. So the sign is 0, the real exponent is 4, the stored exponent is 4 + 1023 = 1027 = `0x403`, and the fraction bits are `0101 1000 …` = `0x5800000000000`. Assembled: `0x4035800000000000`. Program B in §6 confirms every field by running the decomposition.
+
+## 6. What floats hold exactly
+
+A binary fraction is exact when its denominator is a power of two — a **dyadic rational**, as the floats page called it. `0.5` is 1/2, `0.25` is 1/4, `21.5` is 43/2: all exact. `0.1` is 1/10, and 10 is not a power of two, so `0.1` is stored as the nearest binary64 value, which is slightly off. That tiny error is why `0.1 + 0.2` lands a hair above `0.3`.
+
+Program B decomposes 21.5 and checks the exactness claims:
+
+`src/main.rs` — Program B
+
+```rust
+fn main() {
+    let x: f64 = 21.5;
+    let bits = x.to_bits();
+    let sign = bits >> 63;
+    let exponent = (bits >> 52) & 0x7FF;
+    let fraction = bits & 0x000F_FFFF_FFFF_FFFF;
+    println!("{x} = {bits:#018x}");
+    println!(
+        "sign {sign} exponent {exponent} (unbiased {}) fraction {fraction:#015x}",
+        exponent as i64 - 1023
+    );
+    println!("round trip: {}", f64::from_bits(bits) == x);
+    println!("readings exact: {}", 7.0 + 21.5 + (-3.0) == 25.5);
+    println!("tenths exact: {}", 0.1 + 0.2 == 0.3);
+    println!("0.1 + 0.2 = {}", 0.1 + 0.2);
+    println!("zeros equal: {}", -0.0 == 0.0);
+    println!("zero bits: {:#018x} {:#018x}", 0.0f64.to_bits(), (-0.0f64).to_bits());
+    let nan = f64::from_bits(0x7FF8_0000_0000_0000);
+    let inf = f64::from_bits(0x7FF0_0000_0000_0000);
+    println!("nan {} inf {}", nan.is_nan(), inf.is_infinite());
+}
+```
+
+Expected output — Program B:
+
+```text
+21.5 = 0x4035800000000000
+sign 0 exponent 1027 (unbiased 4) fraction 0x5800000000000
+round trip: true
+readings exact: true
+tenths exact: false
+0.1 + 0.2 = 0.30000000000000004
+zeros equal: true
+zero bits: 0x0000000000000000 0x8000000000000000
+nan true inf true
+```
+
+`to_bits` is the safe, total door from a float to its raw `u64` pattern, and `from_bits` is its inverse — no `unsafe`, no validity trap, every pattern maps to some float. The shifts and masks pull the three fields apart exactly as §5 laid them out.
+
+Sort the guarantees from the library behavior here. The field widths, the dyadic exactness of the readings datum, and the inequality `0.1 + 0.2 != 0.3` are fixed by IEEE-754 arithmetic. The *rendering* `0.30000000000000004` is the standard library's shortest-round-trip display contract — the shortest decimal that reads back to the same bits — not a separate arithmetic fact. The signed-zero line shows the sign bit doing its job: `-0.0 == 0.0` is true, yet their patterns differ by exactly the top bit.
+
+:::note NaN patterns are not a contract
+
+The last line builds a NaN and an infinity from chosen patterns and asks `is_nan` / `is_infinite`, which is deterministic. Do not turn that around and assert the *payload* of a NaN produced by arithmetic: the std docs state that Rust does not guarantee NaN bit patterns are conserved across arithmetic operations. Classify NaNs with `is_nan`, never by comparing their bits.
+
+:::
+
+## 7. UTF-8: one to four bytes per scalar value
+
+A `char` is a Unicode scalar value — four bytes in memory, as the char docs state — but a `str` stores text as **UTF-8**, where each scalar value takes one to four bytes. The encoding is a small table keyed by the code point's range:
+
+| Scalar range | Bytes | Byte pattern |
+| --- | --- | --- |
+| U+0000 … U+007F | 1 | `0xxxxxxx` |
+| U+0080 … U+07FF | 2 | `110xxxxx 10xxxxxx` |
+| U+0800 … U+FFFF | 3 | `1110xxxx 10xxxxxx 10xxxxxx` |
+| U+10000 … U+10FFFF | 4 | `11110xxx 10xxxxxx 10xxxxxx 10xxxxxx` |
+
+The `x` bits carry the code point; the leading bits announce the length. A byte starting `10` is a **continuation byte** — it is never the start of a scalar value. A byte starting `110`, `1110`, or `11110` is a **lead byte** announcing a two-, three-, or four-byte sequence. ASCII is the one-byte case, which is why pure-ASCII text is one byte per character.
+
+Encode `é` (U+00E9) by hand. It falls in the two-byte range. Its bits are `1110 1001`; padded to the eleven bits the two-byte form carries, that is `000 1110 1001`, split `00011` and `101001`. Prefix them: `110_00011` = `0xC3` and `10_101001` = `0xA9`. So `é` is the two bytes `C3 A9`.
+
+Program C dumps the book's text datum and walks its boundaries:
+
+`src/main.rs` — Program C
+
+```rust
+fn main() {
+    let text = "héllo";
+    println!("len {} chars {}", text.len(), text.chars().count());
+    println!("{:02X?}", text.as_bytes());
+    for (i, c) in text.char_indices() {
+        println!("byte {i}: U+{:04X}", c as u32);
+    }
+    for i in 0..=text.len() {
+        println!("boundary {i}: {}", text.is_char_boundary(i));
+    }
+    let mut buf = [0u8; 4];
+    for c in ['é', '\u{20AC}', '\u{1D11E}'] {
+        let encoded = c.encode_utf8(&mut buf);
+        println!("U+{:04X}: {:02X?} ({} bytes)", c as u32, encoded.as_bytes(), encoded.len());
+    }
+}
+```
+
+Expected output — Program C:
+
+```text
+len 6 chars 5
+[68, C3, A9, 6C, 6C, 6F]
+byte 0: U+0068
+byte 1: U+00E9
+byte 3: U+006C
+byte 4: U+006C
+byte 5: U+006F
+boundary 0: true
+boundary 1: true
+boundary 2: false
+boundary 3: true
+boundary 4: true
+boundary 5: true
+boundary 6: true
+U+00E9: [C3, A9] (2 bytes)
+U+20AC: [E2, 82, AC] (3 bytes)
+U+1D11E: [F0, 9D, 84, 9E] (4 bytes)
+```
+
+`"héllo"` is five scalar values but six bytes: `h` is one byte, `é` is two, and the three ASCII letters are one each. `len` counts bytes — the strings page's rule — while `chars().count()` counts scalar values. `char_indices` yields the byte index where each scalar value *starts*, which is why the indices jump 0, 1, 3, 4, 5. `is_char_boundary` is true exactly at those starts and at the end; index 2 is false because it lands inside `é`, on its continuation byte `A9`. That is the byte-level reason slicing `&text[0..2]` panics: a cut must land on a boundary, and 2 is not one. The last three lines encode a two-, three-, and four-byte scalar value, matching the table.
+
+## 8. Guarantees versus observations
+
+The page's central rule deserves one place you can audit. Here is the split for everything above:
+
+| # | Fact | Status |
+| --- | --- | --- |
+| 1 | `i8` is 8 bits, two's complement, −128 … 127 | Language guarantee (Reference) |
+| 2 | Same-width integer cast reinterprets the bits | Language guarantee (Reference) |
+| 3 | `f64` is binary64 with 1 / 11 / 52 fields | Standard + Reference guarantee |
+| 4 | Dyadic values are exact; `0.1 + 0.2 != 0.3` | IEEE-754 arithmetic guarantee |
+| 5 | `é` encodes to `C3 A9`; a `str` is valid UTF-8 | Unicode + std contract |
+| 6 | `to_be_bytes` / `to_le_bytes` order | std contract |
+| 7 | `usize` / `isize` width | Target-dependent observation |
+| 8 | `to_ne_bytes` order | Target-dependent observation |
+| 9 | NaN payload produced by arithmetic | Unspecified — never assert |
+
+The next page — memory and addresses — is where the observation column grows: addresses, alignment, and stack-frame sizes are target facts unless a `repr` guarantees them. This page stays mostly in the guarantee column, which is exactly why it is the right place to start.
+
+## 9. Engineering notes
+
+A few habits keep representation facts from turning into bugs:
+
+1. **Serialize with an explicit endianness.** Anything that leaves the process — a file format, a wire protocol — should use `to_be_bytes` or `to_le_bytes`, and the reader should use the matching `from_be_bytes` / `from_le_bytes`. Reserve `to_ne_bytes` for inspecting memory on the machine you are on.
+2. **Assert relationships, not target widths.** `u8::BITS == 8` and `i32::MAX == 2147483647` are safe to assert anywhere. `usize::BITS == 64` is not — it is an observation. When you need a width, use the type's own `BITS` constant rather than a hardcoded number.
+3. **Compare floats by tolerance, except for dyadic test data.** The floats page's absolute/relative tolerance rule is the general tool. Exact `==` is correct for the book's readings datum precisely because those values are dyadic; do not generalize that to arbitrary decimals.
+4. **Walk text by boundaries.** Use `chars`, `char_indices`, or `is_char_boundary` rather than assuming one byte per character. `len` is bytes; a byte index is only a legal cut if it is a boundary.
+5. **Inspect floats with `to_bits`, not a transmute.** `to_bits` / `from_bits` are safe and total. Reinterpreting float bytes through `unsafe` is the uninitialized-memory page's territory and buys you nothing here.
+
+## 10. Common misconceptions
+
+:::warning A negative number is a sign bit plus a magnitude
+
+That is sign-magnitude, which Rust does not use. Signed integers are two's complement: the high bit has a negative *weight*, there is one zero, and the range is asymmetric (−128 … 127 for `i8`). `(-3i8) as u8` is 253, not "3 with a flag".
+
+:::
+
+:::warning 0.1 is stored as 0.1
+
+It is stored as the nearest binary64 value, which is slightly off, because 1/10 is not a dyadic rational. The display rounds to the shortest decimal that reads back to the same bits, which hides the gap until you add two of them.
+
+:::
+
+:::warning One character is one byte
+
+A `char` is a four-byte scalar value, and in a `str` a scalar value takes one to four UTF-8 bytes. `"héllo"` is five scalar values and six bytes. A user-perceived character can even span several scalar values. `len` counts bytes, never characters.
+
+:::
+
+:::warning Hex is a different kind of number
+
+Bases are notation for the same bit pattern. `202`, `0xCA`, `0o312`, and `0b1100_1010` are one value. Hex is convenient because one digit is four bits, not because it changes the number.
+
+:::
+
+:::warning to_ne_bytes gives portable output
+
+It gives the native order of the target, which differs between machines. For anything another machine will read, use `to_be_bytes` or `to_le_bytes` and say which in the format.
+
+:::
+
+:::warning Casting i8 to u8 changes the bits
+
+A same-width cast reinterprets the pattern; `(-3i8) as u8` keeps all eight bits and reads them as 253. Widening is different: a signed source sign-extends and an unsigned source zero-extends, so `-3i8 as i16` is −3, not 253.
+
+:::
+
+## 11. Summary
+
+A value is a bit pattern plus a type's reading rule; the same bits read differently as `u8` and `i8`. Bases are notation — binary, octal, hex — and hex maps one digit to four bits. Signed integers are two's complement, with one zero, an asymmetric range, and wrapping that keeps the low `n` bits. Floats are IEEE-754 binary32/binary64: sign, biased exponent, and a significand with an implicit leading 1; dyadic rationals are exact and tenths are not. UTF-8 encodes each scalar value in one to four bytes, with lead and continuation bytes marking the boundaries a string slice must respect. Byte order is a property of multi-byte integers, not of text. And the numbers split cleanly: widths, ranges, field layouts, and encodings are guaranteed; `usize` width, native byte order, and NaN payloads are observations or unspecified.
+
+### Self-check
+
+Why does `(-3i8) as u8` print 253?
+
+:::details Solution
+
+Two's complement stores −3 as the pattern whose unsigned reading is 256 + (−3) = 253. A same-width cast reinterprets the bits rather than converting the value, so the eight bits of −3 read as the unsigned number 253.
+
+:::
+
+Which of these are guaranteed on every target: the value of `i32::MAX`, the width of `usize`, the order of `to_ne_bytes`?
+
+:::details Solution
+
+`i32::MAX` is 2147483647 everywhere — a type guarantee. The width of `usize` is the platform's pointer width, an observation. The order of `to_ne_bytes` is the target's native endianness, also an observation. Only the first is portable.
+
+:::
+
+How many bytes does `é` take in a `str`, and why?
+
+:::details Solution
+
+Two. U+00E9 falls in the U+0080 … U+07FF range, which UTF-8 encodes in two bytes: `110xxxxx 10xxxxxx`. Concretely `C3 A9`. A `char` holding `é` is still four bytes in memory; the two-byte figure is its UTF-8 encoding inside a `str`.
+
+:::
+
+Why is 21.5 exact in `f64` but 0.1 is not?
+
+:::details Solution
+
+21.5 is 43/2, a dyadic rational whose denominator is a power of two, so it has a finite binary expansion and fits the significand exactly. 0.1 is 1/10, and 10 is not a power of two, so its binary expansion repeats and is rounded to the nearest representable value.
+
+:::
+
+Name the three binary64 fields and their widths.
+
+:::details Solution
+
+Sign (1 bit), exponent (11 bits, stored with a bias of 1023), and stored significand (52 bits). The implicit leading 1 makes the precision 53 bits. Together they are 64 bits.
+
+:::
+
+Is `&text[1..2]` legal on `"héllo"`?
+
+:::details Solution
+
+No. Byte 1 is the start of `é` and byte 2 is its continuation byte, so 2 is not a char boundary. Slicing there panics — a defined panic, not undefined behavior. Cut at boundaries instead: `&text[1..3]` is the whole `é`.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: numeric types](https://doc.rust-lang.org/reference/types/numeric.html) — two's complement, the integer range table, pointer-sized `usize`/`isize`, and `f32`/`f64` as binary32/binary64.
+- [The Rust Reference: tokens](https://doc.rust-lang.org/reference/tokens.html) — integer literal forms, prefixes, underscores, and suffixes.
+- [The Rust Reference: operator expressions](https://doc.rust-lang.org/reference/expressions/operator-expr.html) — the numeric cast rules: same-size no-op, truncation, sign/zero-extension.
+- [std: f64](https://doc.rust-lang.org/std/primitive.f64.html) — binary64, `to_bits`/`from_bits`, and the NaN bit-pattern caveat.
+- [std: char](https://doc.rust-lang.org/std/primitive.char.html) — the four-byte scalar value and UTF-8 length.
+- [std: str](https://doc.rust-lang.org/std/primitive.str.html) — the UTF-8 invariant, byte length, and boundary-checked slicing.

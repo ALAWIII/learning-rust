@@ -1,0 +1,254 @@
+---
+title: "Exercises: Data Representation"
+description: Four exercises on guarantee-versus-observation, hand-derived bit and byte computations, a UTF-8 slicing diagnosis, and a byte-role classifier.
+page_id: A.01.01 · exercises
+location: Appendix A · How Computers Run Rust → 1 · Data Representation
+tier: Core
+Prerequisites: A.01.01 lesson — Data Representation
+time: "~40 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Data Representation
+
+Four problems, rising difficulty: sorting guarantees from observations → deriving bits and bytes by hand → diagnosing a string-slice panic → building a byte-role classifier with a validity subtlety.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is a target-dependent observation, the exercise says so — check the guaranteed parts exactly. Every program is std-only and self-contained.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee or observation (comprehension)
+
+For each statement, answer true or false and name the source of the answer: a language/standard guarantee, a target-dependent observation, or neither.
+
+| # | Statement |
+| --- | --- |
+| 1 | `i8::MAX` is 127 on every target |
+| 2 | `usize` is 64 bits |
+| 3 | `f64` stores 53 significand bits explicitly in the pattern |
+| 4 | `é` occupies two bytes inside a `str` |
+| 5 | `to_ne_bytes` returns the same byte order on every target |
+| 6 | `0.1 + 0.2 == 0.3` is false for `f64` |
+
+:::details Hint
+
+Two of these are about what the type or standard fixes; two are about the target; one is about the difference between stored bits and precision; one is about arithmetic.
+
+:::
+
+:::details Solution
+
+1. True — language guarantee. `i8` is 8-bit two's complement, so its maximum is 2^7 − 1 = 127 everywhere.
+2. False as a universal claim — observation. `usize` is the platform's pointer width; it is 64 bits on many targets but 32 on others. Assert `usize::BITS`, not a number.
+3. False — neither, as stated. binary64 *stores* 52 significand bits; the precision is 53 because of the implicit leading 1. The statement confuses stored width with precision.
+4. True — Unicode + std contract. U+00E9 is in the two-byte UTF-8 range, encoded `C3 A9`.
+5. False — observation. `to_ne_bytes` is the target's native endianness; `to_be_bytes`/`to_le_bytes` are the portable doors.
+6. True — IEEE-754 guarantee. The rounded binary64 values of 0.1 and 0.2 sum to a value slightly above the binary64 value of 0.3.
+
+Why it matters: every prediction below rests on knowing which numbers you are allowed to assert.
+
+:::
+
+## Exercise 2 ★★ — Derive the bits (calculation)
+
+Compute each of these by hand first, then run the program to check. Show your reasoning for rows 1 and 4.
+
+1. The `u8` value and 8-bit pattern of `(-54i8) as u8`.
+2. The `i8` value of `0xAAu8 as i8`.
+3. `250u8.wrapping_add(10)` and `0u8.wrapping_sub(1)`.
+4. The UTF-8 bytes of `é` (U+00E9), derived from the range table.
+5. The sign, stored exponent, and fraction of `0.5f64`, and its full bit pattern.
+
+`src/main.rs`
+
+```rust
+fn main() {
+    println!("{}", (-54i8) as u8);
+    println!("{:08b}", (-54i8) as u8);
+    println!("{}", 0xAAu8 as i8);
+    println!("{}", 250u8.wrapping_add(10));
+    println!("{}", 0u8.wrapping_sub(1));
+    let mut buf = [0u8; 4];
+    println!("{:02X?}", 'é'.encode_utf8(&mut buf).as_bytes());
+    let bits = 0.5f64.to_bits();
+    println!("{bits:#018x}");
+    println!(
+        "sign {} exponent {} fraction {}",
+        bits >> 63,
+        (bits >> 52) & 0x7FF,
+        bits & 0x000F_FFFF_FFFF_FFFF
+    );
+}
+```
+
+:::details Hint
+
+Row 1: 256 + (−54). Row 2: 0xAA is 170 unsigned; subtract 256 for the signed reading. Row 4: U+00E9 is in the two-byte range; split its eleven bits 5 + 6. Row 5: 0.5 is 1.0 × 2^(−1).
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. Two's complement: the unsigned reading of −54 in 8 bits is 256 − 54 = 202 = `0xCA` = `11001010`. The cast reinterprets, so `(-54i8) as u8` is 202.
+2. `0xAA` is 170 unsigned; as `i8` the high bit is set, so 170 − 256 = −86.
+3. 250 + 10 = 260, low 8 bits 260 − 256 = 4. 0 − 1 wraps to 256 − 1 = 255.
+4. U+00E9 = `1110 1001`. Padded to eleven bits: `000 1110 1001`, split `00011` and `101001`. Prefix: `110_00011` = `C3`, `10_101001` = `A9`.
+5. 0.5 = 1.0 × 2^(−1): sign 0, real exponent −1, stored exponent −1 + 1023 = 1022, fraction 0. Pattern `0x3FE0000000000000`.
+
+Expected output:
+
+```text
+202
+11001010
+-86
+4
+255
+[C3, A9]
+0x3fe0000000000000
+sign 0 exponent 1022 fraction 0
+```
+
+Notes: rows 1–3 are integer guarantees; row 4 is a Unicode guarantee; row 5 is an IEEE-754 guarantee. None of these depend on the target, which is why you can assert them all.
+
+:::
+
+## Exercise 3 ★★★ — The slice that panics (diagnosis)
+
+The text is `"héllo"`, whose bytes are `68 C3 A9 6C 6C 6F` and whose char boundaries are 0, 1, 3, 4, 5, 6. For each slice, say whether it succeeds (and what it yields) or panics, and explain the panics in terms of continuation bytes. Then give two repairs for the failing one.
+
+1. `&text[0..1]`
+2. `&text[1..3]`
+3. `&text[0..2]`
+4. `&text[3..6]`
+
+:::details Hint
+
+A cut is legal only at a char boundary. Byte 2 is the continuation byte `A9` inside `é`. The non-panicking door is `get`, which returns an `Option`.
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. `&text[0..1]` succeeds: both 0 and 1 are boundaries. Yields `"h"`.
+2. `&text[1..3]` succeeds: 1 starts `é` and 3 ends it. Yields `"é"`.
+3. `&text[0..2]` panics: 2 is not a boundary — it is the continuation byte `A9` inside `é`. The panic message (current library wording, paraphrased and flagged) reports that byte index 2 is not a char boundary because it lies inside `é`.
+4. `&text[3..6]` succeeds: 3 and 6 are boundaries. Yields `"llo"`.
+
+Two repairs for row 3:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let text = "héllo";
+    match text.get(0..2) {
+        Some(s) => println!("{s}"),
+        None => println!("not a boundary"),
+    }
+    let end = if text.is_char_boundary(2) { 2 } else { 3 };
+    println!("{}", &text[0..end]);
+}
+```
+
+Expected output:
+
+```text
+not a boundary
+hé
+```
+
+Notes: `get` turns the would-be panic into a `None` — failure as a value, the access-policy choice from the errors pages. The second repair snaps the cut to a real boundary with `is_char_boundary`. Both keep the slice valid UTF-8. The panic is defined behavior, not undefined behavior: the bytes are inspected and rejected, never reinterpreted.
+
+:::
+
+## Exercise 4 ★★★★ — Classify every byte (integrated, open-ended)
+
+Write `fn utf8_role(b: u8) -> &'static str` that classifies a byte by its leading bits: `"ascii"`, `"continuation"`, `"lead-2"`, `"lead-3"`, `"lead-4"`, or `"invalid"`. Then run it over the bytes of `"héllo"` and over `0xC0` and `0xF5`. Acceptance — this program:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    for b in "héllo".as_bytes() {
+        println!("{b:02X} {}", utf8_role(*b));
+    }
+    println!("{:02X} {}", 0xC0u8, utf8_role(0xC0));
+    println!("{:02X} {}", 0xF5u8, utf8_role(0xF5));
+}
+```
+
+prints exactly:
+
+```text
+68 ascii
+C3 lead-2
+A9 continuation
+6C ascii
+6C ascii
+6F ascii
+C0 lead-2
+F5 lead-4
+```
+
+Decide where the validity subtlety lives, justify your design, and name a tighter variant. Several designs are valid.
+
+:::details Hint
+
+Match on ranges: `0x00..=0x7F`, `0x80..=0xBF`, `0xC0..=0xDF`, `0xE0..=0xEF`, `0xF0..=0xF7`, and a wildcard. Then ask: can `0xC0` or `0xF5` ever appear in a valid `str`?
+
+:::
+
+:::details Solution
+
+Reasoning: the leading bits determine the role. `0xxxxxxx` is ASCII, `10xxxxxx` is a continuation, `110xxxxx` / `1110xxxx` / `11110xxx` are two-/three-/four-byte leads, and `11111xxx` is never a lead. A range `match` reads directly off the bit table.
+
+Code:
+
+`src/main.rs`
+
+```rust
+fn utf8_role(b: u8) -> &'static str {
+    match b {
+        0x00..=0x7F => "ascii",
+        0x80..=0xBF => "continuation",
+        0xC0..=0xDF => "lead-2",
+        0xE0..=0xEF => "lead-3",
+        0xF0..=0xF7 => "lead-4",
+        _ => "invalid",
+    }
+}
+
+fn main() {
+    for b in "héllo".as_bytes() {
+        println!("{b:02X} {}", utf8_role(*b));
+    }
+    println!("{:02X} {}", 0xC0u8, utf8_role(0xC0));
+    println!("{:02X} {}", 0xF5u8, utf8_role(0xF5));
+}
+```
+
+Notes:
+
+1. This classifies by *pattern*, and `0xC0` and `0xF5` match lead patterns — yet neither can appear in a valid `str`. `0xC0` and `0xC1` would start an overlong encoding, and `0xF5` … `0xF7` would encode code points above U+10FFFF. A `str` guarantees valid UTF-8, so these bytes only arrive from a raw byte slice, before `from_utf8` validation.
+2. A tighter variant classifies *valid-sequence leads* by narrowing the ranges to `0xC2..=0xDF` and `0xF0..=0xF4` and reporting `0xC0`, `0xC1`, `0xF5` … `0xF7` as invalid. Both designs are correct for their stated question; the open-ended part is choosing whether the classifier answers "what pattern is this?" or "could this start a valid sequence?".
+3. The classifier is a pure function over a byte, so it tests without any I/O — the pure-core habit from the mini-projects. The boundary lesson is the same one the strings page taught: validity is a property of the whole sequence, not of one byte in isolation.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate representation guarantees from target-dependent observations;
+- [ ] derive a two's-complement pattern, a wrapping result, and a UTF-8 encoding by hand;
+- [ ] decompose an `f64` into sign, exponent, and fraction;
+- [ ] diagnose a string-slice panic in terms of continuation bytes and repair it two ways;
+- [ ] build a byte-role classifier and explain why pattern-valid bytes can still be invalid UTF-8.
