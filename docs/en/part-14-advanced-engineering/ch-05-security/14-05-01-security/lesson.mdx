@@ -1,0 +1,473 @@
+---
+title: Security
+description: "What memory safety does not buy you — logic bugs, leaks, deadlock, side channels, secret zeroing — plus supply-chain policy, cryptography caveats, input validation at untrusted boundaries, and auditing unsafe."
+page_id: 14.05.01
+location: Part 14 · Advanced Engineering → 5 · Security
+tier: Advanced
+Prerequisites: "14.04.01 — Architecture at Scale"
+time: "~65 min lesson + ~85 min exercises"
+format: "Code and policy — you run validation-boundary programs and read supply-chain reference tables"
+---
+
+# Security
+
+Thirteen Parts built a strong guarantee: safe Rust cannot use freed memory, race on a location, or read uninitialized bytes. That guarantee is real, and it removes whole bug classes that plague other languages. It is also not the whole of security. The Nomicon states the boundary plainly: Rust considers it *safe* to deadlock, to have a race condition, to leak memory, to overflow integers, to abort the program — and to delete the production database. A program that does any of those is probably wrong; the language just declines to prevent them, because preventing them categorically is impractical. This page is about everything on the far side of the memory-safety line: the logic, the secrets, the untrusted input, the dependencies, and the `unsafe` you still have to audit. The analyzer's fixture returns as untrusted input, and its carried messages survive byte-for-byte. The index lists this page as conceptual; under the snippet policy that only means no crate is required, and the programs below run anyway.
+
+Learning objectives. After this page and its exercises you can:
+
+1. State what memory safety guarantees and name at least four things it does not.
+2. Explain why clearing or dropping a buffer does not erase a secret, and what does.
+3. Validate untrusted input at a boundary and bound the resources it can request.
+4. Read a supply-chain policy: advisories, licenses, bans, sources, and the tools that check them.
+5. State the cryptography caveats: never roll your own, constant-time, vetted randomness.
+6. Apply the soundness checklist as a security review of `unsafe` code.
+
+:::note What you will run
+
+Type each program into your own project and run it with `cargo run` — the only command reminder on this page. Every program is complete and deterministic; none exhibits undefined behaviour or hangs. The one unsound fragment is labelled do-not-run and names the rule it breaks. Supply-chain and cryptography commands live in reference tables, never as steps. No timing, address or secret byte is asserted; the carried analyzer messages are contracts.
+
+:::
+
+## 1. Why memory safety is not security
+
+Memory safety removes a specific, enormous class of bugs: the ones where the program reads or writes memory it should not. It does not make the program *correct*, and correctness is most of security. Consider what a perfectly memory-safe program can still do:
+
+1. Compare with `>` where the policy says `>=`, and silently drop the boundary case.
+2. Add two counts into a type too narrow to hold the sum, and wrap to a small number.
+3. Accept a length field from the network and try to allocate that many bytes.
+4. Leave a secret in a buffer after "clearing" it, where the next allocation can read it.
+5. Depend on a crate with a known vulnerability, or one whose license you cannot ship.
+
+None of these is a memory-safety violation. All of them are security problems. The type system and the borrow checker are a foundation, not a finish line. The rest of this page is the work that foundation does not do for you.
+
+## 2. Mental model: what safe Rust guarantees and what it does not
+
+The guarantee is narrow and deep: no undefined behaviour from safe code, which rules out the memory bug classes. Everything else is your responsibility, aided by tools but not enforced by the language:
+
+| # | Property | Safe Rust prevents it? |
+| --- | --- | --- |
+| 1 | Use-after-free, double free, data races | yes — the memory-safety guarantee |
+| 2 | Logic bug (wrong comparison, wraparound) | no |
+| 3 | Memory leak | no — leaking is safe |
+| 4 | Deadlock, livelock, starvation | no |
+| 5 | Side channel (timing, cache) | no |
+| 6 | Resource exhaustion / denial of service | no |
+| 7 | Supply-chain compromise | no |
+| 8 | Cryptographic misuse | no |
+
+The Nomicon's phrasing is worth keeping: these problems are "considered impractical to categorically prevent." Rust gives you tools to make them rare — `checked_*` arithmetic, bounded channels, the `Send`/`Sync` discipline, a rich crate ecosystem — but the last mile is design and review. The sections below walk that mile.
+
+## 3. Logic bugs: the compiler checks types, not intent
+
+A logic bug compiles, runs, and is memory-safe — and gives the wrong answer. Program A sums counts into a type too narrow for the result, using explicit wrapping arithmetic so the behaviour is defined in every profile:
+
+`src/main.rs` — Program A
+
+```rust
+fn sum_counts(counts: &[u8]) -> u8 {
+    let mut total = 0u8;
+    for &c in counts {
+        total = total.wrapping_add(c);
+    }
+    total
+}
+
+fn main() {
+    let counts = [200u8, 100];
+    println!("sum {}", sum_counts(&counts));
+    assert_eq!(sum_counts(&counts), 44);
+}
+```
+
+**Expected output — Program A (defined wraparound, not the sum you wanted):**
+
+```text
+sum 44
+```
+
+The true sum is 300; a `u8` holds 0–255, so the result wraps to 44. Nothing here is undefined behaviour — `wrapping_add` is defined, and even the built-in `+` would only panic in a debug profile, which is also safe. The program is memory-safe and wrong. The compiler checked the types and the borrows; it did not check that a `u8` was the right accumulator for a sum that can exceed 255. The fix is a design choice — a wider type, `checked_add` returning `Option`, or `saturating_add` — and only a test or a review catches the need for it.
+
+The same gap appears in every comparison direction, every off-by-one, every boundary condition. The analyzer's severity filter keeps entries *at or above* a floor; write `>` instead of `>=` and it still compiles, still is memory-safe, and silently drops the boundary level. Types make illegal states unrepresentable, but they cannot make a wrong-but-legal comparison illegal. That is what tests are for.
+
+## 4. Leaks, deadlock, side channels, and secret zeroing
+
+Four more things that are safe and harmful:
+
+1. **Leaks.** `mem::forget`, `Box::leak`, and `Rc` cycles are all safe. A leak is wasteful, and in a long-running service it is a slow denial of service.
+2. **Deadlock.** Two threads each holding a lock the other needs is a logic hazard, not a memory error. The lock-order discipline from the hazards page prevents it; the language does not.
+3. **Side channels.** A comparison that returns early on the first differing byte leaks, through its timing, how many leading bytes matched. If those bytes are a secret, the timing is a leak. Memory safety says nothing about timing.
+4. **Secret zeroing.** Clearing or dropping a buffer does not erase its bytes.
+
+Program B demonstrates the last two safe-but-harmful behaviours you can observe without reading freed memory:
+
+`src/main.rs` — Program B
+
+```rust
+fn main() {
+    let mut secret = String::from("token-value");
+    let cap = secret.capacity();
+    secret.clear();
+    println!("len {} capacity-kept {}", secret.len(), secret.capacity() >= cap);
+
+    let leaked: &'static str = Box::leak(String::from("leaked").into_boxed_str());
+    println!("leak is safe {leaked}");
+}
+```
+
+**Expected output — Program B (clear keeps the buffer; leaking is safe):**
+
+```text
+len 0 capacity-kept true
+leak is safe leaked
+```
+
+`clear()` set the length to zero and kept the capacity — the bytes are still in the buffer. The std `Vec` documentation is explicit about the security consequence: it "will not specifically overwrite any data that is removed from it"; do not rely on removed data being erased; even if you zero the memory first, the optimizer may elide the write because it is not an observable side effect. Dropping the buffer frees it without zeroing, and another allocation may reuse it. The fix is a crate such as `zeroize`, which writes zeros in a way the optimizer must preserve, before the value is dropped. A plain `String` or `Vec` is not a secret container.
+
+The leak in Program B is `Box::leak`, which hands back a `'static` reference and never reclaims the allocation. It is safe — and in a service that leaks per request, it is a denial of service by accumulation.
+
+## 5. Input validation at untrusted boundaries
+
+The analyzer's fixture is untrusted input: it came from somewhere, and nothing guarantees its shape. The defence is a **validation boundary** — one place where raw input becomes a validated type, after which the rest of the program trusts the type. Program C reprints the analyzer's parser and treats the fixture as hostile:
+
+`src/main.rs` — Program C
+
+```rust
+const SHAPE: &str = "empty line, expected: TIMESTAMP LEVEL SERVICE MESSAGE";
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn parse(token: &str) -> Option<Level> {
+        match token {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+}
+
+struct Entry {
+    level: Level,
+    service: String,
+}
+
+fn parse_entry(line: &str) -> Result<Entry, &'static str> {
+    let mut parts = line.split_whitespace();
+    let Some(_) = parts.next() else { return Err(SHAPE); };
+    let Some(level) = parts.next() else { return Err(SHAPE); };
+    let Some(service) = parts.next() else { return Err(SHAPE); };
+    let Some(_) = parts.next() else { return Err(SHAPE); };
+    let level = Level::parse(level).ok_or("unknown level")?;
+    Ok(Entry { level, service: service.to_string() })
+}
+
+fn analyze(text: &str) -> (usize, Vec<String>) {
+    let mut entries = 0;
+    let mut failures = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let line_no = i + 1;
+        match parse_entry(line) {
+            Ok(_entry) => entries += 1,
+            Err(msg) => failures.push(format!("line {line_no}: {msg}")),
+        }
+    }
+    (entries, failures)
+}
+
+const FIXTURE: &str = "t1 TRACE auth started
+t2 DEBUG cache warm
+t3 INFO auth ready
+t4 WARN disk slow
+t5 ERROR cache miss
+t6 INFO db up
+
+t8 BOGUS db nope
+t9 WARN disk slow
+";
+
+fn main() {
+    let (entries, failures) = analyze(FIXTURE);
+    println!("entries {entries}");
+    println!("failures {}", failures.len());
+    for f in &failures {
+        println!("{f}");
+    }
+    assert_eq!(entries, 7);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0], "line 8: unknown level");
+}
+```
+
+**Expected output — Program C (the carried messages and counts, byte-for-byte):**
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+```
+
+Read the boundary decisions:
+
+1. `Level::parse` is the boundary: it turns a raw `&str` into a `Level` or rejects it. After it, a `Level` is one of five valid values — downstream code never re-checks the string.
+2. The blank line is skipped silently; the malformed non-blank line 8 is reported with its 1-based number and the carried `unknown level` message. The shape failure carries the carried `empty line, expected: …` message.
+3. The fixture's timestamps are teaching values; the counts are the contract: 7 entries, 1 failure, and the level/service distribution the analyzer pages established.
+
+Validation is necessary but not sufficient: you must also **bound the resources** untrusted input can request. A length field that drives an allocation is a denial-of-service vector even though allocating is memory-safe. Program D bounds it:
+
+`src/main.rs` — Program D
+
+```rust
+fn bounded_reserve(requested: usize, limit: usize) -> Result<Vec<f64>, &'static str> {
+    if requested > limit {
+        return Err("requested capacity exceeds the limit");
+    }
+    Ok(Vec::with_capacity(requested))
+}
+
+fn main() {
+    let ok = bounded_reserve(3, 1024);
+    println!("ok {:?}", ok.map(|v| v.capacity() >= 3));
+    let too_big = bounded_reserve(usize::MAX, 1024);
+    println!("too big {:?}", too_big.err());
+}
+```
+
+**Expected output — Program D (a hostile length is rejected before it allocates):**
+
+```text
+ok Ok(true)
+too big Some("requested capacity exceeds the limit")
+```
+
+Without the bound, `Vec::with_capacity(usize::MAX)` would attempt an allocation that cannot succeed — a panic or an abort, which is a denial of service. The check turns a hostile request into a value-shaped rejection. Bound every untrusted length, count, and depth before it drives work.
+
+## 6. Supply chain: advisories and policy
+
+Your program is mostly other people's code. A vulnerability in a dependency is your vulnerability, and a license you cannot ship is your legal problem. The ecosystem's answer is a curated advisory database plus policy tools.
+
+The **RustSec advisory database** collects security and maintenance advisories against crates published on crates.io, each with an identifier of the form `RUSTSEC-YYYY-NNNN`. The tools read your lockfile and your dependency graph:
+
+| # | Tool | What it does |
+| --- | --- | --- |
+| 1 | `cargo-audit` | scans `Cargo.lock` against the RustSec database |
+| 2 | `cargo-deny` | policy checks: advisories, licenses, bans, sources |
+| 3 | `cargo-auditable` | embeds the dependency tree into the binary so a shipped executable can be audited later |
+| 4 | `cargo vendor` | copies dependencies locally for offline or reproducible builds |
+
+`cargo-deny`'s four check categories:
+
+| # | Check | Enforces |
+| --- | --- | --- |
+| 1 | advisories | no dependency version with a known advisory |
+| 2 | licenses | every dependency's license is on your allow list |
+| 3 | bans | no banned crate; flags duplicate versions of one crate |
+| 4 | sources | dependencies come only from allowed registries and git hosts |
+
+A policy file is a reference exhibit, not a step. The schema evolves, so treat this as a sketch and confirm against the cargo-deny book:
+
+`deny.toml` — reference sketch (verify the current schema against the cargo-deny book)
+
+```toml
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+```
+
+**Command reference — not steps:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `cargo audit` | scan the lockfile for known advisories |
+| 2 | `cargo deny check` | run all four policy checks |
+| 3 | `cargo deny init` | write a starter policy file |
+| 4 | `cargo auditable build` | build with an embedded dependency tree |
+| 5 | `cargo vendor` | vendor dependencies for offline builds |
+
+Two habits from the dependency pages carry the weight here. Commit the lockfile for applications and use `--locked` in CI, so the audited graph is the built graph. And remember that an audit checks *known* advisories — it is a floor, not a guarantee. A clean audit does not mean the dependencies are safe; it means no one has filed an advisory yet. Review, pin, and update deliberately.
+
+## 7. Cryptography caveats
+
+Cryptography is the area where "it compiles" is furthest from "it is secure." Three rules, and no code on this page:
+
+1. **Never roll your own.** Implementing a cipher, a hash, or a signature scheme yourself is a near-certain vulnerability, even when it is memory-safe and passes your test vectors. Use an audited library. The ecosystem doors are `ring` and the RustCrypto project; they are named here without version claims, and you should check their current audit status before relying on them.
+2. **Constant-time is a property, not a type.** A comparison or a table lookup whose timing depends on secret data leaks that data through a side channel. Constant-time implementations avoid secret-dependent branches and memory accesses. The `subtle` crate provides constant-time primitives; an ordinary `==` on secret bytes is not constant-time. Recall the benchmarking page's note: no mechanism in Rust or LLVM guarantees constant-time behaviour, so you rely on a crate that is written and reviewed for it.
+3. **Use vetted randomness for secrets.** Keys, nonces, and salts must come from a cryptographically secure source, not a seeded or fast PRNG. The `getrandom` door and the crypto crates' own RNGs are the right shape; a reproducible test RNG is not a key source.
+
+Secret zeroing from §4 belongs here too: a key's lifetime ends with a zeroizing drop, not a plain one. The `zeroize` crate is the door. None of this is enforced by the compiler; all of it is a design and review obligation.
+
+## 8. Auditing unsafe: the soundness review
+
+Where your code does use `unsafe`, security review is the soundness checklist from the safe-abstractions page, applied as an audit. Soundness is non-local: a safe method can break an invariant an `unsafe` block relies on, so the unit of review is the module, not the block.
+
+| # | Question | Why it is a security question |
+| --- | --- | --- |
+| 1 | Is the invariant written down? | an unwritten invariant cannot be reviewed |
+| 2 | Is the boundary closed — private fields? | a public field lets any caller break it |
+| 3 | Does every method preserve it? | one later method can break what `unsafe` relies on |
+| 4 | Is each `unsafe` block justified by a `SAFETY:` comment? | the proof must be auditable at the block |
+| 5 | Is the `# Safety` contract published? | callers must know their obligation |
+
+The classic failure is a safe signature over an unproved obligation. This fragment is unsound and must not run:
+
+`src/main.rs` — do-not-run fragment (unsound: a safe fn over an unproved dereference)
+
+```rust
+fn nth(ptr: *const f64, i: usize) -> f64 {
+    // No proof that ptr is non-null, aligned, dereferenceable, or that i is in
+    // bounds. A safe caller can pass anything, so this is unsound.
+    unsafe { *ptr.add(i) }
+}
+```
+
+The rule it breaks: a safe function must be sound for *every* safe input, and this one dereferences a raw pointer with no established precondition. The repair is either to make the function `unsafe` and publish the obligation in a `# Safety` section, or to check the precondition inside and return a value-shaped failure. Miri, from the testing page, catches such a violation on the paths it executes — but it cannot prove the absence of one, so the checklist remains the primary tool.
+
+## 9. Engineering notes
+
+1. **Name the trust boundary.** Every place untrusted data enters — a socket, a file, an argument, a dependency — is a boundary. Validate there, once, and trust the type afterwards.
+2. **Bound everything untrusted.** Lengths, counts, depths, and allocation requests from outside get a limit before they drive work. Resource exhaustion is a design problem, not a memory error.
+3. **Treat secrets as a lifetime.** Keep them in a zeroizing container, compare them in constant time, and never log them. A plain `String` is not a secret.
+4. **Audit the graph, not just the code.** Commit the lockfile, run the advisory and policy checks in CI, and review updates. A clean audit is a floor.
+5. **Review `unsafe` by the checklist.** Invariant written, boundary closed, methods preserve, blocks justified, contracts published. Privacy is the blast radius.
+6. **Memory safety is the foundation.** It removes the memory bug classes so you can spend your review budget on logic, boundaries, secrets, and dependencies — the parts it does not cover.
+
+## 10. Common misconceptions
+
+:::warning Memory-safe means secure
+
+Memory safety removes the memory bug classes. Logic bugs, leaks, deadlock, side channels, resource exhaustion, supply-chain compromise and crypto misuse all remain possible in safe code. Security is the work beyond the guarantee.
+
+:::
+
+:::warning clear() or drop erases a secret
+
+Neither does. `Vec` and `String` do not overwrite removed data, and the optimizer may elide a manual zeroing write. Use a zeroizing container such as `zeroize` for secrets; a plain buffer is not one.
+
+:::
+
+:::warning A panic or abort is a failure Rust should prevent
+
+Aborting is safe. An untrusted length that drives a huge allocation causes a denial of service even though allocating is memory-safe. Bound untrusted input before it drives work.
+
+:::
+
+:::warning cargo audit means my dependencies are safe
+
+It checks known advisories only. Unknown vulnerabilities, license problems, and untrusted sources need `cargo-deny` and review. A clean audit is a floor, not a guarantee.
+
+:::
+
+:::warning I can implement my own crypto if it compiles
+
+Compiling is not correctness, and correctness is not constant-time behaviour. Use audited crates; a home-grown cipher is a near-certain vulnerability even when memory-safe.
+
+:::
+
+:::warning If it is safe Rust, there is nothing to audit
+
+Logic, boundaries, secrets and dependencies still need review. And where `unsafe` is present, the soundness checklist is the audit. Safe Rust narrows the review; it does not remove it.
+
+:::
+
+## 11. Summary
+
+1. Memory safety is a narrow, deep guarantee: no undefined behaviour from safe code. It is not correctness, and correctness is most of security.
+2. Safe code can still contain logic bugs, leaks, deadlock, side channels, resource exhaustion, and crypto misuse. The Nomicon lists these as safe.
+3. Clearing or dropping a buffer does not erase a secret; the optimizer may elide zeroing. Use a zeroizing container.
+4. Validate untrusted input at a boundary into a validated type, and bound every resource it can request before it drives work.
+5. Supply-chain security is advisory checks plus policy: `cargo-audit`, `cargo-deny`, auditable builds, vendoring, and a committed lockfile. A clean audit is a floor.
+6. Never roll your own crypto; rely on audited crates, constant-time comparison, and vetted randomness.
+7. Audit `unsafe` by the soundness checklist; privacy is the blast radius, and Miri checks paths, not absence.
+
+### Self-check
+
+1. What does memory safety guarantee, and name three things it does not?
+
+:::details Solution
+
+1. No undefined behaviour from safe code — the memory bug classes are ruled out.
+2. It does not prevent logic bugs, leaks, deadlock, side channels, resource exhaustion, supply-chain compromise, or crypto misuse.
+3. Those are design and review responsibilities, aided by tools but not enforced by the language.
+
+:::
+
+2. Why does clearing or dropping a `Vec` or `String` not erase a secret, and what does?
+
+:::details Solution
+
+1. They do not overwrite removed data; the buffer may be reused by another allocation.
+2. A manual zeroing write may be elided by the optimizer because it is not an observable side effect.
+3. A zeroizing container such as `zeroize` writes zeros in a way the optimizer must preserve, before drop.
+
+:::
+
+3. Why is `Vec::with_capacity(untrusted_n)` a security hazard even though it is memory-safe?
+
+:::details Solution
+
+1. A hostile `n` drives an allocation that cannot succeed, causing a panic or abort — a denial of service.
+2. Allocating is memory-safe, so the language does not stop it.
+3. Bound `n` against a limit before reserving, turning a hostile request into a value-shaped rejection.
+
+:::
+
+4. What does `cargo-audit` check, and what does `cargo-deny` add?
+
+:::details Solution
+
+1. `cargo-audit` scans the lockfile against the RustSec advisory database for known vulnerabilities.
+2. `cargo-deny` adds policy checks: advisories, licenses, bans, and sources.
+3. Both check known facts; a clean result is a floor, not a guarantee of safety.
+
+:::
+
+5. Why must you not implement your own crypto, and what is constant-time?
+
+:::details Solution
+
+1. A home-grown primitive is a near-certain vulnerability even when memory-safe and passing test vectors.
+2. Constant-time code avoids secret-dependent branches and memory accesses, so timing does not leak the secret.
+3. Use audited crates and constant-time primitives such as `subtle`; an ordinary `==` on secrets is not constant-time.
+
+:::
+
+6. What is the soundness checklist's first question, and why is privacy the boundary?
+
+:::details Solution
+
+1. Is the invariant written down? An unwritten invariant cannot be reviewed.
+2. Soundness is non-local: a safe method can break an invariant an `unsafe` block relies on.
+3. Private fields limit who can break the invariant to the module, making the review finite; a public field has no finite answer.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Nomicon: What Unsafe Rust Can Do](https://doc.rust-lang.org/nomicon/what-unsafe-does.html) — the explicit list of things Rust considers safe, behind §1 and §2.
+2. [RustSec advisory database](https://rustsec.org/) — the advisory database and the `cargo-audit`, `cargo-deny`, `cargo-auditable` tooling behind §6.
+3. [cargo-deny book](https://embarkstudios.github.io/cargo-deny/) — the four check categories and the policy file, behind §6.
+4. [std: `Vec`](https://doc.rust-lang.org/std/vec/struct.Vec.html) — the "do not rely on removed data to be erased for security purposes" caveat behind §4.
+5. [Reference: Behaviour considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the precise boundary of the memory-safety guarantee, behind §2 and §8.

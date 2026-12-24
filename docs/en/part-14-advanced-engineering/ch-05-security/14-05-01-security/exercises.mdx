@@ -1,0 +1,408 @@
+---
+title: "Exercises: Security"
+description: "Eight exercises on the limits of memory safety, logic bugs, secret zeroing, validation boundaries, resource bounding, supply-chain policy, and threat modeling."
+page_id: 14.05.01 · exercises
+location: Part 14 · Advanced Engineering → 5 · Security
+tier: Advanced
+Prerequisites: 14.05.01 lesson — Security
+time: "~85 min"
+format: Code and design — every program is complete and runnable
+---
+
+# Exercises: Security
+
+Eight problems, rising difficulty: vocabulary → fixing a wraparound → predicting the fixture → reading a validation boundary → diagnosing a denial of service → moving validation to the boundary → designing a secret container → threat-modeling the service.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. No exercise asserts a timing, an address or a secret byte; the carried analyzer messages are contracts. Supply-chain commands are reference material, not steps.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What memory safety does and does not prevent (comprehension)
+
+For each statement, answer true or false and name the reason:
+
+| # | Statement |
+| --- | --- |
+| 1 | Safe Rust prevents use-after-free |
+| 2 | Safe Rust prevents a wrong comparison direction |
+| 3 | Safe Rust prevents memory leaks |
+| 4 | Safe Rust prevents deadlock |
+| 5 | Safe Rust prevents a timing side channel |
+| 6 | Safe Rust prevents a vulnerable dependency |
+
+:::details Hint
+
+Only one of these is the memory-safety guarantee. The rest are on the far side of the line the Nomicon draws.
+
+:::
+
+:::details Solution
+
+1. True. Use-after-free is undefined behaviour, ruled out by the memory-safety guarantee.
+2. False. A wrong comparison is a logic bug; it compiles and is memory-safe.
+3. False. Leaking is safe; `mem::forget` and `Box::leak` are safe functions.
+4. False. Deadlock is a logic hazard, not a memory error.
+5. False. Timing is not a memory property; secret-dependent timing leaks.
+6. False. A dependency's vulnerability is a supply-chain problem; audit and policy tools address it, not the type system.
+
+:::
+
+## Exercise 2 ★ — Fix the wraparound (syntax)
+
+Program A summed `[200u8, 100]` into a `u8` and got 44. Rewrite `sum_counts` so it returns the true sum without wrapping. Give two versions: one using a wider return type, one using `checked_add` that returns `Option<u8>`. Acceptance: the wider version returns 300; the checked version returns `None` for this input.
+
+:::details Hint
+
+A `u16` holds 300. `checked_add` returns `None` on overflow instead of wrapping.
+
+:::
+
+:::details Solution
+
+Reasoning: the bug is an accumulator too narrow for the result. Widen the type, or make overflow a value-shaped failure.
+
+Code:
+
+`src/main.rs`
+
+```rust
+fn sum_wide(counts: &[u8]) -> u16 {
+    let mut total = 0u16;
+    for &c in counts {
+        total += u16::from(c);
+    }
+    total
+}
+
+fn sum_checked(counts: &[u8]) -> Option<u8> {
+    let mut total = 0u8;
+    for &c in counts {
+        total = total.checked_add(c)?;
+    }
+    Some(total)
+}
+
+fn main() {
+    let counts = [200u8, 100];
+    println!("wide {}", sum_wide(&counts));
+    println!("checked {:?}", sum_checked(&counts));
+    assert_eq!(sum_wide(&counts), 300);
+    assert_eq!(sum_checked(&counts), None);
+}
+```
+
+Expected output:
+
+```text
+wide 300
+checked None
+```
+
+Notes: the wider version is the right default when the sum can exceed the element type; the checked version is right when overflow must be reported. `saturating_add` is a third option that clamps at 255. All three are memory-safe; the choice is a policy decision the compiler cannot make for you.
+
+:::
+
+## Exercise 3 ★★ — Predict the fixture (prediction)
+
+Using the lesson's `analyze` and fixture, predict the output and the level and service counts. The fixture lines are: TRACE auth, DEBUG cache, INFO auth, WARN disk, ERROR cache, INFO db, a blank line, BOGUS db, WARN disk.
+
+:::details Hint
+
+Blank lines are skipped silently; a non-blank line with an unknown level is a failure with its 1-based number. Count only the entries that parse.
+
+:::
+
+:::details Solution
+
+Reasoning: walk the nine lines; line 7 is blank (skipped), line 8 has level BOGUS (unknown level, failure). The other seven parse.
+
+1. Output:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+```
+
+2. Level counts: TRACE 1, DEBUG 1, INFO 2, WARN 2, ERROR 1.
+3. Service counts: auth 2, cache 2, db 1, disk 2. The failed line 8 does not contribute its service.
+
+Notes: the messages and counts are the carried analyzer contract. The timestamps are teaching values; only the level and service fields drive the counts.
+
+:::
+
+## Exercise 4 ★★ — Read the validation boundary (code reading)
+
+Read the lesson's `parse_entry` and `Level::parse`. Answer:
+
+1. Why is `Level::parse` the validation boundary?
+2. What does a malformed non-blank line produce, and what does a blank line produce?
+3. Why does downstream code not re-check the level string?
+4. What would break if `Entry.level` were a `String` instead of a `Level`?
+
+:::details Hint
+
+A validated type is one whose every value is meaningful. Think about what a downstream consumer can assume.
+
+:::
+
+:::details Solution
+
+1. `Level::parse` turns a raw `&str` into one of five valid `Level` values or rejects it. After it, the string is gone; only the validated type remains. That single choke point is the boundary.
+2. A malformed non-blank line produces `Err` with the carried message (`unknown level` or the shape message) and is reported with its 1-based line number. A blank line is skipped silently by `analyze`.
+3. Because a `Level` value is already guaranteed valid — there is no invalid `Level` to re-check. Re-checking would be redundant and would scatter the policy.
+4. With a `String` field, every downstream consumer would have to re-validate the level, and an invalid string could flow through the program. The invariant would live everywhere instead of at one boundary.
+
+:::
+
+## Exercise 5 ★★ — The denial of service (error diagnosis)
+
+This handler reserves capacity from a length field read off the wire:
+
+`src/main.rs`
+
+```rust
+fn handle(requested: usize) -> Vec<f64> {
+    Vec::with_capacity(requested)
+}
+
+fn main() {
+    let v = handle(3);
+    println!("len {}", v.len());
+}
+```
+
+1. Explain the security hazard even though the code is memory-safe.
+2. Give the bounded fix and its output for a hostile `usize::MAX` request with a limit of 1024.
+
+:::details Hint
+
+Allocating is safe; exhausting memory is a denial of service. Bound the request before it drives the allocation.
+
+:::
+
+:::details Solution
+
+Reasoning: `requested` is untrusted. A hostile value drives an allocation that cannot succeed, causing a panic or abort — a denial of service. Memory safety does not prevent resource exhaustion.
+
+Bounded fix:
+
+`src/main.rs`
+
+```rust
+fn handle(requested: usize, limit: usize) -> Result<Vec<f64>, &'static str> {
+    if requested > limit {
+        return Err("requested capacity exceeds the limit");
+    }
+    Ok(Vec::with_capacity(requested))
+}
+
+fn main() {
+    println!("ok {:?}", handle(3, 1024).map(|v| v.capacity() >= 3));
+    println!("hostile {:?}", handle(usize::MAX, 1024).err());
+}
+```
+
+Expected output:
+
+```text
+ok Ok(true)
+hostile Some("requested capacity exceeds the limit")
+```
+
+Notes: the bound turns a hostile request into a value-shaped rejection. Bound every untrusted length, count and depth. The same applies to recursion depth, loop counts, and decompressed sizes — anything an attacker can inflate.
+
+:::
+
+## Exercise 6 ★★★ — Move validation to the boundary (refactoring)
+
+This function re-checks the level string at every use:
+
+`src/main.rs`
+
+```rust
+fn is_severe(level: &str) -> bool {
+    level == "WARN" || level == "ERROR"
+}
+
+fn count_severe(lines: &[&str]) -> usize {
+    let mut n = 0;
+    for line in lines {
+        let level = line.split_whitespace().nth(1).unwrap_or("");
+        if is_severe(level) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn main() {
+    let lines = ["t1 WARN disk slow", "t2 INFO db up", "t3 ERROR cache miss"];
+    println!("severe {}", count_severe(&lines));
+}
+```
+
+Refactor so the level is parsed once into a `Level` at the boundary and `count_severe` works on validated `Level` values. Acceptance: the output stays `severe 2`, and an unknown level is rejected at the boundary rather than silently treated as non-severe.
+
+:::details Hint
+
+Parse each line's level into `Option<Level>` once; collect the valid ones; count on the type. Decide what to do with a line that fails to parse.
+
+:::
+
+:::details Solution
+
+Reasoning: the string comparison is scattered policy. Parsing once into `Level` centralizes validation; counting on the type cannot see an invalid level. A line that fails to parse is reported, not silently dropped.
+
+Code:
+
+`src/main.rs`
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level { Trace, Debug, Info, Warn, Error }
+
+impl Level {
+    fn parse(token: &str) -> Option<Level> {
+        match token {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+}
+
+fn count_severe(levels: &[Level]) -> usize {
+    let mut n = 0;
+    for &level in levels {
+        if level >= Level::Warn {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn main() {
+    let lines = ["t1 WARN disk slow", "t2 INFO db up", "t3 ERROR cache miss"];
+    let mut levels = Vec::new();
+    for line in lines {
+        let token = line.split_whitespace().nth(1).unwrap_or("");
+        match Level::parse(token) {
+            Some(level) => levels.push(level),
+            None => println!("rejected line: {line}"),
+        }
+    }
+    println!("severe {}", count_severe(&levels));
+    assert_eq!(count_severe(&levels), 2);
+}
+```
+
+Expected output:
+
+```text
+severe 2
+```
+
+Notes: `count_severe` now takes `&[Level]` and uses the derived order — no string comparison, no invalid value possible. The boundary decides the fate of a malformed line (here, report and skip). The severity policy lives in one place, on the type. This is the smart-constructor discipline applied to a security boundary.
+
+:::
+
+## Exercise 7 ★★★ — Design a secret container (abstraction)
+
+Design a `Secret` wrapper that zeroizes its bytes when dropped. Requirements: explain why a plain `Drop` that writes zeros is insufficient; name the crate that solves it; sketch the wrapper using that crate's trait; and state one thing the wrapper still does not protect against. Several designs are valid; no crypto code.
+
+:::details Hint
+
+The optimizer may elide a normal zeroing write. `zeroize` provides a trait whose writes the optimizer must preserve.
+
+:::
+
+:::details Solution
+
+Reasoning: a plain `Drop` impl that writes zeros can be optimized away, because the write is not an observable side effect before the memory is freed. `zeroize::Zeroize` performs the write in a way the compiler must preserve.
+
+Sketch:
+
+`src/main.rs`
+
+```rust
+use zeroize::Zeroize;
+
+struct Secret {
+    bytes: Vec<u8>,
+}
+
+impl Secret {
+    fn new(bytes: Vec<u8>) -> Secret {
+        Secret { bytes }
+    }
+    fn expose(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+fn main() {
+    let secret = Secret::new(vec![1, 2, 3]);
+    println!("len {}", secret.expose().len());
+}
+```
+
+Notes: this sketch depends on the `zeroize` crate (named without a version; add it as a dependency to run). The wrapper zeroizes on drop, including on unwind. What it does not protect against: copies of the secret made before wrapping, the secret's presence in logs or in a `String` that was not zeroized, or a side channel while the secret is in use. Zeroing is one control in a secret's lifetime, not the whole of it. Valid variants: wrap a fixed array instead of a `Vec`; derive `Zeroize` on a struct; use `Zeroizing<Vec<u8>>` directly. What is not valid: a plain `Drop` writing zeros with a normal loop and assuming it survives the optimizer.
+
+:::
+
+## Exercise 8 ★★★★ — Threat-model the service (integrated, open-ended)
+
+Threat-model the readings service from the architecture page. Deliver a written plan. Requirements:
+
+1. Enumerate the trust boundaries (untrusted input, dependencies, secrets, `unsafe`).
+2. For each, name one concrete mitigation and the tool or discipline that enforces it.
+3. State what memory safety covers for each boundary and what it does not.
+4. Name one residual risk that remains after your mitigations.
+
+:::details Hint
+
+A boundary is anywhere data or code crosses into your program. Match each to a control from this page.
+
+:::
+
+:::details Solution
+
+Reasoning: the service has four boundaries; each needs a control, and memory safety covers only the memory dimension of each.
+
+One valid plan:
+
+1. Boundaries: the socket/file input (untrusted bytes), the dependency graph (third-party code), any secret the service holds (a token or key), and any `unsafe` block in the core or an adapter.
+2. Mitigations: input — validate at a boundary into typed values and bound every length/count (Programs C and D); dependencies — commit the lockfile, run `cargo audit` and `cargo deny check` in CI, review updates; secrets — a zeroizing container, constant-time comparison, never log; `unsafe` — the soundness checklist, private fields, published `# Safety` contracts, Miri on the test suite.
+3. Memory safety covers: no use-after-free or data race in the input handling or the `unsafe` core's clients. It does not cover: a logic bug in validation, a vulnerable dependency, a leaked secret, or resource exhaustion from a hostile length.
+4. Residual risk: a zero-day in a dependency with no advisory yet, or a logic bug in the validation policy that passes a malformed-but-accepted input. Both survive the mitigations and need review and monitoring.
+
+Notes: valid variants differ on where the boundary sits (a driving adapter versus the core) and on which controls are automated in CI. What is not valid: claiming memory safety covers the logic or the supply chain, or treating a clean audit as proof of safety. The deliverable is the plan; the residual risk is the honest part.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state what memory safety prevents and name what it does not;
+- [ ] fix a wraparound with a wider type or checked arithmetic;
+- [ ] predict the fixture's entries, failures and counts;
+- [ ] read a validation boundary and explain why downstream trusts the type;
+- [ ] diagnose a resource-exhaustion vector and bound it;
+- [ ] move scattered validation to a single boundary on a validated type;
+- [ ] design a zeroizing secret container and state its limits; and
+- [ ] threat-model the service's boundaries with a control and a residual risk for each.
