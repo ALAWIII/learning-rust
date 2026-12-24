@@ -1,0 +1,389 @@
+---
+title: "Exercises: Advanced Testing"
+description: "Eight exercises on properties and oracles, shrinking, generators, snapshots, loom models, Miri's limits, and designing a testing strategy — every search bounded."
+page_id: 14.02.01 · exercises
+location: Part 14 · Advanced Engineering → 2 · Testing
+tier: Advanced
+Prerequisites: 14.02.01 lesson — Advanced Testing
+time: "~90 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Advanced Testing
+
+Eight problems, rising difficulty: vocabulary → writing a property → predicting parser outcomes → reading a loom model → diagnosing a reject storm → refactoring a shared cell → designing a generator and oracle → planning a full testing strategy.
+
+:::note How to work
+
+Build the lesson's `t-demo` package and run its suite with `cargo test` — the only command reminder. Expected output is given in `text` blocks; compare by eye. Property case counts are bounded; the one failing property is a labelled do-not-add sketch. No exercise asserts a timing or a shrunk value as a contract.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — What each tool can and cannot claim (comprehension)
+
+For each statement, answer true or false and name the source of the answer:
+
+| # | Statement |
+| --- | --- |
+| 1 | A passing property test proves the function correct for all inputs |
+| 2 | Shrinking returns the smallest possible counterexample |
+| 3 | Miri can prove an unsafe abstraction sound |
+| 4 | loom explores executions that use std atomics inside the model |
+| 5 | A snapshot with `INSTA_UPDATE=always` in CI is a safe regression gate |
+| 6 | A fake is asserted on state; a mock is asserted on call behaviour |
+
+:::details Hint
+
+Three are about the limits of a search; two are about what a tool can see; one is about vocabulary.
+
+:::
+
+:::details Solution
+
+1. False. It samples a bounded number of cases from a generator's domain — evidence, not proof.
+2. False. It returns a small, locally minimal counterexample; the exact value is the shrinker's choice.
+3. False. Miri checks one execution; soundness is universal. No UB found is not soundness.
+4. False. loom is intrusive: only loom types are visible. std atomics in the model are ignored.
+5. False. `always` auto-accepts every change, blessing regressions. CI uses `INSTA_UPDATE=no`.
+6. True. A fake is a real simplified implementation checked on state; a mock verifies expectations about calls.
+
+:::
+
+## Exercise 2 ★ — Write a first property (syntax)
+
+Write a `proptest` test asserting that `total` over any generated `Vec<f64>` of length 0..32 equals `v.iter().copied().sum::<f64>()`. Bound it to 64 cases. Then explain why this is a *weak* property even though it passes.
+
+:::details Hint
+
+Use the verified `#![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]` form and `proptest::collection::vec(any::<f64>(), 0..32)`.
+
+:::
+
+:::details Solution
+
+Reasoning: the harness generates vectors and checks the claim per case. The oracle here repeats the same fold, so it cannot disagree with the implementation — it teaches the syntax, not a strong check.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use proptest::prelude::*;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+    #[test]
+    fn total_matches_iter_sum(v in proptest::collection::vec(any::<f64>(), 0..32)) {
+        prop_assert_eq!(total(&v), v.iter().copied().sum::<f64>());
+    }
+}
+
+fn main() {}
+```
+
+Notes: it passes, but the oracle is the same left-to-right fold, so a bug in that fold would pass too. A strong oracle is independent — integer accumulation on dyadic values, or an invariant. Run it as a test in your own project; the empty `main` keeps the file a complete binary target.
+
+:::
+
+## Exercise 3 ★★ — Predict the parser's verdicts (prediction)
+
+Using the lesson's `parse_reading` (trim, empty check, `parse::<f64>`), predict the result for each input. Then answer: which results show that the canonical contract accepts non-finite values, and what does that mean for a property asserting "rejects non-finite"?
+
+| # | Input |
+| --- | --- |
+| 1 | `""` |
+| 2 | `"   "` |
+| 3 | `"7"` |
+| 4 | `"abc"` |
+| 5 | `"inf"` |
+| 6 | `"NaN"` |
+| 7 | `"1e999"` |
+
+:::details Hint
+
+`str::parse::<f64>` accepts `inf`, `NaN`, and overflowing magnitudes. Trimming happens before the empty check.
+
+:::
+
+:::details Solution
+
+Reasoning: apply the three steps in order — trim, empty check, parse. The parse step's acceptance of special values is documented `f64` parsing behavior (spot-check by running).
+
+1. `Err("empty input")` — empty after trim.
+2. `Err("empty input")` — whitespace trims to empty.
+3. `Ok(7.0)`.
+4. `Err("not a number")`.
+5. `Ok(inf)` — parse accepts infinity.
+6. `Ok(NaN)` — parse accepts NaN.
+7. `Ok(inf)` — the magnitude overflows to infinity, which parse accepts.
+
+Notes: rows 5–7 show the canonical contract accepts non-finite values. A property asserting "rejects non-finite" would be a *wrong property*, not a found bug — it must match the contract. If you want rejection, that is a contract change, decided and documented, not smuggled in by a test.
+
+:::
+
+## Exercise 4 ★★ — Read the loom model (code reading)
+
+Read the lesson's `lost_update_is_found` test. Answer:
+
+1. Why does a `#[should_panic]` test pass here?
+2. Which interleaving does loom find?
+3. Why does `fetch_add` fix it?
+4. Would changing the load/store orderings to `SeqCst` fix it? Why or why not?
+
+:::details Hint
+
+The bug is a read-modify-write split into two operations. Ordering governs visibility, not atomicity.
+
+:::
+
+:::details Solution
+
+1. loom explores a failing interleaving, the assertion fails, `loom::model` panics, and `#[should_panic]` records that panic as the expected outcome — so the test passes.
+2. Both threads load 0 before either stores; both store 1; the final value is 1, not 2.
+3. `fetch_add` is one indivisible read-modify-write, so no interleaving can interleave two increments into one lost update; the total is 2 under every permutation.
+4. No. `SeqCst` orders operations but does not make the load-then-store pair atomic; the lost update remains. The fix is atomicity, not ordering.
+
+:::
+
+## Exercise 5 ★★ — The reject storm (error diagnosis)
+
+This property fails with a "too many rejects" error rather than a counterexample. Diagnose it and give a repaired generator.
+
+`src/main.rs`
+
+```rust
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+    #[test]
+    fn huge_finite(x in any::<f64>()) {
+        prop_assume!(x.is_finite() && x.abs() > 1e300);
+        prop_assert!(x.is_finite());
+    }
+}
+
+fn main() {}
+```
+
+:::details Hint
+
+`prop_assume` rejects whole inputs. A float range is a strategy that generates only values in the range — no rejection needed.
+
+:::
+
+:::details Solution
+
+Reasoning: `any::<f64>()` produces mostly values far below `1e300`, so almost every case is rejected by `prop_assume`. proptest caps whole-input rejections and aborts. The fix generates the domain directly instead of filtering a huge space.
+
+Repaired generator — a float range is a strategy:
+
+`src/main.rs`
+
+```rust
+use proptest::prelude::*;
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+    #[test]
+    fn huge_finite(x in 1e300f64..1e308) {
+        prop_assert!(x.is_finite() && x.abs() > 1e300);
+    }
+}
+
+fn main() {}
+```
+
+Notes: `Range<f64>` implements `Strategy`, so the range generates only finite values in the band — no rejects. Prefer a precise generator (or `prop_filter` when most values pass) over `prop_assume` on a broad domain. The same lesson applies to `prop_filter`: it is rejection sampling, fine when few values are rejected.
+
+:::
+
+## Exercise 6 ★★★ — Remove the shared cell (refactoring)
+
+Refactor the lesson's `atomic_increment_holds` model so the workers share *no* atomic at all: each returns its private count through `join`, and the main thread sums them. Keep it a loom model. Acceptance: the model passes, the total is 2 under every permutation.
+
+:::details Hint
+
+`loom::thread::spawn` can return a value; `join` hands it back. Accumulate locally, then fold on the main thread.
+
+:::
+
+:::details Solution
+
+Reasoning: the invariant is the total, not the shared cell. Private accumulation removes shared state entirely; the merge happens after every worker has joined, so no interleaving can lose an increment.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use loom::thread;
+
+#[test]
+fn private_counts_merge() {
+    loom::model(|| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                thread::spawn(|| {
+                    let mut local = 0usize;
+                    for _ in 0..5 {
+                        local += 1;
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut total = 0usize;
+        for handle in handles {
+            total += handle.join().expect("worker failed");
+        }
+        assert_eq!(total, 10);
+    });
+}
+
+fn main() {}
+```
+
+Notes: two workers, five increments each, total 10 — the fan-in shape from the concurrency pages. There is no atomic and no lock because there is no shared mutable state during the work; the join carries the happens-before edge. This is the strongest fix for false sharing and lost updates alike: design the sharing out. (The lesson's two-worker cell totals 2; this exercise uses five increments per worker to make the merge visible.)
+
+:::
+
+## Exercise 7 ★★★ — A generator and oracle for sorting (abstraction)
+
+Implement `fn sorted(v: &[f64]) -> Vec<f64>` using `total_cmp`, then write three properties: the output is sorted by `total_cmp`, it has the same length as the input, and it is a permutation (sort both by `to_bits` and compare). Use a bounded generator over arbitrary `f64` including NaN. Acceptance: all three pass.
+
+:::details Hint
+
+`total_cmp` gives a total order over all bit patterns, so NaN has a place. For the permutation check, sort copies of input and output by `to_bits` and compare the bit vectors.
+
+:::
+
+:::details Solution
+
+Reasoning: `total_cmp` orders NaNs consistently, so sorting is well-defined for arbitrary floats. The permutation oracle compares multisets via sorted bit patterns — independent of the sort under test.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use proptest::prelude::*;
+
+fn sorted(v: &[f64]) -> Vec<f64> {
+    let mut out = v.to_vec();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+fn bits(mut v: Vec<f64>) -> Vec<u64> {
+    v.sort_by_key(|x| x.to_bits());
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+
+    #[test]
+    fn output_is_sorted(v in proptest::collection::vec(any::<f64>(), 0..32)) {
+        let out = sorted(&v);
+        for pair in out.windows(2) {
+            prop_assert!(pair[0].total_cmp(&pair[1]) != std::cmp::Ordering::Greater);
+        }
+    }
+
+    #[test]
+    fn same_length(v in proptest::collection::vec(any::<f64>(), 0..32)) {
+        prop_assert_eq!(sorted(&v).len(), v.len());
+    }
+
+    #[test]
+    fn is_permutation(v in proptest::collection::vec(any::<f64>(), 0..32)) {
+        prop_assert_eq!(bits(sorted(&v)), bits(v.clone()));
+    }
+}
+
+fn main() {}
+```
+
+Notes: the three properties together pin order, length and membership — a strong specification. The permutation oracle is independent because it sorts by bits, not by the `total_cmp` under test. NaNs are included and handled; a generator restricted to finite values would miss the NaN ordering entirely.
+
+:::
+
+## Exercise 8 ★★★★ — Plan the testing strategy (integrated, open-ended)
+
+Design the testing strategy for the readings pipeline: parse → validate → total → report. Deliver a written plan plus one new test sketch. Requirements:
+
+1. Name which parts get example tests, which get properties, which get a snapshot, and which (if any) get a fuzz target.
+2. Give one property with a generator and an independent oracle, bounded.
+3. State what Miri and loom would add, and whether this pipeline needs them.
+4. State what stays example-based and why. Several designs are valid; assert no result.
+
+:::details Hint
+
+The pipeline is synchronous and pure except at the edges. Match each tool to the question it answers; do not add a tool for its own sake.
+
+:::
+
+:::details Solution
+
+Reasoning: a pure synchronous pipeline needs input-space search (properties, fuzzing) and output guarding (snapshots), not interleaving exploration. Miri applies only if unsafe code enters; loom applies only to concurrent cells.
+
+One valid plan:
+
+1. Example tests: the canonical readings and the carried error messages (`empty input`, `not a number`), pinned byte-for-byte. Properties: parse round trip on finite floats, total exactness on dyadic values, crash-freedom on arbitrary strings. Snapshot: the deterministic report rendering, reviewed on change. Fuzz target: crash-freedom of `parse_reading` over arbitrary bytes (nightly, bounded).
+2. New property sketch:
+
+`src/main.rs`
+
+```rust
+use proptest::prelude::*;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+    #[test]
+    fn total_of_empty_is_zero_and_single_is_identity(x in any::<f64>()) {
+        prop_assert_eq!(total(&[]), 0.0);
+        prop_assert_eq!(total(&[x]).to_bits(), x.to_bits());
+    }
+}
+
+fn main() {}
+```
+
+3. Miri adds UB detection only if an unsafe core is introduced (it is not here); loom adds nothing because the pipeline is single-threaded. Adding either now would be ceremony, not coverage.
+4. The carried messages and the canonical report stay example-based because they are exact contracts a human chose; a property cannot invent the wording.
+
+Notes: valid variants include a snapshot of the JSON summary, a fuzz target that keeps only parsing inputs, or a property over the validate step's rejection policy. What is not valid: a tautological oracle, an unbounded fuzz run, or a loom model of single-threaded code. The deliverable is the plan and one bounded test — the coverage comes from matching tools to questions.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state what each tool can and cannot claim;
+- [ ] write a bounded property and identify a weak oracle;
+- [ ] predict parser verdicts and match properties to the contract;
+- [ ] read a loom model and explain the lost-update fix;
+- [ ] diagnose a reject storm and repair the generator;
+- [ ] refactor shared state into private accumulation merged on join;
+- [ ] design a generator and independent oracle for sorting; and
+- [ ] plan a testing strategy that matches tools to questions.

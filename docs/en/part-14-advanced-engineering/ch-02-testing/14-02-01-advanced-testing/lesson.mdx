@@ -1,0 +1,622 @@
+---
+title: Advanced Testing
+description: "Property-based testing with proptest, snapshots with insta, coverage-guided fuzzing, Miri in practice, loom interleaving exploration, and the trade-offs of test doubles — every loop bounded, every result deterministic."
+page_id: 14.02.01
+location: Part 14 · Advanced Engineering → 2 · Testing
+tier: Advanced
+Prerequisites: "14.01.01 — Performance Engineering"
+time: "~70 min lesson + ~90 min exercises"
+format: "Code and tests — you build a test package and run property, snapshot and interleaving suites"
+---
+
+# Advanced Testing
+
+The test suite you have built so far asserts what you thought of: unit tests for the cases you imagined, integration tests for the seams you designed, doc tests for the examples you wrote, and invariant tests that hold under every schedule. This page adds the tools that search for what you did *not* think of. `proptest` generates inputs and shrinks failures; `insta` guards large deterministic output; `cargo-fuzz` hunts crashes through byte strings; Miri interprets your program to catch undefined behaviour on the paths it runs; `loom` explores the interleavings of a small concurrent cell. The readings datum returns as the system under test, and the `Fetch` seam from the capstones returns as the place where a test double earns its keep. Two rules govern everything here: every search is bounded, and every result is deterministic or labelled as one possible execution.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Write a property test with a generator and an independent oracle, and bound its case count.
+2. Explain shrinking and failure persistence, and turn a shrunk counterexample into a regression test.
+3. Guard a deterministic rendering with an inline snapshot and run the review workflow.
+4. Explain coverage-guided fuzzing and write a crash-freedom target shape.
+5. State what Miri catches and what it cannot, and invoke it from a reference table.
+6. Model a small concurrent cell with loom and name two things loom misses.
+7. Choose between a fake and a mock at a seam and justify the house form.
+
+:::note What you will run
+
+Build the `t-demo` package printed in §3 and run its suite with `cargo test` — the only command reminder on this page. Every other tool (`cargo-fuzz`, Miri, `cargo-insta`, nextest, the loom cfg-swap) lives in a reference table beside its section, never as a step. Nothing here asserts a timing. Property case counts are bounded, the loom models are bounded by construction, and the one failing property is a labelled do-not-add sketch. The `should_panic` loom test panics by design — that is its contract, not a defect.
+
+:::
+
+## 1. Why example-based tests are not enough
+
+An example test pins one input to one expected output. It is precise, fast, and exactly as good as your imagination. The bug that ships is the one you did not imagine: the empty string, the negative zero, the subnormal, the input that overflows to infinity, the interleaving where both threads read before either writes.
+
+Three gaps motivate the tools on this page:
+
+1. **The input space is larger than your examples.** A parser takes every string; a sum takes every slice of floats. You cannot enumerate them, but you can *sample* them and let a tool shrink whatever breaks.
+2. **The output is larger than a one-line assert.** A report is dozens of lines. Comparing it to a reference value is tedious to write and easy to get wrong; a snapshot stores the reference for you and makes you review every change.
+3. **The schedule is larger than your test run.** A concurrent cell has many interleavings; a stress loop samples them by luck. A model checker explores them by construction.
+
+None of these replaces the example test. They sit beside it. The example test documents the cases you care about; the property test searches the space around them; the snapshot guards the rendering; the fuzzer hunts crashes; Miri and loom check the dimensions ordinary tests cannot see. The engineering skill is knowing which question you are asking.
+
+## 2. Mental model: properties, generators, oracles
+
+A property test has three parts, and a failure can live in any of them:
+
+1. **The property** — a claim that should hold for *every* input in some domain: "parsing a printed finite float returns the same bits", "the total of an empty slice is zero".
+2. **The generator** — a strategy that produces inputs from that domain. A property is only as strong as its generator: a generator that never produces a negative number cannot falsify "totals are non-negative".
+3. **The oracle** — the independent check of the claim. If the oracle recomputes the answer the same way the code does, the property is a tautology. The best oracles are a different algorithm, an inverse operation, or an invariant.
+
+When a property fails, the tool **shrinks**: it searches for a smaller input that still fails, so the counterexample you read is tiny rather than a hundred-element vector. Shrinking gives a *small* counterexample, not a provably minimal one — the exact value is the shrinker's choice. The tool then **persists** the failing seed so the next run replays it before generating anything new.
+
+Two honesty rules follow from this model:
+
+1. A passing property test means "no counterexample found in N cases", not "correct". It is evidence, not proof.
+2. The property must match the *contract*, not your wish. If `parse_reading` accepts `"inf"`, a property asserting it rejects non-finite inputs is a wrong property, not a found bug.
+
+Keep these in mind through every tool below: each one searches a space, and each one is blind outside the space it is given.
+
+## 3. Property-based testing with proptest
+
+The package under test reprints the readings core self-contained, so the test package stands alone. Three integration test files exercise it: properties, snapshots, and a loom model.
+
+`t-demo/` — file tree (not a file)
+
+```sh
+t-demo/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── src/
+│   └── lib.rs
+└── tests/
+    ├── properties.rs
+    ├── snapshots.rs
+    └── loom_cell.rs
+```
+
+`t-demo/Cargo.toml` — the test package manifest
+
+```toml
+[package]
+name = "t-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dev-dependencies]
+proptest = "1.12"
+insta = "1.49"
+loom = "0.7"
+```
+
+`t-demo/rust-toolchain.toml` — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+`t-demo/src/lib.rs` — the readings core
+
+```rust
+//! The readings core under test, reprinted self-contained.
+
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+pub fn summary(readings: &[f64]) -> String {
+    match mean(readings) {
+        Some(m) => format!("count {} total {} mean {m}", readings.len(), total(readings)),
+        None => format!("count {} total {} mean none", readings.len(), total(readings)),
+    }
+}
+```
+
+The messages `empty input` and `not a number` are the carried contract, byte-for-byte. `summary` is this page's teaching rendering — a deterministic one-line view the snapshot suite will guard.
+
+The property suite uses four properties, each with a bounded case count set once for the whole block:
+
+`t-demo/tests/properties.rs` — the property suite
+
+```rust
+use proptest::prelude::*;
+use t_demo::{parse_reading, total};
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+
+    // Crash-freedom: the weakest useful property. No oracle beyond "returns".
+    #[test]
+    fn total_never_panics(v in proptest::collection::vec(any::<f64>(), 0..64)) {
+        let _ = total(&v);
+    }
+
+    // Round trip: an inverse-operation oracle. Display is shortest round-trip,
+    // so parsing the printed form of a finite float returns the same bits.
+    #[test]
+    fn round_trips_finite(x in any::<f64>().prop_filter("finite", |x| x.is_finite())) {
+        let parsed = parse_reading(&x.to_string());
+        prop_assert_eq!(parsed.map(f64::to_bits), Ok(x.to_bits()));
+    }
+
+    // Exactness: an independent integer oracle. Quarter units are dyadic, so
+    // every partial sum is exact and the float total equals the integer sum / 4.
+    #[test]
+    fn dyadic_total_is_exact(quarters in proptest::collection::vec(-10_000i32..10_000, 0..64)) {
+        let values: Vec<f64> = quarters.iter().map(|&q| f64::from(q) / 4.0).collect();
+        let exact: i64 = quarters.iter().map(|&q| i64::from(q)).sum();
+        prop_assert_eq!(total(&values), exact as f64 / 4.0);
+    }
+
+    // Additivity on the dyadic generator. This is FALSE for arbitrary floats
+    // (addition is not associative) and TRUE here because every sum is exact.
+    #[test]
+    fn dyadic_total_splits(
+        a in proptest::collection::vec(-10_000i32..10_000, 0..32),
+        b in proptest::collection::vec(-10_000i32..10_000, 0..32),
+    ) {
+        let va: Vec<f64> = a.iter().map(|&q| f64::from(q) / 4.0).collect();
+        let vb: Vec<f64> = b.iter().map(|&q| f64::from(q) / 4.0).collect();
+        let mut joined = va.clone();
+        joined.extend(vb.iter().copied());
+        prop_assert_eq!(total(&joined), total(&va) + total(&vb));
+    }
+}
+```
+
+Read the decisions:
+
+1. `#![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]` bounds every property in the block to 64 generated cases. The default is larger; a bounded count keeps the suite fast and the search finite.
+2. `any::<f64>()` generates arbitrary floats including infinities and NaNs; `.prop_filter("finite", |x| x.is_finite())` keeps only finite ones. Filtering is rejection sampling — fine when most values pass, harmful when most are rejected (Exercise 5).
+3. The round-trip oracle is the *inverse operation*: print then parse. It relies on the documented shortest-round-trip display, so it holds for every finite `f64`, subnormals and negative zero included.
+4. The exactness oracle is a *different algorithm*: integer accumulation. Quarter units (`q / 4.0`) are dyadic and the sums stay well inside `f64`'s exact-integer range, so the float total must equal the integer sum divided by four — bit for bit.
+5. The split property is the lesson of §2 in code: the generator makes an otherwise-false property true. On arbitrary floats, `total(a ++ b) == total(a) + total(b)` fails to rounding; on exact dyadic values it holds.
+
+**Shrinking and failure persistence.** To see what a failure looks like, here is a property that is *wrong* — it claims every total is non-negative, which the readings datum already refutes. It is a reference sketch, not part of the package:
+
+`failing.rs` — reference sketch, do NOT add to the package (it fails by design)
+
+```rust
+use proptest::prelude::*;
+use t_demo::total;
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+    #[test]
+    fn totals_are_non_negative(v in proptest::collection::vec(any::<f64>(), 0..16)) {
+        prop_assert!(total(&v) >= 0.0);
+    }
+}
+```
+
+Run it and proptest reports a failure, then shrinks: the hundred-element vector becomes a tiny one — often a single negative value or a NaN, whatever the shrinker settles on; the exact value is its choice, not a contract. The failure output is a labelled paraphrase here, not a transcript. Two artifacts follow:
+
+1. A `proptest-regressions/` file recording the failing seed. **Commit it.** The next run replays that seed first, so the counterexample is never lost even after you fix the bug.
+2. A shrunk input you copy into an ordinary unit test — the regression test that pins the case forever, independent of the generator.
+
+That discipline is the whole point: the property *finds* the case, shrinking *minimizes* it, persistence *remembers* it, and the unit test *guards* it.
+
+## 4. Snapshot testing with insta
+
+A snapshot asserts a value against a stored reference. It is the right tool when the output is large, deterministic, and tedious to spell out — a report, a rendered tree, a serialized shape. `insta` stores the reference either in a `.snap` file beside the test or **inline** in the macro itself. Inline snapshots keep the reference in the source, so a review is a diff:
+
+`t-demo/tests/snapshots.rs` — the snapshot suite
+
+```rust
+use insta::{assert_debug_snapshot, assert_snapshot};
+use t_demo::{summary, total};
+
+#[test]
+fn canonical_summary() {
+    assert_snapshot!(summary(&[7.0, 21.5, -3.0]), @"count 3 total 25.5 mean 8.5");
+}
+
+#[test]
+fn empty_summary() {
+    assert_snapshot!(summary(&[]), @"count 0 total 0 mean none");
+}
+
+#[test]
+fn sorted_readings() {
+    let mut readings = vec![7.0, 21.5, -3.0];
+    readings.sort_by(f64::total_cmp);
+    assert_debug_snapshot!(readings, @"[-3.0, 7.0, 21.5]");
+}
+```
+
+The `@` marks the inline reference. `assert_snapshot!` compares a `Display` value; `assert_debug_snapshot!` compares a `Debug` value — here the sorted vector, whose `Debug` rendering is deterministic. File snapshots (the `.snap` form) are the alternative for output too large to sit in source; they live in a `snapshots/` folder named after the test.
+
+The workflow is the part that matters:
+
+1. Write the assertion with an empty or stale reference and run the suite. A mismatch fails the test and writes a pending snapshot.
+2. Review the change. If the new output is intended, accept it; if not, fix the code.
+3. Commit the accepted reference. From then on, any change to the rendering fails the test until a human reviews it.
+
+**Command reference — not steps:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `cargo insta review` | interactively accept or reject pending snapshots |
+| 2 | `INSTA_UPDATE=no cargo test` | fail on any mismatch, write nothing — the CI setting |
+| 3 | `INSTA_UPDATE=always cargo test` | accept every new reference without review — use with care |
+
+In CI you set `INSTA_UPDATE=no` so a rendering change can never bless itself. A snapshot is not a slower `assert_eq!`: its value is the *review gate* on large output. Without the gate it is a liability — `INSTA_UPDATE=always` in CI silently accepts every regression.
+
+## 5. Fuzzing: coverage-guided search
+
+Property testing samples from a generator you wrote. Fuzzing mutates raw bytes and keeps the inputs that reach new code, so it explores paths your generator never imagined. `cargo-fuzz` drives libFuzzer; it needs nightly (unstable sanitizer flags), a C++ compiler, and a Unix-like x86-64 or Aarch64 host. It is named here, not run.
+
+The shape is a crash-freedom target: feed arbitrary bytes to the parser and assert only that it does not panic. The target file is a reference sketch; `cargo fuzz init` and `cargo fuzz add parse` generate its manifest and directory:
+
+`fuzz_targets/parse.rs` — reference sketch (nightly; generated beside a manifest by cargo-fuzz)
+
+```rust
+#![no_main]
+use libfuzzer_sys::fuzz_target;
+
+fuzz_target!(|input| {
+    if let Ok(text) = std::str::from_utf8(input) {
+        let _ = t_demo::parse_reading(text);
+    }
+});
+```
+
+`fuzz_target!` takes a `&[u8]` by default; the closure must never panic on any input. Returning `Corpus::Keep` or `Corpus::Reject` controls whether an input joins the corpus; the default keeps it. Inputs that parse successfully can be kept preferentially, so the corpus drifts toward valid readings and reaches deeper code.
+
+| # | Aspect | proptest | cargo-fuzz |
+| --- | --- | --- | --- |
+| 1 | Input source | your generator | byte mutation + coverage feedback |
+| 2 | Strength | structured, shrinks well | finds paths you did not model |
+| 3 | Oracle | any property | usually crash-freedom |
+| 4 | Toolchain | stable | nightly |
+| 5 | Run bound | case count | time or iteration cap |
+
+**Command reference — not steps:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `cargo fuzz init` | create the fuzz crate |
+| 2 | `cargo fuzz add parse` | add a target named `parse` |
+| 3 | `cargo fuzz run parse` | run the target (bound it with libFuzzer flags) |
+| 4 | `cargo fuzz tmin parse <input>` | minimize a failing input |
+| 5 | `cargo fuzz cmin parse` | minimize the corpus |
+
+A fuzz run is bounded by a time or iteration cap, never left open. When it finds a crash, `tmin` shrinks the input and the minimized case becomes a regression test — the same discipline as proptest's shrunk seed.
+
+## 6. Miri in practice
+
+Miri is the pointer carried since the raw-pointers page, now discharged. It is a nightly interpreter that runs your binary or test suite and detects undefined behaviour *on the paths it executes*. Install it as a component and run the suite under it; the invocation lives in the reference table below, never as a step here.
+
+What Miri catches, from its own documentation:
+
+| # | Violation | Example |
+| --- | --- | --- |
+| 1 | Out-of-bounds / use-after-free | reading past an allocation |
+| 2 | Uninitialized data | assuming init on uninit memory |
+| 3 | Intrinsic precondition breach | overlapping `copy_nonoverlapping` |
+| 4 | Misalignment | a reference to an unaligned place |
+| 5 | Invalid type invariant | a `bool` that is not 0 or 1 |
+| 6 | Data races + some weak-memory effects | unsynchronized conflicting access |
+| 7 | Aliasing violations (experimental) | Stacked Borrows / Tree Borrows |
+| 8 | Memory leaks | unreachable allocations at exit |
+
+What Miri cannot do is just as important:
+
+1. **It checks one execution.** Allocation addresses and thread interleavings are chosen; a bug that needs a different choice is missed. Vary the seed to explore more, but it never explores all.
+2. **It cannot prove soundness.** Soundness is "no safe caller can ever cause UB"; Miri says only "this execution did not". Finding UB proves unsoundness; finding none proves nothing.
+3. **It is an interpreter.** Most platform APIs and FFI are unsupported (no networking); `cfg(miri)` lets you mark tests it cannot run with `#[cfg_attr(miri, ignore)]`.
+4. **Weak-memory emulation is incomplete.** For complicated atomic code, the documentation itself points to loom — the next section.
+
+Miri runs deterministically by default, isolated from the host with fake clocks, entropy and environment — which also makes it unsuitable for cryptographic use. No Miri transcript is reproduced here; there is no toolchain in this environment, and a fabricated transcript would be a lie.
+
+**Command reference — not steps:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `rustup +nightly component add miri` | install the component |
+| 2 | `cargo +nightly miri test` | run the suite under Miri |
+| 3 | `cargo +nightly miri run` | run a binary under Miri |
+| 4 | `MIRIFLAGS="-Zmiri-many-seeds=0..16" cargo +nightly miri test` | explore a bounded range of seeds |
+| 5 | `cargo +nightly miri nextest run` | per-test processes, parallel (named) |
+
+## 7. loom: exploring interleavings
+
+A stress loop finds a race by luck. loom finds it by construction: it runs the model closure many times, permuting the schedule under the C11 memory model, with state reduction to keep the explosion bounded. It is a stable crate, and a standalone model file using loom's own types runs under plain `cargo test` — no cfg gate needed. The cfg-swap pattern (`RUSTFLAGS="--cfg loom"`) is for swapping std and loom types in *production* code; it lives in the reference table.
+
+The model is the counter cell beside the spinlock story: two threads increment a shared cell. The first test is the bug, the second the fix:
+
+`t-demo/tests/loom_cell.rs` — the interleaving suite
+
+```rust
+use loom::sync::atomic::AtomicUsize;
+use loom::sync::Arc;
+use loom::thread;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+
+#[test]
+#[should_panic]
+fn lost_update_is_found() {
+    loom::model(|| {
+        let cell = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let cell = Arc::clone(&cell);
+                thread::spawn(move || {
+                    let current = cell.load(Acquire);
+                    cell.store(current + 1, Release);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("worker failed");
+        }
+        assert_eq!(cell.load(Relaxed), 2);
+    });
+}
+
+#[test]
+fn atomic_increment_holds() {
+    loom::model(|| {
+        let cell = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let cell = Arc::clone(&cell);
+                thread::spawn(move || {
+                    cell.fetch_add(1, Relaxed);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("worker failed");
+        }
+        assert_eq!(cell.load(Relaxed), 2);
+    });
+}
+```
+
+The first test passes *because it panics*: loom explores the interleaving where both threads load 0 before either stores, both store 1, and the final value is 1, not 2. The assertion fails, `loom::model` panics, and `#[should_panic]` records that as the expected outcome. A rare race becomes a deterministic test failure. The second test uses `fetch_add` — one indivisible read-modify-write — and the total is 2 under *every* permutation. The lesson is the one from the atomics pages: the bug was never the ordering, it was the missing atomicity of the read-modify-write. `SeqCst` on the load/store version would not fix it.
+
+loom's limits, stated plainly:
+
+| # | Limit | Consequence |
+| --- | --- | --- |
+| 1 | Intrusive | only loom types are visible; std atomics in the model are ignored |
+| 2 | `SeqCst` approximated as `AcqRel` | possible false alarms |
+| 3 | Load buffering not explored | can miss some legal-but-buggy executions |
+| 4 | Thread count capped | keep models to a few threads |
+| 5 | Unfair scheduler | spin loops need `loom::thread::yield_now` |
+
+For a spinlock model, the spin loop must call `yield_now` so loom knows another thread needs to run, and the retry must be bounded. Large models use a preemption bound (`LOOM_MAX_PREEMPTIONS` or `Builder::preemption_bound`) to prune interleavings — a bound of two or three catches most bugs.
+
+**Command reference — not steps:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `RUSTFLAGS="--cfg loom" cargo test --release` | the cfg-swap form for production code |
+| 2 | `LOOM_MAX_PREEMPTIONS=3 cargo test --release` | bound preemptions in a large model |
+| 3 | `LOOM_CHECKPOINT_FILE=... cargo test` | isolate a failing permutation (named) |
+
+## 8. Test doubles and mocking trade-offs
+
+A **test double** stands in for a real dependency. The vocabulary is worth keeping straight:
+
+1. **Fake** — a real, simplified implementation: an in-memory map instead of a database. It has state and behaves correctly within its scope.
+2. **Stub** — canned answers to calls, with no behaviour of its own.
+3. **Mock** — an object pre-programmed with *expectations* about which calls happen, how often, and in what order; it verifies behaviour, not just state.
+
+The `Fetch` seam from the capstones is the natural place to see the difference. Here is a fake — a map-backed fetcher — and a function that uses it through the trait:
+
+`src/main.rs` — Program A
+
+```rust
+trait Fetch {
+    fn fetch(&self, target: &str) -> Result<String, &'static str>;
+}
+
+struct MapFetch {
+    docs: Vec<(&'static str, &'static str)>,
+}
+
+impl Fetch for MapFetch {
+    fn fetch(&self, target: &str) -> Result<String, &'static str> {
+        for (name, doc) in &self.docs {
+            if *name == target {
+                return Ok(doc.to_string());
+            }
+        }
+        Err("missing target")
+    }
+}
+
+fn total_lines(fetch: &dyn Fetch, targets: &[&str]) -> Result<usize, &'static str> {
+    let mut count = 0;
+    for target in targets {
+        let doc = fetch.fetch(target)?;
+        count += doc.lines().count();
+    }
+    Ok(count)
+}
+
+fn main() {
+    let fetch = MapFetch {
+        docs: vec![("a", "one\ntwo\n"), ("b", "three\n")],
+    };
+    assert_eq!(total_lines(&fetch, &["a", "b"]), Ok(3));
+    assert_eq!(total_lines(&fetch, &["a", "missing"]), Err("missing target"));
+    println!("lines {:?}", total_lines(&fetch, &["a", "b"]));
+    println!("missing {:?}", total_lines(&fetch, &["missing"]));
+}
+```
+
+**Expected output — Program A (the `missing target` message is the carried contract):**
+
+```text
+lines Ok(3)
+missing Err("missing target")
+```
+
+The test asserts *state*: the line count is 3, a missing target yields the carried error. It does not care how many times `fetch` was called or in what order. `mockall` is the ecosystem's mocking crate — `#[automock]` generates a `MockFetch` whose `expect_fetch().times(1).returning(...)` programs behaviour expectations. That power has a cost: a behaviour test breaks when the call sequence changes even if the result is still correct, so it couples the test to an implementation detail. The house form is the fake: a small real implementation, asserted on state, with `mockall` reserved for the rare case where the interaction *is* the contract. The ports/adapters page generalizes this seam into a workspace.
+
+## 9. Engineering notes
+
+Choose the tool by the question:
+
+| # | Question | Tool | Runs on |
+| --- | --- | --- | --- |
+| 1 | Does this hold for many inputs? | proptest | stable, `cargo test` |
+| 2 | Did this rendering change? | insta | stable, `cargo test` |
+| 3 | Does any byte string crash the parser? | cargo-fuzz | nightly |
+| 4 | Does this execution hit UB? | Miri | nightly component |
+| 5 | Does every interleaving hold? | loom | stable, `cargo test` |
+| 6 | Is this interaction correct? | a fake (or mockall) | stable, `cargo test` |
+
+The determinism rules carry forward unchanged:
+
+1. Tests assert invariants and values, never interleavings or timings.
+2. Every property case count is bounded; every fuzz run is capped; every loom model is small.
+3. A `should_panic` test panics by design; a do-not-add sketch is labelled and stays out of the package.
+4. No transcript here is a real run — there is no toolchain in this environment.
+
+The release-engineering page wires these into CI: `INSTA_UPDATE=no` for the snapshot gate, a bounded Miri job, the property and loom suites under the ordinary test step. The tools are only as good as the discipline around them — a property with a tautological oracle, a snapshot blessed without review, or a fuzz run left unbounded each defeats its own purpose.
+
+## 10. Common misconceptions
+
+:::warning A property test proves the code correct
+
+It samples. Passing means no counterexample appeared in the bounded case count — evidence, not proof. The generator defines the domain searched; outside it, the property says nothing.
+
+:::
+
+:::warning Shrinking gives the minimal counterexample
+
+It gives a small, locally minimal one. The exact value is the shrinker's choice and may differ between runs or versions. Treat it as a starting point for the regression test, not a canonical minimum.
+
+:::
+
+:::warning Miri says my unsafe code is sound
+
+Miri checks one execution. Soundness is universal over all safe callers and all executions. Finding UB proves unsoundness; finding none means you may need more inputs, more seeds, or a different tool.
+
+:::
+
+:::warning loom explores every behavior of my concurrent code
+
+Only loom types are visible to it; load-buffering executions are not explored; `SeqCst` is approximated; the thread count is capped. It is a powerful bounded search, not a proof of all behaviors.
+
+:::
+
+:::warning A snapshot is just a slower assert_eq
+
+Its value is the review gate on large deterministic output. Without the gate — `INSTA_UPDATE=always` in CI, for instance — it silently accepts every regression and becomes worse than no test.
+
+:::
+
+:::warning Mocks are the default way to isolate a dependency
+
+A fake — a small real implementation asserted on state — is usually clearer and less brittle. Mocks verify call sequences and couple tests to implementation details; reserve them for cases where the interaction itself is the contract.
+
+:::
+
+## 11. Summary
+
+1. Example tests pin what you imagined; property tests, fuzzers, Miri and loom search what you did not. They sit beside example tests, not above them.
+2. A property has a generator and an independent oracle; a failure can live in the property, the generator, or the code. Bound the case count.
+3. Shrinking minimizes a counterexample; persistence remembers the seed; a copied unit test guards the case forever.
+4. Snapshots guard large deterministic output through a review workflow; in CI, `INSTA_UPDATE=no` keeps the gate closed.
+5. Fuzzing mutates bytes with coverage feedback and needs nightly; a crash-freedom target is the usual first shape, and every run is bounded.
+6. Miri catches UB on executed paths — not soundness, not unexecuted paths, not most platform APIs. loom explores interleavings of loom-typed models, with documented blind spots.
+7. Prefer a fake asserted on state at a seam; mock behaviour only when the interaction is the contract.
+
+### Self-check
+
+1. What does a property test claim that an example test does not, and what does shrinking give you — and not give you?
+
+:::details Solution
+
+1. It claims a property holds across a generated domain, not just one pinned input.
+2. Shrinking gives a small counterexample that still fails, so the case is readable.
+3. It does not give a provably minimal input or a proof of correctness; passing is evidence over N cases.
+
+:::
+
+2. Why must the oracle be independent, and what is wrong with `total(&v) == v.iter().sum()`?
+
+:::details Solution
+
+1. An oracle that recomputes the answer the same way as the code is a tautology — it cannot disagree.
+2. `iter().sum()` performs the same fold, so the property passes even if the fold is wrong.
+3. Use a different algorithm (integer accumulation), an inverse (round trip), or an invariant.
+
+:::
+
+3. What does Miri catch that ordinary tests cannot, and what can it not catch?
+
+:::details Solution
+
+1. UB on executed paths: out-of-bounds, use-after-free, uninit reads, misalignment, invalid values, data races, aliasing violations.
+2. It cannot prove soundness, check unexecuted paths, or run most platform APIs and FFI.
+3. It checks one execution; vary seeds to explore more, and use loom for thorough atomic checking.
+
+:::
+
+4. Why does loom find the lost update deterministically, and what are two things it misses?
+
+:::details Solution
+
+1. It permutes the schedule under the memory model, so the both-load-then-both-store interleaving is always explored.
+2. It misses load-buffering executions and anything using non-loom types; `SeqCst` is approximated as `AcqRel`.
+3. The fix is atomicity of the read-modify-write (`fetch_add`), not a stronger ordering.
+
+:::
+
+5. When is a snapshot the right assertion, and what must CI set?
+
+:::details Solution
+
+1. When the output is large, deterministic, and tedious to spell out — a report or rendered shape.
+2. The review workflow accepts intended changes and rejects regressions.
+3. CI sets `INSTA_UPDATE=no` so a mismatch fails and nothing is auto-accepted.
+
+:::
+
+6. Fake or mock at the `Fetch` seam — which does the house prefer, and why?
+
+:::details Solution
+
+1. A fake: a small real map-backed implementation, asserted on state (line counts, error values).
+2. It does not couple the test to call counts or order, so it survives refactors that keep the result correct.
+3. A mock is reserved for cases where the interaction itself is the contract.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [proptest](https://docs.rs/proptest/latest/proptest/) — the `proptest!` macro, strategies, `prop_filter`, shrinking and failure persistence.
+2. [insta](https://docs.rs/insta/latest/insta/) — inline and file snapshots, the assertion macros, and `INSTA_UPDATE`; the snapshot-types page documents the inline `@` form.
+3. [loom](https://docs.rs/loom/latest/loom/) — the model checker, its scheduling, the cfg-swap pattern, and the documented limitations.
+4. [Miri](https://github.com/rust-lang/miri) — what it detects, its caveats, isolation, seeds, and the `cargo miri` invocation.
+5. [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) — the nightly requirement, the subcommands, and the libFuzzer target shape.
+6. [mockall](https://docs.rs/mockall/latest/mockall/) — `#[automock]`, expectations, and the behaviour-verification model contrasted with fakes.
