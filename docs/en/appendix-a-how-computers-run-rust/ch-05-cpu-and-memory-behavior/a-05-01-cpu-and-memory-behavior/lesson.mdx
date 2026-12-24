@@ -1,0 +1,329 @@
+---
+title: CPU and Memory Behavior
+description: Caches and line transfer, out-of-order execution and store buffers, and why the memory model exists and why SeqCst costs what it costs — the machine under the atomics and performance you already know.
+page_id: A.05.01
+location: Appendix A · How Computers Run Rust → 5 · CPU and Memory Behavior
+tier: Core
+Prerequisites: A.04.01 — Compilation and Linking
+time: "~40 min lesson + ~40 min exercises"
+format: Code, tables, and models — you inspect the machine under the atomics and performance you know
+---
+
+# CPU and Memory Behavior
+
+The performance page showed that caches transfer lines and that locality decides how much of each line you use. The atomics pages showed that an atomic operation is indivisible per location and that ordering is separate from atomicity. This page explains the machine underneath both: why a CPU reorders, why a store buffer exists, and why the memory model is the contract that lets you reason about any of it.
+
+The habit from the earlier pages carries over, with the sharpest form of the measurement rule. **No timing number is ever asserted here.** No cache-miss count, instruction count, or allocation count is a contract. Every performance statement is a *relationship* — strided access spends more lines per useful value than sequential; `SeqCst` orders more than `Relaxed` — never a number of nanoseconds or cycles. Cache-line size, page size, core count, and stack size are target-dependent and never hardcoded. Where a program models line traffic, the line width is a parameter, not a universal constant.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Describe the cache hierarchy and why a cache transfers a whole line, not a byte.
+2. Explain hits, misses, and prefetch as concepts, and why locality changes the miss rate.
+3. Explain out-of-order execution and store buffers, and why they make reordering visible.
+4. State why the memory model exists and what an atomic ordering actually constrains.
+5. Distinguish atomicity from ordering, and explain why `SeqCst` costs more than `Relaxed`.
+6. Use `spin_loop` as a hint inside a bounded retry, never as a fence or an unbounded wait.
+
+:::note What you will run
+
+Every program here is complete and std-only. Type it into your own project and run it with `cargo run` — the only command reminder on this page. The programs model line traffic and demonstrate atomicity and a bounded retry; they assert relationships and invariants, never timings. Nothing here uses `unsafe`, spins without a bound, or waits without a guarantee of termination.
+
+:::
+
+## 1. Why the CPU shows through
+
+You have written concurrent and performance-sensitive Rust without once naming a store buffer. The language and the library keep the machine out of your way: atomics are indivisible, locks exclude, caches are the hardware's business. But the machine is still there, and a few moments make it visible:
+
+- A sequential walk over a `Vec` is faster than a strided walk over the same data, and you want to know why the *order* of access matters when the values are identical.
+- Two threads each increment an atomic counter and the total is always right, yet a plain `bool` flag published with `Relaxed` ordering sometimes shows stale data — you want to know what ordering actually buys.
+- `SeqCst` is the safe default but the atomics pages hinted it costs more than `Relaxed` — you want to know what the extra cost is paying for.
+- A spin loop calls `spin_loop()` and you want to know what that hint does to the processor.
+
+Each is a CPU-and-memory fact, not a Rust quirk. The specialization tracks, to be written — embedded boards, a storage engine, an OS of your own — lean on these facts heavily, but you do not need them here. The machine you already have is enough.
+
+## 2. Mental model: the CPU is not a sequential interpreter
+
+The source you write looks like a sequence of steps executed in order. The machine that runs it is not that. Three things break the naive picture:
+
+1. **Caches.** Between the registers and main memory sit several levels of cache, each bigger and slower than the one above. A cache does not fetch the byte you asked for; it fetches a whole *line* containing it.
+2. **Out-of-order execution.** The core executes instructions when their operands are ready, not strictly in written order, and speculates on branch direction. It keeps the *appearance* of order for a single thread.
+3. **Store buffers.** A write does not go straight to cache; it sits in a store buffer and drains later. Another core may not see it yet.
+
+For a single thread, the hardware preserves the illusion of sequential execution — you cannot observe the reordering from within one thread. Across threads, the illusion leaks: one core's store buffer and another's out-of-order loads can make writes appear in an order you did not write. The **memory model** is the contract that says which reorderings are allowed and which synchronization forbids them. Atomics and their orderings are how you pay to forbid the ones that would break your program.
+
+## 3. The cache hierarchy, lines, hits and misses
+
+The cache hierarchy is a ladder of storage between the registers and main memory. The table is a set of *relationships*, never numbers — the actual sizes and latencies are target-dependent:
+
+| Level | Relative size | Relative speed | Typical sharing |
+| --- | --- | --- | --- |
+| Registers | tiniest | fastest | per core |
+| L1 cache | small | very fast | per core |
+| L2 cache | larger | fast | per core |
+| L3 cache | largest cache | slower | shared across cores |
+| Main memory | much larger | slowest | shared |
+
+The sharing column is typical, not guaranteed — the exact topology is a property of the target. What matters is the shape: each level down is bigger and slower, so keeping the working set in a higher level is the whole game.
+
+A cache transfers a **line**, a fixed-size block, not a single byte. When you read one byte, the whole line containing it is fetched. A **cache hit** finds the line already present; a **cache miss** must fetch it from a lower level. **Prefetch** is the hardware (or an explicit hint) fetching a line before you ask, guessing you will need it next. None of these counts is a contract — they are observations about one machine on one run.
+
+Program A models the payoff of spatial locality with a line-touch count, parameterised by element size and line width:
+
+`src/main.rs` — Program A
+
+```rust
+fn lines_touched(bytes: &[usize], line: usize) -> usize {
+    let mut lines: Vec<usize> = Vec::new();
+    for &b in bytes {
+        let l = b / line;
+        if !lines.contains(&l) {
+            lines.push(l);
+        }
+    }
+    lines.len()
+}
+
+fn main() {
+    let elem = 8usize; // f64 size
+    let line = 64usize; // line width: a PARAMETER, target-dependent
+    let n = 64usize;
+    let seq: Vec<usize> = (0..n).map(|i| i * elem).collect();
+    let strided: Vec<usize> = (0..n).step_by(8).map(|i| i * elem).collect();
+    println!("sequential: {} values, {} lines", seq.len(), lines_touched(&seq, line));
+    println!("strided: {} values, {} lines", strided.len(), lines_touched(&strided, line));
+}
+```
+
+Expected output — a model, given the stated parameters, never a measurement:
+
+```text
+sequential: 64 values, 8 lines
+strided: 8 values, 8 lines
+```
+
+Both walks fetch eight lines. The sequential walk uses 64 values from them — eight per line; the strided walk uses eight — one per line. That is the spatial-locality payoff the performance page named: the same fetched lines, far more useful bytes. The line width `64` is a *parameter* here, not a universal constant; change it and the counts change. The relationship — strided spends a line per useful value, sequential amortises a line across many — holds regardless of the width.
+
+## 4. Out-of-order execution and store buffers
+
+A modern core does not execute instructions one at a time in written order. It decodes several, executes whichever have their operands ready, and retires them in order to keep the single-thread illusion. **Speculative execution** goes further: it guesses a branch direction and runs ahead, discarding the work if the guess was wrong. The branch-prediction behavior the performance page named is this speculation.
+
+A **store buffer** sits between the core and the cache. When you write a value, it lands in the store buffer and drains to cache later. This lets the core keep executing without waiting for the write to complete. The consequence across threads: core A's write may still be in its store buffer when core B reads the location, so B sees the old value. The write is not lost — it drains eventually — but the *timing* of when another core sees it is not something you can rely on without synchronization.
+
+**Memory-level parallelism** is the payoff of all this: several misses can be in flight at once, so the core overlaps memory latency instead of stalling on each access. It is why a strided walk that touches many lines can sometimes hide its latency — but it still spends the line traffic, and the relationship from §3 stands.
+
+These are hardware behaviors, not language guarantees. They are the *reason* the memory model exists: without a contract, the reordering and buffering would make cross-thread reasoning impossible.
+
+## 5. Why the memory model exists
+
+The memory model is the rules deciding which concurrent accesses are ordered and which are data races. The std atomics docs state that Rust follows the C++20 memory model, and that the most important aspect is that **data races are undefined behavior** — conflicting non-synchronized accesses where at least one is non-atomic. Safe Rust prevents data races by construction; the memory model is what lets you reason about the *atomic* accesses that remain.
+
+Each atomic access takes an `Ordering` that defines how it interacts with the happens-before order. The orderings are the contract:
+
+| Ordering | Applicable to | What it guarantees |
+| --- | --- | --- |
+| `Relaxed` | any atomic op | atomicity on the location only; no ordering |
+| `Release` | stores / RMW | prior writes become visible to an Acquire reader |
+| `Acquire` | loads / RMW | sees the writes released by the store it reads |
+| `AcqRel` | RMW only | both Acquire and Release at once |
+| `SeqCst` | any | all SeqCst ops in one global total order |
+
+`Ordering` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm. The key idea: atomicity makes one location's operation indivisible; ordering constrains how *other* memory operations relate to it. A `Relaxed` increment is still atomic — no lost update — but it publishes nothing about any other write. That distinction is the next section.
+
+## 6. Atomicity versus ordering
+
+Atomicity and ordering are separate. Atomicity means the operation on one location is indivisible; ordering means how it orders other memory. Program B shows two orderings giving the same total, because the total depends only on atomicity:
+
+`src/main.rs` — Program B
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn count(order: Ordering) -> usize {
+    let counter = AtomicUsize::new(0);
+    thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                for _ in 0..5 {
+                    counter.fetch_add(1, order);
+                }
+            });
+        }
+    });
+    counter.load(Ordering::Relaxed)
+}
+
+fn main() {
+    println!("relaxed {}", count(Ordering::Relaxed));
+    println!("seqcst {}", count(Ordering::SeqCst));
+}
+```
+
+Expected output — both totals guaranteed by atomicity:
+
+```text
+relaxed 15
+seqcst 15
+```
+
+Three workers each increment five times; the total is 15 under both orderings, because `fetch_add` is atomic — no increment is lost regardless of ordering. The scope joins every worker, so the final load sees all of them. What ordering changes is not this total but the visibility of *other* memory: a `Relaxed` increment publishes nothing about a nearby data write, while a `Release` increment would. For a pure counter with no data to publish, `Relaxed` is enough — that is the atomics pages' "independent counters" case.
+
+## 7. Why SeqCst costs what it costs
+
+`SeqCst` adds one guarantee beyond Acquire/Release: all sequentially consistent operations appear in a single global order that every thread agrees on. That global order is what makes `SeqCst` the safe default — you never have to reason about which thread saw which write first. It is also what makes it cost more.
+
+The cost is a *relationship*, never a number. To impose a global total order, the hardware must do more work than for a local Acquire/Release pair — on many targets a stronger fence or a locked instruction, and the exact mechanism is an implementation detail. The ordering strength ladder is `Relaxed` ≤ `Acquire`/`Release` ≤ `AcqRel` ≤ `SeqCst`, and the cost generally follows it. This page asserts no cycle count, no instruction count, and no nanoseconds; it asserts only that `SeqCst` orders more and therefore typically costs more.
+
+A `fence` is the standalone form: `fence(Ordering::SeqCst)` participates in that global order, while `fence(Ordering::Acquire)` or `Release` orders memory around a relaxed atomic. `compiler_fence` is the weaker cousin — it constrains only the compiler, emits no machine code, and synchronizes only within a single thread (a signal handler, say). It is the wrong tool for cross-thread publication; the atomics-II page's rule stands. Choose the weakest ordering that still gives the happens-before edge your program needs, and measure before reaching for `SeqCst` everywhere.
+
+## 8. The spin hint and bounded retry
+
+A spin loop waits by re-reading a location until it changes. `std::hint::spin_loop()` emits a processor hint that the core is in a busy-wait, so it can save power or switch hyper-threads. It does not interact with the OS scheduler (that is `thread::yield_now`), it is not a fence, and on platforms without the hint it does nothing. The std docs recommend terminating the spin after a finite number of iterations and then blocking — the no-hang rule.
+
+Program C shows the CAS-loop shape with the hint and a bounded budget, single-threaded so the result is deterministic:
+
+`src/main.rs` — Program C
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let cell = AtomicUsize::new(7);
+    let mut budget = 0;
+    loop {
+        let old = cell.load(Ordering::Relaxed);
+        match cell.compare_exchange(old, old + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(_) => {
+                std::hint::spin_loop();
+                budget += 1;
+                if budget > 100 {
+                    break;
+                }
+            }
+        }
+    }
+    println!("cell {}", cell.load(Ordering::Relaxed));
+}
+```
+
+Expected output — guaranteed, because there is no contention:
+
+```text
+cell 8
+```
+
+With one thread the compare-exchange succeeds on the first attempt, so the cell goes from 7 to 8 and the budget is never touched. The shape is the CAS loop the atomics pages taught: load, compute, compare-exchange, retry on contention. `spin_loop` is the hint inside the retry; the budget caps it so a contended version cannot hang. `AcqRel` on the success ordering gives both the Acquire and Release edges for the read-modify-write; the failure ordering is `Relaxed` because a failed attempt publishes nothing.
+
+## 9. Engineering notes
+
+A few habits keep CPU facts from turning into bugs:
+
+1. **Assert relationships, never timings.** A test may assert a total, a count, or that strided access touches more lines than sequential. It may not assert a duration, a miss count, or an instruction count. Those are observations.
+2. **Parameterise the line width.** When you model line traffic, pass the width as an argument and label it target-dependent. Never hardcode 64 as a universal constant.
+3. **Choose the weakest ordering that works.** `Relaxed` for independent counters, `Release`/`Acquire` for publication, `SeqCst` when you need the global order. Reach for the stronger one only when the weaker cannot give the happens-before edge you need.
+4. **Bound every spin.** A spin loop gets a budget and then blocks. `spin_loop` is a hint, not a fence and not a termination guarantee.
+5. **Keep the working set in cache.** Prefer sequential access and contiguous layouts; the performance page's AoS/SoA choice follows the access pattern. The relationship, not a number, is the guide.
+6. **Separate the categories.** Data-race freedom is a language guarantee; the `Ordering` semantics are a library contract; out-of-order execution and store buffers are hardware behavior; the line width and the exact fence instruction are implementation details. Do not present one as another.
+
+## 10. Common misconceptions
+
+:::warning The CPU executes instructions in written order
+
+A modern core executes out of order and speculates on branches, keeping the appearance of order only for a single thread. Across threads, store buffers and reordering make writes appear in orders you did not write. The memory model is the contract that constrains this.
+
+:::
+
+:::warning Relaxed atomics are broken or unsafe
+
+`Relaxed` is atomic — no lost update on the location. It simply orders nothing about other memory. For an independent counter with no data to publish, it is correct and sufficient. It is the wrong tool for publication, not a broken one.
+
+:::
+
+:::warning SeqCst is always required for correctness
+
+`SeqCst` gives a global total order, which is the safe default but more than many programs need. A `Release`/`Acquire` pair often gives the exact happens-before edge required, at lower cost. Choose the weakest ordering that works.
+
+:::
+
+:::warning spin_loop is a fence or a yield
+
+It is a processor hint for a busy-wait: no ordering, no OS interaction, a no-op where unsupported. `thread::yield_now` yields to the scheduler; `fence` orders memory. `spin_loop` does neither. Bound the loop regardless.
+
+:::
+
+:::warning A cache line is 64 bytes everywhere
+
+Line width is target-dependent. Model it as a parameter and label it an observation; never hardcode it as a language constant. The locality relationship holds regardless of the width.
+
+:::
+
+:::warning A cache hit means the data is in a register
+
+A hit means the line is in some cache level, not that it is in a register. There is still a load from cache to register. The hierarchy is a ladder of latencies, and a hit at L3 is slower than a hit at L1 — a relationship, never a fixed number.
+
+:::
+
+## 11. Summary
+
+The CPU is not a sequential interpreter: caches fetch whole lines, the core executes out of order and speculates, and a store buffer delays writes. The cache hierarchy is a ladder of bigger-and-slower levels; a hit finds a line present, a miss fetches it, prefetch guesses ahead. Spatial locality amortises a fetched line across many values; a strided walk spends a line per value. Out-of-order execution and store buffers make reordering visible across threads, which is why the memory model exists: it defines which accesses are ordered and which are data races. Atomicity makes one location indivisible; ordering constrains other memory. `Relaxed` is atomicity only, `Release`/`Acquire` carry publication, `SeqCst` adds a global total order and typically costs more — a relationship, never a number. `spin_loop` is a processor hint inside a bounded retry, not a fence. Assert relationships and invariants, parameterise the line width, choose the weakest ordering that works, and bound every spin.
+
+### Self-check
+
+What does a cache transfer when you read one byte, and why does it matter?
+
+:::details Solution
+
+It transfers a whole line, a fixed-size block containing the byte. It matters because accessing neighbours of that byte then hits the same line (spatial locality), while a strided access spends a whole line per useful value. The line width is target-dependent.
+
+:::
+
+Why does out-of-order execution need a memory model?
+
+:::details Solution
+
+The core executes out of order and buffers stores, keeping the appearance of order only within one thread. Across threads, writes can appear reordered. The memory model is the contract stating which reorderings are allowed and which synchronization forbids them, so cross-thread reasoning is possible.
+
+:::
+
+What does `Relaxed` ordering guarantee, and what does it not?
+
+:::details Solution
+
+It guarantees atomicity on the location — the operation is indivisible, no lost update. It guarantees no ordering of any other memory operation. For an independent counter it is enough; for publishing data to another thread it is not.
+
+:::
+
+Why does `SeqCst` cost more than `Acquire`/`Release`?
+
+:::details Solution
+
+`SeqCst` adds a single global total order that all threads agree on, which requires more hardware work than a local Acquire/Release pair — typically a stronger fence or locked instruction. The cost is a relationship, never an asserted number; the exact mechanism is an implementation detail.
+
+:::
+
+What does `spin_loop` do, and what does it not do?
+
+:::details Solution
+
+It emits a processor hint that the core is in a busy-wait, so it can save power or switch hyper-threads. It does not order memory (not a fence), does not yield to the OS scheduler, and does nothing on platforms without the hint. The loop must still be bounded.
+
+:::
+
+Why does a strided walk waste fetched bytes?
+
+:::details Solution
+
+Each access lands in a different line, so the walk fetches a whole line but uses only one value from it. A sequential walk uses many values from each fetched line. The relationship — strided spends a line per value, sequential amortises — holds regardless of the line width.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [std: sync::atomic](https://doc.rust-lang.org/std/sync/atomic/index.html) — the memory model, data races as UB, portability, and the lock-free/wait-free distinction.
+- [std: sync::atomic::Ordering](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html) — the five orderings and what each constrains.
+- [std: sync::atomic::fence](https://doc.rust-lang.org/std/sync/atomic/fn.fence.html) — standalone ordering and the three synchronization pairings.
+- [std: sync::atomic::compiler_fence](https://doc.rust-lang.org/std/sync/atomic/fn.compiler_fence.html) — the same-thread-only fence that emits no machine code.
+- [std: hint::spin_loop](https://doc.rust-lang.org/std/hint/fn.spin_loop.html) — the busy-wait hint and the recommendation to bound the loop.

@@ -1,0 +1,242 @@
+---
+title: "Exercises: CPU and Memory Behavior"
+description: Four exercises on guarantees versus hardware behavior, predicting line traffic, diagnosing a Relaxed publication, and a bounded compare-exchange loop.
+page_id: A.05.01 · exercises
+location: Appendix A · How Computers Run Rust → 5 · CPU and Memory Behavior
+tier: Core
+Prerequisites: A.05.01 lesson — CPU and Memory Behavior
+time: "~40 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: CPU and Memory Behavior
+
+Four problems, rising difficulty: sorting guarantees from hardware behavior and observations → predicting line traffic → diagnosing a `Relaxed` publication → building a bounded compare-exchange loop.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an observation, the exercise says so — check the guaranteed parts exactly. Every program is std-only and self-contained; none uses `unsafe` or spins without a bound.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee, contract, behavior, or observation (comprehension)
+
+Classify each statement as a language guarantee, a library contract, hardware behavior, or an observation, and say whether it is safe to assert in a portable test.
+
+| # | Statement |
+| --- | --- |
+| 1 | Safe Rust prevents data races |
+| 2 | A cache line is 64 bytes on every target |
+| 3 | `fetch_add` is atomic on its location |
+| 4 | `Relaxed` ordering publishes nearby writes to other threads |
+| 5 | The core may execute instructions out of order |
+| 6 | This loop takes 100 nanoseconds |
+
+:::details Hint
+
+One is a language guarantee, one a library contract, one hardware behavior, and three are things you must not assert (a width, a false ordering claim, a timing).
+
+:::
+
+:::details Solution
+
+1. Language guarantee — safe to rely on. Ownership plus `Send`/`Sync` make unsynchronized concurrent access unrepresentable.
+2. Observation — not safe to assert. Line width is target-dependent; model it as a parameter.
+3. Library contract — safe to rely on. `fetch_add` is indivisible on its location regardless of ordering.
+4. False — `Relaxed` orders nothing about other memory. It is atomicity only; publication needs `Release`/`Acquire`.
+5. Hardware behavior — true of modern cores, safe to describe. Out-of-order execution keeps the single-thread illusion but leaks across threads.
+6. Observation — not safe to assert. No timing is a contract; it depends on the machine and run.
+
+Why it matters: every prediction below rests on knowing what you may assert and what you may only observe or describe.
+
+:::
+
+## Exercise 2 ★★ — Predict the line traffic (prediction)
+
+Assume an element size of 4 bytes and a line width of 64 bytes (both parameters). For a sequential walk of 32 elements and a strided walk taking every 16th of those 32, predict the number of distinct lines each touches, then run the program to check. State the relationship and which numbers depend on the parameters.
+
+`src/main.rs`
+
+```rust
+fn lines_touched(bytes: &[usize], line: usize) -> usize {
+    let mut lines: Vec<usize> = Vec::new();
+    for &b in bytes {
+        let l = b / line;
+        if !lines.contains(&l) {
+            lines.push(l);
+        }
+    }
+    lines.len()
+}
+
+fn main() {
+    let elem = 4usize;
+    let line = 64usize;
+    let seq: Vec<usize> = (0..32).map(|i| i * elem).collect();
+    let strided: Vec<usize> = (0..32).step_by(16).map(|i| i * elem).collect();
+    println!("sequential: {} values, {} lines", seq.len(), lines_touched(&seq, line));
+    println!("strided: {} values, {} lines", strided.len(), lines_touched(&strided, line));
+}
+```
+
+:::details Hint
+
+A line holds `line / elem` elements. The sequential walk fills each line before moving on; the strided walk jumps a whole line each step.
+
+:::
+
+:::details Solution
+
+Reasoning: a 64-byte line holds 16 four-byte elements. The sequential walk of 32 elements fills two lines (elements 0–15, then 16–31). The strided walk takes indices 0 and 16, at bytes 0 and 64 — two different lines.
+
+Expected output — a model given the parameters:
+
+```text
+sequential: 32 values, 2 lines
+strided: 2 values, 2 lines
+```
+
+Both touch two lines, but the sequential walk uses 32 values from them (16 per line) and the strided walk uses 2 (1 per line). The relationship — strided spends a line per useful value, sequential amortises — is the point. The counts depend on the element size and line width parameters; change the width and the counts change, but the relationship holds. None of this is a timing or a measured miss count.
+
+:::
+
+## Exercise 3 ★★★ — The publication that shows stale data (diagnosis)
+
+A producer writes a data value then sets a flag, both with `Relaxed` ordering; a consumer reads the flag then the data, also `Relaxed`. This is a do-not-run fragment — the ordering is wrong for publication:
+
+```rust
+// do-not-run: Relaxed publication carries no happens-before edge
+data.store(25, Ordering::Relaxed);
+ready.store(true, Ordering::Relaxed);
+// consumer:
+if ready.load(Ordering::Relaxed) {
+    let d = data.load(Ordering::Relaxed); // may still be 0
+}
+```
+
+Identify why `Relaxed` is wrong here, give the corrected orderings, and state the guarantee the fix provides. Then run the corrected program.
+
+:::details Hint
+
+`Relaxed` orders nothing about other memory. Which ordering on the flag store publishes the data store, and which on the flag load sees it?
+
+:::
+
+:::details Solution
+
+Reasoning: `Relaxed` gives atomicity on each location but no happens-before edge between them. The consumer can observe `ready == true` while the data store is still in the producer's store buffer, so it reads the old value. The fix is `Release` on the flag store (publishes the prior data store) and `Acquire` on the flag load (sees the released writes).
+
+Corrected program — `Release`/`Acquire` publication with a bounded spin:
+
+`src/main.rs`
+
+```rust
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let data = AtomicUsize::new(0);
+    let ready = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            data.store(25, Ordering::Relaxed);
+            ready.store(true, Ordering::Release);
+        });
+        s.spawn(|| {
+            let mut budget = 0;
+            while !ready.load(Ordering::Acquire) && budget < 1_000_000 {
+                std::hint::spin_loop();
+                budget += 1;
+            }
+            println!("arrived {}", ready.load(Ordering::Acquire));
+            println!("data {}", data.load(Ordering::Relaxed));
+        });
+    });
+}
+```
+
+Expected output — on a normal run the producer sets the flag well within the budget:
+
+```text
+arrived true
+data 25
+```
+
+Notes: the budget is a safety cap guaranteeing termination; a normal run never reaches it. The guaranteed fact is the conditional — whenever the `Acquire` load observes the `Release` store, the data store is visible, so `arrived true` implies `data 25`. The data store itself can stay `Relaxed` because the flag's `Release`/`Acquire` pair carries the happens-before edge. Both locations are atomic, so there is no data race regardless; the ordering is what makes the *publication* correct. The full spinlock pattern is at the atomics-II page.
+
+:::
+
+## Exercise 4 ★★★★ — A bounded compare-exchange loop (integrated, open-ended)
+
+Implement `fn bump_to(cell: &AtomicUsize, target: usize) -> bool` that raises `cell` to `target` by repeated compare-exchange, one step at a time, with `spin_loop` on contention and a finite budget. Return whether it reached the target. Acceptance — from 7 to 8 it returns `true` and the cell is 8. Decide the success and failure orderings, justify them, and explain why the loop must be bounded. Several designs are valid.
+
+:::details Hint
+
+Load the current value, attempt `compare_exchange(old, old + 1, …)`, retry on `Err`. The success ordering is an RMW ordering; the failure ordering publishes nothing.
+
+:::
+
+:::details Solution
+
+Reasoning: each attempt reads the current value and tries to install `old + 1`. On contention the exchange fails and the loop retries with the hint; a budget caps it. Single-threaded, it succeeds every attempt.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn bump_to(cell: &AtomicUsize, target: usize) -> bool {
+    let mut budget = 0;
+    loop {
+        let old = cell.load(Ordering::Relaxed);
+        if old >= target {
+            return true;
+        }
+        match cell.compare_exchange(old, old + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {}
+            Err(_) => {
+                std::hint::spin_loop();
+                budget += 1;
+                if budget > 1000 {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let cell = AtomicUsize::new(7);
+    println!("reached {}", bump_to(&cell, 8));
+    println!("cell {}", cell.load(Ordering::Relaxed));
+}
+```
+
+Expected output — guaranteed single-threaded:
+
+```text
+reached true
+cell 8
+```
+
+Notes:
+
+1. The success ordering is `AcqRel` because a compare-exchange is a read-modify-write: it both reads (Acquire) and writes (Release). The failure ordering is `Relaxed` because a failed attempt performs no store and publishes nothing.
+2. The loop is bounded so contention cannot hang it — the no-hang rule. `spin_loop` is a processor hint, not a fence and not a termination guarantee; the budget is what guarantees termination.
+3. Valid variants: `compare_exchange_weak` in the loop (it may fail spuriously, which the retry already handles); a single `fetch_add` when you only need to add rather than cap at a target; `fetch_update` for the load-compute-exchange shape. What is not valid: an unbounded spin, or asserting a timing. The invariant is the final value, true under every schedule.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate language guarantees, library contracts, hardware behavior, and observations;
+- [ ] predict line traffic for sequential and strided walks and state the locality relationship;
+- [ ] diagnose a `Relaxed` publication and correct it with `Release`/`Acquire`;
+- [ ] build a bounded compare-exchange loop with the right success and failure orderings;
+- [ ] use `spin_loop` as a hint and explain why every spin must be bounded.
