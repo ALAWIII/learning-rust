@@ -1,0 +1,407 @@
+---
+title: "Exercises: Release Engineering"
+description: "Eight exercises on the three version numbers, release metadata, semver bumps, CI gates, packaging, and planning a release of the readings crate."
+page_id: 14.06.01 · exercises
+location: Part 14 · Advanced Engineering → 6 · Release
+tier: Advanced
+Prerequisites: 14.06.01 lesson — Release Engineering
+time: "~90 min"
+format: Code and design — every program is complete and runnable
+---
+
+# Exercises: Release Engineering
+
+Eight problems, rising difficulty: vocabulary → writing release metadata → classifying bumps → reading the workflow → diagnosing a rejected publish → upgrading a CI pipeline → designing the package file list → planning a release.
+
+:::note How to work
+
+Build the lesson's `r-demo` package and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Publishing and cross-compilation commands are reference material, not steps. No exercise asserts a timing or a size as a contract; the carried messages are contracts.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Three numbers and two registry rules (comprehension)
+
+For each statement, answer true or false and name the reason:
+
+| # | Statement |
+| --- | --- |
+| 1 | The toolchain pin and `rust-version` are the same promise |
+| 2 | `cargo publish --dry-run` uploads the crate |
+| 3 | Yanking a version deletes its code |
+| 4 | An existing `Cargo.lock` keeps working after a dependency is yanked |
+| 5 | crates.io requires a `description` and a license |
+| 6 | Raising `rust-version` is a major breaking change |
+
+:::details Hint
+
+Three are about the version numbers and the registry's permanence; two are about metadata; one is about the MSRV bump policy.
+
+:::
+
+:::details Solution
+
+1. False. The pin states your checkout's toolchain; `rust-version` promises the oldest compiler the crate builds on. Different audiences.
+2. False. The dry run performs the checks, packages, and verify-builds without uploading.
+3. False. A yank removes the version from new resolution only; the code stays downloadable.
+4. True. Existing lockfiles keep working; only new resolution avoids the yanked version.
+5. True. crates.io requires `description` and either `license` or `license-file`.
+6. False. The Cargo guide treats an MSRV bump as a minor incompatibility, not a major one.
+
+:::
+
+## Exercise 2 ★ — Write the release metadata (syntax)
+
+Write the `[package]` block for a crate named `tempo` that converts temperatures. It must be publishable: include the required fields and the recommended discovery fields, with at most five keywords and a valid category. Use `rust-version = "1.100"`, version `0.1.0`, edition 2024, and a placeholder repository. Then name which fields crates.io strictly requires.
+
+:::details Hint
+
+Required: `name`, `version`, `description`, and `license` or `license-file`. Recommended: `repository`, `readme`, `keywords`, `categories`.
+
+:::
+
+:::details Solution
+
+Reasoning: the registry rejects an upload missing the required metadata; the discovery fields make the crate findable but are not strictly required.
+
+Code:
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "tempo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Temperature conversions between Celsius and Fahrenheit."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/your-name/tempo"
+readme = "README.md"
+keywords = ["temperature", "celsius", "fahrenheit"]
+categories = ["command-line-utilities"]
+```
+
+Notes: crates.io strictly requires `description` and either `license` or `license-file` (and `version` for publishing). `keywords` is capped at five, each at most 20 ASCII characters; `categories` must match the registry's slugs exactly. `homepage` is omitted because there is no dedicated site, and `documentation` is omitted so crates.io links the docs.rs build automatically. The repository URL is a placeholder to replace before publishing.
+
+:::
+
+## Exercise 3 ★★ — Classify the bumps (prediction)
+
+For each change to a published library, give the semver bump (major, minor, or patch) and the reason:
+
+| # | Change |
+| --- | --- |
+| 1 | Add a new public function |
+| 2 | Remove a public function |
+| 3 | Add a variant to a public enum without `#[non_exhaustive]` |
+| 4 | Add `#[non_exhaustive]` to an existing public enum |
+| 5 | Add a private field to a struct that already has one |
+| 6 | Tighten a generic bound from `Clone` to `Clone + Eq` |
+| 7 | Raise `rust-version` from 1.100 to 1.101 |
+| 8 | Fix a computation bug with no API change |
+
+:::details Hint
+
+Adding is usually minor; removing or restricting is usually major. The MSRV bump has its own policy.
+
+:::
+
+:::details Solution
+
+1. Minor — a compatible addition.
+2. Major — downstream code calling it breaks.
+3. Major — exhaustive matches downstream no longer cover the new variant.
+4. Major — adding `#[non_exhaustive]` changes how the enum may be matched and constructed downstream.
+5. Minor — with a private field already present, downstream cannot use a struct literal, so adding another is safe.
+6. Major — tightening a bound breaks callers that satisfied the looser one.
+7. Minor (assumed) — the Cargo guide treats an MSRV bump as a minor incompatibility.
+8. Patch — a compatible fix with no API change.
+
+Notes: rows 3 and 4 are why `#[non_exhaustive]` belongs at introduction, not later. The catalog is the Cargo SemVer guide; `cargo semver-checks` automates the check against the previous release.
+
+:::
+
+## Exercise 4 ★★ — Read the workflow (code reading)
+
+Read the lesson's `ci.yml`. For each failure, name the gate that catches it:
+
+| # | Failure |
+| --- | --- |
+| 1 | A function uses a feature newer than the declared MSRV |
+| 2 | A public function has no doc comment |
+| 3 | The source is not rustfmt-formatted |
+| 4 | A doc test's assertion is wrong |
+| 5 | A required module file was left out of `include` |
+
+Then answer: why does each job set `RUSTUP_TOOLCHAIN`?
+
+:::details Hint
+
+The MSRV job builds on the floor; `missing_docs` is denied; the dry run compiles the packaged source.
+
+:::
+
+:::details Solution
+
+1. The MSRV job (`cargo test --locked` on `1.100.0`) — the stable job would pass on the newest compiler.
+2. The build itself, via `[lints.rust] missing_docs = "deny"` — it fails compilation in the gates job.
+3. `cargo fmt --check`.
+4. `cargo test --locked` — doc tests run as part of the test gate.
+5. `cargo publish --dry-run --locked` — it compiles the packaged source in a clean directory, where the missing file breaks the build.
+
+Notes: each job sets `RUSTUP_TOOLCHAIN` to override the repository's `rust-toolchain.toml` pin, because rustup honors the pin file over the default toolchain. Without the override, both jobs would silently use the pinned `1.100.1` and the MSRV job would test nothing.
+
+:::
+
+## Exercise 5 ★★ — The rejected publish (error diagnosis)
+
+A teammate runs `cargo publish` and the upload is rejected for missing metadata. The manifest is:
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "tempo"
+version = "0.1.0"
+edition = "2024"
+```
+
+1. Explain which required fields are missing and why the registry rejects the upload.
+2. Give the corrected manifest.
+3. Name the command that would have caught this before any upload.
+
+:::details Hint
+
+crates.io requires a description and a license. The dry run performs the same checks without uploading.
+
+:::
+
+:::details Solution
+
+Reasoning: the registry requires `description` and either `license` or `license-file` before it accepts a crate. The manifest has neither, so the upload is rejected. (The rejection wording is the registry's current behavior, paraphrased and flagged; it is not a stability promise.)
+
+Corrected manifest:
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "tempo"
+version = "0.1.0"
+edition = "2024"
+description = "Temperature conversions between Celsius and Fahrenheit."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/your-name/tempo"
+readme = "README.md"
+```
+
+Notes: `cargo publish --dry-run` (or `cargo package`) performs the verification checks without uploading, catching missing metadata before any permanent action. The dry run also compiles the packaged source, so it catches more than metadata alone.
+
+:::
+
+## Exercise 6 ★★★ — Upgrade the CI pipeline (refactoring)
+
+A repository has only this workflow:
+
+`ci.yml`
+
+```yaml
+name: CI
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo build
+      - run: cargo test
+```
+
+The package pins `1.100.1` via `rust-toolchain.toml` and declares `rust-version = "1.100"`. Upgrade it to a gates job plus an MSRV job, adding formatting, clippy, a documentation build, and a packaging dry run. Acceptance: two jobs, each overriding the pin, with the gates listed in the lesson.
+
+:::details Hint
+
+Set `RUSTUP_TOOLCHAIN` per job. The gates job uses stable; the MSRV job uses the declared floor.
+
+:::
+
+:::details Solution
+
+Reasoning: the build-and-test workflow checks only that the code compiles and tests pass on the default toolchain. The upgrade adds the gates that catch drift, lint breaks, doc breaks, packaging errors, and MSRV breaks — and overrides the pin so each job tests its intended toolchain.
+
+Code:
+
+`ci.yml`
+
+```yaml
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo doc --no-deps
+      - run: cargo publish --dry-run --locked
+
+  msrv:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update 1.100.0
+      - run: cargo test --locked
+```
+
+Notes: `--locked` builds the committed lockfile's graph. The MSRV job uses `1.100.0`, the declared floor, not the pin. Valid variants: a matrix over stable/beta/nightly for the gates job, a scheduled latest-deps job with `continue-on-error`, or `cargo hack check --rust-version` in place of the single-floor job. What is not valid: leaving the pin unoverridden, which would make the MSRV job test the pinned toolchain instead of the floor.
+
+:::
+
+## Exercise 7 ★★★ — Design the package file list (abstraction)
+
+A package has this tree:
+
+```sh
+tempo/
+├── Cargo.toml
+├── README.md
+├── src/
+│   ├── lib.rs
+│   └── main.rs
+├── tests/
+│   └── conversions.rs
+├── benches/
+│   └── speed.rs
+├── assets/
+│   └── logo.png
+└── .github/
+    └── workflows/
+        └── ci.yml
+```
+
+Design the `include` list so the published package ships only what the build needs. Acceptance: give the exact `cargo package --list` output (hand-derived; flag that it is not run), and name the trade-off of excluding `tests/` and `benches/`.
+
+:::details Hint
+
+`Cargo.toml` is always included and a minimized `Cargo.lock` is added automatically. `include` overrides gitignore filtering.
+
+:::
+
+:::details Solution
+
+Reasoning: the build needs `src/` and the manifest; the README is rendered on the crate page. Tests, benches, assets, and CI are not needed to build the library, so excluding them keeps the package small. `Cargo.toml` is always included and a minimized `Cargo.lock` is added automatically.
+
+Code:
+
+`Cargo.toml`
+
+```toml
+[package]
+name = "tempo"
+version = "0.1.0"
+edition = "2024"
+description = "Temperature conversions between Celsius and Fahrenheit."
+license = "MIT OR Apache-2.0"
+include = ["/src", "/README.md"]
+```
+
+Expected `cargo package --list` output (hand-derived, not run; the minimized lockfile is included automatically):
+
+```text
+Cargo.toml
+Cargo.lock
+README.md
+src/lib.rs
+src/main.rs
+```
+
+Notes: the trade-off of excluding `tests/` and `benches/` is that a downstream user who downloads the `.crate` cannot run your tests or benches — but they are not needed to build or use the library, and excluding them keeps the package under the size limit. If you want downstream to run the tests, include `tests/` too. Verify the actual list with `cargo package --list` before publishing; the exact ordering and the lockfile's presence are Cargo's behavior, flagged here as hand-derived.
+
+:::
+
+## Exercise 8 ★★★★ — Plan the 0.2.0 release (integrated, open-ended)
+
+Plan the `0.2.0` release of `r-demo`, which adds a `median` function. Deliver a written plan plus one new doc-tested function sketch. Requirements:
+
+1. Decide the version bump and justify it from the semver catalog.
+2. Decide whether the MSRV changes, and what the support-window policy implies.
+3. Give the release checklist in order, naming the gates and the artifacts.
+4. Sketch `median` with a doc test, preserving the crate's conventions. Several designs are valid.
+
+:::details Hint
+
+Adding a function is minor. `median` needs a sorted copy and an even/odd branch; decide what an empty slice returns.
+
+:::
+
+:::details Solution
+
+Reasoning: adding a public function is a compatible addition, so the bump is minor: `0.1.0` to `0.2.0`. The MSRV stays `1.100` unless `median` uses a newer feature; sorting a copied slice uses long-stable API, so no bump is needed.
+
+One valid plan:
+
+1. Bump: minor, `0.2.0`, because the change adds a public function and removes nothing. `cargo semver-checks` against `0.1.0` confirms no breaking change.
+2. MSRV: unchanged at `1.100`; `median` uses `sort_by` and indexing, both long stable. The support window policy is unchanged, so no MSRV incompatibility is introduced.
+3. Checklist: update `version` to `0.2.0`; write a changelog entry; run the gates job and the MSRV job; run `cargo semver-checks`; run `cargo publish --dry-run`; commit and tag `v0.2.0`; publish.
+4. Sketch:
+
+`src/lib.rs`
+
+```rust
+/// The median of a slice, or `None` for an empty slice.
+///
+/// For an even length, returns the mean of the two middle values.
+///
+/// ```
+/// assert_eq!(r_demo::median(&[7.0, 21.5, -3.0]), Some(7.0));
+/// assert_eq!(r_demo::median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
+/// assert_eq!(r_demo::median(&[]), None);
+/// ```
+pub fn median(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut sorted = readings.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+    }
+}
+```
+
+Notes: valid variants differ on the even-length convention (mean of the middle two is standard) and on whether to return `None` or panic for an empty slice (`None` matches `mean`). The doc test pins the odd, even, and empty cases. What is not valid: calling this a patch bump, removing an existing function in the same release without a major bump, or publishing without the dry run and the MSRV job. The deliverable is the plan and the doc-tested function.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] distinguish the three version numbers and the registry's permanence rules;
+- [ ] write publishable metadata with the required and recommended fields;
+- [ ] classify a change as a major, minor, or patch bump;
+- [ ] read the workflow and match each failure to its gate;
+- [ ] diagnose a rejected publish and name the dry run that catches it;
+- [ ] upgrade a build-and-test pipeline into gates plus an MSRV job;
+- [ ] design the package file list and state its trade-off; and
+- [ ] plan a release with the bump, the checklist, and a doc-tested addition.

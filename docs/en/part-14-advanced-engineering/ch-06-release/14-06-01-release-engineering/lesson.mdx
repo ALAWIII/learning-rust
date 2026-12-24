@@ -1,0 +1,503 @@
+---
+title: Release Engineering
+description: "Turn a capstone core into a publishable crate: the release manifest, the MSRV promise, an upgraded CI pipeline, cross-compilation as reference, and the permanent, yank-only world of crates.io."
+page_id: 14.06.01
+location: Part 14 · Advanced Engineering → 6 · Release
+tier: Advanced
+Prerequisites: "14.05.01 — Security"
+time: "~70 min lesson + ~90 min exercises"
+format: "Code and a release package — you build a publishable crate and read its CI and publishing reference tables"
+---
+
+# Release Engineering
+
+Everything so far has been about writing code that is correct, fast, tested, and safe. Release engineering is about making a *promise* to people you will never meet: that this version builds on the compiler you claim, that its API will not break under their feet, that its dependencies are auditable, and that the thing you upload is the thing you tested. The capstone already built a workspace with a CI workflow and a manifest; this page turns that core into a crate a stranger can depend on. The readings core returns as `r-demo`, its messages and arithmetic preserved byte-for-byte, now wearing the metadata, the MSRV promise, and the gates that publishing demands. The index lists no visual for this page, so the structure is carried by tables.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Distinguish the package version, the `rust-version` floor, and the toolchain pin, and say what each promises.
+2. Write a release-ready manifest with the metadata crates.io requires and the files a package should ship.
+3. Upgrade a build-and-test CI workflow into a gate pipeline with an MSRV job and a packaging dry run.
+4. Explain what cross-compilation needs beyond `--target`, and why build scripts stay on the host.
+5. Publish, dry-run, yank, and manage owners on crates.io, and explain why a publish is permanent.
+6. Classify a change as a major, minor, or patch bump, and run a release checklist.
+
+:::note What you will run
+
+Build the `r-demo` package printed in §§3–4 and run it with `cargo run` — the only command reminder on this page. Every file is printed inline. The CI workflow, the publishing commands, and the cross-compilation commands live in files and reference tables, never as steps. Nothing here asserts a timing or a size as a contract; the registry's current limits are labelled as its present policy. The carried messages and the canonical sum are contracts.
+
+:::
+
+## 1. Why release engineering is a discipline
+
+A library that works on your machine is not yet a library. The moment someone else depends on it, four promises become load-bearing:
+
+1. **It builds where they build.** Your code may use a feature their compiler does not have. The `rust-version` floor makes that promise explicit, and CI must verify it.
+2. **It does not break their code.** Semver is the contract; a careless minor release that removes a function is a major break wearing a minor number.
+3. **It is what you tested.** The uploaded package must contain the files the build needs and nothing that breaks it — not a missing module, not a stray asset that blows the size limit.
+4. **It is auditable.** The dependency graph you resolved is the one they get, and known vulnerabilities in it are your problem too.
+
+None of these is enforced by the compiler. They are enforced by a manifest, a workflow, a checklist, and the registry's own rules. This page assembles them. The through-line from the security page holds: a green pipeline checks *known* facts; it is a floor, not a guarantee.
+
+## 2. Mental model: three version numbers and the MSRV promise
+
+Three different numbers travel with a Rust package, and conflating them is the most common release mistake:
+
+| # | Number | Where | What it promises |
+| --- | --- | --- | --- |
+| 1 | Package version `0.1.0` | `version` in `Cargo.toml` | API compatibility under semver |
+| 2 | MSRV `1.100` | `rust-version` in `Cargo.toml` | the oldest compiler this crate builds on |
+| 3 | Toolchain pin `1.100.1` | `rust-toolchain.toml` | what this repository's developers and CI use locally |
+
+The package version faces *downstream users*; the MSRV faces *their compilers*; the pin faces *your own checkout*. They are independent: you can pin `1.100.1` for development while promising the crate builds on `1.100.0`.
+
+The `rust-version` field is a floor, not a ceiling. When someone compiles your crate on a toolchain older than the floor, Cargo reports a clear error naming the required version, rather than a confusing syntax or missing-API error; a user can opt into an unsupported build with `--ignore-rust-version`. The field also feeds tooling: `cargo add` picks the newest dependency version compatible with your floor, and the resolver can prefer compatible versions.
+
+That resolver behavior is the MSRV-aware resolution from the dependency pages. With the `fallback` policy, the resolver prefers dependency versions whose own `rust-version` is at most yours; if no version in the requirement is compatible, it picks one anyway rather than erroring. Edition 2024 defaults to resolver 3, which is the MSRV-aware resolver. So declaring a floor is not just documentation — it shapes which dependency versions get selected.
+
+Two policy facts to carry:
+
+1. **Raising the floor is a minor incompatibility.** The Cargo SemVer guide recommends treating an MSRV bump as a minor change, not a major one, because updating Rust is usually easy — but some large projects cannot update quickly, so the bump is still a real cost to them.
+2. **Choose a support window and write it down.** Common policies are "latest minus two releases" or "every release this calendar year, with a grace window." The point is that users can compare your policy with theirs and decide whether the trade-off is acceptable.
+
+## 3. The release-ready manifest
+
+The package is a single publishable crate: a library plus a thin binary. The root is not a virtual manifest this time — a published package is one package.
+
+`r-demo/` — file tree (not a file)
+
+```sh
+r-demo/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── README.md
+├── src/
+│   ├── lib.rs
+│   └── main.rs
+└── .github/
+    └── workflows/
+        └── ci.yml
+```
+
+`r-demo/Cargo.toml` — the release manifest
+
+```toml
+[package]
+name = "r-demo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A small readings toolkit: parse, total, mean, and summarize."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/your-name/r-demo"
+readme = "README.md"
+keywords = ["readings", "statistics"]
+categories = ["command-line-utilities"]
+include = ["/src", "/README.md"]
+
+[lints.rust]
+missing_docs = "deny"
+```
+
+`r-demo/rust-toolchain.toml` — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+`r-demo/README.md` — the readme
+
+```markdown
+# r-demo
+
+A small readings toolkit: parse, total, mean, and summarize.
+
+The library exposes `parse_reading`, `total`, `mean`, and `summary`.
+The binary prints the summary of a bundled sample. The arithmetic and
+the error messages are contracts, preserved from the capstone core.
+
+Licensed under MIT OR Apache-2.0.
+```
+
+Read the manifest decisions against the registry's rules:
+
+1. **Required for crates.io:** `description` and either `license` or `license-file`. The `version` field is required for publishing too. Without these, the upload is rejected.
+2. **Recommended discovery fields:** `repository`, `readme`, `keywords`, `categories`. `keywords` is capped at five, each at most 20 ASCII characters; `categories` is capped at five and must match the registry's category slugs exactly.
+3. **`homepage` and `documentation` are deliberately omitted.** `homepage` is only for a dedicated site other than the repository or docs; setting it redundantly is discouraged. With no `documentation` URL, crates.io links the docs.rs build automatically.
+4. **`include` ships only what the build needs.** `Cargo.toml` is always included, a minimized `Cargo.lock` is included automatically, and a `license-file` is always included if named. A real dual-licensed crate also ships its license texts; add them to `include`. Setting `include` overrides `exclude` and disables gitignore-based filtering.
+5. **`[lints.rust] missing_docs = "deny"`** turns a missing doc comment into a compile error, so the documentation gate is enforced by the build itself, not by a reviewer's memory. The `[lints]` table is the manifest-driven form of the lint levels from the style pages.
+6. **The `repository` URL is a placeholder** — replace it with your own. Never publish a manifest pointing at someone else's repository.
+
+The `publish` field, not set here, is the guard for private crates: `publish = false` prevents an accidental upload, and an array of registry names restricts where the crate may go.
+
+## 4. The package: library plus thin shell
+
+The library is the capstone's readings core, distilled to the four functions a stranger needs, each documented and each carrying a doc test. The messages are the carried contracts.
+
+`r-demo/src/lib.rs` — the readings library
+
+```rust
+//! A small readings toolkit: parse, total, mean, and summarize.
+//!
+//! ```
+//! let value = r_demo::parse_reading("21.5").unwrap();
+//! assert_eq!(value, 21.5);
+//! assert_eq!(r_demo::total(&[7.0, 21.5, -3.0]), 25.5);
+//! ```
+
+/// Parses one reading from text, ignoring surrounding whitespace.
+///
+/// # Errors
+///
+/// Returns `"empty input"` when the text is blank, and `"not a number"`
+/// when it does not parse as a float.
+///
+/// ```
+/// assert_eq!(r_demo::parse_reading(" 7.0 "), Ok(7.0));
+/// assert_eq!(r_demo::parse_reading(""), Err("empty input"));
+/// assert_eq!(r_demo::parse_reading("abc"), Err("not a number"));
+/// ```
+pub fn parse_reading(text: &str) -> Result<f64, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty input");
+    }
+    trimmed.parse::<f64>().map_err(|_| "not a number")
+}
+
+/// Totals a slice of readings; the empty slice totals `0.0`.
+///
+/// ```
+/// assert_eq!(r_demo::total(&[7.0, 21.5, -3.0]), 25.5);
+/// assert_eq!(r_demo::total(&[]), 0.0);
+/// ```
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+/// The arithmetic mean, or `None` for an empty slice.
+///
+/// ```
+/// assert_eq!(r_demo::mean(&[7.0, 21.5, -3.0]), Some(8.5));
+/// assert_eq!(r_demo::mean(&[]), None);
+/// ```
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    Some(total(readings) / readings.len() as f64)
+}
+
+/// Renders the deterministic one-line summary.
+///
+/// ```
+/// assert_eq!(
+///     r_demo::summary(&[7.0, 21.5, -3.0]),
+///     "count 3 total 25.5 mean 8.5"
+/// );
+/// ```
+pub fn summary(readings: &[f64]) -> String {
+    match mean(readings) {
+        Some(m) => format!("count {} total {} mean {m}", readings.len(), total(readings)),
+        None => format!("count {} total {} mean none", readings.len(), total(readings)),
+    }
+}
+```
+
+`r-demo/src/main.rs` — the thin shell
+
+```rust
+//! The thin shell: prints the summary of a bundled sample.
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{}", r_demo::summary(&readings));
+}
+```
+
+**Expected output — `cargo run` (the carried summary, byte-for-byte):**
+
+```text
+count 3 total 25.5 mean 8.5
+```
+
+The doc tests are the release's first consumer: each is compiled as an external crate seeing only the public API, exactly as a downstream user would. They run under the test gate in the workflow below, not as a step on this page. The `summary` rendering is the same one-line contract the snapshot suite guarded in the testing page — the running example upgraded, not replaced.
+
+## 5. The CI upgrade
+
+The capstone shipped one workflow and a gates table. The upgrade keeps those gates and adds three: an MSRV job, a documentation build, and a packaging dry run. The mapping:
+
+| # | Capstone 1 element | `r-demo` upgrade | What stays |
+| --- | --- | --- | --- |
+| 1 | Virtual-root workspace, two crates | One publishable package: library plus thin bin | The core's messages and arithmetic |
+| 2 | `rust-toolchain.toml` pinned `1.100.1` | The same pin for local work | The pin is not the MSRV |
+| 3 | `rust-version` in `workspace.package` | `rust-version = "1.100"` on the package | The MSRV promise |
+| 4 | One workflow, gates table | Gates job plus MSRV job plus packaging dry run | The fmt/clippy/test gates |
+| 5 | Additive `serde` feature | No optional deps in the distillation | Features stay additive when added |
+| 6 | Deny gate named, not enabled | Audit/deny/semver-checks named in the gates table | Policy is an explicit decision |
+
+One subtlety the upgrade must handle: the repository pins `1.100.1` through `rust-toolchain.toml`, and rustup honors that file over the default toolchain. A CI job that wants a *different* toolchain must override the pin. The rustup override mechanisms — shorthand, environment, directory, file — let an environment variable win over the file, so each job sets `RUSTUP_TOOLCHAIN` to the toolchain it means to test.
+
+`r-demo/.github/workflows/ci.yml` — the upgraded workflow
+
+```yaml
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo doc --no-deps
+      - run: cargo publish --dry-run --locked
+
+  msrv:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update 1.100.0
+      - run: cargo test --locked
+```
+
+The gates, and what each catches:
+
+| # | Gate | Where | Catches |
+| --- | --- | --- | --- |
+| 1 | `cargo fmt --check` | gates job | formatting drift |
+| 2 | `cargo clippy --all-targets -- -D warnings` | gates job | lint-level bugs and idiom breaks |
+| 3 | `cargo test --locked` | gates and MSRV jobs | regressions, doc tests, MSRV breaks |
+| 4 | `cargo doc --no-deps` | gates job | broken intra-doc links |
+| 5 | `cargo publish --dry-run --locked` | gates job | packaging errors before any upload |
+| 6 | `cargo audit` | named; enable with an install step | known advisories |
+| 7 | `cargo deny check` | named; needs a policy file | licenses, bans, sources |
+| 8 | `cargo semver-checks` | named; run before a release | accidental breaking changes |
+
+Two habits from the CI guide are worth adopting beyond this minimal pipeline. A scheduled or `continue-on-error` job that runs `cargo update` and rebuilds verifies the *latest* dependencies, catching breakage your committed lockfile hides. And because new toolchain versions can introduce new lints, a warnings-clean policy is a decision to maintain, not a one-time achievement — pin the toolchain and automate the bump, or accept occasional lint fixes.
+
+## 6. Cross-compilation
+
+Building for a target other than the host is a reference topic here; the commands are never steps. The mental model: the host runs the compiler and the build scripts; the target receives the produced code. Three things must line up.
+
+| # | Command or key | What it does |
+| --- | --- | --- |
+| 1 | `rustup target add <triple>` | install the target's standard library |
+| 2 | `cargo build --target <triple>` | build for that target |
+| 3 | `build.target` | the default target for build commands |
+| 4 | `target.<triple>.linker` | the linker passed to rustc for that target |
+| 5 | `target.<triple>.runner` | a wrapper to run the built executable, such as an emulator |
+| 6 | `rustc --print target-list` | list the supported targets |
+
+The facts that make cross-compilation more than a flag:
+
+1. **The target's std must be installed.** `rustup target add` fetches the precompiled standard library for the triple; without it the build cannot link `std`. A `no_std` target has no std to install — the core/alloc split from the systems pages is what makes code buildable there.
+2. **A foreign target needs a linker that speaks its format.** The config key `target.<triple>.linker` names it; Cargo passes it to rustc via `-C linker`. The host's default linker usually cannot produce another platform's binaries.
+3. **Build scripts and proc macros stay on the host.** When `--target` is set, flags and compilation for build scripts target the host, because the host must *run* them. This is the host/target split from the build-script page, now load-bearing.
+4. **Running the result needs a runner.** `cargo run --target` on a foreign triple invokes the configured runner — an emulator or a remote loader — because the host cannot execute the target's binaries directly.
+
+The `cross` tool automates the linker and sysroot setup inside containers; it is named here without a version claim. Custom targets and bootloaders stay closed; the specialization tracks own them.
+
+## 7. Publishing to crates.io
+
+Publishing is the moment the promise becomes permanent. The registry's rules shape everything around it.
+
+1. **A publish is permanent.** A version can never be overwritten and its code cannot be deleted. There is no limit on the number of versions, but each one is archived forever. This is why the dry run matters.
+2. **The dry run does the real work without uploading.** `cargo publish --dry-run` performs the verification checks, compresses the source into a `.crate` file, extracts it into a temporary directory, and verifies that it compiles — the first three steps of a real publish. `cargo package` is equivalent. The `.crate` lands in `target/package`; crates.io currently enforces a 10 MB limit on it, so inspect the file list with `cargo package --list` to be sure you did not package test data or assets the build does not need.
+3. **Authentication is a secret.** An account on crates.io yields an API token; `cargo login` stores it in `~/.cargo/credentials.toml`. The token is a secret: if it leaks, revoke it immediately. Yanking cannot un-leak a secret.
+4. **Names are first-come, first-served.** Once a crate name is taken it cannot be reused for a different crate.
+5. **Owners control publishing.** `cargo owner --add` invites a GitHub user or team; a named owner has full rights including managing other owners, while a team owner can publish and yank but not manage owners.
+
+**Command reference — not steps:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `cargo login` | store the API token |
+| 2 | `cargo package --list` | preview the files the package will ship |
+| 3 | `cargo publish --dry-run` | checks, package, verify-build; no upload |
+| 4 | `cargo publish` | upload; permanent |
+| 5 | `cargo yank --version 0.1.0` | stop new resolves from selecting this version |
+| 6 | `cargo yank --version 0.1.0 --undo` | reverse a yank |
+| 7 | `cargo owner --add github-handle` | add an owner |
+
+**Yanking is not deleting.** A yank removes the version from the index for *new* resolution: no new project or checkout without a lockfile will select it, but every existing `Cargo.lock` keeps working and the code stays downloadable. The registry is a permanent archive, and deletion would break that goal. So the correct response to a broken release is to publish a fixed, semver-compatible version *first*, then yank the broken one — dependents upgrade to the fix rather than hitting a resolution error. For a security vulnerability, filing a RustSec advisory is usually less disruptive than yanking. Yank only in exceptional circumstances: an accidental publish, an unintentional semver break, or a significantly broken crate.
+
+## 8. Semver enforcement and the release checklist
+
+Semver is the compatibility contract, and the Cargo SemVer guide enumerates what each kind of change means. The ones that surprise people:
+
+| # | Change | Bump |
+| --- | --- | --- |
+| 1 | Add a public function | minor |
+| 2 | Remove a public function | major |
+| 3 | Add an enum variant (no `#[non_exhaustive]`) | major |
+| 4 | Add `#[non_exhaustive]` to an existing enum | major |
+| 5 | Add a private field when one already exists | minor |
+| 6 | Tighten a generic bound | major |
+| 7 | Raise `rust-version` | minor (assumed) |
+| 8 | Add a Cargo feature | minor |
+
+Rows 3 and 4 are why the API-design pages pushed `#[non_exhaustive]` and sealed traits *at introduction*: adding them later is itself a break. Row 7 is the MSRV policy from §2. The guide also notes that making an `unsafe` function safe is minor, while the reverse is major, and that dropping `no_std` support for `std` is major.
+
+`cargo-semver-checks` turns this catalog into a gate: it compares the crate's public API against the previous release using rustdoc's JSON output and reports breaking changes as lints, even generating a witness of how downstream code would break. Run it before choosing a version number, not after. It is named here with the version verified at structure time; `cargo-release`, `cargo-smart-release`, and `release-plz` are the release-automation doors the Cargo guide names, without version claims.
+
+The release checklist, in order:
+
+1. Decide the bump from the diff, using the catalog and `cargo semver-checks`.
+2. Update `version`, write a changelog entry, and commit.
+3. Run the full gate pipeline, including the MSRV job and the packaging dry run.
+4. Tag the released commit.
+5. Publish.
+6. If a release turns out broken, publish a compatible fix first, then yank the broken version.
+
+Each released version should carry a changelog entry and a git tag pointing at the published commit — the two artifacts that let a user reconstruct what changed and from which source.
+
+## 9. Engineering notes
+
+1. **Three numbers, three audiences.** The package version faces downstream, the MSRV faces their compilers, the pin faces your checkout. Keep them distinct and test the MSRV deliberately.
+2. **The dry run is the gate, not a formality.** It compiles the packaged source in a clean directory — the closest thing to a stranger's build you can run before uploading.
+3. **Ship only what builds.** Use `include` to keep the package small and free of assets the build does not need; verify with `cargo package --list`.
+4. **Commit the lockfile for the binary, audit the graph.** `--locked` in CI builds the resolved graph you tested; the advisory and policy checks are the floor under it.
+5. **Yank with a fix already published.** A yank without a compatible replacement strands dependents; the archive is permanent, so plan the fix first.
+6. **Treat the support window as a promise.** Write down which Rust versions you support and when that changes; an MSRV bump is a minor incompatibility, not a patch.
+7. **A green pipeline is a floor.** It checks known facts — formatting, lints, tests, packaging, known advisories. Review, semver judgment, and monitoring remain yours.
+
+## 10. Common misconceptions
+
+:::warning A dry run publishes nothing, so it proves nothing
+
+It performs the verification checks, packages the source, and compiles it in a clean temporary directory — the first three steps of a real publish. It is the closest rehearsal of a stranger's build you can run before uploading.
+
+:::
+
+:::warning Yanking deletes a version
+
+It does not. The code stays downloadable and every existing lockfile keeps working; only new resolution avoids the version. The registry is a permanent archive. Publish a compatible fix before you yank.
+
+:::
+
+:::warning The toolchain pin is the MSRV
+
+Three different numbers: the package version promises API compatibility, `rust-version` promises the oldest compiler, and `rust-toolchain.toml` pins your own checkout. CI must override the pin to test the MSRV.
+
+:::
+
+:::warning Cross-compilation is just --target
+
+The target's std must be installed, a linker that speaks its format must be configured, and a runner is needed to execute the result. Build scripts and proc macros still compile for the host.
+
+:::
+
+:::warning CI green means the release is safe
+
+The gates check known facts: formatting, lints, tests, packaging, known advisories. Unknown vulnerabilities, semver judgment, and the support-window promise still need review. A green pipeline is a floor.
+
+:::
+
+:::warning An MSRV bump is a patch change
+
+Raising the floor can break users on older compilers. The Cargo guide treats it as a minor incompatibility; document a support window so users can compare it with their own policy.
+
+:::
+
+## 11. Summary
+
+1. Release engineering makes four promises to strangers: it builds on their compiler, does not break their code, is what you tested, and is auditable.
+2. Three version numbers travel with a package: the semver version, the `rust-version` floor, and the toolchain pin. They face different audiences and must be kept distinct.
+3. A release-ready manifest carries the metadata crates.io requires, ships only what builds, and enforces documentation through `[lints]`.
+4. The CI upgrade keeps the capstone's gates and adds an MSRV job, a documentation build, and a packaging dry run; each job overrides the pin to test its toolchain.
+5. Cross-compilation needs the target's std, a matching linker, and a runner; build scripts stay on the host.
+6. Publishing is permanent; the dry run rehearses it; yanking stops new resolution without deleting; publish a fix before yanking a broken release.
+7. Semver is a catalog of what breaks; `cargo semver-checks` enforces it; a release carries a changelog entry and a git tag.
+
+### Self-check
+
+1. What do the package version, `rust-version`, and the toolchain pin each promise, and to whom?
+
+:::details Solution
+
+1. The package version promises API compatibility under semver, to downstream users.
+2. `rust-version` promises the oldest compiler the crate builds on, to their compilers.
+3. The pin states what your own checkout and CI use locally; it faces you, not them.
+
+:::
+
+2. What does `cargo publish --dry-run` verify, and what can it not verify?
+
+:::details Solution
+
+1. It runs the checks, packages the source, and compiles it in a clean temporary directory — the first three publish steps.
+2. It catches packaging errors, missing files, and build breaks in the packaged source.
+3. It cannot verify the registry's server-side checks, name availability, or that the API is semver-correct; those need the upload and `cargo semver-checks`.
+
+:::
+
+3. Why is a publish permanent, and what does yanking do instead of deleting?
+
+:::details Solution
+
+1. The registry is a permanent archive; a version cannot be overwritten or deleted, so dependents' lockfiles never break.
+2. A yank removes the version from new resolution only; existing lockfiles keep working and the code stays downloadable.
+3. Publish a compatible fix first, then yank the broken version, so dependents upgrade rather than fail to resolve.
+
+:::
+
+4. What does the MSRV CI job catch that the stable job cannot?
+
+:::details Solution
+
+1. It builds and tests on the declared floor, catching use of features newer than the MSRV.
+2. The stable job passes on the newest compiler even when the code silently requires it.
+3. It must override the repository's pin, because rustup honors the pin file over the default toolchain.
+
+:::
+
+5. Name two things cross-compilation needs beyond `--target`, and where build scripts compile.
+
+:::details Solution
+
+1. The target's standard library installed via `rustup target add`, and a linker configured for the target's format.
+2. A runner to execute the foreign binary, since the host cannot run it directly.
+3. Build scripts and proc macros compile for the host, because the host must run them.
+
+:::
+
+6. Why does resolver 3 matter for an MSRV promise?
+
+:::details Solution
+
+1. It is MSRV-aware: with the fallback policy it prefers dependency versions whose own `rust-version` is at most yours.
+2. That keeps the resolved graph buildable on your declared floor, not just on your current compiler.
+3. If no compatible version exists in the requirement it picks one anyway, so the floor still needs a CI job to verify it.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Cargo Book: Publishing on crates.io](https://doc.rust-lang.org/cargo/reference/publishing.html) — permanence, required metadata, the dry run, the size limit, yanking and owners, behind §§3, 7 and 8.
+2. [Cargo Book: The Manifest Format](https://doc.rust-lang.org/cargo/reference/manifest.html) — the metadata fields, `include`/`exclude`, `publish`, and `[lints]`, behind §3.
+3. [Cargo Book: Rust Version](https://doc.rust-lang.org/cargo/reference/rust-version.html) — the MSRV promise, the older-toolchain error, and the minor-bump policy, behind §2.
+4. [Cargo Book: Continuous Integration](https://doc.rust-lang.org/cargo/guide/continuous-integration.html) — the GitHub Actions shape, the MSRV and latest-deps jobs, behind §5.
+5. [Cargo Book: SemVer Compatibility](https://doc.rust-lang.org/cargo/reference/semver.html) — the catalog of breaking and compatible changes, behind §8.
+6. [Cargo Book: Configuration](https://doc.rust-lang.org/cargo/reference/config.html) — `build.target` and the per-target linker and runner, behind §6.
