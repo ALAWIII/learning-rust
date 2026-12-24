@@ -1,0 +1,353 @@
+---
+title: Processes, Threads, OS Boundary
+description: The process as a resource container, threads as its execution units, the user/kernel boundary and syscalls, and scheduling and preemption — the machine under the concurrency you already know.
+page_id: A.03.01
+location: Appendix A · How Computers Run Rust → 3 · Processes, Threads, OS Boundary
+tier: Core
+Prerequisites: A.02.01 — Memory and Addresses
+time: "~40 min lesson + ~40 min exercises"
+format: Code, traces, and one OS-boundary diagram — you inspect the process and thread model
+---
+
+# Processes, Threads, OS Boundary
+
+The memory page showed where a value's bytes sit. This page shows who is running, and what the operating system does underneath. You have already used the pieces: the threads page spawned native threads and joined them, the why-async page contrasted OS preemption with cooperative yielding, the files-and-I/O page read through an OS handle, and the `no_std` page stripped the OS away. Each of those leans on a machine model this page makes explicit.
+
+The habit from the earlier pages carries over: sort **guarantees** from **observations**, and now add a third category — **OS behavior**. That safe Rust prevents data races is a language guarantee. That `join` carries a happens-before edge is a library contract. That a process owns an address space and the scheduler may preempt a thread is how the operating system works, not something Rust promises. And a process id, a thread id, or the amount of parallelism available are observations about one machine on one run — never values to assert. This page asserts no timing, no syscall cost, and no id.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a process is and what a thread is, and what they share versus own.
+2. Describe the user/kernel boundary and what a syscall does, without quoting a cost.
+3. Explain scheduling and preemption, and contrast them with cooperative async yielding.
+4. State what the OS provides that `std` assumes and `core` does not.
+5. Predict a scheduling-invariant result and say which values are observations.
+6. Choose a worker count from available parallelism as a hint, never a hardcoded constant.
+
+:::note What you will run
+
+Every program here is complete and std-only. Type it into your own project and run it with `cargo run` — the only command reminder on this page. Programs that print a process id, a thread id, or an amount of parallelism flag it as an observation; check the guaranteed relationships exactly and treat the numeric ids and counts as things to read off your own machine. Nothing here uses `unsafe`, spins without a bound, or waits without a guarantee of termination.
+
+:::
+
+## 1. Why the OS shows through
+
+You have written concurrent and asynchronous Rust without once naming a syscall. The language and the standard library keep the operating system out of your way: `thread::spawn` creates a thread, a `File` reads bytes, an async runtime waits for readiness. But the OS is still there, and a few moments make it visible:
+
+- Two threads see the same `Arc` counter, yet a child process does not — you want to know what a process boundary actually separates.
+- A thread can be paused mid-instruction by the scheduler, while an async task only yields at an `.await` — you want to know who does the pausing.
+- `available_parallelism()` returns a different number on a laptop and a container — you want to know why you must never hardcode a core count.
+- A `no_std` program has no threads or files at all — you want to know what `std` was assuming.
+
+Each is an OS fact, not a Rust quirk. The specialization tracks, to be written — networking, embedded boards, an OS of your own — make these facts concrete, but you do not need them here. The machine you already have is enough.
+
+## 2. Mental model: a process owns resources, threads execute
+
+A **process** is a running instance of a program: it owns an address space (the memory map from the previous page) and a set of OS resources — open files, handles, a process id. A **thread** is a unit of execution inside a process: it owns a stack and registers, but shares the process's address space and resources with its sibling threads.
+
+```mermaid
+flowchart TB
+    subgraph USER["User space"]
+        subgraph PROC["One process: one shared address space"]
+            THA["thread A: own stack and registers"]
+            THB["thread B: own stack and registers"]
+            SHARED["shared code, heap, and statics"]
+        end
+    end
+    subgraph KERN["Kernel space"]
+        SCHED["scheduler"]
+        VMEM["virtual memory"]
+        DEV["files and devices"]
+    end
+    THA -->|"syscall: trap into the kernel"| SCHED
+    THB -->|"syscall: trap into the kernel"| DEV
+    SCHED -->|"dispatch"| THA
+    SCHED -->|"dispatch"| THB
+```
+
+The diagram is a conceptual map; the exact boundary mechanism and the set of services are OS-dependent. What it shows that matters: threads in one process share the address space, each has its own stack, and reaching an OS service means crossing from user space into the kernel.
+
+The split explains the concurrency you already know. Threads share memory, so they can share an `Arc` and need synchronization — the data-race-freedom guarantee is about this shared address space. A child process has a *separate* address space, so it cannot see the parent's heap at all; sharing across processes goes through OS channels, not shared references. And an async task is not a thread: it is a value scheduled by a library on top of a few OS threads, which is why the why-async page called async different, not better.
+
+## 3. The process: an address space plus resources
+
+A process is the unit the OS gives resources to. It has an identifier — `std::process::id()` returns the OS-assigned process id, a `u32` — and its own address space. Spawning a child process creates a *new* address space; the child is a separate process, not a thread of the parent.
+
+Program A spawns a child by re-running the current executable with an argument, and checks two guaranteed relationships:
+
+`src/main.rs` — Program A
+
+```rust
+use std::env;
+use std::process::Command;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() > 1 && args[1] == "child" {
+        println!("{}", std::process::id());
+        return;
+    }
+    let parent = std::process::id();
+    let exe = env::current_exe().expect("current exe");
+    let output = Command::new(exe).arg("child").output().expect("spawn child");
+    let child_pid: u32 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .expect("child pid");
+    println!("child succeeded: {}", output.status.success());
+    println!("child is a different process: {}", child_pid != parent);
+}
+```
+
+Expected output — both lines are guaranteed relationships:
+
+```text
+child succeeded: true
+child is a different process: true
+```
+
+The child prints its own process id; the parent captures it and compares. The id *values* are observations — different on every run — but the relationships are guaranteed: the child is a distinct process (a distinct id while the parent lives), and it exited successfully. `Command` is the std door to the OS's process-creation service; `output()` spawns the child and waits for it to finish. The child got its own address space: nothing the parent put on its heap is visible to the child, which is why the only thing the child sends back is a pid through a pipe.
+
+:::important A process boundary is an address-space boundary
+
+Threads share the heap; processes do not. A reference into the parent's heap is meaningless in the child — the child has its own map. Cross-process sharing goes through OS mechanisms (pipes, files, shared-memory regions the OS sets up), never through a plain Rust reference. This is why the ownership rules stop at the process edge.
+
+:::
+
+## 4. Threads: execution units sharing the process
+
+Threads are the execution units inside a process. The std docs state the model plainly: an executing Rust program is a collection of native OS threads, each with its own stack and local state. Because they share the address space, threads can borrow the same data — and the borrow checker plus `Send`/`Sync` keep that sharing race-free.
+
+Program B fans a sum out over scoped threads that borrow one stack array, then merges:
+
+`src/main.rs` — Program B
+
+```rust
+use std::thread;
+
+fn main() {
+    let data = [7.0f64, 21.5, -3.0, 12.0];
+    let total = thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in data.chunks(2) {
+            handles.push(s.spawn(move || {
+                let mut sum = 0.0;
+                for &v in chunk {
+                    sum += v;
+                }
+                sum
+            }));
+        }
+        let mut total = 0.0;
+        for h in handles {
+            total += h.join().expect("worker failed");
+        }
+        total
+    });
+    println!("total {total}");
+}
+```
+
+Expected output — guaranteed, because the sum is over exactly-representable values:
+
+```text
+total 37.5
+```
+
+The scoped threads borrow `data`, a local on the parent's stack. That is only possible because threads share the process's address space — a child process could not borrow this array. The scope joins every thread before returning, so the borrows stay valid. Each worker sums its chunk (`28.5` and `9.0`); the merge adds them to `37.5`.
+
+Two things are guaranteed and one is not. Guaranteed: the total is `37.5` under *every* schedule, because addition of these dyadic values gives the same result regardless of which worker finishes first; and `join` carries a happens-before edge, so the merged reads see the workers' writes. Not guaranteed: the order the workers run in, or which core each uses. The program asserts only the invariant total — never an interleaving or a timing, the rule the concurrency pages drilled.
+
+## 5. The user/kernel boundary and syscalls
+
+The OS kernel runs in a privileged mode; your program runs in user mode. A **syscall** is a controlled trap from user mode into the kernel to request a service — read a file, allocate memory, create a thread, wait for I/O. The boundary is the horizontal line in the diagram: above it, your code and the standard library; below it, the kernel's scheduler, virtual memory, and device drivers.
+
+Three facts about the boundary, stated as concepts, never as numbers:
+
+1. **Crossing costs more than a function call.** A syscall switches mode, runs kernel code, and returns. It is deliberately more expensive than an ordinary call — but the exact cost is OS- and machine-dependent, and this page asserts no figure for it.
+2. **Most of what `std` does crosses the boundary.** Reading a file, spawning a thread, allocating a large block, getting the time — each reaches an OS service. The files-and-I/O page's `Read`/`Write` and the threads page's `spawn` are user-space doors onto kernel services.
+3. **Some things never cross.** Pure computation on values already in your address space needs no syscall. That is why the pure-core habit from the mini-projects matters: a core that computes without I/O stays in user space and is testable without an OS.
+
+:::note No syscall transcript here
+
+This page does not print a syscall trace or quote a syscall's duration. Tools that trace syscalls exist, but their output is an observation about one OS on one run, and the cost is never a contract. The concept — a mode crossing into the kernel — is what you need; the numbers are not portable.
+
+:::
+
+## 6. Scheduling and preemption
+
+The kernel's **scheduler** decides which thread runs on which core and for how long. On a preemptive OS, the scheduler may pause a running thread at essentially any point — a **context switch** saves the paused thread's registers and loads another's. Each thread gets a **time slice**; when it expires, the scheduler may switch. This is the OS behavior the why-async page contrasted with cooperative scheduling.
+
+The contrast is the key idea:
+
+| # | Model | Who switches | When |
+| --- | --- | --- | --- |
+| 1 | OS thread | kernel scheduler | preemptively, at any point |
+| 2 | async task | library executor | cooperatively, only at an `.await` |
+
+A thread can be paused mid-stretch; an async task runs until it yields. That is why a blocking call inside async stalls the whole worker — the task never yields, so the executor cannot switch — while a blocked OS thread just lets the scheduler run another thread.
+
+The OS also reports how much parallelism is available. Program C reads it, along with the process and thread ids, as observations:
+
+`src/main.rs` — Program C
+
+```rust
+fn main() {
+    let parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    println!("available parallelism (observation): {parallelism}");
+    println!("process id (observation): {}", std::process::id());
+    println!("current thread id (observation): {:?}", std::thread::current().id());
+}
+```
+
+What to observe — the values differ per machine and per run; none is a constant to assert:
+
+1. The parallelism is at least 1 (the return type is a non-zero count), but its value is an *estimate*. The std docs are explicit: it is recomputed on every call, may diverge from the CPU count under a VM, container, or affinity limit, and should be treated as a simplified approximation.
+2. The process id and thread id are OS-assigned identifiers, different on every run.
+
+`std::thread::yield_now` is the user-space hint that cooperatively gives up a time slice to the OS scheduler — the std docs name the scheduler and the time slice directly. Use available parallelism as a *hint* for sizing a worker crew, never a hardcoded core count; the concurrency pages' fixed small crews were a teaching choice, not a claim about the machine.
+
+## 7. What the OS provides that std assumes and core does not
+
+The `no_std` page split the standard library into layers. Here is the OS reason for that split:
+
+| Layer | Assumes an OS? | Provides |
+| --- | --- | --- |
+| `core` | no | ownership, generics, iterators, `Option`/`Result`, atomics, `fmt` |
+| `alloc` | no OS, but needs an allocator | `Box`, `Vec`, `String` on a supplied global allocator |
+| `std` | yes | threads, files, process control, a clock, networking, the default allocator |
+
+`core` is platform-free: it assumes no OS, no heap, no threads. `alloc` adds the heap but still needs you to supply an allocator. `std` re-exports both and adds the OS services — it assumes a kernel underneath providing threads, files, a clock, and process control. That is why a `no_std` program has no `thread::spawn` or `File`: those services do not exist on a freestanding target.
+
+The Reference's runtime attributes are the hooks a program uses to supply what `std` would otherwise provide. The `global_allocator` attribute installs the allocator (once per crate graph); on a freestanding target you also supply a `panic_handler`, the `fn(&PanicInfo) -> !` that defines what a panic does. `std` supplies defaults for these; `no_std` makes you write them. The machine fact underneath: `std` is a library built on OS services, and removing it removes the assumption that those services exist.
+
+## 8. Guarantees versus observations
+
+The page's three-way split, in one place you can audit:
+
+| # | Fact | Status |
+| --- | --- | --- |
+| 1 | Safe Rust prevents data races | Language guarantee |
+| 2 | `join` carries a happens-before edge | Library contract (std) |
+| 3 | Main-thread return shuts the process down | Library/OS behavior (std) |
+| 4 | Threads share the address space; each owns a stack | OS behavior |
+| 5 | The scheduler may preempt a thread | OS behavior |
+| 6 | A child process has a distinct id and address space | OS behavior |
+| 7 | A process id, thread id, or parallelism value | Observation |
+| 8 | A syscall's cost, a time slice's length, a stack size | Observation — never assert |
+
+The invariant total in Program B is a guarantee-derived relationship; the parallelism in Program C is an observation. Keeping these apart is what lets concurrent code be both correct and portable.
+
+## 9. Engineering notes
+
+A few habits keep OS facts from turning into bugs:
+
+1. **Size crews from available parallelism, as a hint.** Read `available_parallelism()` to choose a worker count, but treat it as an estimate that may change; never hardcode a core count. For tiny work, a fixed small crew is fine — measure before scaling.
+2. **Assert invariants, not interleavings or timings.** A concurrent test may assert a total, a count, or membership — facts true under every schedule. It may not assert which thread ran first or how long something took.
+3. **Keep blocking work off async workers.** An OS thread blocked is the scheduler's problem; an async task blocked stalls the executor. Put CPU-bound or blocking work on a thread pool, the blocking-boundary rule from the async pages.
+4. **Remember the process boundary.** Sharing across threads is a reference and a lock; sharing across processes is an OS channel. Do not expect a child to see the parent's heap.
+5. **Know what `std` assumes.** If you target `no_std`, the OS services are gone; supply the allocator and panic handler yourself, and keep the computing core in `core`.
+6. **Never assert an id or a stack size.** Process ids, thread ids, and the default stack size are observations; the main thread's stack size is not even set by Rust.
+
+## 10. Common misconceptions
+
+:::warning A thread is a lightweight process
+
+A thread is an execution unit *inside* a process, sharing its address space. A process owns the address space and resources; a child process gets a new one. Threads share the heap; processes do not. "Lightweight process" blurs the boundary that matters.
+
+:::
+
+:::warning available_parallelism is the number of cores
+
+It is an estimate of the parallelism a program should use, recomputed on every call, and it may diverge from the CPU count under a VM, container, or affinity limit. Treat it as a hint, never a constant to assert or hardcode.
+
+:::
+
+:::warning A syscall is just a function call
+
+A syscall traps from user mode into the kernel, switches mode, and runs kernel code. It is deliberately more expensive than an ordinary call. The exact cost is OS- and machine-dependent — a concept, not a number you can rely on.
+
+:::
+
+:::warning An async task is preempted like a thread
+
+An OS thread may be paused by the scheduler at any point; an async task yields to its executor only at an `.await`. That is why a blocking call inside async stalls the worker, while a blocked thread just lets the scheduler run another.
+
+:::
+
+:::warning A process id is stable across runs
+
+The OS assigns a fresh process id each run; it is an observation, never a value to assert. The same holds for thread ids and the amount of available parallelism.
+
+:::
+
+:::warning std works without an OS
+
+`std` assumes OS services — threads, files, a clock, process control. On a freestanding target those do not exist; that is what `no_std` is for, supplying the allocator and panic handler yourself and keeping the core in `core`.
+
+:::
+
+## 11. Summary
+
+A process owns an address space and OS resources; a thread is an execution unit inside it, owning a stack and registers but sharing the address space. Threads share memory and need synchronization; a child process has a separate address space and shares nothing by reference. Crossing into the kernel is a syscall — a mode trap whose cost is a concept, never a portable number. The kernel scheduler preemptively dispatches threads in time slices, unlike an async executor that switches only at an `.await`. `std` assumes these OS services; `core` assumes none, and `alloc` needs only an allocator. Process ids, thread ids, and available parallelism are observations; the invariant total of a fan-out and the happens-before edge of `join` are guarantees. Size crews from available parallelism as a hint, assert invariants not interleavings, and keep the process boundary in mind.
+
+### Self-check
+
+What does a process own that a thread does not?
+
+:::details Solution
+
+A process owns an address space and a set of OS resources (open files, handles, a process id). A thread owns only a stack and registers; it shares the process's address space and resources with its siblings. That is why threads can share an `Arc` but a child process cannot see the parent's heap.
+
+:::
+
+What is a syscall, and why is it more than a function call?
+
+:::details Solution
+
+A syscall is a controlled trap from user mode into the kernel to request an OS service (read a file, create a thread, allocate memory). It switches mode and runs kernel code, so it costs more than an ordinary call. The exact cost is OS- and machine-dependent — never a portable number.
+
+:::
+
+How does OS thread scheduling differ from async task scheduling?
+
+:::details Solution
+
+The kernel scheduler may preempt an OS thread at essentially any point (a context switch), giving each a time slice. An async task yields to its library executor only at an `.await`. So a blocked thread lets the scheduler run another, while a blocking call inside async stalls the whole worker.
+
+:::
+
+Why must you never hardcode a core count?
+
+:::details Solution
+
+`available_parallelism()` returns an estimate that is recomputed on every call and may diverge from the CPU count under a VM, container, or affinity limit. The machine's available parallelism is an observation, not a constant. Use it as a hint for sizing a crew, and assert invariants rather than a specific count.
+
+:::
+
+What does `std` assume that `core` does not?
+
+:::details Solution
+
+`std` assumes an OS providing threads, files, a clock, process control, and a default allocator. `core` is platform-free and assumes none of that; `alloc` adds the heap but needs a supplied allocator. A `no_std` program supplies the allocator and panic handler itself.
+
+:::
+
+Why is the fan-out total guaranteed while the worker order is not?
+
+:::details Solution
+
+The total is a sum of exactly-representable values, so it is the same under every schedule — an invariant. The order workers run in, and which core each uses, depends on the scheduler and is an observation. `join` carries happens-before, so the merge sees the workers' writes regardless of order.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: runtime](https://doc.rust-lang.org/reference/runtime.html) — the runtime attributes, including `global_allocator` (once per crate graph) and `windows_subsystem`.
+- [std: thread](https://doc.rust-lang.org/std/thread/index.html) — the native-thread model, `spawn`/`join`, scoped threads, `yield_now`, and the main-thread shutdown behavior.
+- [std: process](https://doc.rust-lang.org/std/process/index.html) — `Command` for spawning children, the process id, and `exit`/`abort`.
+- [std: thread::available_parallelism](https://doc.rust-lang.org/std/thread/fn.available_parallelism.html) — the estimate's limitations and why it is an observation, not a constant.

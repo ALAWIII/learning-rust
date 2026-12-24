@@ -1,0 +1,267 @@
+---
+title: "Exercises: Processes, Threads, OS Boundary"
+description: Four exercises on guarantees versus observations and OS behavior, predicting a scheduling-invariant total, diagnosing hardcoded-machine assumptions, and a bounded worker crew.
+page_id: A.03.01 · exercises
+location: Appendix A · How Computers Run Rust → 3 · Processes, Threads, OS Boundary
+tier: Core
+Prerequisites: A.03.01 lesson — Processes, Threads, OS Boundary
+time: "~40 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Processes, Threads, OS Boundary
+
+Four problems, rising difficulty: sorting guarantees from observations and OS behavior → predicting a scheduling-invariant total → diagnosing hardcoded-machine assumptions → building a bounded worker crew.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an observation, the exercise says so — check the guaranteed parts exactly. Every program is std-only and self-contained; none uses `unsafe` or waits without a guarantee of termination.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee, observation, or OS behavior (comprehension)
+
+For each statement, classify it as a language/library guarantee, an observation, or OS behavior, and say whether it is safe to assert in a portable test.
+
+| # | Statement |
+| --- | --- |
+| 1 | Safe Rust prevents data races |
+| 2 | `available_parallelism()` returns 8 on this machine |
+| 3 | Threads in one process share the address space |
+| 4 | `join` carries a happens-before edge |
+| 5 | This process's id is 1234 |
+| 6 | The scheduler may preempt a running thread |
+
+:::details Hint
+
+Two are guarantees you can rely on, two are observations you must not assert, and two are OS behavior you can describe but not turn into a portable numeric assertion.
+
+:::
+
+:::details Solution
+
+1. Language guarantee — safe to rely on. Ownership plus `Send`/`Sync` make unsynchronized concurrent access unrepresentable.
+2. Observation — not safe to assert. The value is an estimate, recomputed per call, and varies by machine and run.
+3. OS behavior — true of the process model, safe to describe. Threads share the address space; each owns a stack.
+4. Library contract (std) — safe to rely on. `join` gives a happens-before edge, so the joined reads see the thread's writes.
+5. Observation — not safe to assert. The OS assigns a fresh id each run.
+6. OS behavior — true of a preemptive OS, safe to describe. The scheduler may pause a thread at essentially any point.
+
+Why it matters: the diagnoses below rest on knowing which facts you may assert and which you may only observe or describe.
+
+:::
+
+## Exercise 2 ★★ — Predict the invariant total (prediction)
+
+Predict the output of this program, then say which values are guaranteed and which are observations, and why the total does not depend on the schedule.
+
+`src/main.rs`
+
+```rust
+use std::thread;
+
+fn main() {
+    let data = [7.0f64, 21.5, -3.0, 12.0];
+    let total = thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in data.chunks(2) {
+            handles.push(s.spawn(move || {
+                let mut sum = 0.0;
+                for &v in chunk {
+                    sum += v;
+                }
+                sum
+            }));
+        }
+        let mut total = 0.0;
+        for h in handles {
+            total += h.join().expect("worker failed");
+        }
+        total
+    });
+    println!("total {total}");
+}
+```
+
+:::details Hint
+
+The chunks are `[7.0, 21.5]` and `[-3.0, 12.0]`. Sum each, then add. All four values are dyadic, so the additions are exact.
+
+:::
+
+:::details Solution
+
+Reasoning: the first chunk sums to `28.5`, the second to `9.0`; the merge adds them to `37.5`. Because every value is exactly representable and the additions are exact, the total is the same no matter which worker finishes first.
+
+Expected output — guaranteed:
+
+```text
+total 37.5
+```
+
+Guaranteed: the total `37.5`, and that the merge sees the workers' writes (`join` carries happens-before). Observations: the order the workers run in, which core each uses, and how long each takes. The program asserts only the invariant total — never an interleaving or a timing. The scoped threads borrow `data` from the parent's stack, which is possible only because threads share the process's address space.
+
+:::
+
+## Exercise 3 ★★★ — The hardcoded machine (diagnosis)
+
+This program compiles and runs, but three of its assertions are wrong in principle — they assert observations as if they were guarantees. Identify each, explain why it is wrong, and give a repaired program that asserts only what is guaranteed.
+
+`src/main.rs`
+
+```rust
+use std::time::Instant;
+
+fn main() {
+    let cores = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(cores, 8);
+    assert_eq!(std::process::id(), 1234);
+    let start = Instant::now();
+    let mut sum = 0u64;
+    for i in 1..=1000 {
+        sum += i;
+    }
+    assert!(start.elapsed().as_millis() < 1);
+    println!("sum {sum}");
+}
+```
+
+:::details Hint
+
+Ask of each assertion: is this value fixed by a guarantee, or does it depend on the machine, the run, or the schedule? Only one number here is a guarantee.
+
+:::
+
+:::details Solution
+
+Reasoning: three assertions treat observations as guarantees.
+
+1. `assert_eq!(cores, 8)` — available parallelism is an estimate that varies by machine, container, and run, and is recomputed per call. Asserting 8 is wrong.
+2. `assert_eq!(std::process::id(), 1234)` — the OS assigns a fresh process id each run. Asserting a fixed id is wrong.
+3. `assert!(start.elapsed().as_millis() < 1)` — elapsed time depends on the machine and schedule; no timing is a contract. Asserting a duration is wrong.
+
+The only guaranteed number is `sum`, which is `1 + 2 + … + 1000 = 500500`.
+
+Repaired program — assert the guaranteed sum and the guaranteed lower bound on parallelism; report the rest as observations:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    assert!(cores >= 1);
+    let mut sum = 0u64;
+    for i in 1..=1000 {
+        sum += i;
+    }
+    assert_eq!(sum, 500500);
+    println!("sum {sum}");
+    println!("available parallelism (observation): {cores}");
+    println!("process id (observation): {}", std::process::id());
+}
+```
+
+Expected output — the `sum` line is guaranteed; the other two are observations:
+
+```text
+sum 500500
+available parallelism (observation): <your machine's estimate>
+process id (observation): <your run's id>
+```
+
+Notes: `cores >= 1` is guaranteed because the return type is a non-zero count. The parallelism and id values are observations — read them off your run, do not assert them. The repair keeps the one real invariant (`sum`) and drops the three observation-as-guarantee assertions.
+
+:::
+
+## Exercise 4 ★★★★ — A bounded worker crew (integrated, open-ended)
+
+Implement `fn parallel_total(data: &[f64], crew: usize) -> f64` that splits `data` into at most `crew` chunks, sums each on a scoped thread, and merges. Requirements: handle empty data and `crew == 0` without panicking; use scoped threads so the chunks can borrow `data`; assert only the invariant total. Acceptance — this program:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let data = [7.0f64, 21.5, -3.0, 12.0];
+    println!("total {}", parallel_total(&data, 2));
+    println!("empty {}", parallel_total(&[], 2));
+}
+```
+
+prints exactly:
+
+```text
+total 37.5
+empty 0
+```
+
+Decide how to choose the chunk size, justify it, and name one design trade-off. Several designs are valid.
+
+:::details Hint
+
+Ceiling-divide the length by the crew to get a chunk size of at least 1; `data.chunks(chunk_size)` then yields at most `crew` chunks. Guard the empty and zero-crew cases first.
+
+:::
+
+:::details Solution
+
+Reasoning: the chunk size is `ceil(len / crew)`, so the number of chunks is at most `crew`. Guard empty data and `crew == 0` by falling back to a plain sum. Scoped threads borrow the chunks; the scope joins them all before returning, so the borrows stay valid and the merge sees every worker's writes.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use std::thread;
+
+fn parallel_total(data: &[f64], crew: usize) -> f64 {
+    if data.is_empty() || crew == 0 {
+        return data.iter().sum();
+    }
+    let chunk_size = (data.len() + crew - 1) / crew;
+    thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in data.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                let mut sum = 0.0;
+                for &v in chunk {
+                    sum += v;
+                }
+                sum
+            }));
+        }
+        let mut total = 0.0;
+        for h in handles {
+            total += h.join().expect("worker failed");
+        }
+        total
+    })
+}
+
+fn main() {
+    let data = [7.0f64, 21.5, -3.0, 12.0];
+    println!("total {}", parallel_total(&data, 2));
+    println!("empty {}", parallel_total(&[], 2));
+}
+```
+
+Notes:
+
+1. The chunk size `(len + crew - 1) / crew` is ceiling division; the idiomatic spelling is `data.len().div_ceil(crew)`. It is at least 1 whenever `len >= 1` and `crew >= 1`, so `chunks` never gets a zero size. For `len 4, crew 2` the size is 2, giving two chunks summing to `28.5` and `9.0`, total `37.5`.
+2. The total is scheduling-invariant: it is a sum of exactly-representable values, so it is the same under every schedule. The crew size is a hint, not a guarantee of how many threads run — the scheduler decides. A caller could pass `available_parallelism()` as the crew, treating it as the observation it is.
+3. Valid variants: an `Arc`-based crew instead of scoped threads (needed if the data must outlive the scope); a work-stealing pool for uneven chunks; returning the partials instead of the sum. What is not valid: asserting a worker order or a timing, or hardcoding a core count. The empty and zero-crew guards keep the function total and panic-free.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate language/library guarantees from observations and OS behavior;
+- [ ] explain what a process owns versus what a thread owns, and what they share;
+- [ ] predict a scheduling-invariant total and say why it does not depend on the schedule;
+- [ ] diagnose assertions that treat an id, a parallelism count, or a timing as a guarantee;
+- [ ] build a bounded scoped-thread crew that asserts only the invariant total.
