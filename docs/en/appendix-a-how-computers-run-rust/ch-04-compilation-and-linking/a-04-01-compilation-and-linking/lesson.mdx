@@ -1,0 +1,354 @@
+---
+title: Compilation and Linking
+description: Translation units and crates, object files and symbol tables, what the linker resolves and what it never checks, static versus dynamic linking, and where monomorphized code and LTO fit — the machine under the build you already run.
+page_id: A.04.01
+location: Appendix A · How Computers Run Rust → 4 · Compilation and Linking
+tier: Core
+Prerequisites: A.03.01 — Processes, Threads, OS Boundary
+time: "~40 min lesson + ~40 min exercises"
+format: Code, tables, and one link-pipeline diagram — you inspect how a build becomes an executable
+---
+
+# Compilation and Linking
+
+The compiler-pipeline page walked source down through the intermediate representations to machine code. This page picks up where that one stopped: how separately compiled pieces become one runnable artifact. You have been relying on this every time you ran `cargo build` — the toolchain page named the linker, the packages page named crates and workspaces, the FFI page named symbols and ABIs, and the compiler-pipeline page named monomorphization. This page makes the joining step explicit.
+
+The habit from the earlier pages carries over, with a new column. Sort **language guarantees** from **linker behavior** from **implementation details**. That a generic is checked once against its own signature is a language guarantee. That the linker resolves names and never checks types is how linkers work. That a symbol is mangled a particular way, or that a crate is split into sixteen codegen units, is an implementation detail. This page asserts no mangled name, no object-file layout, and no timing; it shows what the linker does and does not do.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a translation unit is and how a crate maps to one.
+2. Describe an object file's contents: code, data, a symbol table, and relocations.
+3. State what the linker resolves and what it never checks.
+4. Explain where monomorphized code is generated and how static and dynamic dispatch differ at link time.
+5. Distinguish static from dynamic linking and name the crate types that produce each.
+6. Say where LTO and codegen units fit, and which build knobs are observations rather than guarantees.
+
+:::note What you will run
+
+Every program here is complete and std-only. Type it into your own project and run it with `cargo run` — the only command reminder on this page. The programs show observable results of monomorphization, dispatch, and symbol naming; they do not inspect object files. Tools that do — `nm`, `objdump`, `readelf` — appear only in a reference table, never as steps, and this page prints no fabricated tool transcript. Nothing here uses `unsafe` or loops without a bound.
+
+:::
+
+## 1. Why linking shows through
+
+You have built Rust for fourteen Parts without once naming an object file. Cargo and rustc hide the joining step: you write crates, you run `cargo build`, and an executable appears. But the joining step is real, and a few moments make it visible:
+
+- A generic function works at `f64` and `i32`, and you want to know whether that is one piece of code or several.
+- An FFI declaration compiles but the build fails at the very end with an "undefined symbol" — you want to know why the compiler accepted it and the linker did not.
+- A `staticlib` and a `cdylib` are both "libraries", yet they behave differently when another language loads them.
+- Turning on LTO makes a release build slower to link but sometimes faster to run — you want to know what moved.
+
+Each is a compilation-and-linking fact, not a Rust quirk. The specialization tracks, to be written — a storage engine, a language implementation, an OS of your own — lean on these facts heavily, but you do not need them here. The build you already run is enough.
+
+## 2. Mental model: from source to executable
+
+A build has two big phases. The compiler turns each translation unit into an object file; the linker joins the object files and libraries into one artifact.
+
+```mermaid
+flowchart TB
+    subgraph CU["Compilation units (crates)"]
+        A["crate a: source"]
+        B["crate b: source"]
+    end
+    A --> OA["object file a: code, data, symbol table, relocations"]
+    B --> OB["object file b: code, data, symbol table, relocations"]
+    LIB["rlib and native libraries"]
+    OA --> LD["linker: resolve symbols, apply relocations"]
+    OB --> LD
+    LIB --> LD
+    LD --> EXE["executable or library"]
+```
+
+The diagram is conceptual; the exact object format and the precise steps are target- and toolchain-dependent. What it shows that matters: each crate is compiled separately into an object file carrying a symbol table, and the linker resolves those symbols across all the pieces to produce the final artifact. rustc does not do the final join itself — it invokes a system linker. The rustc book states that on Unix-like targets the C compiler (`cc` or `clang`) acts as the linker driver, calling the actual linker with the flags needed to link against system libraries like libc.
+
+## 3. Translation units and crates
+
+A **translation unit** is the chunk of source a compiler processes in one go. In Rust the translation unit is the crate: rustc compiles a whole crate at once, not a single file. The packages page's distinction lines up exactly — a package is a Cargo manifest plus its targets; a crate is the compilation unit; a library crate (`src/lib.rs`) and each binary crate (`src/main.rs`, `src/bin/*.rs`) are separate translation units. Modules inside a crate are *not* separate translation units; they are part of the same one.
+
+The Reference's linkage section names the artifact each crate type produces:
+
+| Crate type | Produced | Linking role |
+| --- | --- | --- |
+| `bin` | runnable executable | links all dependencies into one binary; the default |
+| `lib` | compiler-recommended library | an alias; always usable by rustc |
+| `rlib` | static Rust library | intermediate; rustc reads its metadata; builds static executables |
+| `dylib` | dynamic Rust library | `.so` / `.dylib` / `.dll`; Rust-to-Rust dynamic linking |
+| `cdylib` | dynamic system library | for another language to load |
+| `staticlib` | static system library | all code plus upstream deps; for a non-Rust application |
+| `proc-macro` | compiler plugin | loaded by the compiler, built for the host |
+
+Two of these deserve emphasis. An `rlib` is a *Rust* static library: it carries metadata rustc reads, and it does not contain its upstream dependencies. A `staticlib` is a *system* static library: it bundles all upstream code so a non-Rust linker can use it without Rust. The FFI page's "export a library another language can call" is the `staticlib`/`cdylib` case.
+
+## 4. Object files and symbol tables
+
+An **object file** is the compiler's output for one translation unit: machine code, initialized data, and two bookkeeping structures the linker needs.
+
+| Structure | Holds |
+| --- | --- |
+| Symbol table | the names this object defines and the names it needs |
+| Relocations | the spots to patch once each symbol's final address is known |
+
+A **symbol** is a named entity — a function or a static. The symbol table marks each as *defined* (this object provides it) or *undefined* (this object needs it from elsewhere). When crate `a` calls a function in crate `b`, `a`'s object file lists that function as undefined; `b`'s lists it as defined. The linker's job is to match them up.
+
+A **relocation** is a placeholder: "put the address of symbol `X` here once you know it." The compiler cannot know final addresses because it sees only one translation unit; the linker, seeing all of them, fills the placeholders in. This is why the object format and the exact relocation kinds are implementation details — they depend on the target and the toolchain, and this page asserts none of them.
+
+## 5. Monomorphization's place
+
+The generics page taught that a generic is checked once against its own signature and then specialized per concrete type. That specialization — monomorphization — happens during compilation, in the *calling* crate, under the caller's profile. The Cargo profiles docs state this explicitly: generic code is instantiated where it is used, so raising a dependency's optimization level may not speed up its generics used in your crate.
+
+Program A shows one generic at three types, all computing the same triple:
+
+`src/main.rs` — Program A
+
+```rust
+fn triple<T: std::ops::Add<Output = T> + Copy>(x: T) -> T {
+    x + x + x
+}
+
+fn main() {
+    println!("{}", triple(7.0f64));
+    println!("{}", triple(21.5f64));
+    println!("{}", triple(-3.0f64));
+}
+```
+
+Expected output — guaranteed, the same arithmetic at each instantiation:
+
+```text
+21
+64.5
+-9
+```
+
+The results are what you observe; the code underneath is one specialized copy per concrete type set. Calling `triple` at `f64`, `i32`, and `u8` produces three copies — that is the monomorphization cost the compiler-pipeline page named: compile time and binary size paid per instantiation. It is an implementation *strategy*, not a language guarantee; the guarantee is static per-type checking. Whether a copy is inlined or shared is the optimizer's decision, never something to assert.
+
+## 6. Static and dynamic dispatch
+
+The trait-objects page contrasted static dispatch (resolved at compile time via monomorphization) with dynamic dispatch (resolved at run time through a vtable). At link time the difference is concrete: static dispatch produces a specialized copy per type; dynamic dispatch produces one copy that calls through a function pointer.
+
+Program B computes the same total both ways:
+
+`src/main.rs` — Program B
+
+```rust
+trait Valued {
+    fn value(&self) -> f64;
+}
+
+struct Reading(f64);
+struct Scaled(f64);
+
+impl Valued for Reading {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+impl Valued for Scaled {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+fn static_total<T: Valued>(items: &[T]) -> f64 {
+    let mut sum = 0.0;
+    for item in items {
+        sum += item.value();
+    }
+    sum
+}
+
+fn dynamic_total(items: &[&dyn Valued]) -> f64 {
+    let mut sum = 0.0;
+    for item in items {
+        sum += item.value();
+    }
+    sum
+}
+
+fn main() {
+    let a = [Reading(14.0), Reading(43.0)];
+    println!("static {}", static_total(&a));
+    let b: [&dyn Valued; 2] = [&Reading(14.0), &Scaled(43.0)];
+    println!("dynamic {}", dynamic_total(&b));
+}
+```
+
+Expected output — both totals are guaranteed:
+
+```text
+static 57
+dynamic 57
+```
+
+`static_total` is monomorphized: a separate copy for `Reading` and for `Scaled` if both are used, each able to inline `value`. `dynamic_total` is one copy that calls `value` through the vtable each trait object carries — and it accepts a *heterogeneous* slice, mixing `Reading` and `Scaled`, which the generic cannot. That is the trade the trait-objects page named: static dispatch buys inlining and pays in code size; dynamic dispatch buys heterogeneity and one copy, paying an indirect call. Neither is "faster" in the abstract; the performance page's measurement loop decides.
+
+## 7. Symbol resolution: names, not types
+
+The linker resolves symbols by name. It matches an undefined symbol in one object to a defined symbol of the same name in another, and it never checks that the types agree — type checking is the compiler's job, done before linking. The FFI page's rule "the linker matches names, not types" is exactly this, and it is why a wrong FFI signature can link cleanly and then misbehave.
+
+Rust normally mangles symbol names — encoding crate and type information so names are unique. The mangling scheme is an implementation detail: a `v0` scheme exists, and the rustc book says the default is compiler-chosen and may change. Never assert a specific mangled name. To export a symbol under a bare, chosen name, you use the `no_mangle` attribute. Program C exports one and calls it:
+
+`src/main.rs` — Program C
+
+```rust
+#[unsafe(no_mangle)]
+pub extern "C" fn readings_total() -> f64 {
+    7.0 + 21.5 + (-3.0)
+}
+
+fn main() {
+    println!("{}", readings_total());
+}
+```
+
+Expected output — guaranteed:
+
+```text
+25.5
+```
+
+The `#[unsafe(no_mangle)]` attribute (the edition-2024 unsafe-attribute form) fixes the exported symbol's name to exactly `readings_total`, so an external linker — or another language — can find it by that name. The function is safe and calling it needs no `unsafe`; the attribute's obligation is that the bare name be unique across the whole link. Two definitions of `readings_total` would collide at link time. The FFI page's "uniqueness across the link is the author's claim" is this obligation.
+
+:::important The linker does not type-check
+
+Because the linker matches names only, a declaration whose signature disagrees with its definition can link successfully and then corrupt data at run time. Within safe Rust the compiler prevents this; across an FFI boundary it cannot see the other side, so the written signature is a promise you must keep. This is why the FFI page treats the boundary as the place Rust's guarantees stop.
+
+:::
+
+## 8. Static versus dynamic linking, LTO, and codegen units
+
+The linker can join pieces two ways. **Static linking** copies the needed code into the final artifact; **dynamic linking** leaves references resolved at load time against a shared library. The rustc book states that rustc prefers to statically link dependencies by default; `-C prefer-dynamic` opts into dynamic linking when both forms exist. The Reference's dependency rules add a constraint: a library must never appear more than once in an artifact, so two dylibs each statically containing the same library cannot be linked together.
+
+Two build knobs shape what the linker sees:
+
+1. **Codegen units** partition a crate for parallel code generation. The default is 16 for non-incremental builds and 256 for incremental; fewer units give the optimizer more visibility but compile slower. The partition count is an observation, never a guarantee.
+2. **LTO** (link-time optimization) lets the optimizer work across codegen units and crates at link time. The default is thin-local LTO across the crate's own units; `lto = "fat"` spans the whole dependency graph, `"thin"` spans crates more cheaply, `"off"` disables it. LTO trades longer linking for potentially faster code — a relationship, never a promised speedup.
+
+Cargo reads profiles only from the workspace root, and overrides cannot set `panic`, `lto`, or `rpath`. The release profile defaults to `opt-level = 3`, `codegen-units = 16`, `lto = false` (thin local); the dev profile to `opt-level = 0`, `codegen-units = 256`, incremental. These are defaults, not contracts — measure before tuning.
+
+Reference table — inspection and linking knobs, never steps on this page:
+
+| Tool or flag | Purpose |
+| --- | --- |
+| `nm` | list the symbols in an object file or binary |
+| `objdump` | disassemble and inspect sections |
+| `readelf` | inspect ELF headers and symbols |
+| `rustc --emit obj,llvm-ir` | emit an object file or LLVM IR |
+| `cargo rustc -- -C …` | pass codegen flags to the final crate |
+| `RUSTFLAGS` | pass flags to every crate in a build |
+| `-C linker` / `-C link-arg` | choose the linker / append linker arguments |
+| `-C prefer-dynamic` | prefer dynamic linking |
+| `-C lto` / `-C codegen-units` | LTO mode / partition count |
+| `-Zunpretty` (nightly) | pretty-print internal representations |
+
+## 9. Engineering notes
+
+A few habits keep linking facts from turning into bugs:
+
+1. **Keep FFI signatures honest.** The linker matches names, not types, so a wrong `extern` signature links and then misbehaves. Generate declarations with a tool and review the behavioral contract; the compiler cannot check the other side.
+2. **Export bare names deliberately.** `no_mangle` fixes a symbol's name and makes uniqueness your obligation. Use it only at a boundary that needs a stable name; keep everything else mangled.
+3. **Choose the crate type for the consumer.** `rlib` for Rust-to-Rust static use, `staticlib`/`cdylib` for a non-Rust consumer, `dylib` for Rust-to-Rust dynamic use. The consumer decides the form.
+4. **Treat build knobs as observations.** Codegen-unit counts, mangling, and inlining are implementation details. Assert program behavior, not the shape of the object file.
+5. **Measure LTO, do not assume it.** LTO can speed code up or slow the build down; the performance page's loop is the arbiter. Keep a win as a regression test.
+6. **Keep the panic strategy consistent.** The Reference warns that mixing `unwind` and `abort` across a link can be undefined behavior; rustc enforces consistency when it links. Do not mix strategies across a boundary you link yourself.
+
+## 10. Common misconceptions
+
+:::warning The linker type-checks your code
+
+It does not. The linker resolves symbols by name and never checks types; type checking is the compiler's job, done before linking. A wrong FFI signature can link cleanly and then corrupt data — which is why the boundary needs a reviewed contract.
+
+:::
+
+:::warning A generic is one piece of code
+
+A generic is monomorphized into one specialized copy per concrete type set, in the calling crate under its profile. That is compile time and binary size paid per instantiation. Whether a copy is inlined or shared is the optimizer's decision, not a guarantee.
+
+:::
+
+:::warning A module is a translation unit
+
+The crate is the translation unit; rustc compiles a whole crate at once. Modules inside a crate are part of the same unit, not separate ones. A library crate and each binary crate are separate units.
+
+:::
+
+:::warning staticlib and rlib are the same thing
+
+An `rlib` is a Rust static library carrying metadata rustc reads, without its upstream deps. A `staticlib` is a system static library bundling all upstream code for a non-Rust linker. They serve different consumers.
+
+:::
+
+:::warning You can rely on a symbol's mangled name
+
+Mangling is an implementation detail; the scheme may change between compiler versions. Use `no_mangle` when you need a stable bare name, and never assert a specific mangled name.
+
+:::
+
+:::warning LTO always makes code faster
+
+LTO trades longer linking for *potentially* faster code; the result depends on the program. It is a relationship to measure, never a promised speedup. The default is thin-local LTO, not fat.
+
+:::
+
+## 11. Summary
+
+A build compiles each translation unit — in Rust, each crate — into an object file holding code, data, a symbol table, and relocations, then invokes a system linker to join them. The linker resolves symbols by name and applies relocations; it never checks types. Generics are monomorphized into one copy per concrete type set in the calling crate; static dispatch specializes and can inline, dynamic dispatch uses one copy and a vtable and accepts heterogeneous collections. Rust mangles names by default (an implementation detail); `no_mangle` exports a bare name whose uniqueness is your claim. Static linking copies code into the artifact; dynamic linking resolves at load time; the crate type (`rlib`, `staticlib`, `cdylib`, `dylib`) picks the form. Codegen units and LTO shape what the linker sees, and their settings are observations to measure, not guarantees. Keep FFI signatures honest, choose the crate type for the consumer, and assert behavior rather than object-file shape.
+
+### Self-check
+
+What is a translation unit in Rust, and is a module one?
+
+:::details Solution
+
+The crate is the translation unit; rustc compiles a whole crate at once. A module is part of its crate's unit, not a separate one. A library crate and each binary crate are separate translation units.
+
+:::
+
+What does an object file contain that the linker needs?
+
+:::details Solution
+
+Machine code, initialized data, a symbol table (names defined and names needed), and relocations (spots to patch once each symbol's final address is known). The linker resolves the symbols and applies the relocations.
+
+:::
+
+What does the linker check, and what does it never check?
+
+:::details Solution
+
+It resolves symbols by name and applies relocations. It never checks types — type checking is the compiler's job, done before linking. A wrong FFI signature can link and then misbehave.
+
+:::
+
+Where is a generic's code generated, and how many copies?
+
+:::details Solution
+
+In the calling crate, under the caller's profile, one specialized copy per concrete type set used. That is the monomorphization cost. It is an implementation strategy; the guarantee is static per-type checking.
+
+:::
+
+What is the difference between an rlib and a staticlib?
+
+:::details Solution
+
+An `rlib` is a Rust static library with metadata rustc reads, not containing its upstream deps. A `staticlib` is a system static library bundling all upstream code so a non-Rust linker can use it. Different consumers.
+
+:::
+
+Why must a no_mangle symbol be unique across the link?
+
+:::details Solution
+
+`no_mangle` fixes the exported name to a bare chosen name, and the linker resolves by name. Two definitions of that name collide at link time. Uniqueness across the whole link is the author's obligation.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: linkage](https://doc.rust-lang.org/reference/linkage.html) — the crate types, the dependency-format rules, static and dynamic C runtimes, and mixed Rust/foreign linking.
+- [The rustc book: codegen options](https://doc.rust-lang.org/rustc/codegen-options/index.html) — the linker, link arguments, `prefer-dynamic`, LTO, codegen units, symbol mangling, and relocation model.
+- [The Cargo Book: profiles](https://doc.rust-lang.org/cargo/reference/profiles.html) — profile defaults, LTO and codegen-unit settings, root-only profiles, and generics instantiated under the caller's profile.

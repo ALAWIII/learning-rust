@@ -1,0 +1,230 @@
+---
+title: "Exercises: Compilation and Linking"
+description: Four exercises on guarantees versus linker behavior and implementation details, counting monomorphized copies, diagnosing a symbol collision, and comparing static with dynamic dispatch.
+page_id: A.04.01 · exercises
+location: Appendix A · How Computers Run Rust → 4 · Compilation and Linking
+tier: Core
+Prerequisites: A.04.01 lesson — Compilation and Linking
+time: "~40 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Compilation and Linking
+
+Four problems, rising difficulty: sorting guarantees from linker behavior and implementation details → counting monomorphized copies and predicting results → diagnosing a symbol-name collision → comparing static with dynamic dispatch over the same data.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an implementation detail, the exercise says so — check the guaranteed parts exactly. Every program is std-only and self-contained; none uses `unsafe` or inspects object files.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee, linker behavior, or detail (comprehension)
+
+Classify each statement as a language guarantee, linker behavior, or an implementation detail, and say whether it is safe to rely on in portable code.
+
+| # | Statement |
+| --- | --- |
+| 1 | A generic is checked once against its own signature |
+| 2 | The linker resolves symbols by name |
+| 3 | The linker verifies that argument types match across objects |
+| 4 | A symbol's mangled name is stable across compiler versions |
+| 5 | Monomorphization produces one copy per concrete type set |
+| 6 | rustc invokes a system linker to produce the final artifact |
+
+:::details Hint
+
+Two are about what the compiler guarantees, two about what the linker does, and two about details you must not rely on. The type-checking one is the trap.
+
+:::
+
+:::details Solution
+
+1. Language guarantee — safe to rely on. A generic is checked against its own signature; each instantiation is proved at the call site.
+2. Linker behavior — true of linkers. The linker matches undefined symbols to defined symbols of the same name.
+3. False — the linker never checks types. Type checking is the compiler's job, done before linking; a wrong FFI signature can link and misbehave.
+4. Implementation detail — not safe to rely on. The mangling scheme may change between compiler versions; use `no_mangle` for a stable bare name.
+5. Implementation strategy — true of rustc's monomorphization, but a strategy, not a language guarantee; the guarantee is static per-type checking.
+6. Linker behavior — true. rustc invokes a system linker (on Unix, the C compiler as linker driver) for the final join.
+
+Why it matters: the diagnoses below rest on knowing what the compiler guarantees, what the linker does, and what is merely a detail.
+
+:::
+
+## Exercise 2 ★★ — Count the copies, predict the results (prediction)
+
+For this program, say how many monomorphized copies of `triple` are generated, predict the output, and name which facts are guarantees and which are implementation details.
+
+`src/main.rs`
+
+```rust
+fn triple<T: std::ops::Add<Output = T> + Copy>(x: T) -> T {
+    x + x + x
+}
+
+fn main() {
+    println!("{}", triple(7.0f64));
+    println!("{}", triple(21i32));
+    println!("{}", triple(5u8));
+}
+```
+
+:::details Hint
+
+Each distinct concrete type is one instantiation. The arithmetic is exact at each type; `Display` omits a trailing `.0` for floats.
+
+:::
+
+:::details Solution
+
+Reasoning: `triple` is called at `f64`, `i32`, and `u8` — three distinct concrete types, so three monomorphized copies. Each computes `x + x + x`: `7.0 → 21.0`, `21 → 63`, `5 → 15`.
+
+Expected output — guaranteed:
+
+```text
+21
+63
+15
+```
+
+Guarantees: the results (exact arithmetic at each type) and that each call is type-checked. Implementation details: the number of copies actually emitted after optimization, whether any copy is inlined, and the symbol names. The source-level instantiation count is three; what survives optimization is the optimizer's decision. The first line prints `21` because `Display` omits the trailing `.0`; the integer lines print `63` and `15`.
+
+:::
+
+## Exercise 3 ★★★ — The name that collides (diagnosis)
+
+This program compiles, links, and runs. Explain what the `#[unsafe(no_mangle)]` attribute does to the symbol, then diagnose the link failure that would arise if a second definition of the same bare name existed elsewhere in the link, and give the repair.
+
+`src/main.rs`
+
+```rust
+#[unsafe(no_mangle)]
+pub extern "C" fn readings_total() -> f64 {
+    7.0 + 21.5 + (-3.0)
+}
+
+fn main() {
+    println!("{}", readings_total());
+}
+```
+
+A second translation unit in the same link contains this (do not run — it collides):
+
+```rust
+#[unsafe(no_mangle)]
+pub extern "C" fn readings_total() -> f64 {
+    0.0
+}
+```
+
+:::details Hint
+
+The linker resolves by name. What happens when two objects both define the same bare symbol? Is the function itself unsafe to call?
+
+:::
+
+:::details Solution
+
+Reasoning: `#[unsafe(no_mangle)]` fixes the exported symbol's name to exactly `readings_total`, so an external linker can find it by that bare name. The function is safe; calling it needs no `unsafe`. The attribute's obligation is that the bare name be unique across the whole link.
+
+Expected output of the runnable program — guaranteed:
+
+```text
+25.5
+```
+
+The diagnosis: with a second definition of `readings_total` in another translation unit, the link fails with a duplicate-symbol error (current linker wording, paraphrased and flagged — not a fabricated transcript). The linker matches names, so two definitions of one bare name collide; it does not merge them or pick one by type.
+
+The repair: keep exactly one definition of the bare name. Remove the second definition, or give it a different exported name, or drop `no_mangle` from one so it is mangled and distinct. Within safe Rust, ordinary mangled names avoid this collision automatically; `no_mangle` is the deliberate opt-out that makes uniqueness your claim.
+
+Notes: the collision is a link-time error, not undefined behavior — the build stops. This is the FFI page's "uniqueness across the link is the author's claim," made concrete. The linker never checks that the two definitions agree in type; it only sees the name.
+
+:::
+
+## Exercise 4 ★★★★ — Static and dynamic over the same data (integrated, open-ended)
+
+Implement a trait `Valued` with `fn value(&self) -> f64`, two implementors, and two totals: `fn static_total<T: Valued>(items: &[T]) -> f64` and `fn dynamic_total(items: &[&dyn Valued]) -> f64`. Acceptance — both return `57.0` for the values `14.0` and `43.0`, and the dynamic form accepts a heterogeneous slice the static form cannot. Decide where each form wins, justify it, and name one cost of each. Several designs are valid.
+
+:::details Hint
+
+The static form is monomorphized per element type and can inline `value`; the dynamic form is one copy calling through a vtable and accepts mixed implementors in one slice.
+
+:::
+
+:::details Solution
+
+Reasoning: both totals sum `value()` over the items. The static form specializes per concrete element type; the dynamic form uses one copy and a vtable call per item, and its slice can mix implementors.
+
+Code:
+
+`src/main.rs`
+
+```rust
+trait Valued {
+    fn value(&self) -> f64;
+}
+
+struct Reading(f64);
+struct Scaled(f64);
+
+impl Valued for Reading {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+impl Valued for Scaled {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+fn static_total<T: Valued>(items: &[T]) -> f64 {
+    let mut sum = 0.0;
+    for item in items {
+        sum += item.value();
+    }
+    sum
+}
+
+fn dynamic_total(items: &[&dyn Valued]) -> f64 {
+    let mut sum = 0.0;
+    for item in items {
+        sum += item.value();
+    }
+    sum
+}
+
+fn main() {
+    let a = [Reading(14.0), Reading(43.0)];
+    println!("static {}", static_total(&a));
+    let b: [&dyn Valued; 2] = [&Reading(14.0), &Scaled(43.0)];
+    println!("dynamic {}", dynamic_total(&b));
+}
+```
+
+Expected output — both totals guaranteed:
+
+```text
+static 57
+dynamic 57
+```
+
+Notes:
+
+1. `static_total` is monomorphized: one copy per element type used, each able to inline `value`. Its cost is code size (one copy per type); its win is direct, inlinable calls. It requires a homogeneous slice — all elements the same type.
+2. `dynamic_total` is one copy calling `value` through each trait object's vtable. Its cost is an indirect call per item; its win is heterogeneity — the slice mixes `Reading` and `Scaled`, which the generic cannot express.
+3. Valid variants: a `Vec<Box<dyn Valued>>` for an owned heterogeneous collection; returning `impl Valued` from a factory; a generic with a `where` bound. What is not valid: asserting one form is always faster (measure), or asserting a specific number of emitted copies after optimization. The totals are the invariant; the dispatch mechanism is the design choice.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate language guarantees from linker behavior and implementation details;
+- [ ] count monomorphized copies and predict their results;
+- [ ] explain what `no_mangle` does and diagnose a duplicate-symbol link collision;
+- [ ] compare static and dynamic dispatch and name a cost of each;
+- [ ] choose a crate type for its consumer and treat build knobs as observations.
