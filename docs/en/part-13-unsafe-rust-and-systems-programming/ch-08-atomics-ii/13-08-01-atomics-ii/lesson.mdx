@@ -1,0 +1,731 @@
+---
+title: Atomics II
+description: The full ordering set and happens-before, fences, a spinlock over AtomicBool and UnsafeCell contrasted with Mutex, and a lock-free stack whose reclamation problem is named rather than hidden.
+page_id: 13.08.01
+location: Part 13 · Unsafe Rust and Systems Programming → 8 · Atomics II
+tier: Advanced
+Prerequisites: 13.07.01 — Allocators
+time: "~65 min lesson + ~80 min exercises"
+format: Code and arguments — every ordering choice justified, every spin bounded, every unsafe block discharged
+---
+
+# Atomics II
+
+The concurrency chapter taught atomics as indivisible operations and told you to use `SeqCst` until you had a reason not to. This page is the reason. Atomicity and ordering are two separate questions: an atomic operation cannot be torn, but that says nothing about when *other* memory becomes visible to another thread. Getting that second question wrong produces a program that is data-race-free by the type system and still reads stale data. Here you learn the relation that carries visibility, the five orderings and what each actually promises, the primitive that orders memory without touching an atomic, and two structures built on top: a spinlock, whose cost makes `Mutex` the right default, and a lock-free stack, whose missing piece is more interesting than its code.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain happens-before and why atomicity alone does not give it.
+2. Choose among the five orderings and say what each guarantees.
+3. Publish data with a Release store and consume it with an Acquire load.
+4. Use a fence to order memory around a relaxed access, and say what a compiler fence does not do.
+5. Build a spinlock over `AtomicBool` and `UnsafeCell` and justify its `Sync` impl.
+6. Explain why a spinlock is usually the wrong choice and `Mutex` the right one.
+7. Describe a lock-free stack's shape and name the reclamation problem that makes it hard.
+8. Demonstrate ABA and name two repairs.
+
+:::note What you will run
+
+Every program here is complete and sound. Type it into your own project and run it with `cargo run` — the only command reminder on this page. **Every spin loop is bounded and every compare-exchange retry is capped**, so no program can hang; where a budget is exhausted the result is a defined panic, never a stall. Programs D and F are exercised on one thread deliberately, and the page says why. Every `unsafe` block states its obligation. Nothing was compiled or run by the author, so every number is hand-derived, and no diagnostic or interleaving transcript is fabricated.
+
+:::
+
+## 1. Why ordering is a separate question
+
+An atomic operation is indivisible: no other thread observes a half-finished `fetch_add`. That is a property of **one location**. It says nothing about the writes you made *before* it, or the reads you make *after* it.
+
+Two things are free to move those around:
+
+1. **The compiler.** It reorders, merges and eliminates memory operations as long as the single-threaded result is unchanged. It does not know another thread is watching.
+2. **The hardware.** Modern processors buffer stores, speculate loads and make writes visible to other cores in an order that need not match program order.
+
+In C you order these with compiler barriers, CPU fence instructions, or the atomic orderings C11 added — and you get it wrong in ways that only appear on one architecture under one load. In Rust the ordering is an argument on every atomic operation, checked into the type system's vocabulary, and the same code carries the same meaning on every target. What Rust does not do is choose for you. `Relaxed` is a real choice with real consequences, and the type system will not stop you making the wrong one, because a wrong ordering is a *logic* bug, not a data race.
+
+That last distinction is worth holding onto. Safe Rust guarantees data-race freedom. It does not guarantee that your publication protocol works.
+
+## 2. Mental model: happens-before
+
+The relation that carries visibility is **happens-before**. If a write happens-before a read, the read is guaranteed to see that write (or a later one). Without that relation, two accesses to the same non-atomic location from different threads are a data race — undefined behaviour.
+
+Three things establish it:
+
+1. **Program order within one thread.** Everything you write in sequence happens-before what follows.
+2. **A Release store paired with an Acquire load that reads it.** Everything before the store happens-before everything after the load.
+3. **Thread creation and joining.** A spawn happens-before the child's first statement; a child's completion happens-before the join returning.
+
+That third one is why the counter in the next section needs no ordering at all: the join already carries the visibility.
+
+```mermaid
+flowchart TD
+    W["writer: write the payload"] --> S["writer: store the flag with Release"]
+    S -->|"the release edge"| L["reader: load the flag with Acquire and see true"]
+    L --> R["reader: read the payload"]
+    W -->|"happens-before established"| R
+    X["writer: store the flag with Relaxed"] --> Y["reader: load the flag with Relaxed"]
+    Y --> Z["no edge: the payload read is unsynchronized"]
+```
+
+Read the bottom path carefully. It is not "the reader sees an old value". It is **worse**: without the edge, the payload access and the payload write are unordered accesses to the same location from two threads, which is a data race. The flag being atomic does not help the payload — the flag is a different location.
+
+That is the single most important sentence on this page. An atomic flag does not make the data it guards atomic. It makes the *ordering* expressible, and you still have to express it.
+
+## 3. The five orderings
+
+`Ordering` has five variants, and they are not a strength dial from weak to strong. They are different promises about different operations.
+
+| # | Ordering | Applies to | Guarantees |
+| --- | --- | --- | --- |
+| 1 | `Relaxed` | any atomic operation | atomicity on this location only; no ordering with other memory |
+| 2 | `Release` | stores and the success side of read-modify-write | writes before this become visible to an Acquire reader of this store |
+| 3 | `Acquire` | loads and the success side of read-modify-write | reads after this see the writes released by the store it read from |
+| 4 | `AcqRel` | read-modify-write only | both of the above at once |
+| 5 | `SeqCst` | any atomic operation | the applicable weaker promise, plus one total order all threads agree on |
+
+Two consequences of the "applies to" column: `Release` is for stores and `Acquire` is for loads, and using them the other way round is not permitted. `AcqRel` is only meaningful for an operation that both reads and writes.
+
+`SeqCst` is the safe default because it gives you a single global order you can reason about as if operations were interleaved one at a time. Its cost is a hardware fence on some architectures. Reach for a weaker ordering when you can name the edge you need — not to make code faster on a hunch.
+
+Program A needs no edge at all, and that is the lesson.
+
+`src/main.rs` — Program A
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let counter = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..5 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    println!("total {}", counter.load(Ordering::Relaxed));
+}
+```
+
+Expected output — Program A, guaranteed under every interleaving:
+
+```text
+total 15
+```
+
+`Relaxed` is correct twice over. Inside the workers, each increment is independent — nothing else in memory depends on its order, and `fetch_add` is atomic regardless of ordering, so no increment is lost. At the end, the scope has joined every worker, and joining establishes happens-before, so the final load sees all fifteen. A `SeqCst` here would be correct too and would buy nothing.
+
+## 4. Release and Acquire: publishing data
+
+Now the case that does need an edge. One thread produces a value; another consumes it. The payload is ordinary memory, so it needs the relation from §2 — and the flag is what carries it.
+
+`src/main.rs` — Program B
+
+```rust
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Publication {
+    ready: AtomicBool,
+    value: UnsafeCell<f64>,
+}
+
+// SAFETY: the only accesses to `value` are bracketed by the flag. The writer
+// writes before storing `ready` with Release, and a reader reads only after
+// an Acquire load observes true. That pair establishes happens-before, so
+// the write and the read are ordered and never concurrent. No other access
+// path to the cell exists.
+unsafe impl Sync for Publication {}
+
+fn main() {
+    let slot = Publication {
+        ready: AtomicBool::new(false),
+        value: UnsafeCell::new(0.0),
+    };
+
+    std::thread::scope(|scope| {
+        let slot = &slot;
+
+        scope.spawn(move || {
+            unsafe { *slot.value.get() = 25.5 };
+            slot.ready.store(true, Ordering::Release);
+        });
+
+        scope.spawn(move || {
+            let mut attempts = 0;
+            while !slot.ready.load(Ordering::Acquire) {
+                attempts += 1;
+                assert!(attempts < 10_000_000, "publication did not arrive");
+                std::hint::spin_loop();
+            }
+
+            let value = unsafe { *slot.value.get() };
+            println!("observed {value}");
+        });
+    });
+}
+```
+
+Expected output — Program B, guaranteed:
+
+```text
+observed 25.5
+```
+
+Four details, each load-bearing:
+
+1. **`UnsafeCell` is what makes the mutation legal at all.** Writing through a shared reference to ordinary memory is undefined behaviour; the cell is the language's only exception. It enforces nothing, which is why the ordering argument is written out.
+2. **`unsafe impl Sync` is the claim.** `UnsafeCell` is never `Sync`, so the struct is not either until you assert it — and the assertion is exactly the paragraph above it.
+3. **The Release store is after the write, and the Acquire load is before the read.** Swap either pair and the edge disappears. The orderings attach to the flag; the payload rides on the relation they create.
+4. **The spin is bounded.** A real consumer might block instead; this one gives up with a defined panic rather than hanging. The budget is a teaching constraint, and it is generous enough that it never fires in practice.
+
+:::important An atomic flag is not a lock
+
+Nothing here prevents a *second* writer, or a reader that reads before the flag is set by a different path. The protocol works because there is exactly one writer, exactly one handoff, and no access outside it. Add a second writer and you need mutual exclusion, not just ordering.
+
+:::
+
+## 5. Fences: ordering without an atomic access
+
+A fence orders memory around it without being attached to a particular location. The pattern is: do the work, fence with `Release`, then store the flag *relaxed*. On the other side: load the flag relaxed, fence with `Acquire`, then read the payload.
+
+`src/main.rs` — Program C
+
+```rust
+use std::{
+    cell::UnsafeCell,
+    sync::atomic::{fence, AtomicBool, Ordering},
+};
+
+struct Publication {
+    ready: AtomicBool,
+    value: UnsafeCell<f64>,
+}
+
+// SAFETY: There is one writer, which writes before the Release fence.
+// The reader accesses the value only after observing the flag and executing
+// the Acquire fence. No other access to the cell exists.
+unsafe impl Sync for Publication {}
+
+fn main() {
+    let slot = Publication {
+        ready: AtomicBool::new(false),
+        value: UnsafeCell::new(0.0),
+    };
+
+    std::thread::scope(|scope| {
+        let slot = &slot;
+
+        scope.spawn(move || {
+            // SAFETY: This is the only writer.
+            unsafe { *slot.value.get() = 25.5 };
+
+            fence(Ordering::Release);
+            slot.ready.store(true, Ordering::Relaxed);
+        });
+
+        scope.spawn(move || {
+            let mut attempts = 0;
+
+            while !slot.ready.load(Ordering::Relaxed) {
+                attempts += 1;
+                assert!(attempts < 10_000_000, "publication did not arrive");
+                std::hint::spin_loop();
+            }
+
+            fence(Ordering::Acquire);
+
+            // SAFETY: The Acquire fence synchronizes with the Release fence
+            // through the relaxed flag load/store.
+            let value = unsafe { *slot.value.get() };
+
+            println!("observed {value}");
+        });
+    });
+}
+```
+
+Expected output — Program C, guaranteed:
+
+```text
+observed 25.5
+```
+
+The fence version is useful when one flag publishes several independent pieces of data, or when the flag itself is written by code you do not control. For a single publication, the Acquire/Release pair on the flag is simpler and says the same thing in one place — prefer it.
+
+There is a second, weaker primitive worth knowing by name: a **compiler fence**. It constrains only the compiler's reordering, emitting no hardware instruction. That makes it right for ordering against something running on the *same* core — a signal handler, an interrupt handler on a bare-metal target — and wrong for cross-thread publication, where the hardware also needs convincing. It is not a cheaper `fence`.
+
+## 6. A spinlock, and what `Mutex` does instead
+
+A spinlock is mutual exclusion built from one atomic flag. Acquiring is a compare-exchange from false to true; releasing is a store of false. The data lives in an `UnsafeCell`, and the guard is the proof that you hold the lock.
+
+`src/main.rs` — Program D
+
+```rust
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const SPIN_BUDGET: usize = 10_000;
+
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+pub struct SpinGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> SpinLock<T> {
+    pub fn new(value: T) -> SpinLock<T> {
+        SpinLock { locked: AtomicBool::new(false), value: UnsafeCell::new(value) }
+    }
+
+    pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
+        match self.locked.compare_exchange(
+            false,
+            true,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => Some(SpinGuard { lock: self }),
+            Err(_) => None,
+        }
+    }
+
+    pub fn lock(&self) -> Option<SpinGuard<'_, T>> {
+        for _ in 0..SPIN_BUDGET {
+            if let Some(guard) = self.try_lock() {
+                return Some(guard);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+impl<T> Deref for SpinGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: this guard exists only while the lock is held, so no other
+        // thread can reach the cell. The pointer is valid for the lock's
+        // lifetime, which the guard's borrow is inside.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for SpinGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as above, plus `&mut self` on the guard is exclusive, so
+        // this is the only reference into the cell for its whole life.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+// SAFETY: shared access to the cell is only reachable through a guard, and a
+// guard exists only after a successful Acquire compare-exchange. The matching
+// Release store on guard drop establishes happens-before between one holder's
+// writes and the next holder's reads, so accesses are serialized and ordered.
+// `T: Send` is required because the value effectively moves between threads
+// as the lock changes hands.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+fn main() {
+    let lock = SpinLock::new(0.0_f64);
+    {
+        let mut guard = lock.lock().expect("spin budget exhausted");
+        *guard += 21.5;
+        println!("held {}", lock.try_lock().is_none());
+    }
+    println!("released {}", lock.try_lock().is_some());
+    println!("total {}", *lock.lock().expect("spin budget exhausted"));
+}
+```
+
+Expected output — Program D, guaranteed:
+
+```text
+held true
+released true
+total 21.5
+```
+
+The ordering pair is the whole design. **Acquire on the way in** so you see the previous holder's writes; **Release on the way out** so the next holder sees yours. The failure ordering is `Relaxed` because a failed acquire establishes nothing — you did not get the lock, so you are entitled to nothing.
+
+`SpinLock<T>` is automatically `Send` when `T: Send`, because both fields are. It is automatically **not** `Sync`, because `UnsafeCell` never is — and that default is correct until you write the argument above. This is the same shape as the manual marker impls earlier in this Part: the compiler refuses, and you supply a proof it cannot check.
+
+Now the honest comparison, over the readings total.
+
+`src/main.rs` — Program E, replacing `main` in Program D
+
+```rust
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    let spin = SpinLock::new(0.0_f64);
+    let mutex = std::sync::Mutex::new(0.0_f64);
+
+    std::thread::scope(|scope| {
+        let spin = &spin;
+        let mutex = &mutex;
+
+        for value in readings {
+            scope.spawn(move || {
+                let mut guard = spin.lock().expect("spin budget exhausted");
+                *guard += value;
+            });
+
+            scope.spawn(move || {
+                let mut guard = mutex.lock().expect("lock poisoned");
+                *guard += value;
+            });
+        }
+    });
+
+    println!(
+        "spin total {}",
+        *spin.lock().expect("spin budget exhausted")
+    );
+    println!("mutex total {}", *mutex.lock().expect("lock poisoned"));
+}
+```
+
+Expected output — Program E, guaranteed under every interleaving:
+
+```text
+spin total 25.5
+mutex total 25.5
+```
+
+The total is order-independent here for a specific reason worth stating: these three values are exactly representable and their partial sums are too, so every addition order gives the same result. Floating-point addition is not associative in general — with other data you would be asserting an interleaving, which a concurrent test may not do.
+
+| # | Property | Spinlock | `Mutex` |
+| --- | --- | --- | --- |
+| 1 | Waiting | burns the core retrying | parks the thread; the OS reschedules |
+| 2 | Cost when uncontended | one atomic compare-exchange | comparable, often a fast path too |
+| 3 | Cost when contended | wasted CPU proportional to wait time | a context switch, then real work elsewhere |
+| 4 | Critical section length | must be very short | may be long |
+| 5 | Fairness | none; a thread can starve | depends on the OS, generally better |
+| 6 | Poisoning | none | marks a panicked holder |
+| 7 | Preemption hazard | a descheduled holder stalls every waiter | the OS can run someone else |
+
+Row 7 is the one that decides it in ordinary code. If the holder is preempted, every spinner burns a core until it is rescheduled — and on a single-core machine that can be close to a livelock. A `Mutex` hands the core to someone who can make progress.
+
+**Use `Mutex` by default.** A spinlock earns its place when the critical section is a handful of instructions, contention is rare, and you are in a context where blocking is not available at all — inside an allocator, or on a bare-metal target with no scheduler. This page builds one because building it teaches the ordering pair, not because you should ship it.
+
+## 7. Lock-free: a Treiber-style stack
+
+A lock-free stack is a linked list whose head is an atomic pointer. Push allocates a node, points it at the current head, and compare-exchanges the head to the new node. Pop reads the head, reads its successor, and compare-exchanges the head to that successor. Retry on contention. No lock anywhere.
+
+Here is that shape, exercised on **one thread**, with the reason stated below.
+
+`src/main.rs` — Program F
+
+```rust
+use std::marker::PhantomData;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+struct Node {
+    value: f64,
+    next: *mut Node,
+}
+
+pub struct Stack {
+    head: AtomicPtr<Node>,
+    // The raw-pointer marker removes `Send` and `Sync` structurally. That is
+    // deliberate: this type has no reclamation scheme, so it must not be
+    // shared across threads. See the note below.
+    _not_shared: PhantomData<*mut Node>,
+}
+
+impl Stack {
+    pub fn new() -> Stack {
+        Stack { head: AtomicPtr::new(ptr::null_mut()), _not_shared: PhantomData }
+    }
+
+    pub fn push(&self, value: f64) {
+        let node = Box::into_raw(Box::new(Node { value, next: ptr::null_mut() }));
+        for _ in 0..1_000 {
+            let head = self.head.load(Ordering::Relaxed);
+            // SAFETY: `node` is a fresh, live, aligned allocation this call
+            // owns outright. Nothing else can reach it before the exchange.
+            unsafe { (*node).next = head };
+            match self.head.compare_exchange_weak(
+                head,
+                node,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+        panic!("push retry budget exhausted");
+    }
+
+    pub fn pop(&self) -> Option<f64> {
+        for _ in 0..1_000 {
+            let head = self.head.load(Ordering::Acquire);
+            if head.is_null() {
+                return None;
+            }
+            // SAFETY: this program uses the stack from one thread only, so
+            // no other thread can have removed or freed this node between
+            // the load and this read. `head` is a live allocation.
+            let next = unsafe { (*head).next };
+            match self.head.compare_exchange_weak(
+                head,
+                next,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    // SAFETY: the exchange removed the node from the list,
+                    // and this is the only `Box::from_raw` for it.
+                    let node = unsafe { Box::from_raw(head) };
+                    return Some(node.value);
+                }
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+        panic!("pop retry budget exhausted");
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
+}
+
+fn main() {
+    let stack = Stack::new();
+    stack.push(7.0);
+    stack.push(21.5);
+    stack.push(-3.0);
+    println!("{:?}", stack.pop());
+    println!("{:?}", stack.pop());
+    println!("{:?}", stack.pop());
+    println!("{:?}", stack.pop());
+}
+```
+
+Expected output — Program F, guaranteed:
+
+```text
+Some(-3.0)
+Some(21.5)
+Some(7.0)
+None
+```
+
+**Why one thread.** Look at `pop` again. Between loading the head and reading `(*head).next`, another thread could pop that same node and free it. The read would then be a use-after-free — undefined behaviour, with no diagnostic. The compare-exchange does not save you: it detects that the *head* changed, but the dereference already happened.
+
+That is the **reclamation problem**, and it is the reason lock-free data structures are hard. The compare-exchange logic is twenty lines; deciding when a removed node may safely be freed is the actual work. The two standard answers are hazard pointers (each thread publishes what it is currently looking at) and epoch-based reclamation (free a node only once every thread that could have seen it has moved on). `crossbeam`'s epoch module is the ecosystem's implementation, and it is what a real lock-free stack builds on.
+
+The raw-pointer marker is what keeps this teaching shape honest. Auto traits are derived structurally from fields, so a `*mut Node` field genuinely removes `Send` and `Sync` — a real compile-time restriction, unlike a pinning marker, which only records an intent. Without it, the type might be shareable and the program above would be a trap.
+
+:::warning Lock-free is not wait-free, and neither is faster by default
+
+Lock-free guarantees that *some* thread makes progress; an individual thread can retry indefinitely. Wait-free guarantees each thread finishes in a bounded number of steps, which is a much stronger and rarer property. Under contention a lock-free structure can do more total work than a mutex, because every loser retries. Measure before choosing.
+
+:::
+
+## 8. ABA
+
+A compare-exchange asks "is the value still what I saw?". It cannot ask "has anything happened since?". If the value went from A to B and back to A, the exchange succeeds and your reasoning about the intervening state is silently wrong.
+
+`src/main.rs` — Program G
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let slot = AtomicUsize::new(7);
+    let observed = slot.load(Ordering::Relaxed);
+
+    slot.store(21, Ordering::Relaxed);
+    slot.store(7, Ordering::Relaxed);
+
+    let result = slot.compare_exchange(
+        observed,
+        99,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+
+    println!("observed {observed}");
+    println!("cas ok {}", result.is_ok());
+    println!("now {}", slot.load(Ordering::Relaxed));
+}
+```
+
+Expected output — Program G, guaranteed:
+
+```text
+observed 7
+cas ok true
+now 99
+```
+
+Two changes happened and the exchange reported success. With an integer counter that may be harmless. With a **pointer** it is not: A was a node that got popped and freed, B was a different node, and the allocator then handed the same address back for a new node. Your compare-exchange succeeds and installs a `next` pointer you read from the *old* node — which may already be freed.
+
+Two repairs, and they address different halves:
+
+1. **Tag the pointer with a generation.** Pack a counter into the unused bits, or use a wider atomic holding both, so A→B→A changes the tag even when the address returns. This detects the change; it does not make the dereference safe.
+2. **Delay reclamation.** Epoch or hazard-pointer schemes ensure an address cannot be reused while any thread might still be reading through it. This makes the dereference safe; it does not detect the change.
+
+A correct lock-free structure generally needs both, which is another reason to reach for an audited implementation rather than write one.
+
+## 9. Engineering notes
+
+**Name the edge before choosing the ordering.** Say out loud which write must be visible to which read. If you cannot, use `SeqCst` — it is correct by construction and its cost is rarely the bottleneck. Weakening an ordering is an optimization with a proof obligation attached.
+
+**Ordering is not mutual exclusion.** An `Acquire`/`Release` pair gives one handoff. Two writers need a lock or a compare-exchange protocol, not a stronger ordering.
+
+**Bound every spin in code you publish as an example.** A spin with no budget can hang; a capped one produces a defined failure. In production, prefer a primitive that parks the thread, and if you must spin, back off and then yield.
+
+**A guard's destructor is a convenience, not a premise.** Safe callers can `mem::forget` a guard, leak it in a cycle, or abort. For this spinlock that means the lock is never released — a progress failure, not undefined behaviour. That is the correct design: types may not rely on `Drop` for soundness, and this one does not.
+
+**Do not hand-roll a lock-free structure for application code.** The compare-exchange loop is the easy part. Reclamation, ABA and the memory-ordering proof are the parts that take an audited crate. `crossbeam` is the ecosystem answer.
+
+| # | Tool or item | Role | Availability |
+| --- | --- | --- | --- |
+| 1 | `loom` | permutes the interleavings of a small concurrent test | third-party crate |
+| 2 | `cargo +nightly miri test` | interprets executed paths; detects many races and UB | nightly component |
+| 3 | `std::hint::spin_loop` | the spin-wait hint inside a bounded retry loop | stable |
+| 4 | `compiler_fence` | orders the compiler only, not the hardware | stable |
+| 5 | `crossbeam` epoch | deferred reclamation for lock-free structures | third-party crate |
+
+Neither tool proves a memory-ordering argument. `loom` explores schedules for the code you wrote; Miri examines the paths your tests run. Both raise confidence. The proof is still the happens-before argument you wrote next to the block.
+
+## 10. Common misconceptions
+
+:::warning An atomic flag makes the data it guards safe to read
+
+It does not. The flag is a different location. Without a Release/Acquire edge, the payload write and read are unordered accesses from two threads — a data race, which is undefined behaviour, not a stale value.
+
+:::
+
+:::warning `Relaxed` means "no guarantees"
+
+It guarantees atomicity on that location: no torn reads, no lost updates. What it does not give is ordering against other memory. For an independent counter that is exactly enough.
+
+:::
+
+:::warning `SeqCst` is always the right answer because it is strongest
+
+It is the right *default*, and it is correct wherever a weaker ordering is. It is not free, and it does not fix a protocol that is wrong for other reasons — it will not give you mutual exclusion you did not build.
+
+:::
+
+:::warning A compiler fence is a cheaper fence
+
+It emits no hardware instruction. It constrains the compiler only, which is right against a signal handler on the same core and wrong for cross-thread publication.
+
+:::
+
+:::warning A spinlock is a fast mutex
+
+It is a different trade. Under contention it burns cores, it has no fairness, and a preempted holder stalls every waiter. It wins only for very short sections in contexts where blocking is unavailable.
+
+:::
+
+:::warning A lock-free stack is just a list with an atomic head
+
+The head is the easy part. Between loading a node and reading through it, another thread may have freed it. Without a reclamation scheme the structure is unsound, and the compare-exchange does not detect that.
+
+:::
+
+## 11. Summary
+
+- Atomicity is a property of one location. Visibility across threads comes from **happens-before**, established by program order, a Release/Acquire pair, or thread creation and joining.
+- An atomic flag does not make its payload atomic. Without the edge, the payload accesses are a data race.
+- `Relaxed` gives atomicity only; `Release` publishes prior writes on a store; `Acquire` consumes them on a load; `AcqRel` does both for a read-modify-write; `SeqCst` adds one total order.
+- A fence orders memory around a relaxed access. A compiler fence orders the compiler only and is not a substitute.
+- A spinlock is `AtomicBool` plus `UnsafeCell`, Acquire on acquire and Release on release, with a guard whose drop releases. Its `Sync` impl is a written argument, and `Mutex` is the right default.
+- A Treiber-style stack's compare-exchange logic is short; its reclamation problem is the real work. Hazard pointers and epoch-based reclamation are the standard answers.
+- ABA is a compare-exchange succeeding on a value that returned to its original. Tagging detects it; delayed reclamation makes the dereference safe. A correct structure usually needs both.
+- Every spin bounded, every retry capped. Lock-free is not wait-free, and neither is faster by default.
+
+### Self-check
+
+1. Three threads each `fetch_add(1, Relaxed)` five times, then the main thread joins them all and loads. Why is the answer 15 guaranteed?
+
+:::details Solution
+
+1. `fetch_add` is atomic regardless of ordering, so no increment is lost.
+2. Joining establishes happens-before, so the final load sees every worker's writes.
+3. Nothing else in memory depends on the increments' order, so `Relaxed` is sufficient.
+
+:::
+
+2. A writer stores a payload then sets an atomic flag with `Relaxed`; a reader spins on the flag with `Relaxed` then reads the payload. What is wrong?
+
+:::details Solution
+
+1. No happens-before edge is established between the payload write and read.
+2. Two unordered accesses to the same non-atomic location from different threads, at least one a write, are a data race — undefined behaviour.
+3. The flag being atomic does not help; it is a different location. Use Release on the store and Acquire on the load.
+
+:::
+
+3. Why is the spinlock's failure ordering `Relaxed` while its success ordering is `Acquire`?
+
+:::details Solution
+
+1. A failed compare-exchange did not acquire the lock, so it establishes nothing and needs no ordering.
+2. A successful one did acquire it, and must see the previous holder's writes.
+3. The matching Release store on guard drop is what makes those writes visible.
+
+:::
+
+4. Why does `SpinLock<T>` need a manual `Sync` impl but not a manual `Send` impl?
+
+:::details Solution
+
+1. `UnsafeCell<T>` is `Send` when `T` is, so structural derivation already gives `Send`.
+2. `UnsafeCell<T>` is never `Sync`, so derivation refuses `Sync` — correctly, until you prove the accesses are serialized.
+3. The proof is the lock protocol plus the Acquire/Release pair, written above the impl.
+
+:::
+
+5. Two threads pop the same node from a lock-free stack. One frees it. What breaks, and does the compare-exchange catch it?
+
+:::details Solution
+
+1. The other thread reads through a freed pointer — a use-after-free.
+2. The compare-exchange does not catch it: the dereference happened before the exchange, which only checks the head.
+3. The repair is a reclamation scheme that delays freeing until no thread can still be reading the node.
+
+:::
+
+6. A compare-exchange succeeds after the value went 7, 21, 7. Name the problem and two repairs.
+
+:::details Solution
+
+1. ABA: the exchange cannot tell that anything changed, because the value returned to what it saw.
+2. Tag the value with a generation so the return is detectable.
+3. Delay reclamation so an address cannot be reused while a thread may still read through it. Tagging detects; reclamation makes the read safe.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The standard library's `sync::atomic` module, its `Ordering` enum and `fence` function, and the Nomicon's atomics chapter are the primary sources for the model summarised here.
+
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — data races as undefined behaviour, and the aliasing rules an ordering argument rests on.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — the statement that accesses through this module are non-atomic, and what concurrent access therefore requires.
+- [Reference: The `unsafe` keyword](https://doc.rust-lang.org/reference/unsafe-keyword.html) — what an `unsafe impl` asserts, which is the form the `Sync` proofs take.
+- [The Book, ch. 20.1: Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html) — tutorial framing for manual `Send` and `Sync` and for raw pointers in shared structures.
+- [Nomicon: What Unsafe Rust Can Do](https://doc.rust-lang.org/nomicon/what-unsafe-does.html) — data races in the undefined-behaviour list, and the operations Rust still considers safe.

@@ -1,0 +1,621 @@
+---
+title: "Exercises: Atomics II"
+description: Eight exercises on choosing orderings, predicting publication and guard behaviour, diagnosing a missing edge, debugging a leaked guard, and building a capped compare-exchange abstraction.
+page_id: 13.08.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 8 · Atomics II
+tier: Advanced
+Prerequisites: 13.08.01 lesson — Atomics II
+time: "~80 min"
+format: Code and arguments — every program is sound and terminates unless it is marked do not run
+---
+
+# Exercises: Atomics II
+
+Eight problems, rising difficulty: vocabulary → a relaxed counter → reading a publication → predicting guard behaviour → diagnosing two failures → debugging a leaked guard → a capped compare-exchange abstraction → choosing and defending orderings.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks. Exercise 5 has one fragment that does not compile and one marked **do not run** — read those, do not execute them. Every other program here is sound, every spin is bounded, and none asserts an interleaving.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which ordering, which edge (comprehension)
+
+For each situation, name the weakest ordering that is correct and say what edge it establishes.
+
+| # | Situation |
+| --- | --- |
+| 1 | An independent statistics counter nothing else depends on |
+| 2 | Storing a flag after writing the payload it publishes |
+| 3 | Loading that flag before reading the payload |
+| 4 | A read-modify-write that both consumes and publishes |
+| 5 | Two threads must agree on one global order of operations |
+| 6 | The failure side of a lock-acquire compare-exchange |
+
+Then answer true or false:
+
+1. `Relaxed` gives no guarantees at all.
+2. An atomic flag makes the data it guards safe to read without an ordering edge.
+3. A compiler fence emits a hardware instruction.
+4. Lock-free means every thread finishes in bounded steps.
+
+:::details Hint
+
+Sort by what the operation does: read, write, or both. Then ask whether anything outside that location depends on it.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Situation | Ordering | Edge |
+| --- | --- | --- | --- |
+| 1 | independent counter | `Relaxed` | none needed; atomicity suffices |
+| 2 | publishing store | `Release` | prior writes visible to an Acquire reader |
+| 3 | consuming load | `Acquire` | later reads see the released writes |
+| 4 | both directions | `AcqRel` | both edges at once |
+| 5 | one global order | `SeqCst` | a single total order all threads agree on |
+| 6 | failed acquire | `Relaxed` | none; the lock was not taken |
+
+2. True/false:
+   1. **False.** It guarantees atomicity on that location — no torn access, no lost update.
+   2. **False.** Without the edge the payload accesses are a data race, which is undefined behaviour.
+   3. **False.** It constrains the compiler only.
+   4. **False.** That is wait-free. Lock-free guarantees only that some thread progresses.
+
+3. Why it matters: every ordering choice below is justified by naming the edge, not by naming a strength.
+
+:::
+
+## Exercise 2 ★ — A counter that needs no edge (syntax)
+
+Write a complete program using scoped threads: three workers each increment an `AtomicUsize` five times with `Relaxed`, and the main thread prints the total after the scope ends. Add a comment saying why `Relaxed` is correct in both places.
+
+Acceptance — exact output, under every interleaving:
+
+```text
+total 15
+```
+
+:::details Hint
+
+Two separate reasons: one about the increments, one about the final load. The scope's ending is doing work you are not writing.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `fetch_add` is atomic regardless of ordering, so no increment is lost. The scope joins every worker before returning, and joining establishes happens-before, so the final load sees them all.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn main() {
+    let counter = AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                for _ in 0..5 {
+                    // Relaxed: each increment is independent of any other
+                    // memory; atomicity alone prevents lost updates.
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    // Relaxed: the scope joined every worker, and join carries
+    // happens-before, so all fifteen increments are visible here.
+    println!("total {}", counter.load(Ordering::Relaxed));
+}
+```
+
+3. Notes:
+   1. Scoped threads let the closure borrow `counter` instead of requiring an `Arc`, because the scope guarantees every worker finishes before the borrow ends.
+   2. `SeqCst` everywhere would also print 15 and would buy nothing.
+   3. What a test may assert is the total. The order in which workers incremented is not a contract and must not be asserted.
+
+:::
+
+## Exercise 3 ★★ — Read the publication (code reading)
+
+Predict the output, then answer the three questions. The struct and its `Sync` impl are the lesson's.
+
+```rust
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Publication {
+    ready: AtomicBool,
+    value: UnsafeCell<f64>,
+}
+
+// SAFETY: the writer writes before the Release store; a reader reads only
+// after an Acquire load observes true. That pair orders the two accesses.
+unsafe impl Sync for Publication {}
+
+fn main() {
+    let slot = Publication {
+        ready: AtomicBool::new(false),
+        value: UnsafeCell::new(0.0),
+    };
+
+    std::thread::scope(|scope| {
+        let slot = &slot;
+
+        scope.spawn(|| {
+            // SAFETY: the only writer; no reader may touch the cell yet.
+            unsafe { *slot.value.get() = 21.5 };
+            slot.ready.store(true, Ordering::Release);
+        });
+        scope.spawn(|| {
+            let mut attempts = 0;
+            while !slot.ready.load(Ordering::Acquire) {
+                attempts += 1;
+                assert!(attempts < 10_000_000, "publication did not arrive");
+                std::hint::spin_loop();
+            }
+            // SAFETY: the Acquire load observed the Release store.
+            println!("observed {}", unsafe { *slot.value.get() });
+        });
+    });
+    println!("done");
+}
+```
+
+1. Which two lines create the happens-before edge?
+2. What changes if the store is `Relaxed` and the load stays `Acquire`?
+3. Why is the `unsafe impl Sync` necessary, and what is it claiming?
+
+:::details Hint
+
+An edge needs both halves. And ask which field makes the struct non-`Sync` by default.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the writer's payload write precedes its Release store; the reader's Acquire load observes that store and precedes its read. The chain gives write happens-before read, so the reader sees 21.5. The scope joins both threads before `done` prints.
+
+2. Expected output:
+
+```text
+observed 21.5
+done
+```
+
+3. Answers:
+   1. `slot.ready.store(true, Ordering::Release)` and `slot.ready.load(Ordering::Acquire)` — together, and only when the load observes the stored value.
+   2. The edge disappears. A Release store paired with a Relaxed load establishes nothing, so the payload write and read become unordered concurrent accesses — a data race, not merely a stale read.
+   3. `UnsafeCell<f64>` is never `Sync`, so the struct is not either. The impl claims that every access to the cell is bracketed by the flag protocol, so no two threads touch it concurrently.
+
+:::
+
+## Exercise 4 ★★ — Predict the guard (prediction)
+
+The lesson's `SpinLock` and `SpinGuard` are in scope. Predict the exact output.
+
+```rust
+fn main() {
+    let lock = SpinLock::new(7.0_f64);
+    println!("free {}", lock.try_lock().is_some());
+    {
+        let mut guard = lock.lock().expect("spin budget exhausted");
+        *guard += 14.0;
+        println!("busy {}", lock.try_lock().is_none());
+        let inner = lock.lock();
+        println!("second attempt {}", inner.is_none());
+    }
+    println!("free again {}", lock.try_lock().is_some());
+    println!("total {}", *lock.lock().expect("spin budget exhausted"));
+}
+```
+
+Then say what would change if the guard's `Drop` used `Ordering::Relaxed`.
+
+:::details Hint
+
+A guard released at scope end is a temporary in a `let` — ask when each binding dies. And a spinlock is not reentrant.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the first `try_lock` succeeds and its temporary guard drops at the end of that statement, releasing the lock. Inside the block the guard is held, so both further attempts fail. At block end the guard drops and releases. The final lock succeeds.
+
+2. Expected output:
+
+```text
+free true
+busy true
+second attempt true
+free again true
+total 21
+```
+
+3. Notes:
+   1. `lock.try_lock().is_some()` creates a temporary guard that drops at the end of the statement — the lock is released immediately. Binding it to a name would hold it, which is the RAII-guard rule from the smart-pointer chapter.
+   2. The second attempt inside the block fails rather than blocking forever, because `lock` is capped. A real spinlock would spin until the holder released — and here the holder is the same thread, so it would deadlock. **This spinlock is not reentrant**, exactly as std mutexes are not.
+   3. With `Relaxed` on the release store, the next holder's Acquire would establish no edge, so it could read a stale value. The program might still print 21 on your machine, which is precisely why the bug is dangerous.
+
+:::
+
+## Exercise 5 ★★★ — Two different failures (error diagnosis)
+
+**Fragment 1** does not compile:
+
+```rust
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Cell {
+    locked: AtomicBool,
+    value: f64,
+}
+
+impl Cell {
+    fn add(&self, value: f64) {
+        if self.locked.swap(true, Ordering::Acquire) {
+            return;
+        }
+        self.value += value;
+        self.locked.store(false, Ordering::Release);
+    }
+}
+```
+
+**Fragment 2** compiles. Do not run it.
+
+:::danger Do not run
+
+Fragment 2 publishes a payload with no ordering edge. The two accesses to the cell are a data race, which is undefined behaviour and has no diagnostic. It is printed for audit only.
+
+:::
+
+```rust
+// writer thread
+unsafe { *slot.value.get() = 25.5 };
+slot.ready.store(true, Ordering::Relaxed);
+
+// reader thread, after observing the flag with Relaxed
+let value = unsafe { *slot.value.get() };
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain why the atomic flag in fragment 1 does not make the mutation legal.
+3. Repair fragment 1's type so the mutation is expressible, and say what else the design still needs.
+4. Repair fragment 2 and name the relation the repair establishes.
+
+:::details Hint
+
+One failure is about *expressing* mutation through a shared reference. The other is about *ordering* two accesses that are already expressible.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: `add` takes `&self`, so `self.value` is behind a shared reference and cannot be assigned to. Mutating memory reachable through a shared reference is only permitted inside an `UnsafeCell`; a plain field is not one.
+   2. Fragment 2: two accesses to the same non-atomic location from different threads, at least one a write, with no happens-before relation between them, are a data race.
+
+2. The flag provides mutual exclusion at runtime, but the compiler's rule is about the *type*. Aliasing XOR mutability is checked structurally; a runtime protocol does not relax it. `UnsafeCell` is the only way to tell the compiler the exception applies.
+
+3. Repair — put the payload in a cell:
+
+`src/main.rs`
+
+```rust
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct Cell {
+    locked: AtomicBool,
+    value: UnsafeCell<f64>,
+}
+
+impl Cell {
+    fn add(&self, value: f64) {
+        if self.locked.swap(true, Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: the swap acquired the lock, so no other thread is inside
+        // this section. The Acquire pairs with the Release below, ordering
+        // one holder's writes before the next holder's reads.
+        unsafe { *self.value.get() += value };
+        self.locked.store(false, Ordering::Release);
+    }
+}
+
+fn main() {
+    let cell = Cell { locked: AtomicBool::new(false), value: UnsafeCell::new(0.0) };
+    cell.add(21.5);
+    println!("added");
+}
+```
+
+Expected output:
+
+```text
+added
+```
+
+   The design still needs a `Sync` impl with a written argument before it can be shared, and a guard so the lock is released on every path — including a panic between the swap and the store. As written, a panic in the middle leaves the lock held forever.
+
+4. Repair fragment 2: `Ordering::Release` on the store and `Ordering::Acquire` on the load. Together, when the load observes the stored value, they establish **happens-before** between the payload write and the payload read.
+
+:::
+
+## Exercise 6 ★★★ — The guard that was forgotten (debugging)
+
+The lesson's `SpinLock` is in scope. This program compiles and then panics.
+
+```rust
+fn main() {
+    let lock = SpinLock::new(0.0_f64);
+    let guard = lock.lock().expect("spin budget exhausted");
+    std::mem::forget(guard);
+    println!("forgotten");
+    let again = lock.lock();
+    println!("reacquired {}", again.is_some());
+}
+```
+
+1. What prints, and why does the second attempt fail?
+2. Is any of this undefined behaviour? Explain carefully.
+3. Give a corrected program that reaches the same total without leaking the guard, and its output.
+4. Name an API change that makes the leak impossible, and its trade-off.
+
+:::details Hint
+
+`mem::forget` is safe. Ask what the lock's soundness depends on, and whether the destructor is part of it.
+
+:::
+
+:::details Solution
+
+1. It prints `forgotten`, then `reacquired false`. `mem::forget` consumes the guard without running its destructor, so the flag is never stored back to false. Every later attempt fails, and `lock` returns `None` after its budget.
+
+2. **No undefined behaviour.** Leaking is safe, and skipping a destructor is safe. Nothing reads the cell without holding the lock, so the aliasing rule is never broken. What is lost is *progress*, not memory safety — which is exactly the design requirement: types may not rely on `Drop` for soundness. A spinlock whose forgotten guard caused undefined behaviour would be unsound before anyone wrote a line of `unsafe`.
+
+3. Correction — let the guard drop normally:
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let lock = SpinLock::new(0.0_f64);
+    {
+        let mut guard = lock.lock().expect("spin budget exhausted");
+        *guard += 21.5;
+    }
+    println!("released");
+    let mut again = lock.lock().expect("spin budget exhausted");
+    *again += 4.0;
+    drop(again);
+    println!("total {}", *lock.lock().expect("spin budget exhausted"));
+}
+```
+
+Expected output:
+
+```text
+released
+total 25.5
+```
+
+4. API change: replace the guard-returning `lock` with a closure-taking one — `fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R>` — which acquires, runs the closure, and releases in the same function. No guard escapes, so none can be forgotten. The trade-off is that the caller cannot hold the lock across separate statements, and an early `return` inside the closure returns from the closure, not the caller — the same limitation the attribute-macro chapter met.
+
+:::
+
+## Exercise 7 ★★★★ — A capped compare-exchange update (abstraction)
+
+Build `CasCell`, wrapping an `AtomicUsize`, with `fn update(&self, f: impl Fn(usize) -> usize) -> Option<usize>` that applies `f` atomically and returns the new value, or `None` if a retry budget is exhausted. Requirements:
+
+1. The retry loop is capped; no program can hang.
+2. `f` may be called more than once, and the doc comment says so.
+3. The success ordering is `AcqRel` and the failure ordering `Relaxed`; justify both.
+4. No `unsafe` anywhere.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let cell = CasCell::new(0);
+    println!("{}", cell.update(|n| n + 7).expect("budget"));
+    println!("{}", cell.update(|n| n + 21).expect("budget"));
+    println!("{}", cell.update(|n| n - 3).expect("budget"));
+    println!("{}", cell.get());
+}
+```
+
+prints exactly:
+
+```text
+7
+28
+25
+25
+```
+
+:::details Hint
+
+`compare_exchange_weak` can fail spuriously, so it must be inside a loop. The closure runs once per attempt, which is a contract the caller must know.
+
+:::
+
+:::details Solution
+
+1. Reasoning: load the current value, compute the new one, and attempt the exchange. On failure, reload and retry — the closure must be re-run because the input changed. `AcqRel` on success gives both edges for a read-modify-write; `Relaxed` on failure is enough because a failed exchange establishes nothing.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const RETRY_BUDGET: usize = 1_000;
+
+struct CasCell {
+    value: AtomicUsize,
+}
+
+impl CasCell {
+    fn new(value: usize) -> CasCell {
+        CasCell { value: AtomicUsize::new(value) }
+    }
+
+    /// Applies `f` to the current value and stores the result atomically.
+    ///
+    /// `f` may be called more than once: every failed exchange re-runs it on
+    /// the newly observed value. It must therefore be free of side effects.
+    fn update(&self, f: impl Fn(usize) -> usize) -> Option<usize> {
+        for _ in 0..RETRY_BUDGET {
+            let current = self.value.load(Ordering::Relaxed);
+            let next = f(current);
+            match self.value.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(next),
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+        None
+    }
+
+    fn get(&self) -> usize {
+        self.value.load(Ordering::Acquire)
+    }
+}
+
+fn main() {
+    let cell = CasCell::new(0);
+    println!("{}", cell.update(|n| n + 7).expect("budget"));
+    println!("{}", cell.update(|n| n + 21).expect("budget"));
+    println!("{}", cell.update(|n| n - 3).expect("budget"));
+    println!("{}", cell.get());
+}
+```
+
+3. Notes:
+   1. No `unsafe` is needed: `AtomicUsize` provides interior mutability with the ordering argument as the whole safety surface. This is what a well-designed atomic API buys you.
+   2. The multiple-call contract is real, not a formality. A closure that increments a captured counter or pushes to a vector would do it several times under contention.
+   3. `compare_exchange_weak` may fail even when the value is unchanged, on some architectures. That is why it must be looped; the strong form is for cases where a retry is not already present.
+   4. The budget makes the failure a value rather than a hang. A production version would back off and possibly park, and would document its progress guarantee honestly.
+
+:::
+
+## Exercise 8 ★★★★ — Choose and defend the orderings (integrated, open-ended)
+
+For each scenario, choose the ordering for every atomic operation and justify it by naming the edge:
+
+1. A statistics counter read only after every worker has joined.
+2. A one-time handoff of a payload from a producer to a consumer.
+3. A lock acquire and its matching release.
+4. A shutdown flag checked by workers that then read no shared data.
+
+Then implement scenario 2 using **fences** rather than orderings on the flag, with a bounded spin. Reuse the lesson's `Publication` struct and its `Sync` impl.
+
+Acceptance — exact output:
+
+```text
+observed 25.5
+```
+
+Then argue: when is the fence version preferable to the Acquire/Release pair, and what does a compiler fence fail to do here?
+
+:::details Hint
+
+A fence goes *between* the payload access and the flag access, on both sides. The flag itself can then be relaxed.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the fence version moves the ordering off the flag and into two standalone barriers. The writer fences Release after writing and before storing; the reader fences Acquire after observing the flag and before reading. The relation established is the same.
+
+2. Choices:
+   1. **Statistics counter:** `Relaxed` for every increment and for the final load. Atomicity prevents lost updates; the join supplies the edge.
+   2. **One-time handoff:** `Release` on the flag store, `Acquire` on the flag load. The edge carries the payload.
+   3. **Lock:** `Acquire` on the successful acquire, `Relaxed` on failure, `Release` on the release store. Each holder sees the previous holder's writes.
+   4. **Shutdown flag:** `Relaxed` is sufficient — workers read no shared data after seeing it, so there is nothing to order. `Acquire` would be harmless and would document intent.
+
+3. Code:
+
+`src/main.rs`
+
+```rust
+use std::cell::UnsafeCell;
+use std::sync::atomic::{fence, AtomicBool, Ordering};
+
+struct Publication {
+    ready: AtomicBool,
+    value: UnsafeCell<f64>,
+}
+
+// SAFETY: the writer writes before its Release fence and relaxed store; a
+// reader reads only after observing the flag and executing its Acquire
+// fence. That pair orders the two accesses, and no other path reaches the
+// cell.
+unsafe impl Sync for Publication {}
+
+fn main() {
+    let slot = Publication {
+        ready: AtomicBool::new(false),
+        value: UnsafeCell::new(0.0),
+    };
+
+    std::thread::scope(|scope| {
+        let slot = &slot;
+        scope.spawn(|| {
+            // SAFETY: the only writer; no reader may touch the cell before
+            // the flag is set below.
+            unsafe { *slot.value.get() = 25.5 };
+            fence(Ordering::Release);
+            slot.ready.store(true, Ordering::Relaxed);
+        });
+        scope.spawn(|| {
+            let mut attempts = 0;
+            while !slot.ready.load(Ordering::Relaxed) {
+                attempts += 1;
+                assert!(attempts < 10_000_000, "publication did not arrive");
+                std::hint::spin_loop();
+            }
+            fence(Ordering::Acquire);
+            // SAFETY: the relaxed load observed the store that followed the
+            // writer's Release fence; this Acquire fence completes the edge.
+            println!("observed {}", unsafe { *slot.value.get() });
+        });
+    });
+}
+```
+
+4. Discussion and valid variants:
+   1. The fence version earns its place when one flag publishes several independent pieces of data written at different points, or when the flag is stored by code you cannot annotate. For a single handoff the Acquire/Release pair is simpler and keeps the argument in one place.
+   2. A **compiler fence** would constrain only the compiler. The hardware could still make the payload write visible after the flag store, so another core could observe the flag and read stale payload. It is the right tool against a signal handler on the same core, not against another thread.
+   3. Valid variants: `SeqCst` on both flag operations is correct and costs a stronger barrier; a `Mutex` or a channel removes the need for any of this and is the right answer in application code. What is not valid is a relaxed flag with no fence — that is a data race, not a stale read.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] name the weakest correct ordering for a situation and the edge it establishes;
+- [ ] write a relaxed counter and explain both places `Relaxed` is sufficient;
+- [ ] read a publication and identify the two lines that create the edge;
+- [ ] predict guard lifetimes, including temporaries and non-reentrancy;
+- [ ] distinguish a mutation the type system forbids from an ordering the model forbids;
+- [ ] debug a forgotten guard and explain why the failure is progress, not soundness;
+- [ ] build a capped compare-exchange abstraction with a multiple-call contract; and
+- [ ] choose orderings for four scenarios and implement one with fences.
