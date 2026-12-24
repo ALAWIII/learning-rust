@@ -1,0 +1,705 @@
+---
+title: "Exercises: Allocators"
+description: Eight exercises on the two allocator traits, predicting what the _in constructors guarantee, diagnosing a mismatched free, finding a leak, implementing the Allocator trait, and choosing an allocation strategy.
+page_id: 13.07.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 7 · Allocators
+tier: Advanced
+Prerequisites: 13.07.01 lesson — Allocators
+time: "~75 min"
+format: Code and contracts — every program is sound unless it is explicitly marked do not run
+---
+
+# Exercises: Allocators
+
+Eight problems, rising difficulty: vocabulary → installing an allocator → reading a count → predicting the `_in` guarantees → diagnosing two failures → finding a leak → implementing the trait → choosing a strategy.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks. Exercise 5 has one fragment that does not compile and one marked **do not run** — read those, do not execute them. Every other program here is sound and terminates, and none prints an allocation count as a contract.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which trait, which rule (comprehension)
+
+For each statement, say whether it applies to `GlobalAlloc`, to `Allocator`, to both, or to neither.
+
+| # | Statement |
+| --- | --- |
+| 1 | Installed by an attribute on a `static` |
+| 2 | Reports failure with `Err(AllocError)` |
+| 3 | Permits a zero-sized layout |
+| 4 | Its allocating methods may not unwind |
+| 5 | May appear once per crate graph |
+| 6 | Passed as a value to a collection constructor |
+
+Then answer true or false:
+
+1. `std::alloc::alloc` is equivalent to calling the declared allocator's `alloc` method.
+2. A library should install a global allocator so its users get the fast one.
+3. `Vec<f64>` and `Vec<f64, Global>` are the same type.
+4. A bump arena can free one object.
+
+:::details Hint
+
+Sort by scope first: one per program versus one per collection. Then check the failure and zero-size rows against the comparison table in the lesson.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Statement | Applies to |
+| --- | --- | --- |
+| 1 | attribute on a static | `GlobalAlloc` |
+| 2 | `Err(AllocError)` | `Allocator` |
+| 3 | zero-sized layout | `Allocator` |
+| 4 | no unwinding | both |
+| 5 | once per graph | `GlobalAlloc` |
+| 6 | passed as a value | `Allocator` |
+
+2. True/false:
+   1. **False.** The module functions add behaviour around the call and are documented as not equivalent.
+   2. **False.** Once per graph means a library installing one conflicts with others and removes the application's choice.
+   3. **True.** The default type parameter makes them the same type.
+   4. **False.** There is no per-object free; the whole block goes back at once.
+
+3. Why it matters: rows 1 and 5 are the reason a library ships an `Allocator` implementation rather than an attribute, and row 3 is the reason a bump arena can hand out zero-sized values without a special case.
+
+:::
+
+## Exercise 2 ★ — Install a counting allocator (syntax)
+
+Write a complete program that installs a global allocator wrapping `System`, counts allocations in a `static` atomic counter, builds the readings vector, and prints the vector, its total, and whether at least one allocation happened. Do not print the count itself.
+
+Acceptance — exact output:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+allocated at least once true
+```
+
+:::details Hint
+
+The counter cannot be a field of the allocator. Put it in a `static` and forward both methods to `System`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the allocator is a zero-sized marker; the counter lives in a `static` so it exists before any allocation. Forwarding preserves `System`'s behaviour exactly, and the relationship printed is true on every toolchain.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: forwards the caller's layout unchanged to the platform
+        // allocator, which produced the block.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller guarantees `ptr` is a live block allocated with
+        // exactly `layout`, and `System` produced it.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn main() {
+    let mut readings = Vec::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    println!("{readings:?}");
+    let mut sum = 0.0;
+    for value in &readings {
+        sum += *value;
+    }
+    println!("total {sum}");
+    println!("allocated at least once {}", ALLOCATIONS.load(Ordering::Relaxed) > 0);
+}
+```
+
+3. Notes:
+   1. `Ordering::Relaxed` is right here: the counter is independent of any other memory, so it needs atomicity but no ordering. The atomics page later in this Part is where that argument gets its full treatment.
+   2. Only the two required methods are implemented; the provided zeroing and resizing defaults are correct.
+   3. Printing the count would be an observation about your toolchain's startup and buffering, not a contract — which is why the acceptance uses a relationship.
+
+:::
+
+## Exercise 3 ★★ — Read the forwarding (code reading)
+
+Predict the exact output, then answer the three questions.
+
+```rust
+use std::alloc::{Global, System};
+use std::mem::size_of;
+
+fn main() {
+    let mut a: Vec<f64, Global> = Vec::new_in(Global);
+    let mut b: Vec<f64, System> = Vec::with_capacity_in(4, System);
+    for value in [7.0, 21.5, -3.0] {
+        a.push(value);
+        b.push(value);
+    }
+    println!("same values {}", a.as_slice() == b.as_slice());
+    println!("b never grew {}", b.capacity() == 4);
+    println!("header cost {}", size_of::<Global>() + size_of::<System>());
+    println!("total {}", a.iter().sum::<f64>());
+}
+```
+
+1. Why is `b.capacity() == 4` a guarantee while `a.capacity()` would not be?
+2. What does the third line tell you about the collection's header?
+3. Would `a.as_slice() == b.as_slice()` still compile if the two vectors had different element types?
+
+:::details Hint
+
+`with_capacity_in` makes the same promise `with_capacity` does. And an allocator that is a zero-sized type costs nothing to store.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `with_capacity_in(4, System)` requests room for at least four, and three pushes never reach the capacity, so no growth happens. The exact capacity may be more than four, so the equality is an observation about the allocator — see the notes.
+
+2. Expected output:
+
+```text
+same values true
+b never grew true
+header cost 0
+total 25.5
+```
+
+3. Answers and notes:
+   1. The *guarantee* is that three pushes into capacity of at least four cannot reallocate. Whether the reported capacity is exactly 4 depends on what the allocator returned — the docs allow it to return more. Treat that line as an observation, and assert `b.capacity() >= 4` if you want a portable check.
+   2. Both allocators are zero-sized, so neither adds a byte to the vector's header. The parameter is real but free.
+   3. No — comparing slices requires the same element type. The allocator parameter does not appear in the slice type at all, which is why `&[f64]` accepts both vectors.
+
+:::
+
+## Exercise 4 ★★ — What the parameter changes (prediction)
+
+Predict the exact output, then say which lines would change if `System` were replaced by `Global` throughout.
+
+```rust
+use std::alloc::System;
+
+fn total(readings: &[f64]) -> f64 {
+    readings.iter().sum()
+}
+
+fn main() {
+    let boxed: Box<f64, System> = Box::new_in(21.5, System);
+    let mut v: Vec<f64, System> = Vec::new_in(System);
+    v.push(7.0);
+    v.push(*boxed);
+    v.push(-3.0);
+    println!("total {}", total(&v));
+    println!("boxed {boxed}");
+    println!("len {}", v.len());
+}
+```
+
+:::details Hint
+
+The allocator decides where bytes come from. Ask whether any printed line depends on that.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `total` takes `&[f64]`, which forgets the allocator, so it accepts the vector unchanged. Every printed value is a property of the data, not of the allocation strategy.
+
+2. Expected output:
+
+```text
+total 25.5
+boxed 21.5
+len 3
+```
+
+3. Notes:
+   1. **None** of the lines would change with `Global`. Values, lengths and totals are independent of the allocator.
+   2. What would change is the *type* of the bindings, and therefore which functions accepting a concrete `Vec<f64, System>` would take them. A function taking `&[f64]` or a generic `&Vec<f64, A>` accepts either.
+   3. `*boxed` copies the `f64` out; the box stays alive and drops at the end of `main`, freeing through `System`.
+
+:::
+
+## Exercise 5 ★★★ — Two different failures (error diagnosis)
+
+**Fragment 1** does not compile:
+
+```rust
+use std::alloc::{GlobalAlloc, Layout, System};
+
+struct Wrapper;
+
+impl GlobalAlloc for Wrapper {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+```
+
+**Fragment 2** compiles. Do not run it.
+
+:::danger Do not run
+
+Fragment 2 frees a block with a layout that does not describe it. That is undefined behaviour and has no diagnostic. It is printed for audit only.
+
+:::
+
+```rust
+use std::alloc::{alloc, dealloc, Layout};
+
+let big = Layout::from_size_align(64, 8).expect("valid layout");
+let small = Layout::from_size_align(32, 8).expect("valid layout");
+// SAFETY: claimed, but false — the block was allocated with `big`.
+unsafe {
+    let ptr = alloc(big);
+    dealloc(ptr, small);
+}
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain why the second is not detectable at run time.
+3. Repair fragment 1.
+4. State the rule that makes fragment 2's repair obvious.
+
+:::details Hint
+
+One failure is a missing keyword on an impl. The other is a false claim about a layout the allocator cannot verify.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: `GlobalAlloc` is an `unsafe trait`, so implementing it requires `unsafe impl`. The impl asserts that the implementation honours the trait's contract, and the compiler requires that assertion to be explicit.
+   2. Fragment 2: a block must be deallocated with the layout it was allocated with. A smaller size is a mismatch, and the allocator has no way to check it.
+
+2. The allocator receives a pointer and a layout, not a record of what it handed out. It trusts the layout. A mismatch corrupts its bookkeeping silently, and the failure surfaces later somewhere unrelated — which is exactly why the obligation is written in the trait's contract rather than checked.
+
+3. Repair — add the keyword:
+
+`src/main.rs`
+
+```rust
+use std::alloc::{GlobalAlloc, Layout, System};
+
+struct Wrapper;
+
+unsafe impl GlobalAlloc for Wrapper {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwards the caller's layout unchanged to the platform
+        // allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller guarantees the block was allocated with exactly
+        // this layout, and `System` produced it.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn main() {
+    println!("wrapper compiles");
+}
+```
+
+Expected output:
+
+```text
+wrapper compiles
+```
+
+4. The rule: **store the layout you allocated with, and free with that same value.** Every correct owner in this Part does exactly that — the vector recomputes it from a capacity that is guaranteed accurate, the arena from a constant. Deriving a *different* layout at free time is the bug.
+
+:::
+
+## Exercise 6 ★★★ — The owner that never frees (debugging)
+
+This program compiles, runs, prints the right answer and exits successfully. It has a defect no value assertion can see.
+
+```rust
+use std::alloc::{alloc, handle_alloc_error, Layout};
+use std::ptr::NonNull;
+
+struct Owner {
+    pointer: NonNull<f64>,
+    layout: Layout,
+}
+
+impl Owner {
+    fn new(value: f64) -> Owner {
+        let layout = Layout::new::<f64>();
+        // SAFETY: `Layout::new::<f64>()` has a non-zero size.
+        let raw = unsafe { alloc(layout) };
+        let Some(pointer) = NonNull::new(raw.cast::<f64>()) else {
+            handle_alloc_error(layout);
+        };
+        // SAFETY: the pointer is non-null, aligned for `f64` and inside the
+        // fresh block; `write` does not read the uninitialized bytes.
+        unsafe { pointer.as_ptr().write(value) };
+        Owner { pointer, layout }
+    }
+
+    fn get(&self) -> f64 {
+        // SAFETY: the pointer came from a live allocation and the value was
+        // written; nothing else accesses it.
+        unsafe { pointer_read(self.pointer.as_ptr()) }
+    }
+}
+
+unsafe fn pointer_read(ptr: *const f64) -> f64 {
+    unsafe { *ptr }
+}
+
+fn main() {
+    let a = Owner::new(7.0);
+    let b = Owner::new(21.5);
+    let c = Owner::new(-3.0);
+    println!("total {}", a.get() + b.get() + c.get());
+}
+```
+
+1. What is wrong, and why is there no diagnostic?
+2. Give the corrected type and the program's output.
+3. Why does storing the layout in the struct matter?
+4. Would replacing `f64` with `String` change the kind of bug?
+
+:::details Hint
+
+The type owns an allocation. Ask what happens when an owning value goes out of scope with no destructor.
+
+:::
+
+:::details Solution
+
+1. Every `Owner` leaks its block. The type has no `Drop`, so nothing frees the allocation. Leaking is safe, so there is no diagnostic — the values are correct and the memory is simply never reclaimed.
+
+2. Correction — add the destructor:
+
+`src/main.rs`
+
+```rust
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::ptr::NonNull;
+
+struct Owner {
+    pointer: NonNull<f64>,
+    layout: Layout,
+}
+
+impl Owner {
+    fn new(value: f64) -> Owner {
+        let layout = Layout::new::<f64>();
+        // SAFETY: the layout's size is non-zero.
+        let raw = unsafe { alloc(layout) };
+        let Some(pointer) = NonNull::new(raw.cast::<f64>()) else {
+            handle_alloc_error(layout);
+        };
+        // SAFETY: non-null, aligned, inside the fresh block; `write` does not
+        // read the uninitialized bytes.
+        unsafe { pointer.as_ptr().write(value) };
+        Owner { pointer, layout }
+    }
+
+    fn get(&self) -> f64 {
+        // SAFETY: the allocation is live until `Drop`, and the value was
+        // written and never moved out.
+        unsafe { *self.pointer.as_ptr() }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: the pointer is a live allocation made with exactly the
+        // stored layout, and this is the only `dealloc` for it.
+        unsafe { dealloc(self.pointer.as_ptr().cast::<u8>(), self.layout) };
+    }
+}
+
+fn main() {
+    let a = Owner::new(7.0);
+    let b = Owner::new(21.5);
+    let c = Owner::new(-3.0);
+    println!("total {}", a.get() + b.get() + c.get());
+}
+```
+
+Expected output:
+
+```text
+total 25.5
+```
+
+3. The stored layout is what makes the free correct. Recomputing it from something else — a rounded size, a different type — risks a mismatch, and a mismatch is undefined behaviour rather than a detectable error. Storing it makes the pairing exact by construction.
+
+4. No. With `String` the bug would still be a leak: the block and the string's own buffer would both never be freed. It becomes undefined behaviour only if the destructor is *wrong* rather than absent — freeing with a mismatched layout, or freeing twice.
+
+:::
+
+## Exercise 7 ★★★★ — Implement the trait (abstraction)
+
+Implement `Allocator` for a counting allocator that forwards to `System` and keeps its count in a `Cell<usize>` field. Requirements:
+
+1. Implement the two required methods; leave the provided ones alone.
+2. Use the allocator with `Vec::with_capacity_in` so no growth occurs, making the count predictable.
+3. Every `unsafe` block carries a `SAFETY:` comment.
+4. Explain why the resulting vector is not `Sync`, and why that is correct.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let allocator = Counting::new();
+    let mut v: Vec<f64, &Counting> = Vec::with_capacity_in(3, &allocator);
+    v.push(7.0);
+    v.push(21.5);
+    v.push(-3.0);
+    println!("total {}", v.iter().sum::<f64>());
+    println!("allocations {}", allocator.count());
+    drop(v);
+    println!("after drop {}", allocator.count());
+}
+```
+
+prints exactly:
+
+```text
+total 25.5
+allocations 1
+after drop 1
+```
+
+:::details Hint
+
+A reference to an allocator is equivalent to the allocator itself, which is why `&Counting` works as the parameter. And the count is only predictable because the capacity was reserved up front.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the trait's two required methods forward to `System`, which already honours the contract, so the implementation inherits its correctness. The count lives in a `Cell` because `allocate` takes `&self`. Reserving capacity up front means exactly one allocation, and deallocation does not change the allocation count.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::alloc::{Allocator, AllocError, Layout, System};
+use std::cell::Cell;
+use std::ptr::NonNull;
+
+struct Counting {
+    allocations: Cell<usize>,
+}
+
+impl Counting {
+    fn new() -> Counting {
+        Counting { allocations: Cell::new(0) }
+    }
+
+    fn count(&self) -> usize {
+        self.allocations.get()
+    }
+}
+
+// SAFETY: every block is produced and reclaimed by `System`, which honours
+// the allocator contract. The counter does not affect block validity, the
+// implementation never unwinds, and it never reads or writes the memory it
+// hands out.
+unsafe impl Allocator for Counting {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.allocations.set(self.allocations.get() + 1);
+        System.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: the caller guarantees the block is currently allocated by
+        // an equivalent allocator with a fitting layout. Every block came
+        // from `System`, and `System` is equivalent to itself.
+        unsafe { System.deallocate(ptr, layout) };
+    }
+}
+
+fn main() {
+    let allocator = Counting::new();
+    let mut v: Vec<f64, &Counting> = Vec::with_capacity_in(3, &allocator);
+    v.push(7.0);
+    v.push(21.5);
+    v.push(-3.0);
+    println!("total {}", v.iter().sum::<f64>());
+    println!("allocations {}", allocator.count());
+    drop(v);
+    println!("after drop {}", allocator.count());
+}
+```
+
+3. Notes:
+   1. `&Counting` is the parameter because a reference to an allocator is equivalent to it — that is one of the four vocabulary terms doing real work. Passing the value would move it and make `allocator.count()` unavailable.
+   2. The count is `1` because the capacity was reserved once and three pushes never reach it. Without `with_capacity_in`, growth would add allocations and the number would depend on the growth strategy.
+   3. `Cell<usize>` is not `Sync`, so `Counting` is not `Sync`, so `&Counting` is not `Send` — and the vector cannot be shared across threads. That is **correct**: the counter would race. A thread-safe version would use an atomic, and then the vector could be shared.
+   4. The `unsafe impl` comment is the whole argument in three clauses. "It forwards to `System`" is not enough on its own; the no-unwind and no-touching rules are part of what you are asserting.
+
+:::
+
+## Exercise 8 ★★★★ — Choose a strategy (integrated, open-ended)
+
+For each workload, choose an allocation strategy and justify it:
+
+1. A parse tree of a million nodes, built once, read many times, discarded whole.
+2. A long-lived cache where entries are added and evicted continuously.
+3. A request handler needing a few kilobytes of scratch space per request.
+
+Then implement a small bump arena for workload 1 and demonstrate the canonical readings total through it. Requirements: one heap block, an offset, `alloc` returning `Option<&mut T>`, and a `Drop` that frees the block once. Every `unsafe` block carries its justification.
+
+Acceptance — this `main` shape, with your arena:
+
+```rust
+fn main() {
+    let mut arena = Bump::new();
+    let a = *arena.alloc(7.0_f64).expect("room");
+    let b = *arena.alloc(21.5_f64).expect("room");
+    let c = *arena.alloc(-3.0_f64).expect("room");
+    println!("total {}", a + b + c);
+    println!("zero-sized fits {}", arena.alloc(()).is_some());
+}
+```
+
+prints exactly:
+
+```text
+total 25.5
+zero-sized fits true
+```
+
+Then argue: what does your arena give up compared with an index arena, and what would you add if the element type owned a heap buffer?
+
+:::details Hint
+
+Ask about lifetimes before speed. All three workloads differ in whether objects share one lifetime and whether space must be reused.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the deciding question is lifetime shape. A batch with one lifetime suits bump allocation; continuous churn needs reuse; a per-request scratch buffer is a batch with a very short lifetime.
+
+2. Choices:
+   1. **Bump arena.** Every node shares the tree's lifetime, nothing is freed individually, and allocation is a comparison and an addition. The high-water-mark memory profile is exactly the live set here, so nothing is wasted.
+   2. **Index arena with a free list and generation counters.** Eviction must reuse space, and handles must survive growth. The stale-handle hazard is real and the generation counter is the repair. `slotmap` is this design already built.
+   3. **Bump arena, or a fixed stack buffer.** A few kilobytes with one lifetime is the ideal bump case; if the bound is known, a fixed array avoids the heap entirely.
+
+3. Code:
+
+`src/main.rs`
+
+```rust
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::mem::{align_of, size_of};
+use std::ptr::NonNull;
+
+const CAPACITY: usize = 64;
+
+struct Bump {
+    base: NonNull<u8>,
+    offset: usize,
+}
+
+impl Bump {
+    fn new() -> Bump {
+        let layout = Layout::from_size_align(CAPACITY, 1).expect("capacity is a valid layout");
+        // SAFETY: the layout's size is non-zero.
+        let raw = unsafe { alloc(layout) };
+        let Some(base) = NonNull::new(raw) else {
+            handle_alloc_error(layout);
+        };
+        Bump { base, offset: 0 }
+    }
+
+    fn alloc<T>(&mut self, value: T) -> Option<&mut T> {
+        let align = align_of::<T>();
+        let size = size_of::<T>();
+        let base = self.base.as_ptr();
+        let start = (base.addr() + self.offset).div_ceil(align) * align;
+        let offset = start - base.addr();
+        if offset + size > CAPACITY {
+            return None;
+        }
+        // SAFETY: the check keeps the range inside the one allocation;
+        // `start` is aligned for `T` and non-null; `write` does not read the
+        // uninitialized bytes. The borrow is tied to `&mut self`, so no other
+        // allocation can overlap it.
+        unsafe {
+            let place = base.add(offset).cast::<T>();
+            place.write(value);
+            self.offset = offset + size;
+            Some(&mut *place)
+        }
+    }
+}
+
+impl Drop for Bump {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(CAPACITY, 1).expect("capacity is a valid layout");
+        // SAFETY: `base` is a live allocation made with exactly this layout,
+        // and this is the only `dealloc` for it.
+        unsafe { dealloc(self.base.as_ptr(), layout) };
+    }
+}
+
+fn main() {
+    let mut arena = Bump::new();
+    let a = *arena.alloc(7.0_f64).expect("room");
+    let b = *arena.alloc(21.5_f64).expect("room");
+    let c = *arena.alloc(-3.0_f64).expect("room");
+    println!("total {}", a + b + c);
+    println!("zero-sized fits {}", arena.alloc(()).is_some());
+}
+```
+
+4. Discussion and valid variants:
+   1. What it gives up: stable handles. An index arena's `usize` survives further allocations; a borrow tied to `&mut self` cannot. If the tree needs to store parent links, the bump arena must store offsets or indices anyway — at which point the index arena is the simpler design.
+   2. For an element type owning a heap buffer, the arena must track what it initialized and drop exactly that before freeing the block, exactly as the vector did. A list of drop functions, or a `T: Copy` bound that makes the question moot, are both defensible; silently leaking is not.
+   3. Valid variants: a chain of blocks instead of one, so the arena grows; a `reset` that sets the offset back to zero after dropping everything, reusing the block across requests; or `bumpalo`, which is this design with the growth and drop tracking already audited.
+   4. What is not valid: freeing individual allocations, or handing out `&'static mut T`. The first is not what a bump arena does; the second would let a borrow outlive the block.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] say which trait each rule belongs to and why a library ships an implementation rather than an attribute;
+- [ ] install a counting global allocator with its state outside the allocation path;
+- [ ] read a program using both allocators and separate the guarantees from the observations;
+- [ ] predict what the `_in` constructors change and what they leave alone;
+- [ ] diagnose a missing `unsafe impl` and a mismatched free;
+- [ ] find a leak in an owning type and repair it with a stored layout;
+- [ ] implement the `Allocator` trait and explain the resulting auto traits; and
+- [ ] choose between per-object allocation, an index arena and a bump arena by lifetime shape.

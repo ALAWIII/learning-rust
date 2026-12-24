@@ -1,0 +1,612 @@
+---
+title: Allocators
+description: GlobalAlloc and the global-allocator attribute, the stable Allocator trait and its four vocabulary terms, the _in constructors that discharge the default type parameter, and a bump arena beside the index arena.
+page_id: 13.07.01
+location: Part 13 · Unsafe Rust and Systems Programming → 7 · Allocators
+tier: Advanced
+Prerequisites: 13.06.01 — FFI
+time: "~60 min lesson + ~75 min exercises"
+format: Code and contracts — two allocator traits, one arena, and a written argument for every unsafe block
+---
+
+# Allocators
+
+Every `Box`, `Vec`, `String` and `Rc` you have built asked something for memory. That something has a name, an interface and a contract, and until now it has been invisible. This page makes it visible: the trait that supplies memory to the whole program, the newer trait that supplies it to one collection, the four words an allocator's contract is written in, and the strategy that stops asking for memory per object at all. It also pays off a promise from the generics chapter — `Vec`'s second type parameter, the one you have never had to write.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what a layout is and why the allocator needs it on the way out as well as in.
+2. Implement `GlobalAlloc` and install it, and say what the attribute's once-per-graph rule means.
+3. Distinguish the global-allocator functions from direct calls on the declared allocator.
+4. Use the stable `Allocator` trait, `Global` and `System`, and the `_in` constructors.
+5. State the four vocabulary terms an allocator's contract uses and check an implementation against them.
+6. Explain why `Vec<T, A = Global>` has a default type parameter and what it buys.
+7. Build a bump arena and say what it trades away.
+8. Choose between per-object allocation, an index arena and a bump arena for a given workload.
+
+:::note What you will run
+
+Every program here is complete and sound. Type it into your own project and run it with `cargo run` — the only command reminder on this page. Program A installs a global allocator; Programs B to D do not, so run them separately rather than concatenating. One program prints an allocation count, and that count is an **observation** about your toolchain, not a contract — the page says so where it appears. Every `unsafe` block states its obligation. Nothing here exhibits undefined behaviour or hangs, and nothing was compiled or run by the author, so every number is hand-derived.
+
+:::
+
+## 1. Why control allocation
+
+Three reasons bring a program to this page, and they are not the same reason:
+
+1. **Measurement.** You want to know how many allocations a workload performs, or how many bytes it asks for. Wrapping the global allocator is the cheapest way to find out, and it needs no change to the code being measured.
+2. **A different strategy.** A workload with a known shape — many small objects with the same lifetime, a fixed memory budget, a real-time constraint that forbids an unpredictable pause — may want an allocator tuned for it rather than the general-purpose one.
+3. **No allocator at all.** A freestanding program has no operating system to ask. Something must supply memory, or the program must avoid needing any. That is the next page's subject, and this one is its prerequisite.
+
+The traditional approach in C is to replace `malloc` — link a different implementation, or interpose the symbols. It works, and it is global: every allocation in the process goes through the replacement, including ones inside libraries you did not write. Rust offers that too, and also something C does not: a way to give **one collection** a different allocator while the rest of the program keeps the default.
+
+That second option is the interesting one, and it is why this page has two traits rather than one.
+
+:::important An allocator is not a garbage collector
+
+Nothing here reclaims memory it was not told to reclaim. An allocator hands out blocks and takes them back when asked, with the layout that describes them. Deciding *when* to ask is the owner's job — `Box`'s drop, `Vec`'s drop, your arena's drop. Changing the allocator changes the strategy for supplying bytes, not the ownership rules that decide when they are no longer needed.
+
+:::
+
+## 2. Mental model: a layout describes a block
+
+A **layout** is a size and an alignment, and it is the entire description an allocator needs. It is not a type: the allocator never learns what you intend to put in the block. `Layout::new::<T>()` describes one `T`; the array constructor describes `n` of them and rejects a request whose byte size would exceed the allocation limits.
+
+Two rules follow from that, and both are load-bearing:
+
+1. **The layout must match on the way out.** The block you free must be described by the layout it was allocated with. A mismatched free is undefined behaviour, not an error return — the allocator has no way to detect it.
+2. **Zero-sized layouts are a dividing line.** The global-allocator functions require a non-zero size. The newer trait explicitly permits zero-sized allocations, and an implementation backed by something that cannot supply them must catch that case itself.
+
+Here is the two-trait picture:
+
+| # | Question | `GlobalAlloc` | `Allocator` |
+| --- | --- | --- | --- |
+| 1 | Scope | one per program, installed by an attribute | one per collection, passed as a value |
+| 2 | Failure | returns a null pointer | returns `Err(AllocError)` |
+| 3 | Zero-sized layout | not permitted | permitted |
+| 4 | Resizing | a provided method with a default | provided methods with defaults |
+| 5 | Who calls it | `Box`, `Vec`, `String` and everything else | only the collections built with it |
+| 6 | Object shape | usually a zero-sized static | a value, a reference, or a smart pointer |
+
+Row 6 is worth pausing on. An allocator is often a zero-sized type — a marker naming a strategy, with no state of its own. `Global` and `System` are both zero-sized. When an allocator does carry state, that state must live somewhere that does not itself need allocating, or the first allocation would recurse forever. Program A shows the standard escape: put the counter in a `static`.
+
+## 3. `GlobalAlloc`: one allocator for the program
+
+The trait has two required methods and two provided ones.
+
+| # | Method | Required | Role |
+| --- | --- | --- | --- |
+| 1 | `alloc(layout)` | yes | allocate a block; null reports failure |
+| 2 | `dealloc(ptr, layout)` | yes | free a block allocated with this layout |
+| 3 | `alloc_zeroed(layout)` | no | allocate and zero; the default allocates then zeroes |
+| 4 | `realloc(ptr, layout, new_size)` | no | resize; the default allocates, copies, frees |
+
+Implementing the two required methods is enough. The provided ones have working defaults, and overriding them is an optimization you should measure rather than assume — a platform allocator may offer a zeroing or resizing primitive that beats the default.
+
+Program A wraps the platform allocator and counts calls. The counter is a `static`, not a field, for the reason above.
+
+`src/main.rs` — Program A
+
+```rust
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: `System` is the platform allocator; the layout is whatever
+        // the caller passed, and this forwards it unchanged.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller guarantees `ptr` is a live block allocated with
+        // exactly `layout`. `System` produced it, so `System` reclaims it.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let mut readings = Vec::new();
+    readings.push(7.0);
+    readings.push(21.5);
+    readings.push(-3.0);
+    println!("{readings:?}");
+    println!("total {}", total(&readings));
+    println!("allocated at least once {}", ALLOCATIONS.load(Ordering::Relaxed) > 0);
+}
+```
+
+Expected output — Program A. The first two lines are contracts of this program; the third is a relationship chosen so it holds on every toolchain:
+
+```text
+[7.0, 21.5, -3.0]
+total 25.5
+allocated at least once true
+```
+
+The exact count is deliberately not printed. How many allocations this program performs depends on the runtime's startup, the buffering behind `println!`, and the vector's growth strategy — all implementation details. If you print the number, treat it as an observation about your toolchain, never as an assertion in a test.
+
+Three rules about the attribute:
+
+1. **It goes on a `static`** whose type implements `GlobalAlloc`. The value is constructed without allocating, which is why zero-sized allocators and `const` constructors matter here.
+2. **Once per crate graph.** The attribute may appear only once in a crate or its recursive dependencies. Two libraries each installing one is a conflict, which is why a library should almost never install a global allocator — that is the application's decision, exactly like installing a tracing subscriber.
+3. **The default is unspecified.** Which allocator you get without the attribute is not promised. Libraries built as `cdylib` or `staticlib` are the exception: they are guaranteed to use `System` by default.
+
+:::warning The module functions are not direct calls
+
+`std::alloc::alloc` and its siblings go through the declared global allocator, but they are **not** equivalent to calling that allocator's methods directly — the module functions add behaviour around the call. If you are implementing an allocator and you forward to another one, call the other one's methods, as Program A does. Calling the module functions from inside an allocator implementation is how you get infinite recursion.
+
+:::
+
+## 4. The `Allocator` trait and its four words
+
+The newer trait is an `unsafe trait` with two required methods and four provided ones.
+
+| # | Method | Required | Returns |
+| --- | --- | --- | --- |
+| 1 | `allocate(layout)` | yes | `Result<NonNull<[u8]>, AllocError>` |
+| 2 | `deallocate(ptr, layout)` | yes | nothing; `unsafe` |
+| 3 | `allocate_zeroed(layout)` | no | the same result, zeroed |
+| 4 | `grow(ptr, old, new)` | no | a new block, old one invalidated on success |
+| 5 | `grow_zeroed(ptr, old, new)` | no | as `grow`, new bytes zeroed |
+| 6 | `shrink(ptr, old, new)` | no | a smaller block, old one invalidated on success |
+
+Notice the return type of `allocate`: a `NonNull` **slice**, not a bare pointer. The block's actual size travels with it, and it may be larger than you asked for. That is deliberate — an allocator with a size-class strategy can hand back the extra room, and a collection that can use it does.
+
+The contract is written in four terms, and an implementation must honour all four:
+
+| # | Term | Meaning |
+| --- | --- | --- |
+| 1 | Equivalent allocators | two values whose blocks are interchangeable; a reference to an allocator is equivalent to it |
+| 2 | Currently allocated | the block came from an equivalent allocator and has not been invalidated |
+| 3 | Invalidated | freed, successfully resized, or the allocator was dropped or mutably accessed |
+| 4 | Memory fitting | same alignment as the allocation, and a size between the requested and the returned size |
+
+Two more rules sit alongside them. **No allocating or deallocating method may unwind** — an allocator that panics is unsound, not merely impolite. And **the allocator must not touch the memory it has handed out**: those bytes belong to the user until they come back.
+
+`System` implements this trait as well as `GlobalAlloc`, which makes it the simplest way to see the door in use.
+
+`src/main.rs` — Program B
+
+```rust
+use std::alloc::{Global, System};
+use std::mem::size_of;
+
+fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+fn main() {
+    let mut global: Vec<f64, Global> = Vec::new_in(Global);
+    global.push(7.0);
+    global.push(21.5);
+    global.push(-3.0);
+    println!("global total {}", total(&global));
+
+    let mut system: Vec<f64, System> = Vec::new_in(System);
+    system.push(7.0);
+    system.push(21.5);
+    system.push(-3.0);
+    println!("system total {}", total(&system));
+
+    let boxed: Box<f64, System> = Box::new_in(21.5, System);
+    println!("boxed {boxed}");
+
+    let _via_global: &Global = global.allocator();
+    let _via_system: &System = system.allocator();
+    let _via_box: &System = Box::<f64, System>::allocator(&boxed);
+
+    println!("same length {}", global.len() == system.len());
+    println!(
+        "allocators are zero-sized {}",
+        size_of::<Global>() == 0 && size_of::<System>() == 0
+    );
+}
+```
+
+Expected output — Program B, every line guaranteed:
+
+```text
+global total 25.5
+system total 25.5
+boxed 21.5
+same length true
+allocators are zero-sized true
+```
+
+`Global` routes to whatever the program installed; `System` bypasses it and asks the platform directly. Both are zero-sized, so neither adds a byte to the collection's header. The two totals agree because the allocator changes where bytes come from, not what the values are.
+
+## 5. The `_in` constructors and the default parameter
+
+The generics chapter introduced default type parameters and named `Vec`'s second one as the example you would meet later. Here it is:
+
+```text
+pub struct Vec<T, A = Global> where A: Allocator
+```
+
+Read the default as an abbreviation, not a restriction. Writing `Vec<f64>` means `Vec<f64, Global>`; every `Vec` you have built since the collections chapter has carried an allocator parameter you never typed. The `_in` constructors are how you supply a different one.
+
+| # | Constructor | What it builds |
+| --- | --- | --- |
+| 1 | `Vec::new_in(alloc)` | an empty vector using that allocator |
+| 2 | `Vec::with_capacity_in(n, alloc)` | room for at least `n`, from that allocator |
+| 3 | `Box::new_in(value, alloc)` | one boxed value from that allocator |
+| 4 | `v.allocator()` / `b.allocator()` | a shared reference to the allocator in use |
+
+Three consequences worth carrying:
+
+1. **The allocator is part of the type.** `Vec<f64, System>` and `Vec<f64, Global>` are different types. A function taking `&[f64]` accepts both, because the slice view forgets the allocator — which is the same borrowing lesson the collections chapter taught, now with a second parameter to forget.
+2. **Generic code can be allocator-agnostic.** A function taking `&Vec<T, A>` with `A: Allocator` works with any of them. That is the payoff of making it a parameter rather than a global setting.
+3. **The default keeps ordinary code ordinary.** Nobody has to write the parameter to use the standard collections, and nobody's existing code changed when the parameter became usable. That is what a default type parameter is for.
+
+:::tip Pass a reference when the allocator has state
+
+A reference to an allocator is equivalent to the allocator itself, so `Vec::new_in(&my_allocator)` works and shares the state rather than copying it. That is how a counting or pooling allocator is used by several collections at once — and it is why the equivalence rules exist.
+
+:::
+
+## 6. A bump arena
+
+A bump allocator is the simplest useful strategy: own one block, keep an offset, and hand out the next aligned slice of it. Allocation is a comparison and an addition. There is no per-object free at all — the whole block goes back when the arena drops.
+
+`src/main.rs` — Program C
+
+```rust
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
+use std::mem::{align_of, size_of};
+use std::ptr::{self, NonNull};
+
+const CAPACITY: usize = 64;
+
+/// A bump arena over one heap block of `CAPACITY` bytes.
+///
+/// Invariants:
+///
+/// 1. `base` is a live allocation of `CAPACITY` bytes with alignment 1.
+/// 2. `offset` is at most `CAPACITY`.
+/// 3. Bytes `0..offset` have been handed out; nothing else has.
+struct Bump {
+    base: NonNull<u8>,
+    offset: usize,
+}
+
+impl Bump {
+    fn new() -> Bump {
+        let layout = Layout::from_size_align(CAPACITY, 1).expect("capacity is a valid layout");
+        // SAFETY: the layout's size is `CAPACITY`, which is non-zero.
+        let raw = unsafe { alloc(layout) };
+        let Some(base) = NonNull::new(raw) else {
+            handle_alloc_error(layout);
+        };
+        Bump { base, offset: 0 }
+    }
+
+    fn alloc<T>(&mut self, value: T) -> Option<&mut T> {
+        let align = align_of::<T>();
+        let size = size_of::<T>();
+        let base = self.base.as_ptr();
+        let start = (base.addr() + self.offset).div_ceil(align) * align;
+        let offset = start - base.addr();
+        if offset + size > CAPACITY {
+            return None;
+        }
+        // SAFETY: the check gives `offset + size <= CAPACITY`, so the range
+        // lies inside the one allocation. `start` is a multiple of
+        // `align_of::<T>()` and non-null. `write` installs the value without
+        // reading the uninitialized bytes. The returned borrow is tied to
+        // `&mut self`, so no other allocation can happen while it is live,
+        // which is what keeps the handed-out ranges disjoint.
+        unsafe {
+            let place = base.add(offset).cast::<T>();
+            place.write(value);
+            self.offset = offset + size;
+            Some(&mut *place)
+        }
+    }
+}
+
+impl Drop for Bump {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(CAPACITY, 1).expect("capacity is a valid layout");
+        // SAFETY: invariant 1 says `base` is a live allocation made with
+        // exactly this layout. This is the only `dealloc` for it.
+        unsafe { dealloc(self.base.as_ptr(), layout) };
+    }
+}
+
+fn main() {
+    let mut arena = Bump::new();
+    let first = *arena.alloc(7.0_f64).expect("room for the first reading");
+    let second = *arena.alloc(21.5_f64).expect("room for the second reading");
+    let third = *arena.alloc(-3.0_f64).expect("room for the third reading");
+    println!("total {}", first + second + third);
+
+    let mut filled = 0;
+    while arena.alloc(0.0_f64).is_some() {
+        filled += 1;
+    }
+    println!("filled more slots {}", filled > 0);
+    println!("full {}", arena.alloc(0.0_f64).is_none());
+    println!("zero-sized always fits {}", arena.alloc(()).is_some());
+}
+```
+
+Expected output — Program C. The total and the last line are guaranteed; the middle two are relationships chosen to hold whatever padding the target's alignment introduces:
+
+```text
+total 25.5
+filled more slots true
+full true
+zero-sized always fits true
+```
+
+Four things to read carefully:
+
+1. **The signature is the safety argument.** `alloc` takes `&mut self` and returns a borrow tied to it, so the borrow checker forbids holding one across the next allocation. That is what makes the handed-out ranges provably disjoint — the same argument as the disjoint-halves wrapper earlier in this Part, enforced by a lifetime instead of a comment.
+2. **Alignment is computed, not assumed.** The block has alignment 1, so an `f64` slot may need padding before it. Rounding the address up and converting back to an offset handles any target.
+3. **A zero-sized value always fits.** Its size is zero, so the check passes and the offset does not move. Several of them may share an address, which is exactly what a zero-sized type means.
+4. **There is no per-object free.** The elements are `f64`, which has no destructor; the arena's `Drop` frees the block and nothing else. For an element type that owns anything, the arena would have to track what it initialized and drop exactly that — the same obligation the vector two pages ago carried.
+
+:::warning What a bump arena trades away
+
+You cannot free one object. You cannot reuse a hole. Memory usage is the high-water mark of everything you ever allocated from the arena, not the live set. That is a good trade for a batch of values with one lifetime — a parsed tree, a request's scratch data — and a bad one for a long-lived structure with churn.
+
+:::
+
+## 7. Two arenas, two trade-offs
+
+The data-structures chapter built an index arena: one container owns every node, edges are indices, handles are `Copy` and survive growth. That is also an allocation strategy, and comparing it with the bump arena makes both clearer.
+
+`src/main.rs` — Program D
+
+```rust
+struct Node {
+    value: f64,
+    parent: Option<usize>,
+}
+
+struct IndexArena {
+    nodes: Vec<Node>,
+}
+
+impl IndexArena {
+    fn new() -> IndexArena {
+        IndexArena { nodes: Vec::new() }
+    }
+
+    fn add(&mut self, value: f64, parent: Option<usize>) -> usize {
+        self.nodes.push(Node { value, parent });
+        self.nodes.len() - 1
+    }
+
+    fn get(&self, handle: usize) -> Option<&Node> {
+        self.nodes.get(handle)
+    }
+
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
+fn subtree_size(arena: &IndexArena, root: usize) -> usize {
+    let mut count = 0;
+    for handle in 0..arena.len() {
+        let mut cursor = Some(handle);
+        while let Some(current) = cursor {
+            if current == root {
+                count += 1;
+                break;
+            }
+            cursor = arena.get(current).and_then(|node| node.parent);
+        }
+    }
+    count
+}
+
+fn main() {
+    let mut arena = IndexArena::new();
+    let root = arena.add(7.0, None);
+    let b = arena.add(21.5, Some(root));
+    let _c = arena.add(-3.0, Some(root));
+    let _d = arena.add(12.0, Some(b));
+
+    println!("subtree {}", subtree_size(&arena, root));
+    println!("root value {}", arena.get(root).expect("root exists").value);
+    println!("handles {}", arena.len());
+}
+```
+
+Expected output — Program D. The subtree size is the canonical tree's; the rest are contracts of this program:
+
+```text
+subtree 4
+root value 7
+handles 4
+```
+
+The structural difference is in the signatures. `add` returns a `usize`, not a borrow, so `root` stays usable across three more allocations. The bump arena's `alloc` returns `&mut T` tied to `&mut self`, so it cannot. That one difference decides which workloads each fits.
+
+| # | Property | Index arena | Bump arena |
+| --- | --- | --- | --- |
+| 1 | Handle | an index, `Copy` | a borrow, tied to the arena |
+| 2 | Survives growth | yes — indices are stable | not applicable; no growth |
+| 3 | Individual removal | yes, with a free list | no |
+| 4 | Reuse of freed space | yes | no |
+| 5 | Allocation cost per object | amortized, one `Vec` growth | a comparison and an addition |
+| 6 | Stale-handle hazard | yes — needs a generation counter | no — the borrow checker holds the lifetime |
+| 7 | Memory profile | live set plus spare capacity | high-water mark of all allocations |
+
+Row 6 is the trade in one line. The index arena buys stable handles and pays with a logical hazard: a recycled slot makes an old handle name another node's data, which is memory-safe and wrong. The generation counter is the repair. The bump arena has no such hazard, because a borrow cannot outlive the arena that produced it — and it pays by not being able to hold handles at all.
+
+The ecosystem names are worth knowing: `bumpalo` for bump allocation, `typed-arena` for a typed arena of one element type, `slotmap` for the index-arena pattern with generations already built in. `arrayvec` and `smallvec` are the fixed-capacity and inline-storage answers when the count is small and bounded.
+
+## 8. Engineering notes
+
+**Do not install a global allocator from a library.** The attribute is once-per-graph. A library that installs one takes the decision away from every application that depends on it, and conflicts with any other library that did the same. Offer an `Allocator` implementation instead and let the application choose.
+
+**Keep allocator state out of the allocator's own allocation path.** A field that needs allocating recurses forever. Use a `static`, a fixed-size array, or an intrusive structure inside a block you already own.
+
+**An allocator must not unwind.** The trait's contract says so explicitly. A `panic!` in an allocation method is a soundness bug, not an error report — return `Err(AllocError)` or, for the global trait, a null pointer.
+
+**Report failure through the documented door.** For the global functions, `handle_alloc_error` is the recommended response rather than a bare `panic!`, because it is the hook a program can configure. For the trait, return `Err`.
+
+**Measure before replacing.** A general-purpose allocator is heavily tuned. A custom one wins on a specific workload shape, and the win is a measurement, not a expectation. The performance chapter owns the measurement discipline.
+
+| # | Item | Role | Status |
+| --- | --- | --- | --- |
+| 1 | `AllocatorClone` | marks a `Clone` impl as preserving allocator equivalence | nightly |
+| 2 | `GlobalAllocator` | an `Allocator` usable as the global one | nightly |
+| 3 | `StaticAllocator` | marks that dropping does not invalidate blocks | nightly |
+| 4 | `set_alloc_error_hook` / `take_alloc_error_hook` | replace the allocation-failure hook | nightly |
+| 5 | `Box::new_uninit_in` / `new_zeroed_in` | allocator-aware uninitialized boxes | in stabilization review |
+| 6 | `LayoutErr` | the old name for the layout error type | deprecated alias |
+
+:::warning The unstable allocator surface
+
+The trait and its two implementations are stable; the surrounding markers are not. Do not write the nightly items above. In particular, an allocator whose `Clone` preserves equivalence cannot yet say so in the type system, which is why passing a reference is the house form for a stateful allocator.
+
+:::
+
+**Arenas are a lifetime decision before they are a performance one.** Ask first whether every object really does share one lifetime. If it does, a bump arena removes a whole class of bookkeeping. If it does not, the high-water-mark memory profile will hurt, and an index arena with a free list is the honest answer.
+
+## 9. Common misconceptions
+
+:::warning A custom allocator changes when memory is freed
+
+It changes where bytes come from and how. Ownership still decides when a block goes back — `Box`'s drop, `Vec`'s drop, your arena's drop. Replacing the allocator does not turn Rust into a garbage-collected language.
+
+:::
+
+:::warning `std::alloc::alloc` calls my allocator's `alloc` method directly
+
+The module functions go through the declared allocator but add behaviour around the call, and the documentation says they are not equivalent to calling its methods. Inside an implementation, forward to another allocator's methods — calling the module functions is how you recurse.
+
+:::
+
+:::warning A library should install a fast global allocator
+
+The attribute is once per crate graph. A library that installs one conflicts with every other library that did, and removes the application's choice. Ship an `Allocator` implementation instead.
+
+:::
+
+:::warning `Vec::new_in` is only for exotic allocators
+
+`System` and `Global` are ordinary values you can pass. `Vec::new_in(System)` bypasses whatever the program installed, which is occasionally exactly what you want — and it is the clearest way to see that the parameter is real.
+
+:::
+
+:::warning A bump arena is a faster allocator for everything
+
+It is faster at allocating and worse at memory. No individual free, no reuse, and usage equal to everything ever allocated. It wins on a batch with one lifetime and loses on a long-lived structure with churn.
+
+:::
+
+:::warning An index arena and a bump arena are the same idea
+
+Both amortize allocation, and that is where the similarity ends. Index handles are `Copy` and survive growth, at the cost of a stale-handle hazard needing generations. Bump borrows cannot be held across allocations, and have no such hazard.
+
+:::
+
+## 10. Summary
+
+- A layout is a size and an alignment. The block must be freed with the layout it was allocated with; a mismatch is undefined behaviour.
+- `GlobalAlloc` has two required methods and two provided ones. Install it with an attribute on a `static`, once per crate graph — an application's decision, not a library's.
+- The default global allocator is unspecified; `cdylib` and `staticlib` default to `System`. The module functions are not direct calls on the declared allocator.
+- `Allocator` is an `unsafe trait` returning `Result<NonNull<[u8]>, AllocError>`. It permits zero-sized layouts, and its contract is written in equivalence, currently-allocated, invalidated and fitting.
+- No allocating method may unwind, and the allocator must not touch memory it has handed out.
+- `Vec<T, A = Global>` is why nobody has to type the allocator parameter. The `_in` constructors supply a different one, and the allocator is part of the type — a slice view forgets it.
+- A bump arena owns one block and moves an offset. Allocation is a comparison and an addition; there is no per-object free, and memory usage is the high-water mark.
+- An index arena trades a stale-handle hazard for stable `Copy` handles; a bump arena trades handle stability for no hazard at all. Choose by lifetime shape, not by speed alone.
+
+### Self-check
+
+1. Why must the counter in a counting global allocator live in a `static` rather than a field?
+
+:::details Solution
+
+1. A field that needs allocating would allocate during the first allocation, recursing forever.
+2. A `static` is constructed without allocating, so the counter exists before any allocation happens.
+3. A fixed-size array inside the allocator is the other escape; anything heap-backed is not.
+
+:::
+
+2. What are the two required methods of each trait, and how does each report failure?
+
+:::details Solution
+
+1. `GlobalAlloc`: allocate and deallocate; failure is a null pointer.
+2. `Allocator`: `allocate` and `deallocate`; failure is `Err(AllocError)`.
+3. Both have provided resizing and zeroing methods with working defaults.
+
+:::
+
+3. What does `Vec<f64>` mean in full, and why has nobody had to write it?
+
+:::details Solution
+
+1. `Vec<f64, Global>` — the allocator parameter defaults to `Global`.
+2. A default type parameter is an abbreviation, so ordinary code is unchanged.
+3. The `_in` constructors supply a different allocator, and then the parameter appears in the type.
+
+:::
+
+4. Why does the bump arena's `alloc` take `&mut self` and return a borrow tied to it?
+
+:::details Solution
+
+1. It makes the borrow checker forbid holding one allocation across the next.
+2. That is what proves the handed-out ranges disjoint, which the allocator's contract requires.
+3. The cost is that handles cannot be stored — the trade the index arena makes differently.
+
+:::
+
+5. An arena allocates a thousand values and drops one. How much memory does a bump arena release?
+
+:::details Solution
+
+1. None. There is no per-object free.
+2. The whole block goes back when the arena drops, and usage until then is the high-water mark.
+3. If individual reuse matters, an index arena with a free list is the right structure.
+
+:::
+
+6. Name the four vocabulary terms an allocator's contract uses.
+
+:::details Solution
+
+1. Equivalent allocators — values whose blocks are interchangeable.
+2. Currently allocated — the block came from an equivalent allocator and has not been invalidated.
+3. Invalidated — freed, successfully resized, or the allocator dropped or mutably accessed.
+4. Memory fitting — the same alignment, and a size between the requested and returned sizes.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The standard library's `GlobalAlloc` and `Layout` documentation are the primary sources for the surfaces summarised here.
+
+- [std: `alloc` module](https://doc.rust-lang.org/std/alloc/index.html) — the global-allocator attribute, the module functions, and the note that they are not direct calls on the declared allocator.
+- [std: `Allocator`](https://doc.rust-lang.org/std/alloc/trait.Allocator.html) — the primary source for the four vocabulary terms, the no-unwind rule, and the zero-sized allowance.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — the allocation invariants every returned block must satisfy.
+- [std: `NonNull`](https://doc.rust-lang.org/std/ptr/struct.NonNull.html) — the pointer type the trait returns, and the placeholder constructor.
+- [std: `MaybeUninit`](https://doc.rust-lang.org/std/mem/union.MaybeUninit.html) — the initialization invariant behind an arena's unoccupied bytes.
