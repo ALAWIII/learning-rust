@@ -1,0 +1,874 @@
+---
+title: Performance Engineering
+description: "Cache lines and locality, AoS versus SoA, false sharing, allocation counting, black_box, and a Criterion benchmark — every measurement kept an observation, never a contract."
+page_id: 14.01.01
+location: Part 14 · Advanced Engineering → 1 · Performance
+tier: Advanced
+Prerequisites: "09.08.01 — Performance Basics; 13.03.01 — Memory Layout"
+time: "~60 min lesson + ~80 min exercises"
+format: "Code and models — you run programs, count allocations, and build a cache-line model"
+---
+
+# Performance Engineering
+
+09.08.01 handed you the switches: release profiles, `black_box`, warm-up, the custom bench harness. 13.03.01 and 13.07.01 showed you what memory actually costs — padding, alignment, and an allocator you can instrument. This page turns those into a discipline. You will model cache traffic without ever hardcoding a line size, choose a data layout from the access pattern, remove false sharing by design, count allocations, and write a benchmark whose numbers you deliberately never assert. The readings datum returns as the workload. The rule for the whole page: **a timing number is never a contract.** Every measurement is one machine, one build, one run — or a relationship that survives all three.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain cache lines, spatial and temporal locality, and the working set, and model line traffic with the line width as a parameter.
+2. Choose between AoS and SoA from the access pattern and state the layout's size and allocation consequences.
+3. Explain false sharing and remove it by restructuring rather than by tuning.
+4. Count allocations with a counting allocator and separate guarantee-derived counts from observations.
+5. Use `black_box` correctly and name the optimizer hazards that delete a naive benchmark.
+6. Read a profiling workflow and write a Criterion benchmark that compares two layouts.
+7. Apply the measurement discipline: release profile, one change at a time, relationships over numbers.
+
+:::note What you will run
+
+Type each program into your own project and run it with `cargo run` — the only command reminder on this page. Run one program at a time: Program F installs a global allocator, which is a whole-crate decision. The Criterion exhibit in §8 is a separate complete package; its commands live in the reference table beside it, not here. Nothing on this page prints a timing. Every number is a count, a size, or a relationship, and the text flags which are guarantees and which are observations to spot-check on your toolchain.
+
+:::
+
+## 1. Why performance engineering is a discipline
+
+Intuition about speed is unreliable in exactly the places Rust gives you control. The optimizer deletes work nobody observes. The cache hierarchy makes the same instruction count cost wildly different amounts depending on address order. The allocator turns one `push` into a relocation. A benchmark that ignores any of these measures nothing — or measures noise.
+
+Two failure modes dominate:
+
+1. **Measuring nothing.** The compiler proves your benchmark's result is unused and removes the computation. The timer reports the cost of an empty loop.
+2. **Measuring noise.** One run on a busy machine, in the dev profile, with a cold cache, compared against another run on different conditions. The difference you see is scheduling, not your change.
+
+The discipline is a loop, and every step has a tool from earlier Parts:
+
+1. Make it correct. Keep the simple version as the test oracle — the contract-test habit from the concurrent pipeline.
+2. Measure in the release profile. The dev profile is a different program.
+3. Locate the hot path with a profiler before changing anything.
+4. Form one hypothesis, change one thing, re-measure.
+5. Keep the win as a regression benchmark; revert anything that did not earn its complexity.
+
+What this page adds is the *model* behind step 3: why memory order and allocation count dominate so many real workloads, and how to reason about them without pretending your machine's constants are the language's.
+
+## 2. Mental model: cache lines and locality
+
+A CPU does not fetch one byte at a time from main memory. It transfers a fixed-size block — a **cache line** — and keeps recently used lines in a hierarchy of caches. The hierarchy is a relationship, not a table of nanoseconds:
+
+| # | Level | Relative size | Relative latency | Holds |
+| --- | --- | --- | --- | --- |
+| 1 | Registers | smallest | fastest | the values in use right now |
+| 2 | L1 cache | small | very fast | recent lines, per core |
+| 3 | L2 / L3 | larger | slower | more recent lines, shared at some level |
+| 4 | Main memory | largest | slowest | everything |
+
+Each level is bigger and slower than the one above. Two consequences drive most data-layout decisions:
+
+1. **Spatial locality.** Fetching one byte pulls in its whole line. Reading neighbours is nearly free; reading far-apart bytes pays for a line each time.
+2. **Temporal locality.** A line that stays in cache is cheap to revisit. A line evicted before you return to it is fetched again.
+
+The **working set** is the memory a phase actively touches. When it fits in cache, the phase runs at cache speed; when it does not, every pass pays main-memory traffic. This is why the same algorithm can be fast on a thousand elements and slow on a million.
+
+The line width is **target-dependent**. Common desktop hardware today transfers 64 bytes — an observation about current machines, not a guarantee. `std` exposes no line-size constant, and portable code never assumes one. So we *model* it: pass the width as a parameter and compute relationships that hold for any width.
+
+**Cache-line occupancy — a model at a hypothetical 64-byte line width, not a measurement:**
+
+| # | Access pattern over 64 `f64` values | Values read | Bytes wanted | Lines touched | Useful bytes per line |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Sequential, every value | 64 | 512 | 8 | 64 |
+| 2 | Stride 2 | 32 | 256 | 8 | 32 |
+| 3 | Stride 8 | 8 | 64 | 8 | 8 |
+
+All three patterns touch the same eight lines. The sequential walk extracts 64 useful bytes from each; the stride-8 walk extracts 8. That is the bandwidth argument for locality: **strided access wastes most of every line it fetches.** The width is a model input — the programs below take it as a parameter.
+
+Program A shows the order effect on a tiny matrix. Both walks sum the same elements; only the address order differs:
+
+`src/main.rs` — Program A
+
+```rust
+fn main() {
+    let grid: [[i64; 4]; 4] = [
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+        [9, 10, 11, 12],
+        [13, 14, 15, 16],
+    ];
+
+    let mut row_major = 0i64;
+    for row in &grid {
+        for value in row {
+            row_major += value;
+        }
+    }
+
+    let mut col_major = 0i64;
+    for col in 0..4 {
+        for row in &grid {
+            col_major += row[col];
+        }
+    }
+
+    println!("row-major {row_major}");
+    println!("column-major {col_major}");
+    assert_eq!(row_major, col_major);
+}
+```
+
+**Expected output — Program A (hand-derived; spot-check by running):**
+
+```text
+row-major 136
+column-major 136
+```
+
+Arrays are contiguous, row after row — a layout guarantee. The row-major walk reads memory in address order; the column-major walk jumps a whole row between reads. At 4×4 the whole grid fits in one or two lines, so the difference is invisible; the point is the *order*, and §8's benchmark uses a workload large enough to matter. The sum is identical because addition order over these exact integers is identical — a relationship, not a timing.
+
+Program B builds the model: it counts distinct lines touched from element indices, never from real addresses (addresses are never asserted). It reuses `sort_unstable` and `dedup` from 06.06.01:
+
+`src/main.rs` — Program B
+
+```rust
+fn distinct_lines(order: &[usize], elem: usize, line: usize) -> usize {
+    assert!(line > 0);
+    let mut lines: Vec<usize> = order.iter().map(|&i| (i * elem) / line).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines.len()
+}
+
+fn main() {
+    let n = 64usize;
+    let elem = std::mem::size_of::<f64>();
+    let sequential: Vec<usize> = (0..n).collect();
+    let strided: Vec<usize> = (0..n).step_by(8).collect();
+
+    for line in [32usize, 64, 128] {
+        let a = distinct_lines(&sequential, elem, line);
+        let b = distinct_lines(&strided, elem, line);
+        let seq_useful = (n * elem) / a;
+        let str_useful = (strided.len() * elem) / b;
+        println!(
+            "line {line}: sequential {a} lines, strided {b} lines; useful bytes per line {seq_useful} vs {str_useful}"
+        );
+        assert!(seq_useful >= str_useful);
+    }
+}
+```
+
+**Expected output — Program B (hand-derived; spot-check by running):**
+
+```text
+line 32: sequential 16 lines, strided 8 lines; useful bytes per line 32 vs 8
+line 64: sequential 8 lines, strided 8 lines; useful bytes per line 64 vs 8
+line 128: sequential 4 lines, strided 4 lines; useful bytes per line 128 vs 16
+```
+
+`elem` is `size_of::<f64>()` — 8 bytes, a type guarantee, not an assumption. The three widths are model inputs. The asserted relationship — sequential access extracts at least as many useful bytes per line as strided access — holds for every width. One honesty note the exercises develop: a *full* traversal of the same data touches the same distinct lines in any order; what order changes is how often you leave a line and come back. Distinct-line count measures bandwidth; transition count measures reuse. Both are models, not measurements.
+
+## 3. Data layout: AoS versus SoA
+
+The readings datum now grows a flag. An **array of structs** (AoS) keeps each reading's fields together; a **struct of arrays** (SoA) keeps one array per field:
+
+`src/main.rs` — Program C
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[derive(Clone, Copy)]
+struct Reading {
+    value: f64,
+    valid: bool,
+}
+
+fn main() {
+    println!("record size {}", size_of::<Reading>());
+    println!("record align {}", align_of::<Reading>());
+    println!("value element {}", size_of::<f64>());
+    println!("flag element {}", size_of::<bool>());
+
+    assert!(size_of::<Reading>() >= size_of::<f64>() + size_of::<bool>());
+    assert_eq!(size_of::<Reading>() % align_of::<Reading>(), 0);
+}
+```
+
+**Expected output — Program C (sizes are observations on a common 64-bit target; the two asserts are guarantees from 13.03.01):**
+
+```text
+record size 16
+record align 8
+value element 8
+flag element 1
+```
+
+The record is 16 bytes, not 9: the `bool` sits in the shadow of the `f64`'s alignment and the tail rounds up to a multiple of 8. That padding is the AoS tax on a values-only scan — every record you load carries 7 bytes you did not ask for. Under the default representation the compiler may even reorder the fields; `repr(C)` would fix the order, and `repr(packed)` would remove the padding at the cost of unaligned fields (13.03.01). None of that changes the scan's problem: the values are 16 bytes apart, not 8.
+
+Program D sums the canonical readings both ways. The SoA values-only loop never touches the flag column:
+
+`src/main.rs` — Program D
+
+```rust
+#[derive(Clone, Copy)]
+struct Reading {
+    value: f64,
+    valid: bool,
+}
+
+fn total_aos(readings: &[Reading]) -> f64 {
+    let mut sum = 0.0;
+    for r in readings {
+        if r.valid {
+            sum += r.value;
+        }
+    }
+    sum
+}
+
+fn total_values(values: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &v in values {
+        sum += v;
+    }
+    sum
+}
+
+fn main() {
+    let readings = [
+        Reading { value: 7.0, valid: true },
+        Reading { value: 21.5, valid: true },
+        Reading { value: -3.0, valid: true },
+    ];
+    let values = [7.0f64, 21.5, -3.0];
+
+    let aos = total_aos(&readings);
+    let soa = total_values(&values);
+    println!("aos {aos}");
+    println!("soa {soa}");
+    assert_eq!(aos, soa);
+}
+```
+
+**Expected output — Program D (the canonical sum, guaranteed by the data):**
+
+```text
+aos 25.5
+soa 25.5
+```
+
+All flags are true, so the two sums agree exactly — the same dyadic values added in the same order. The difference is traffic: the AoS loop loads 16-byte records and tests a flag each step; the SoA loop loads a dense `f64` column and nothing else. At three elements it does not matter; at a million it is the whole story.
+
+| # | Workload | Better layout | Why |
+| --- | --- | --- | --- |
+| 1 | Sum one numeric column | SoA | the other columns are never loaded |
+| 2 | Process whole records together | AoS | one line holds the whole record |
+| 3 | Append records one at a time | AoS | one allocation, one `push` |
+| 4 | Grow columns independently | SoA | each column resizes alone |
+| 5 | Mixed access | measure | the relationship is workload-specific |
+
+SoA is not "the fast layout". It is the fast layout *for column-shaped work*. The allocation-count side of the trade is measured in §5.
+
+## 4. False sharing
+
+13.08.01 established that atomicity is a property of one location. The cache hierarchy adds a second granularity: coherence traffic moves whole lines. **False sharing** is two cores writing *distinct* locations that happen to share a line: each write invalidates the other core's copy of the line, so the line ping-pongs between caches even though the threads never touch the same variable. No data race exists — the accesses are atomic and disjoint — but throughput collapses.
+
+The atomic integer types document a guarantee worth knowing here: an atomic has the same size as its underlying integer, and its alignment always equals its size. Size-alignment is not line isolation — two adjacent atomics can still share a line.
+
+Program E runs the canonical three-worker, five-increment counter two ways: adjacent shared atomics, and private accumulation merged at the end. Both totals are 15 under every schedule — the invariant from 10.05.01. Nothing is timed:
+
+`src/main.rs` — Program E
+
+```rust
+use std::mem::{align_of, size_of};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    println!("atomic size {}", size_of::<AtomicUsize>());
+    println!("atomic align {}", align_of::<AtomicUsize>());
+    assert_eq!(align_of::<AtomicUsize>(), size_of::<AtomicUsize>());
+    assert_eq!(size_of::<AtomicUsize>(), size_of::<usize>());
+
+    let shared = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    thread::scope(|s| {
+        for counter in &shared {
+            s.spawn(move || {
+                for _ in 0..5 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let adjacent: usize = shared.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+    println!("adjacent total {adjacent}");
+
+    let merged = thread::scope(|s| {
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut local = 0usize;
+                    for _ in 0..5 {
+                        local += 1;
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut total = 0usize;
+        for h in handles {
+            total += h.join().expect("worker failed");
+        }
+        total
+    });
+    println!("private total {merged}");
+
+    assert_eq!(adjacent, 15);
+    assert_eq!(merged, 15);
+}
+```
+
+**Expected output — Program E (the size/align lines are observations on a 64-bit target; the totals are invariants):**
+
+```text
+atomic size 8
+atomic align 8
+adjacent total 15
+private total 15
+```
+
+`fetch_add` returns the previous value and wraps on overflow; `Relaxed` gives atomicity with no ordering — correct for independent counters, exactly as 10.07.01 taught. The adjacent version is *correct*; it is merely a false-sharing candidate, because the three counters sit in one array and likely one line. The private version removes sharing entirely: each worker owns its count, and the merge is the fan-in pattern from Part 10. That restructuring is the fix — not a faster atomic.
+
+Three mitigations, in order of preference:
+
+1. **Private accumulation, merge once.** No shared line during the hot loop. This also cuts atomic read-modify-writes from fifteen to three — a countable relationship, developed in Exercise 6.
+2. **Pad each counter to its own line.** A `repr(align(N))` wrapper with `N` chosen from the target's documented line width is an engineering decision for a known target — never a portable constant.
+3. **A padded wrapper from the ecosystem.** crossbeam's `CachePadded` is the reading shape; it exists precisely for this.
+
+One more documented wrinkle: on some platforms atomic operations are implemented with larger-size atomic instructions, so even byte-sized atomics can interact at the instruction layer. Correctness is unaffected; traffic is another reason not to pack hot atomics together.
+
+## 5. Allocation cost: counting allocations
+
+Every heap allocation is bookkeeping, possible synchronization, and a future cache miss. Before tuning loops, count allocations — the cheapest win is usually making one instead of many. 13.07.01 built the instrument: a `Counting` global allocator forwarding to `System`. Program F reinstalls it and measures five regions. The `System` docs' own counting example warns that optimizations can make such counts inaccurate, so treat every count as an observation of one build — except where documented guarantees force it.
+
+`src/main.rs` — Program F
+
+```rust
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Counting;
+
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: forwarding to System with the same layout; the caller's
+        // obligations (non-zero size) are unchanged.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: ptr came from System.alloc with this layout — we only
+        // forward — and the caller upholds dealloc's conditions.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+#[derive(Clone, Copy)]
+struct Reading {
+    value: f64,
+    valid: bool,
+}
+
+fn snapshot() -> usize {
+    ALLOCS.load(Ordering::Relaxed)
+}
+
+fn main() {
+    println!("counting allocations"); // warm the output path first
+
+    let start = snapshot();
+    let mut grown: Vec<f64> = Vec::new();
+    for i in 0..9 {
+        grown.push(i as f64);
+    }
+    let growth = snapshot() - start;
+
+    let start = snapshot();
+    let mut reserved: Vec<f64> = Vec::with_capacity(9);
+    for i in 0..9 {
+        reserved.push(i as f64);
+    }
+    let reserve = snapshot() - start;
+
+    let start = snapshot();
+    let fixed: [f64; 9] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let stack = snapshot() - start;
+
+    let start = snapshot();
+    let mut aos: Vec<Reading> = Vec::with_capacity(3);
+    for value in [7.0, 21.5, -3.0] {
+        aos.push(Reading { value, valid: true });
+    }
+    let records = snapshot() - start;
+
+    let start = snapshot();
+    let mut values: Vec<f64> = Vec::with_capacity(3);
+    let mut valid: Vec<bool> = Vec::with_capacity(3);
+    for value in [7.0, 21.5, -3.0] {
+        values.push(value);
+        valid.push(true);
+    }
+    let columns = snapshot() - start;
+
+    println!("grown {growth}");
+    println!("reserved {reserve}");
+    println!("stack {stack}");
+    println!("records {records}");
+    println!("columns {columns}");
+
+    assert_eq!(reserve, 1);
+    assert_eq!(stack, 0);
+    assert_eq!(records, 1);
+    assert_eq!(columns, 2);
+    assert!(growth >= reserve);
+    assert!(growth <= 9);
+    assert_eq!(grown.len(), 9);
+    assert_eq!(reserved.len(), 9);
+    assert_eq!(fixed.len(), 9);
+    assert_eq!(aos.len(), 3);
+    assert_eq!(values.len(), 3);
+}
+```
+
+**Expected output — Program F (the `grown` line is an observation; the rest are forced by the capacity contract):**
+
+```text
+counting allocations
+grown 3
+reserved 1
+stack 0
+records 1
+columns 2
+```
+
+Read the counts by their source:
+
+1. `reserved == 1`, `records == 1`, `columns == 2`, `stack == 0` are **derivations from guarantees**: `with_capacity(n)` makes one allocation, pushes below capacity never reallocate, an array lives on the stack. They are relationships between documented contracts, not timings — still spot-check them.
+2. `grown` is an **observation**. The guarantees force only `1 <= growth <= 9`: the first push must allocate, and each push reallocates at most once. Current toolchains commonly show 3 for `f64` (capacity 4, then 8, then 16); your number may differ, and that is allowed.
+3. The first `println!` runs before any region so the output path's own lazy allocation is not counted. Snapshot around the region, never around the print.
+
+The AoS/SoA trade now has its second number: one record vector is one allocation; two columns are two. SoA buys scan bandwidth and pays in allocation count and per-column bookkeeping. When many objects share a lifetime, the arena from 13.07.01 collapses the count to one for the whole batch — the high-water-mark trade. And `with_capacity` / `reserve` remain the first tools: they turn a logarithmic number of reallocations into zero or one, exactly as the `Vec` page promised.
+
+## 6. The optimizer is watching: `black_box` revisited
+
+09.08.01 named optimizer elimination; here is the mechanism and the tool, from the std docs. `std::hint::black_box` has this signature:
+
+**`std::hint::black_box` — signature (from the std docs):**
+
+```rust
+pub const fn black_box<T>(dummy: T) -> T
+```
+
+It is an identity function that *hints* the compiler to be maximally pessimistic: assume the value could be used in any valid way. It serves two purposes:
+
+1. It hides the value it returns, so the compiler cannot specialize downstream code on that value.
+2. It forces its input to be computed, even if the result is unused — the compiler treats the call as if it had side effects.
+
+The docs list exactly the hazards a naive benchmark faces: hoisting a loop-invariant call out of the loop, inlining it, constant-folding it, deleting it because the result is unused, then deleting the now-empty benchmark. Two subtleties matter:
+
+1. `black_box(5 * 10)` still folds: the multiplication happens *before* the call. Wrap the operands — `black_box(5) * black_box(10)` — not the expression.
+2. `black_box` is best-effort, not a fence. Programs must not rely on it for correctness, and it offers no constant-time guarantee — the docs are explicit that no mechanism in Rust or LLVM provides one. That caveat returns on the security page.
+
+Program G shows the pattern on a pure workload:
+
+`src/main.rs` — Program G
+
+```rust
+use std::hint::black_box;
+
+fn work(n: u64) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+        acc = acc.wrapping_add(i * i);
+    }
+    acc
+}
+
+fn main() {
+    let observed = work(black_box(10_000u64));
+    println!("observed {observed}");
+
+    let hidden = black_box(work(black_box(10_000u64)));
+    println!("hidden-input result {hidden}");
+    assert_eq!(observed, hidden);
+
+    // Result discarded and input constant: the optimizer may delete this
+    // call entirely. That is the hazard, not a bug in the program.
+    let _ = work(10_000);
+}
+```
+
+**Expected output — Program G (hand-derived; spot-check by running):**
+
+```text
+observed 333283335000
+hidden-input result 333283335000
+```
+
+The first call's result is printed, so it must run. The second hides both input and output — the benchmark form. The third is the naive-benchmark shape: a pure function, constant input, discarded result. You cannot observe its deletion from inside safe Rust without timing or assembly, which is precisely why the benchmark harness, not assertions, is where this matters. Note also: `criterion::black_box` is deprecated; use the std one. During constant evaluation `black_box` is a no-op.
+
+## 7. Branch prediction and inlining
+
+Modern cores predict which way a branch goes and speculatively execute ahead. A predictable branch is nearly free; a misprediction flushes the speculative work. This is implementation behaviour, not a language guarantee — but the *pattern* is yours to design.
+
+Program H sums the same values in a predictable order, a permuted order, and a select form. The permutation is deterministic — stride 71 modulo 256, coprime so it visits every value once:
+
+`src/main.rs` — Program H
+
+```rust
+fn conditional_sum(data: &[u32]) -> u32 {
+    let mut sum = 0u32;
+    for &x in data {
+        if x >= 128 {
+            sum += x;
+        }
+    }
+    sum
+}
+
+fn select_sum(data: &[u32]) -> u32 {
+    let mut sum = 0u32;
+    for &x in data {
+        sum += if x >= 128 { x } else { 0 };
+    }
+    sum
+}
+
+fn main() {
+    let sorted: Vec<u32> = (0..256).collect();
+    let mut permuted: Vec<u32> = Vec::with_capacity(256);
+    for i in 0..256u32 {
+        permuted.push((i * 71) % 256);
+    }
+
+    let a = conditional_sum(&sorted);
+    let b = conditional_sum(&permuted);
+    let c = select_sum(&permuted);
+    println!("sorted {a}");
+    println!("permuted {b}");
+    println!("select {c}");
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+}
+```
+
+**Expected output — Program H (hand-derived; spot-check by running):**
+
+```text
+sorted 24512
+permuted 24512
+select 24512
+```
+
+Sorted input crosses the threshold once, so the predictor learns the pattern immediately. The permuted order crosses it irregularly, so mispredictions are frequent — a relationship you can verify with the §8 benchmark, never a number asserted here. The select form writes the choice as an expression; whether the optimizer lowers it to a conditional move or keeps a branch is its decision. "Branchless source" does not guarantee branchless machine code, and branchless is not always faster — measure before trading readability for it.
+
+Inlining is the other implementation lever. `#[inline]` is a hint, strongest across crate boundaries; nothing guarantees a call is inlined. Two facts from the profile documentation connect this to earlier Parts:
+
+1. Generic code is monomorphized into the *calling* crate (07.01.01), so it is optimized under the caller's profile settings — raising a dependency's `opt-level` may not speed up its generics instantiated in your crate.
+2. LTO (09.08.01) is what enables optimization across crate boundaries; the codegen-unit count trades compile parallelism for optimizer visibility.
+
+Both are reasons the same source can have different speed in different builds — and reasons to measure the build you ship.
+
+## 8. Profiling and benchmarking
+
+Profiling answers "where does the time go"; benchmarking answers "did my change move it". The two profiler kinds from 09.08.01 apply unchanged:
+
+| # | Tool | Kind | Answers |
+| --- | --- | --- | --- |
+| 1 | perf | sampling profiler (Linux) | where CPU time goes |
+| 2 | cargo-flamegraph | flame-graph front end over a sampler | which call paths dominate |
+| 3 | the counting allocator (§5) | instrumentation | how many allocations a region makes |
+| 4 | Criterion | statistical micro-benchmark harness | whether a change moved the distribution |
+| 5 | your platform's sampling profiler | sampling | the same question on other systems |
+
+A **flame graph** stacks sampled call frames: width is share of samples, height is call depth. Look for wide plateaus — that is the hot path. If stack walks look truncated, the codegen option that forces frame pointers (§9) is the first thing to check. The workflow: profile the release build, pick the widest frame, form one hypothesis, change one thing, re-measure.
+
+For micro-benchmarks, Criterion supplies what the hand-rolled harness cannot: warm-up, automatic iteration sizing, statistical comparison against a saved baseline, and reports. The exhibit below is a complete package comparing the two layouts from §3 on a values-only workload. It is the page's one multi-file exhibit; run it with the commands in the table, and keep its numbers on your machine — this page asserts none.
+
+`p-bench/` — file tree (not a file)
+
+```sh
+p-bench/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── src/
+│   └── lib.rs
+└── benches/
+    └── layout.rs
+```
+
+`p-bench/Cargo.toml` — the bench package manifest
+
+```toml
+[package]
+name = "p-bench"
+version = "0.1.0"
+edition = "2024"
+
+[dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
+
+[[bench]]
+name = "layout"
+harness = false
+```
+
+`p-bench/rust-toolchain.toml` — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+`p-bench/src/lib.rs` — the layout library
+
+```rust
+//! Layout fixtures for the benchmark exhibit.
+//! Fields are public because this crate exists only to be measured.
+
+#[derive(Clone, Copy)]
+pub struct Reading {
+    pub value: f64,
+    pub valid: bool,
+}
+
+pub fn total_aos(readings: &[Reading]) -> f64 {
+    let mut sum = 0.0;
+    for r in readings {
+        if r.valid {
+            sum += r.value;
+        }
+    }
+    sum
+}
+
+pub fn total_values(values: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &v in values {
+        sum += v;
+    }
+    sum
+}
+```
+
+`p-bench/benches/layout.rs` — the benchmark
+
+```rust
+use criterion::{criterion_group, criterion_main, Criterion};
+use p_bench::{total_aos, total_values, Reading};
+use std::hint::black_box;
+
+fn layout_benchmark(c: &mut Criterion) {
+    let readings: Vec<Reading> = (0..4096)
+        .map(|i| Reading { value: i as f64, valid: true })
+        .collect();
+    let values: Vec<f64> = readings.iter().map(|r| r.value).collect();
+    assert_eq!(total_aos(&readings), total_values(&values));
+
+    c.bench_function("aos_valid_total", |b| {
+        b.iter(|| total_aos(black_box(&readings)))
+    });
+    c.bench_function("soa_values_total", |b| {
+        b.iter(|| total_values(black_box(&values)))
+    });
+}
+
+criterion_group!(benches, layout_benchmark);
+criterion_main!(benches);
+```
+
+Read the exhibit's decisions:
+
+1. `harness = false` disables libtest's harness so Criterion's `main` runs — the stable bench door from 09.08.01. The `bench` profile inherits `release`, so this is optimized code.
+2. The workload is built once, outside `iter`. `black_box(&readings)` hides the input; returning the sum from the `iter` closure makes the result required. That is §6's discipline applied.
+3. The `assert_eq!` before benching is a relationship: all flags are true, so both layouts sum the same values in the same order. It guards against benchmarking two different computations.
+4. Criterion warms up, chooses an iteration count, samples, and compares against a saved baseline — so a regression is a statistical claim, not one lucky run. The `html_reports` feature writes charts. None of its output is reproduced here.
+
+**Command reference — not steps; the page's single reminder stays `cargo run`:**
+
+| # | Command | What it does |
+| --- | --- | --- |
+| 1 | `cargo run` | the page's programs, dev profile |
+| 2 | `cargo run --release` | the same programs, release profile — the only profile worth comparing |
+| 3 | `cargo bench` | the exhibit, bench profile (inherits release) |
+| 4 | `cargo bench --bench layout` | only the `layout` bench target |
+
+## 9. Engineering notes
+
+The optimization hierarchy, in order of typical payoff:
+
+1. **Algorithm and data structure.** A better complexity class beats every micro-tuning.
+2. **Allocation count.** One allocation instead of many; `with_capacity`, `reserve`, arenas.
+3. **Layout and locality.** AoS/SoA, stride, working set, false sharing.
+4. **Micro-tuning.** Branches, inlining, codegen flags — last, and only with a benchmark.
+
+The profile settings from 09.08.01, with their verified defaults:
+
+| # | Setting | dev | release | Note |
+| --- | --- | --- | --- | --- |
+| 1 | `opt-level` | 0 | 3 | `test` inherits dev; `bench` inherits release |
+| 2 | `overflow-checks` | true | false | the dev/release panic difference from 02.02.01 |
+| 3 | `debug-assertions` | true | false | `debug_assert!` is compiled out in release |
+| 4 | `lto` | false | false | false means thin local LTO; `"off"` disables; `thin`/`fat` cross crates |
+| 5 | `codegen-units` | 256 | 16 | incremental vs non-incremental defaults |
+| 6 | `panic` | unwind | unwind | tests and benches ignore this setting |
+| 7 | `incremental` | true | false | incremental inhibits some optimizations |
+
+Profiles are read only from the workspace root. Level 3 is not always faster than 2, and `"s"`/`"z"` are not always smaller — experiment, and re-evaluate when the toolchain changes.
+
+Codegen options live in the rustc book; they are reference material, set through profiles or environment, never steps here:
+
+| # | Option | Effect | Caveat |
+| --- | --- | --- | --- |
+| 1 | `-C opt-level=0..3,s,z` | optimization level | `z` also turns off loop vectorization |
+| 2 | `-C target-cpu=native` | tune for the build machine | the binary may not run on other CPUs; never for distributed builds |
+| 3 | `-C lto=thin` / `fat` | cross-crate optimization | longer link time |
+| 4 | `-C codegen-units=N` | parallelism vs optimizer visibility | 1 may help runtime, hurts compile time |
+| 5 | `-C profile-generate` / `-C profile-use` | profile-guided optimization | a multi-step instrument-run-rebuild workflow, named only |
+| 6 | `-C target-feature=+...` | enable instruction-set features | the docs warn this is unsafe: wrong features are UB — 13.01.01's call rule |
+| 7 | `-C force-frame-pointers=y` | keep frame pointers | some profilers' stack walkers need them |
+
+The measurement discipline, as a checklist:
+
+1. Correct first; keep the simple version as the oracle.
+2. Measure in release; dev numbers describe a different program.
+3. Profile before changing; find the hot path.
+4. Change one thing; re-measure; keep or revert.
+5. `black_box` inputs and outputs; fix the workload.
+6. Record machine, toolchain, profile and run; compare like with like.
+7. Assert relationships in tests; keep timings out of assertions.
+8. Keep a regression benchmark for every optimization that mattered.
+
+And the honest stopping rule: if the profile says the hot path is elsewhere, stop optimizing this code. Premature optimization is not just wasted effort — it spends readability and correctness risk on a path that does not matter.
+
+## 10. Common misconceptions
+
+:::warning It ran faster once, so it is faster
+
+One run is an observation about one machine, one build, one moment. Scheduling, cache state and frequency scaling move run-to-run. Compare distributions under fixed conditions, in release, with warm-up — and state the result as a relationship, not a universal number.
+
+:::
+
+:::warning A cache line is 64 bytes
+
+64 bytes is common on current desktop hardware — an observation, not a guarantee. Widths vary by target and by cache level. Portable code takes the width as a parameter or a measured fact; it never hardcodes it. The model on this page does exactly that.
+
+:::
+
+:::warning Distinct atomics cannot interfere
+
+Atomicity is per location; coherence traffic is per line. Two cores writing adjacent atomics can invalidate each other's line on every write — false sharing. The fix is structural: private accumulation, or padding chosen for the target.
+
+:::
+
+:::warning SoA is always the faster layout
+
+SoA wins for column-shaped work and loses when you process whole records, paying extra allocations and per-column bookkeeping. The layout is a decision from the access pattern, and the tie-breaker is a benchmark, not a slogan.
+
+:::
+
+:::warning `black_box` is an optimization barrier
+
+It is a best-effort hint, not a fence, and not a correctness tool. It hides the value it returns and forces its input to be computed — but `black_box(5 * 10)` still folds the multiplication, and no Rust mechanism provides constant-time guarantees.
+
+:::
+
+:::warning `#[inline]` guarantees inlining
+
+It is a hint. Whether a call is inlined depends on the optimizer, the profile, codegen units and LTO. Generic code is optimized under the calling crate's settings. Measure the build you ship.
+
+:::
+
+## 11. Summary
+
+1. Performance engineering is a loop: correct, measure in release, profile, change one thing, re-measure, keep the win as a regression test.
+2. Caches transfer lines, not bytes. Spatial and temporal locality decide how much of each fetched line you use; the working set decides whether you stay in cache. Line width is target-dependent — model it, never hardcode it.
+3. AoS keeps records together; SoA keeps columns together. Choose from the access pattern: column scans favour SoA, whole-record work favours AoS, and the allocation count is part of the trade.
+4. False sharing is coherence traffic on distinct locations sharing a line. Remove it by private accumulation and a merge, not by a faster atomic.
+5. Count allocations before tuning loops. Guarantee-derived counts (one `with_capacity` allocation, zero for an array) are relationships; growth counts are observations.
+6. `black_box` hides inputs and requires outputs; it is a hint, not a fence. A naive benchmark with constant input and a discarded result measures nothing.
+7. Branch prediction and inlining are implementation behaviour. Design predictable patterns; measure before trading readability for branchless forms.
+8. No timing number is ever a contract. Every measurement is one machine, one run — or a relationship.
+
+### Self-check
+
+1. Why is a single timing number never a contract, and what may you assert instead?
+
+:::details Solution
+
+1. A timing depends on the machine, the build profile, cache and scheduler state, and the run — none of which the language fixes.
+2. Assert relationships: A slower than B on a fixed workload, allocation count growing linearly, two layouts producing equal results.
+3. Report any number as a labelled observation about one machine on one run.
+
+:::
+
+2. What does a cache line have to do with stride, and why does the model take the width as a parameter?
+
+:::details Solution
+
+1. Memory is transferred in lines; a stride at least one line wide spends a whole line per useful value.
+2. The useful-bytes-per-line relationship — sequential at least as good as strided — holds for any width.
+3. The width is target-dependent and unexposed by `std`, so portable code models it rather than hardcoding it.
+
+:::
+
+3. When does SoA beat AoS, and when does it lose?
+
+:::details Solution
+
+1. SoA wins for single-column scans: the other columns are never loaded, and the value column is dense.
+2. AoS wins for whole-record processing: one line carries the whole record, and appends are one allocation.
+3. SoA pays in allocation count (one per column) and bookkeeping; mixed workloads are decided by measurement.
+
+:::
+
+4. Two threads increment distinct adjacent atomics. Why can that be slow, and what is the best fix?
+
+:::details Solution
+
+1. The counters likely share a cache line; each write invalidates the other core's copy, so the line ping-pongs — false sharing.
+2. There is no data race: the accesses are atomic and disjoint. Correctness is fine; traffic is the problem.
+3. Best fix: accumulate privately per thread and merge once — no shared line in the hot loop, and fewer atomic operations.
+
+:::
+
+5. What does `black_box` actually promise, and what does `black_box(5 * 10)` still allow?
+
+:::details Solution
+
+1. It is an identity hint: the compiler assumes the returned value could be used any valid way, and must compute the input even if the result is unused.
+2. It is best-effort, not a fence, and never a correctness or constant-time tool.
+3. `black_box(5 * 10)` still folds the multiplication — it happens before the call. Wrap operands, not expressions.
+
+:::
+
+6. Which allocation counts in Program F are guaranteed, and which are observations?
+
+:::details Solution
+
+1. `reserved == 1`, `records == 1`, `columns == 2`, `stack == 0` follow from the capacity contract and stack storage — derivations from guarantees.
+2. `grown` is an observation: the guarantees force only `1 <= growth <= 9`; the actual count depends on the growth strategy.
+3. Even the derived counts are spot-checked, and the `System` docs warn optimizations can perturb counting.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [std: `hint::black_box`](https://doc.rust-lang.org/std/hint/fn.black_box.html) — the signature, the two purposes, the hazard list, and the explicit no-constant-time-guarantee caveat.
+2. [Cargo Book: Profiles](https://doc.rust-lang.org/cargo/reference/profiles.html) — the verified defaults, inheritance, overrides, and the generics-instantiation caveat.
+3. [rustc book: Codegen options](https://doc.rust-lang.org/rustc/codegen-options/index.html) — `opt-level`, `target-cpu`, `lto`, `codegen-units`, PGO, and the `target-feature` safety warning.
+4. [std: `sync::atomic`](https://doc.rust-lang.org/std/sync/atomic/index.html) — the memory model, portability, and the larger-size-atomic implementation note behind §4.
+5. [Criterion](https://docs.rs/criterion/latest/criterion/) — the statistical harness, warm-up and sampling modes, and the `criterion_group!` / `criterion_main!` shape used in the exhibit.
+6. [std: `Vec`](https://doc.rust-lang.org/std/vec/struct.Vec.html) — the capacity and reallocation guarantees the allocation counts derive from.

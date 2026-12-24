@@ -1,0 +1,436 @@
+---
+title: "Exercises: Performance Engineering"
+description: "Eight exercises on cache-line models, layout choice, false sharing, allocation counting, black_box, and designing a measurement — every result a count or a relationship."
+page_id: 14.01.01 · exercises
+location: Part 14 · Advanced Engineering → 1 · Performance
+tier: Advanced
+Prerequisites: 14.01.01 lesson — Performance Engineering
+time: "~80 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Performance Engineering
+
+Eight problems, rising difficulty: vocabulary → building the line model → predicting allocation counts → reading layout code → diagnosing a dead benchmark → removing false sharing → a stride-aware traversal → designing a measurement.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is an implementation detail, the exercise says so — check the guaranteed parts exactly. No exercise asserts a timing; every acceptance is a count, a size, or a relationship.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Guarantee, observation, model, or false (comprehension)
+
+For each statement, classify it as a documented guarantee, a labelled observation, a model input, or false:
+
+| # | Statement |
+| --- | --- |
+| 1 | A cache line is 64 bytes |
+| 2 | `f64` occupies 8 bytes |
+| 3 | `Vec::with_capacity(n)` makes one allocation |
+| 4 | Column-major traversal is slower than row-major |
+| 5 | `black_box` prevents all optimization across it |
+| 6 | `Vec::new()` allocates a small buffer immediately |
+
+:::details Hint
+
+Two are about what the docs promise; two are about hardware or optimizer behaviour; one is a model choice; one is simply wrong.
+
+:::
+
+:::details Solution
+
+1. Observation. 64 bytes is common on current desktop hardware, but the width is target-dependent and unexposed by `std`.
+2. Guarantee. `f64` is IEEE-754 binary64 — 8 bytes on every supported target.
+3. Guarantee. `with_capacity(n)` requests room for exactly `n` elements in one allocation; the allocator may return more capacity, but it is one allocation.
+4. Neither guarantee nor observation as stated — it is a relationship to verify on a workload large enough to matter. For tiny data the difference is invisible; the claim needs a measurement.
+5. False. `black_box` is a best-effort hint, not a fence; `black_box(5 * 10)` still folds the multiplication.
+6. False. `Vec::new()` does not allocate; capacity is 0 until the first push.
+
+:::
+
+## Exercise 2 ★ — Build the line-touch model (syntax)
+
+Implement `fn distinct_lines(order: &[usize], elem: usize, line: usize) -> usize`, counting distinct lines touched by element indices. Then print, for widths 32, 64 and 128, the line counts of a sequential walk over 64 `f64` values and a stride-8 walk, plus the stride-2 count at width 64. Acceptance — exact output:
+
+```text
+line 32: sequential 16 strided 8
+line 64: sequential 8 strided 8
+line 128: sequential 4 strided 4
+stride 2 at line 64: 8
+```
+
+:::details Hint
+
+Map each index to `(i * elem) / line`, then sort and dedup. `elem` is `size_of::<f64>()`, not a literal.
+
+:::
+
+:::details Solution
+
+Reasoning: the model computes line indices from element indices — never from real addresses. Sorting and deduplicating counts distinct lines; the width is a parameter, so nothing is hardcoded.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::size_of;
+
+fn distinct_lines(order: &[usize], elem: usize, line: usize) -> usize {
+    assert!(line > 0);
+    let mut lines: Vec<usize> = order.iter().map(|&i| (i * elem) / line).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines.len()
+}
+
+fn main() {
+    let n = 64usize;
+    let elem = size_of::<f64>();
+    let sequential: Vec<usize> = (0..n).collect();
+    let strided: Vec<usize> = (0..n).step_by(8).collect();
+    let stride2: Vec<usize> = (0..n).step_by(2).collect();
+
+    for line in [32usize, 64, 128] {
+        let a = distinct_lines(&sequential, elem, line);
+        let b = distinct_lines(&strided, elem, line);
+        println!("line {line}: sequential {a} strided {b}");
+    }
+    println!("stride 2 at line 64: {}", distinct_lines(&stride2, elem, 64));
+}
+```
+
+Notes: the counts are deterministic arithmetic, not measurements. The stride-8 walk touches as many lines as the sequential walk while reading eight times fewer values — the bandwidth argument. A `HashSet` could replace sort-and-dedup; the sorted version reuses 06.06.01 and allocates once.
+
+:::
+
+## Exercise 3 ★★ — Predict the allocation counts (prediction)
+
+Program F measured five regions with a counting allocator. Predict each count and classify it as forced by guarantees or an observation:
+
+| # | Region |
+| --- | --- |
+| 1 | `Vec::new()` then nine pushes |
+| 2 | `Vec::with_capacity(9)` then nine pushes |
+| 3 | building `[f64; 9]` |
+| 4 | `Vec::with_capacity(3)` then three record pushes |
+| 5 | two `Vec::with_capacity(3)` columns, three pushes each |
+
+:::details Hint
+
+A push reallocates exactly when `len == capacity`. `with_capacity` makes one allocation; an array makes none.
+
+:::
+
+:::details Solution
+
+Reasoning: apply the capacity contract region by region.
+
+1. Observation. The first push must allocate; each push reallocates at most once, so `1 <= growth <= 9`. Current toolchains commonly show 3 (capacity 4, 8, 16), but the strategy is unspecified.
+2. 1, forced. One `with_capacity` allocation; nine pushes into capacity at least 9 never reallocate.
+3. 0, forced. The array lives on the stack; no heap request is made.
+4. 1, forced. One allocation for the record vector; three pushes below capacity.
+5. 2, forced. One allocation per column. This is the SoA allocation tax beside AoS's single allocation.
+
+Notes: the derived counts are relationships between documented guarantees, not timings — still spot-check them. The `System` docs warn that optimizations can make counting inaccurate, so all counts are observations of one build.
+
+:::
+
+## Exercise 4 ★★ — AoS or SoA (code reading)
+
+Read these two functions:
+
+`src/main.rs`
+
+```rust
+#[derive(Clone, Copy)]
+struct Reading {
+    value: f64,
+    valid: bool,
+}
+
+fn total_aos(readings: &[Reading]) -> f64 {
+    let mut sum = 0.0;
+    for r in readings {
+        if r.valid {
+            sum += r.value;
+        }
+    }
+    sum
+}
+
+fn total_values(values: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for &v in values {
+        sum += v;
+    }
+    sum
+}
+```
+
+Answer:
+
+1. What memory does each loop load per element?
+2. What do both return on the canonical readings, all flags true?
+3. Which layout would you choose for a flag-only scan, and why?
+4. Why is the record 16 bytes rather than 9 on a common target, and is that a guarantee?
+
+:::details Hint
+
+Think in lines: what shares a line with the value in each layout? Padding is 13.03.01's territory.
+
+:::
+
+:::details Solution
+
+1. `total_aos` loads a whole record per element — the value, the flag, and the padding between/after them — and tests the flag. `total_values` loads a dense `f64` column and nothing else.
+2. Both return `25.5`: the same dyadic values added in the same order. The equality is a relationship you can assert.
+3. SoA: the flag column is a dense `bool` array, so a flag-only scan never loads values. Under AoS it would load whole records to read one bit each.
+4. The `bool` sits under the `f64`'s alignment and the tail rounds the size up to a multiple of 8 — padding. The 16 is an observation on a common target; the guarantees are that size is a multiple of alignment and at least the sum of the field sizes. The default representation may also reorder fields.
+
+:::
+
+## Exercise 5 ★★ — The benchmark that measures nothing (error diagnosis)
+
+This loop is meant to benchmark `work` from the lesson:
+
+`src/main.rs`
+
+```rust
+fn work(n: u64) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+        acc = acc.wrapping_add(i * i);
+    }
+    acc
+}
+
+fn main() {
+    for _ in 0..1000 {
+        work(10_000);
+    }
+}
+```
+
+1. Name the two optimizer hazards that can delete this benchmark's work.
+2. Give the repaired call line and explain each `black_box` placement.
+3. Why is wrapping only the result — `black_box(work(10_000))` — still insufficient?
+
+:::details Hint
+
+The function is pure, the input is constant, and the result is discarded. Each is a separate invitation.
+
+:::
+
+:::details Solution
+
+Reasoning: a pure function with a known input and an unused result is exactly what the optimizer is allowed to remove.
+
+1. Hazards: (1) result discarded — the call can be deleted entirely, and then the loop; (2) constant input — the call can be constant-folded or hoisted out of the loop, so the loop measures nothing.
+2. Repair:
+
+`src/main.rs`
+
+```rust
+let _ = black_box(work(black_box(10_000u64)));
+```
+
+The inner `black_box` hides the input so the call cannot be specialized or folded on the constant; the outer `black_box` requires the result so the call cannot be deleted.
+3. With only the outer wrap, the input is still the known constant `10_000`, so the optimizer may precompute or specialize `work(10_000)` and feed the result to `black_box`. Hiding the input is what forces the general computation.
+
+Notes: this is the std docs' own hazard list. The repair belongs inside a harness like Criterion's `iter`, which also handles warm-up and iteration sizing.
+
+:::
+
+## Exercise 6 ★★★ — Fifteen atomic operations, then three (debugging / refactoring)
+
+The adjacent-counter version of Program E performs fifteen `fetch_add` operations on three shared counters. Refactor so each worker accumulates privately and publishes with a single `fetch_add`, keeping the shared array as the result. Acceptance: both totals print 15, and the refactor reduces atomic read-modify-writes from 15 to 3 by construction.
+
+:::details Hint
+
+Compute the local count inside the worker, then add it to the shared counter once. The total is unchanged; only the traffic pattern changes.
+
+:::
+
+:::details Solution
+
+Reasoning: the invariant is the total, not the number of atomic operations. Accumulating privately removes the shared line from the hot loop; one publish per worker keeps the result in the shared array.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn main() {
+    let shared = [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)];
+    thread::scope(|s| {
+        for counter in &shared {
+            s.spawn(move || {
+                let mut local = 0usize;
+                for _ in 0..5 {
+                    local += 1;
+                }
+                counter.fetch_add(local, Ordering::Relaxed);
+            });
+        }
+    });
+    let total: usize = shared.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+    println!("merged total {total}");
+    assert_eq!(total, 15);
+}
+```
+
+Notes: three workers, one `fetch_add` each — three atomic RMWs instead of fifteen, a countable relationship, not a timing. The total 15 holds under every schedule. Returning the locals and summing on the main thread (Program E's second form) removes atomics from the workers entirely; both are valid, and the choice depends on whether the shared array must stay live during the work.
+
+:::
+
+## Exercise 7 ★★★ — Stride-aware traversal (algorithmic)
+
+A flat `Vec<f64>` holds an `r`-by-`c` matrix in row-major order. Write row-major and column-major sums, and a `transitions` function counting how often consecutive accesses land on different hypothetical lines. Acceptance:
+
+| # | Case | Result |
+| --- | --- | --- |
+| 1 | 4×4 values 1..=16, both sums | 136 and 136 |
+| 2 | 4×4 transitions at width 64, row / column | 1 and 7 |
+| 3 | 64×64 values 1..=4096, both sums | 8390656 and 8390656 |
+| 4 | 64×64 transitions at width 64, row / column | 511 and 4095 |
+
+Then explain why the distinct-line counts are equal for both orders while the transition counts differ.
+
+:::details Hint
+
+Column-major index order is `row * c + col` with the loops swapped. A transition is a change of `(index * elem) / line` between consecutive accesses.
+
+:::
+
+:::details Solution
+
+Reasoning: both orders visit every element once, so the sums agree. The line index of element `i` is `(i * elem) / line`; counting changes between consecutive accesses measures how often the walk leaves a line.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::size_of;
+
+fn transitions(order: &[usize], elem: usize, line: usize) -> usize {
+    let mut count = 0;
+    let mut prev: Option<usize> = None;
+    for &i in order {
+        let l = (i * elem) / line;
+        if let Some(p) = prev {
+            if l != p {
+                count += 1;
+            }
+        }
+        prev = Some(l);
+    }
+    count
+}
+
+fn sums_and_transitions(r: usize, c: usize, line: usize) {
+    let data: Vec<f64> = (1..=(r * c)).map(|i| i as f64).collect();
+    let row_order: Vec<usize> = (0..r * c).collect();
+    let col_order: Vec<usize> = (0..c).flat_map(|col| (0..r).map(move |row| row * c + col)).collect();
+
+    let row_sum: f64 = row_order.iter().map(|&i| data[i]).sum();
+    let col_sum: f64 = col_order.iter().map(|&i| data[i]).sum();
+    let elem = size_of::<f64>();
+    println!("sums {row_sum} {col_sum}");
+    println!(
+        "transitions {} {}",
+        transitions(&row_order, elem, line),
+        transitions(&col_order, elem, line)
+    );
+    assert_eq!(row_sum, col_sum);
+}
+
+fn main() {
+    sums_and_transitions(4, 4, 64);
+    sums_and_transitions(64, 64, 64);
+}
+```
+
+Expected output:
+
+```text
+sums 136 136
+transitions 1 7
+sums 8390656 8390656
+transitions 511 4095
+```
+
+Notes: a full traversal touches the same distinct lines in any order — every line is needed. What differs is reuse: row-major uses all values in a line consecutively (one fetch, many uses), while column-major leaves and returns, so an evicted line is fetched again. Transitions are a deterministic proxy for that reuse distance; the actual cost depends on cache size and is measured, never asserted. The sums are exact because the values are integers within `f64`'s exact range.
+
+:::
+
+## Exercise 8 ★★★★ — Design the measurement (integrated, open-ended)
+
+Design the experiment that answers: "for a values-only sum over a large readings collection, does SoA beat AoS on my machine?" Deliver a written plan and a benchmark sketch. Requirements:
+
+1. Choose a workload size and justify it relative to the working set.
+2. State the profile, the `black_box` placements, and the one variable you change.
+3. State what you record about the environment and what relationship you will claim.
+4. Name two things that would invalidate the comparison.
+5. Sketch the bench function. Several designs are valid; assert no result.
+
+:::details Hint
+
+The lesson's exhibit is one valid answer. The plan matters more than the code: what makes the comparison fair?
+
+:::
+
+:::details Solution
+
+Reasoning: a fair comparison changes only the layout, holds the workload and build fixed, and reports a relationship from a statistical harness — not a single number.
+
+One valid plan:
+
+1. Workload: at least several hundred thousand readings, so the data exceeds L1/L2 and the scan pays real memory traffic; a small collection would fit in cache and hide the layout effect.
+2. Release profile (the bench profile inherits it); `black_box` on the input slice, result returned from `iter`; the one variable is AoS versus SoA. Both sum the same values in the same order, guarded by an equality assert before benching.
+3. Record machine, toolchain pin, profile, and that the run is one observation; claim "SoA's distribution is below AoS's on this workload and machine" if Criterion's comparison supports it — never a universal speedup factor.
+4. Invalidators: (1) different work performed — e.g. the AoS version testing flags while the SoA version sums a pre-filtered column of different length; (2) dev-profile or cold-cache single-run comparison, or comparing across machines.
+5. Sketch:
+
+`benches/layout.rs`
+
+```rust
+fn layout_benchmark(c: &mut Criterion) {
+    let readings: Vec<Reading> = (0..400_000)
+        .map(|i| Reading { value: i as f64, valid: true })
+        .collect();
+    let values: Vec<f64> = readings.iter().map(|r| r.value).collect();
+    assert_eq!(total_aos(&readings), total_values(&values));
+
+    c.bench_function("aos_valid_total", |b| {
+        b.iter(|| total_aos(black_box(&readings)))
+    });
+    c.bench_function("soa_values_total", |b| {
+        b.iter(|| total_values(black_box(&values)))
+    });
+}
+```
+
+Notes: valid variants include a `bench_function` group with `Throughput` set to bytes, or a `sample_size` adjustment for noisy machines. What is not valid: asserting a speedup number in a test, benchmarking the dev profile, or letting the two sides compute different things. The deliverable is the plan and the harness — the numbers belong to the run.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] classify performance claims as guarantees, observations, model inputs, or false;
+- [ ] build a line-touch model with the width as a parameter;
+- [ ] predict allocation counts and name which guarantees force them;
+- [ ] read AoS and SoA code and choose a layout from the access pattern;
+- [ ] diagnose a benchmark the optimizer can delete and repair it with `black_box`;
+- [ ] refactor shared atomic counters into private accumulation with one publish;
+- [ ] implement stride-aware traversal and explain distinct lines versus transitions; and
+- [ ] design a fair layout measurement and state its result as a relationship.
