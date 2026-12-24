@@ -1,0 +1,654 @@
+---
+title: FFI
+description: Capstone 4b — crossing the C boundary in both directions with unsafe extern blocks, unsafe attributes, repr(C) records and C strings, with every obligation on both sides written down.
+page_id: 13.06.01
+location: Part 13 · Unsafe Rust and Systems Programming → 6 · FFI
+tier: Advanced
+Prerequisites: 13.05.02 — Vec from Scratch
+time: "~65 min lesson + ~80 min exercises"
+format: One package printed inline — two directions across the boundary, and a proof for every unsafe block
+---
+
+# FFI
+
+Every guarantee this book has taught stops at one line: the edge of your Rust program. Beyond it there is a C library, an operating system, a driver, a piece of firmware — code that has never heard of ownership, lifetimes or the aliasing model. Somebody has to state what crosses that edge and who is responsible for it. That statement is an `unsafe extern` block on one side and an attribute on the other, and both are promises the compiler cannot check. This page builds a small program that crosses the boundary in **both** directions, with a `repr(C)` record and a C string, and writes down every obligation on both sides. It needs no C compiler: the foreign functions are the platform C library and Rust functions exported through the C calling convention.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what an ABI is and what the `"C"` ABI does and does not guarantee.
+2. Declare foreign functions in an `unsafe extern` block and say what the declaration asserts.
+3. Export a Rust function with an unsafe attribute and explain the collision risk it carries.
+4. Pass a `#[repr(C)]` record across the boundary and justify its layout.
+5. Use `CString` and `CStr` correctly, including the interior-NUL rule and the temporary-lifetime trap.
+6. State who owns and who frees every allocation that crosses the boundary.
+7. Explain why a panic must not unwind into a C frame, and what the alternatives are.
+8. Name the tools that generate declarations, and say what they do not check.
+
+:::note What you will run
+
+The assembled package is printed entirely inline: a manifest, a toolchain pin and one source file. Create them as shown and run `cargo run` — the only command reminder on this page. **No C compiler is required.** The foreign side is the platform C library, reached through the `libc` crate, plus Rust functions this program exports and calls back through its own declarations. Four smaller programs earlier on the page are complete and runnable on their own. Every `unsafe` block is sound and states its obligation; nothing here exhibits undefined behaviour or hangs. Nothing was compiled or run by the author, so every printed number is hand-derived.
+
+:::
+
+## 1. Why the boundary exists
+
+Three reasons bring a Rust program to this edge, and none of them is exotic:
+
+1. **The library already exists.** A codec, a database client, a vendor's driver, a numerical kernel with thirty years of tuning. Rewriting it is not a plan.
+2. **The platform only speaks C.** System calls, device interfaces, plugin hosts. The operating system's interface is a C interface, and the standard library is itself a Rust wrapper over exactly that.
+3. **Something else needs to call you.** A plugin host, a scripting runtime, an existing application embedding a Rust component. That is the outward direction, and it is the one people forget.
+
+The traditional approach in C is a header file plus a convention. The header declares signatures; the convention says who allocates, who frees, whether a pointer may be null, and how long it stays valid. Nothing enforces the convention. Get it wrong and the failure appears far from the mistake, usually as heap corruption.
+
+Rust does not remove that convention. It makes you **write it down in the type system where it can**, and mark the rest `unsafe` so the audit surface is visible. A `CString` owns its bytes and frees them; a `&CStr` borrows them; a `#[repr(C)]` struct has a layout you can compute. What remains — is this pointer non-null, does this allocation come from the allocator that will free it, does the far side mutate while you read — is yours, and it belongs in a comment next to the block.
+
+:::important The foreign side's rules become your rules
+
+Undefined behaviour is not confined to one language. If a C function you call exhibits undefined behaviour by C's rules, your whole program has undefined behaviour — including the Rust parts. The boundary does not quarantine anything. That is why the obligations below mention the foreign function's contract, not just Rust's validity rules.
+
+:::
+
+## 2. Mental model: an ABI is a contract about bytes
+
+An **ABI** — application binary interface — is the agreement that lets separately compiled code call each other. It covers how arguments arrive (registers or stack, in what order), how values are returned, who cleans up, how a struct's fields are laid out, and what happens on unwinding. A **calling convention** is the part of that agreement about the call itself.
+
+Rust's own ABI is deliberately unspecified and may change between compiler versions. That is fine inside one compilation, where every crate agrees. It is useless across a boundary, where the other side was compiled by a different tool, possibly years ago.
+
+`"C"` is the ABI both sides can rely on, because it is the platform's documented convention. It is not Rust's guarantee to make — it is the platform's, and Rust conforms to it.
+
+```mermaid
+flowchart TD
+    R["Rust side: ownership, lifetimes, aliasing checked"] --> D["unsafe extern declaration: signatures asserted correct"]
+    D --> A["the C ABI: argument passing and struct layout"]
+    A --> F["foreign function: no Rust rules apply here"]
+    R --> E["unsafe attribute: a symbol exported under a chosen name"]
+    E --> A
+    F --> O["obligations Rust cannot check: null, lifetime, ownership, thread rules"]
+    O --> S["a SAFETY comment naming who discharges each one"]
+```
+
+Two declarations, two directions, one shared contract. Notice what is missing from the diagram: any box where the compiler verifies the foreign side. There is none. The declaration is a claim about code the compiler cannot see.
+
+| # | Question | Who answers it |
+| --- | --- | --- |
+| 1 | How are arguments passed? | the ABI, `"C"` |
+| 2 | Where do the struct's fields sit? | the representation hint, `repr(C)` |
+| 3 | Is this pointer non-null and aligned? | you, at the call site |
+| 4 | How long does the pointed-to data live? | you, on both sides |
+| 5 | Who frees this allocation? | the documented convention |
+| 6 | May the far side mutate while we read? | the foreign function's contract |
+
+## 3. Calling C from Rust
+
+The shortest useful program uses a bindings crate rather than writing declarations. `libc` already declares the platform C library, with the platform's own type aliases, and its declarations have been checked against the headers on every target it supports. Re-declaring them yourself is work with no upside and a real chance of a mismatch.
+
+`Cargo.toml` — the `[dependencies]` section for Programs A and D
+
+```toml
+[dependencies]
+libc = "0.2"
+```
+
+`src/main.rs` — Program A
+
+```rust
+use std::ffi::CString;
+
+fn main() {
+    // SAFETY: `abs` reads no memory and has no precondition on its argument
+    // for the value passed here. Its C contract is undefined for the most
+    // negative `c_int`, which this call does not pass.
+    let magnitude = unsafe { libc::abs(-3) };
+    println!("abs {magnitude}");
+
+    let label = CString::new("readings").expect("literal has no interior NUL");
+    // SAFETY: `label.as_ptr()` is non-null and points at a NUL-terminated
+    // byte string owned by `label`, which is live and unmutated for the whole
+    // call. `strlen` reads up to and including that terminator and writes
+    // nothing.
+    let length = unsafe { libc::strlen(label.as_ptr() as *const libc::c_char) };
+    println!("len {length}");
+    println!("same {}", length as usize == label.count_bytes());
+}
+```
+
+Expected output — Program A:
+
+```text
+abs 3
+len 8
+same true
+```
+
+Three things are happening in those two `unsafe` blocks, and only one of them is about Rust:
+
+1. **The call itself is an unsafe action**, because functions declared in an `unsafe extern` block are implicitly unsafe to call.
+2. **The pointer's Rust-side validity** — non-null, pointing at live initialized bytes, no mutation during the read.
+3. **The foreign function's own contract** — what `strlen` promises to read, what `abs` promises not to do.
+
+The comment names all three. A comment that only says "the pointer is valid" has discharged half the obligation.
+
+Note the cast on the pointer. `std::ffi` and `libc` both provide the platform's C type aliases, and casting between the two pointer types is free and correct — they describe the same platform type. The assembled package uses `libc`'s aliases throughout so no cast is needed at all.
+
+:::tip `abs` is not total, and that matters here
+
+C's `abs` is undefined for the most negative value of its argument type, because the result is not representable. Passing that value from Rust would make the whole program undefined, even though every Rust-side rule was satisfied. This is the concrete form of the warning in §1: read the foreign contract, not just the signature.
+
+:::
+
+## 4. What the ABI guarantees, and what it does not
+
+The declaration syntax carries the obligation in its spelling. In edition 2024 an external block must be written `unsafe extern`, because the person writing it is asserting that every signature inside matches the far side. A wrong signature is undefined behaviour, not a link error — the linker matches names, not types.
+
+| # | Item | What it states | Checked by |
+| --- | --- | --- | --- |
+| 1 | `unsafe extern "C"` | these signatures are correct for the C ABI | nobody — the declarer asserts it |
+| 2 | a function inside the block | implicitly unsafe to call | the caller must use `unsafe` |
+| 3 | `safe fn` inside the block | this one has no safety precondition | nobody — a promise, like any `unsafe` claim |
+| 4 | `extern "C" fn` on a Rust item | compile this body for the C ABI | the compiler, for the Rust side only |
+| 5 | an attribute wrapped in `unsafe(..)` | the symbol-name claim is upheld | nobody |
+
+Row 3 is worth pausing on. Marking a foreign function `safe` removes the `unsafe` at every call site — and it does not make the function safe. It moves the whole obligation onto whoever wrote `safe`. Use it for a genuinely unconditional function, and write the argument down.
+
+The ABI string itself selects a convention:
+
+| # | ABI | Use | Unwinding through it |
+| --- | --- | --- | --- |
+| 1 | `"C"` | the platform C convention; the default choice for a boundary | must not unwind |
+| 2 | `"C-unwind"` | the C convention, permitting unwinding across the frame | permitted |
+| 3 | `"Rust"` | the default for ordinary Rust items; unspecified layout | permitted |
+| 4 | `"system"` | the platform's system-call convention where it differs from C | must not unwind |
+
+The rule behind the last column is a language rule, not a convention: unwinding past a frame that does not allow it is undefined behaviour. A `"C"` function is such a frame. §9 covers what to do about a Rust panic reaching one.
+
+Two things `"C"` does **not** promise. It does not make a Rust type layout-compatible with a C type — that is the representation hint's job, next section but one. And it does not promise anything about the far side's behaviour: thread safety, reentrancy, whether a callback may call back into you. Those live in the foreign library's documentation, and they are part of your safety argument.
+
+## 5. Exporting Rust to C
+
+The outward direction needs two things: a body compiled for the C ABI, and a symbol name the other side can find. Rust normally mangles names, encoding crate and type information into them; mangling differs between compilers, so a mangled name is not something a C caller can write down.
+
+Turning mangling off is an unsafe attribute, because a bare name can collide with a symbol from another library. Choosing a name that will not collide is your responsibility, and in edition 2024 you assert that by wrapping the attribute.
+
+`src/main.rs` — Program B
+
+```rust
+/// Doubles a reading. Exported for callers using the C ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn readings_double(value: f64) -> f64 {
+    value * 2.0
+}
+
+mod ffi {
+    // SAFETY: matches the exported function's ABI and signature.
+    unsafe extern "C" {
+        pub fn readings_double(value: f64) -> f64;
+    }
+}
+
+fn main() {
+    // SAFETY: the declaration matches the exported function.
+    let doubled = unsafe { ffi::readings_double(21.5) };
+    println!("{doubled}");
+}
+```
+
+Expected output — Program B:
+
+```text
+43
+```
+
+This is a genuine trip through the C calling convention with no C toolchain: the body is compiled as an exported C-ABI symbol, the declaration describes it, the call goes through that declaration, and the linker resolves the name to the definition in the same binary. It is the smallest honest demonstration of both directions.
+
+Two details make it work. The definition is `pub` and carries the attribute, so the symbol is emitted and kept. And the declared signature matches the definition **exactly** — a mismatch in a parameter type or the return type would link successfully and then corrupt values at runtime.
+
+There is a second attribute for the same job when you want the exported name to differ from the Rust name: one that takes the symbol name as a string. Use it when a C header already fixes the name and Rust's naming conventions would not produce it. The obligation is identical.
+
+:::warning A bare symbol name is a global claim
+
+Two libraries exporting the same unmangled name is a collision the linker may resolve silently, picking one. Prefix exported names with something specific to your crate. The compiler cannot check uniqueness across the whole link, which is exactly why the attribute is unsafe.
+
+:::
+
+## 6. Types that cross: the `repr(C)` record
+
+A Rust struct's default layout is unspecified, so handing one to C is meaningless — the far side's idea of where field two lives has nothing to do with yours. The representation hint fixes that, and it is the same hint the layout page taught, now doing a job with consequences outside your program.
+
+`src/main.rs` — Program C
+
+```rust
+use std::mem::{align_of, size_of};
+
+/// A reading record shared with C callers.
+///
+/// The field order and types are part of the boundary contract. Changing
+/// either is a breaking change for every consumer, including non-Rust ones.
+#[repr(C)]
+struct Record {
+    value: f64,
+    count: u32,
+    tag: u8,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn record_value(pointer: *const Record) -> f64 {
+    if pointer.is_null() {
+        return 0.0;
+    }
+    // SAFETY: the caller guarantees `pointer` is non-null, aligned for
+    // `Record`, and points at an initialized record that is not mutated for
+    // the duration of this call. Reading one field stays inside that object.
+    unsafe { (*pointer).value }
+}
+mod ffi {
+    use crate::Record;
+
+    unsafe extern "C" {
+        pub fn record_value(pointer: *const Record) -> f64;
+    }
+}
+
+fn main() {
+    let record = Record {
+        value: 21.5,
+        count: 3,
+        tag: 1,
+    };
+    let base = &raw const record;
+    let offset = (&raw const record.count).addr() - base.addr();
+
+    println!("value size {}", size_of::<f64>());
+    println!("count offset {offset}");
+    println!("offset is the alignment {}", offset == align_of::<f64>());
+
+    // SAFETY: `&record` is a live, initialized, aligned `Record`; the shared
+    // borrow lasts for the call, and the callee only reads.
+    let value = unsafe { ffi::record_value(&record) };
+    println!("value {value}");
+}
+```
+
+Expected output — Program C. The first two lines and the last are guaranteed; the offset is `align_of::<f64>()` on the target, which is 8 on a 64-bit target and 4 on some 32-bit ones:
+
+```text
+value size 8
+count offset 8
+offset is the alignment true
+value 21.5
+```
+
+The assertion is written as a relationship, not a literal, for exactly the reason the layout page gave: `repr(C)` guarantees the *algorithm*, and the algorithm's inputs are the target's alignments.
+
+Three type rules for a boundary, in order of how often they bite:
+
+1. **Use fixed-width integers.** `u32` and `i32` have the same width everywhere Rust runs, so they correspond to C's fixed-width types by construction. `int` and `long` do not — their widths differ between platforms, which is why `libc` supplies aliases rather than telling you to write `i32`.
+2. **Every field must itself be layout-compatible.** A `repr(C)` struct containing a `String`, a `Vec`, or a trait object is not a C struct. Those types have no C counterpart, and their Rust layout is not promised either.
+3. **A pointer field is a pointer, not a reference.** References carry Rust's validity guarantees, which the far side cannot honour. Take `*const T` or `*mut T`, check for null, and state the lifetime obligation in prose.
+
+The `f64` field deserves an honest note. Rust's `f64` is the IEEE-754 binary64 format, and C's `double` is binary64 on the platforms Rust targets, which is why the pairing works in practice. The correspondence is a platform fact you should confirm for your target, not a language guarantee about C.
+
+## 7. Strings: the hard case
+
+Rust strings and C strings disagree about almost everything. A Rust `String` is UTF-8, carries its length, and may contain a zero byte in the middle. A C string is a byte sequence terminated by the first zero byte, with no length and no encoding promise. Two conversions bridge them, and each has a rule that catches people.
+
+| # | Type | Owns | Encoding | Terminator |
+| --- | --- | --- | --- | --- |
+| 1 | `String` / `&str` | yes / no | UTF-8, guaranteed | none; length is stored |
+| 2 | `CString` | yes | any bytes except interior NUL | adds one |
+| 3 | `CStr` / `&CStr` | no | not checked | requires one |
+
+**Rule one: `CString::new` fails on an interior NUL.** It returns a `Result`, because a zero byte in the middle would truncate the string at the boundary — a silent correctness bug that no length check would catch. This is a value-shaped failure, not a panic, and it is the right shape for input you did not write.
+
+**Rule two: the pointer from a `CString` borrows the `CString`.** It is valid only while the owner is alive and unmutated. The one-line expression that builds a temporary and takes its pointer produces a dangling pointer at the end of the statement — the single most common FFI string bug, and the reason Exercise 6 exists.
+
+`src/main.rs` — Program D
+
+```rust
+use std::ffi::{CStr, CString};
+
+fn main() {
+    let label = CString::new("readings").expect("literal has no interior NUL");
+    println!("bytes {}", label.count_bytes());
+
+    let pointer = label.as_ptr();
+    // SAFETY: `pointer` came from `label.as_ptr()`, so it is non-null and
+    // NUL-terminated. `label` outlives this borrow and is not mutated, so the
+    // bytes stay valid and immutable for as long as `text` is used.
+    let text = unsafe { CStr::from_ptr(pointer) };
+    println!("round trip {}", text.to_str().expect("ASCII is valid UTF-8"));
+
+    let with_nul = CString::new("a\0b");
+    println!("interior nul rejected {}", with_nul.is_err());
+}
+```
+
+Expected output — Program D:
+
+```text
+bytes 8
+round trip readings
+interior nul rejected true
+```
+
+`CStr::from_ptr` is where the lifetime obligation lands, and it lands entirely on you: the returned reference's lifetime is not tied to anything the compiler can see. Bind it to a short-lived local, use it while the owner is provably alive, and do not return it from a function whose owner drops on the way out.
+
+The conversion back to `&str` is fallible for a second reason: a C string carries no encoding promise, so its bytes may not be UTF-8. `to_str` checks. If the far side's encoding is genuinely unknown, take the bytes and decode deliberately rather than assuming.
+
+## 8. Capstone 4b: the boundary in both directions
+
+Here is the assembled package. It exports three functions, declares them, and calls them alongside two platform C functions — a record crossing outward and a string crossing both ways.
+
+File tree — the `f-demo` package:
+
+```sh
+f-demo/
+├── Cargo.toml
+├── rust-toolchain.toml
+└── src/
+    └── main.rs
+```
+
+`Cargo.toml` — the package manifest
+
+```toml
+[package]
+name = "f-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libc = "0.2"
+```
+
+`rust-toolchain.toml` — the project pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+`src/main.rs` — the complete program
+
+```rust
+use std::ffi::{CStr, CString};
+use std::mem::align_of;
+
+/// A reading record shared with C callers. The field order and the field
+/// types are part of the boundary contract.
+#[repr(C)]
+struct Record {
+    value: f64,
+    count: u32,
+    tag: u8,
+}
+
+/// Returns the record's value, or zero for a null pointer.
+#[unsafe(no_mangle)]
+extern "C" fn record_value(pointer: *const Record) -> f64 {
+    if pointer.is_null() {
+        return 0.0;
+    }
+    // SAFETY: the caller guarantees the pointer is non-null, aligned for
+    // `Record`, and points at an initialized record that is not mutated for
+    // the duration of this call. Reading one field stays inside that object.
+    unsafe { (*pointer).value }
+}
+
+/// Returns the record's count, or zero for a null pointer.
+#[unsafe(no_mangle)]
+extern "C" fn record_count(pointer: *const Record) -> u32 {
+    if pointer.is_null() {
+        return 0;
+    }
+    // SAFETY: as for `record_value`; one field read inside the same object.
+    unsafe { (*pointer).count }
+}
+
+/// Returns the byte length of a C string, or zero for a null pointer.
+#[unsafe(no_mangle)]
+extern "C" fn label_length(pointer: *const libc::c_char) -> u32 {
+    if pointer.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller guarantees the pointer is non-null and points at a
+    // NUL-terminated byte string that stays valid and unmutated for the whole
+    // call. `CStr::from_ptr` reads up to that terminator and writes nothing.
+    let text = unsafe { CStr::from_ptr(pointer) };
+    text.count_bytes() as u32
+}
+
+mod ffi {
+
+    // SAFETY: each declaration matches the definition in this crate exactly —
+    // same ABI, same parameter types, same return type. The `libc` declarations
+    // are the crate's own, checked against the platform headers.
+
+    use crate::Record;
+    unsafe extern "C" {
+        fn record_value(pointer: *const Record) -> f64;
+        fn record_count(pointer: *const Record) -> u32;
+        fn label_length(pointer: *const libc::c_char) -> u32;
+    }
+}
+
+fn main() {
+    let record = Record {
+        value: 21.5,
+        count: 3,
+        tag: 1,
+    };
+    let base = &raw const record;
+    let offset = (&raw const record.count).addr() - base.addr();
+    println!(
+        "count offset is the alignment {}",
+        offset == align_of::<f64>()
+    );
+
+    // SAFETY: `&record` is a live, initialized, aligned `Record`. The shared
+    // borrow lasts for both calls, and neither callee mutates it.
+    let pointer = &record;
+    let value = unsafe { record_value(pointer) };
+    let count = unsafe { record_count(pointer) };
+    println!("total {}", value * f64::from(count));
+    println!("count {count}");
+
+    let label = CString::new("readings").expect("literal has no interior NUL");
+    let raw = label.as_ptr();
+    // SAFETY: `raw` is non-null and NUL-terminated, owned by `label`, which
+    // is live and unmutated across both calls. Neither callee writes.
+    let ours = unsafe { label_length(raw as *const libc::c_char) };
+    let theirs = unsafe { libc::strlen(raw as *const libc::c_char) };
+    println!("label length {ours}");
+    println!("agree {}", usize::from(ours as usize) == theirs);
+
+    // SAFETY: same pointer and same owner; the borrow is used only here.
+    let text = unsafe { CStr::from_ptr(raw) };
+    println!(
+        "round trip {}",
+        text.to_str().expect("ASCII is valid UTF-8")
+    );
+
+    println!("interior nul rejected {}", CString::new("a\0b").is_err());
+}
+```
+
+Expected output — the assembled program. The offset relationship is guaranteed on every target; the rest are contracts of this program:
+
+```text
+count offset is the alignment true
+total 64.5
+count 3
+label length 8
+agree true
+round trip readings
+interior nul rejected true
+```
+
+Here is what a C consumer would see. This header is a **reference sketch** — it is not part of the package above and is not compiled by anything on this page. It exists so you can check the Rust declarations against the shapes they claim to match.
+
+`reference sketch — the C header a consumer would write; not part of the package, not compiled`
+
+```c
+#include <stdint.h>
+
+struct Record {
+    double   value;
+    uint32_t count;
+    uint8_t  tag;
+};
+
+double   record_value(const struct Record *record);
+uint32_t record_count(const struct Record *record);
+uint32_t label_length(const char *label);
+```
+
+Read the two side by side and the correspondence is mechanical: `#[repr(C)]` against `struct`, `f64` against `double`, `u32` against `uint32_t`, `u8` against `uint8_t`, `*const Record` against `const struct Record *`, `*const libc::c_char` against `const char *`. Every one of those pairings is a claim you are making, and the header is where a C reviewer will check it.
+
+The canonical readings total appears here in a new form: `21.5` carried in a record, multiplied by a count of `3`, giving `64.5`. That is a different computation from the readings sum, and deliberately so — the record carries one reading and a count, not the whole slice. The datum is unchanged; the shape it travels in is new.
+
+## 9. Engineering notes
+
+**Write the ownership convention down before the code.** For every pointer that crosses, answer four questions in the doc comment: who allocated it, who may read it, who may write it, who frees it. A boundary without those answers is not finished, however well it compiles.
+
+**Pair every allocator with its own deallocator.** Memory from Rust's allocator must be freed by Rust; memory from C's `malloc` must be freed by C's `free`. Crossing those is undefined behaviour even when both happen to sit on the same underlying heap, because the allocators may carry different bookkeeping. If you hand out a `CString`'s buffer, export a function that takes it back.
+
+**Never let a panic unwind into a C frame.** Unwinding past a frame that does not permit it is undefined behaviour. Three options, in order of preference: catch the panic inside the exported function and return an error code; abort instead of unwinding, which the release-engineering page covers; or declare the boundary with the unwinding-permitting C ABI and accept that the far side must handle it. The first is almost always right, because a C caller has no way to interpret a Rust panic payload.
+
+**Validate at the boundary, then trust the types inside.** Check null, check lengths, check encodings once where data enters. After that the interior can be ordinary safe Rust — the same discipline as a smart constructor, applied at a language edge instead of a module edge.
+
+**Assume nothing about the far side's threads.** A C library may call your exported function from any thread, concurrently, unless its documentation says otherwise. An exported function that touches shared state needs the same synchronization argument as any `Sync` claim, and a raw pointer parameter is neither `Send` nor `Sync` on its own.
+
+**Generate the declarations, then read them.** Hand-writing a large header's worth of declarations is where signature mismatches come from.
+
+| # | Tool | Direction | What it does | What it does not do |
+| --- | --- | --- | --- | --- |
+| 1 | `libc` | C to Rust | already-written, target-checked platform declarations | cover any library beyond the platform's |
+| 2 | `bindgen` | C to Rust | generates Rust declarations from C headers | verify the library's behavioural contract |
+| 3 | `cbindgen` | Rust to C | generates a C header from your exported items | check that your safety comments are true |
+| 4 | `cc` | build-time | compiles C sources into a static archive to link | anything about the resulting signatures |
+
+`bindgen` and `cbindgen` are named without version claims. `cc` is a build-dependency that needs a host C compiler, which is why nothing on this page uses it — the whole demonstration runs with `cargo run` and no extra toolchain.
+
+**Keep the unsafe surface thin and the safe wrapper thick.** An exported function should be a few lines: validate, convert, call a safe Rust function, convert back. All the logic lives on the safe side where it can be tested without a boundary. That is the same shape as the collection two pages ago, turned outward.
+
+## 10. Common misconceptions
+
+:::warning `extern "C"` makes my struct layout-compatible with C
+
+It fixes the calling convention, not the layout. A default-representation struct passed to C has an unspecified field order. You need `repr(C)` on the type as well, and every field must itself be layout-compatible.
+
+:::
+
+:::warning The linker will catch a wrong signature
+
+It matches names, not types. A declaration with the wrong parameter or return type links successfully and then misbehaves at runtime, with no diagnostic. That is precisely why writing the block is an `unsafe` act.
+
+:::
+
+:::warning `CString::new(s).unwrap().as_ptr()` is a convenient one-liner
+
+It produces a dangling pointer. The temporary `CString` drops at the end of the statement, freeing the buffer the pointer refers to. Bind the owner to a name that outlives every use of the pointer.
+
+:::
+
+:::warning A C string is just a `&str` without the UTF-8 check
+
+It is a different data structure: no stored length, terminated by the first zero byte, and an interior zero truncates it. That is why the constructor returns a `Result` rather than silently accepting the input.
+
+:::
+
+:::warning I can free a Rust allocation with C's `free`
+
+Only the allocator that produced a block may reclaim it. Pair every handoff with a deallocator from the same side, and export that deallocator if the far side is the one that decides when to release.
+
+:::
+
+:::warning A panic in an exported function will just propagate to the caller
+
+Unwinding into a frame that does not permit it is undefined behaviour, not an error the C caller receives. Catch it at the boundary and return a status, or choose a boundary that permits unwinding deliberately.
+
+:::
+
+## 11. Summary
+
+- An ABI is the agreement that lets separately compiled code call each other. `"C"` is the platform's convention; Rust's own is unspecified and unusable across a boundary.
+- `unsafe extern` declares foreign signatures and asserts they are correct. The linker checks names, not types, so a mismatch is undefined behaviour rather than a build failure.
+- Functions in an external block are implicitly unsafe to call. Marking one `safe` moves the whole obligation to the person who wrote the marker.
+- Exporting needs a C-ABI body plus an unmangled name, asserted with an attribute wrapped in `unsafe(..)`. Choosing a collision-free name is your responsibility.
+- A `#[repr(C)]` record has computable offsets; use fixed-width integers, layout-compatible fields, and pointers rather than references.
+- `CString` owns and terminates; `CStr` borrows and requires a terminator. Interior NUL is a value-shaped failure, and the pointer from a `CString` borrows its owner.
+- State who allocates, who reads, who writes and who frees for every crossing pointer, and pair each allocator with its own deallocator.
+- A panic must not unwind into a `"C"` frame. Catch it at the boundary, or choose an unwinding-permitting ABI deliberately.
+- Undefined behaviour on the foreign side is undefined behaviour for your whole program, so the foreign contract is part of your safety argument.
+
+### Self-check
+
+1. What exactly does writing `unsafe extern` assert, and what does the linker check?
+
+:::details Solution
+
+1. That every signature in the block matches the far side's definition — ABI, parameter types, return type.
+2. The linker resolves symbol names only. A type mismatch links and then corrupts values at runtime.
+3. That gap is why the block requires `unsafe` in edition 2024: the claim is unchecked.
+
+:::
+
+2. Why is turning off name mangling an unsafe act?
+
+:::details Solution
+
+1. An unmangled name occupies a single global namespace across the whole link.
+2. Two libraries choosing the same name can collide, and the linker may pick one silently.
+3. Nothing can verify uniqueness across every library, so the author asserts it — hence the wrapped attribute.
+
+:::
+
+3. A `#[repr(C)]` struct contains a `String`. Is it ready to cross?
+
+:::details Solution
+
+1. No. `String` has no C counterpart and its Rust layout is not promised.
+2. Every field must itself be layout-compatible: fixed-width integers, floats, pointers, or other `repr(C)` types.
+3. Replace it with a pointer to a C string plus a documented ownership convention.
+
+:::
+
+4. What is wrong with `let p = CString::new(s).unwrap().as_ptr();`?
+
+:::details Solution
+
+1. The `CString` is a temporary and drops at the end of the statement, freeing its buffer.
+2. `p` dangles immediately; using it is a use-after-free with no diagnostic.
+3. Bind the owner to a name whose scope covers every use of the pointer.
+
+:::
+
+5. Your exported function allocates a buffer and returns it to a C caller. What must you also export?
+
+:::details Solution
+
+1. A function that takes the buffer back and frees it with the same allocator that produced it.
+2. C's `free` may not reclaim a Rust allocation, even if both sit on the same underlying heap.
+3. Document that the caller must call that function exactly once and may not use the pointer afterwards.
+
+:::
+
+6. A Rust `panic!` escapes an `extern "C"` function. What happens?
+
+:::details Solution
+
+1. Unwinding past a frame that does not permit it is undefined behaviour.
+2. The C caller does not receive a Rust panic; there is no defined channel for it.
+3. Catch the panic inside the exported function and return a status, or declare an unwinding-permitting boundary deliberately.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The standard library's `ffi` module and the Reference's chapter on external blocks are the primary sources for the surfaces summarised here.
+
+- [Reference: The `unsafe` keyword](https://doc.rust-lang.org/reference/unsafe-keyword.html) — what an `unsafe extern` declaration asserts, and what an unsafe attribute asserts.
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the wrong-ABI and unwinding rules, and the note that undefined behaviour in C affects the whole program.
+- [The Book, ch. 20.1: Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html) — tutorial framing for both directions, including the `safe fn` marker and the mangling rationale.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — the validity and provenance rules every pointer argument rests on.
+- [std: `alloc` module](https://doc.rust-lang.org/std/alloc/index.html) — the allocator behind a Rust allocation, which is why the pairing rule exists.

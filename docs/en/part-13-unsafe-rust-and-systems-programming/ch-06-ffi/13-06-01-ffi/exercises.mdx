@@ -1,0 +1,598 @@
+---
+title: "Exercises: FFI"
+description: Eight exercises on ABI guarantees, declaring and exporting functions, computing repr(C) offsets, diagnosing edition-2024 attribute rules, finding a dangling string pointer, and designing an ownership handoff.
+page_id: 13.06.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 6 · FFI
+tier: Advanced
+Prerequisites: 13.06.01 lesson — FFI
+time: "~80 min"
+format: Code and contracts — every program is sound unless it is explicitly marked do not run
+---
+
+# Exercises: FFI
+
+Eight problems, rising difficulty: vocabulary → declaring and exporting → reading a string round trip → computing offsets → diagnosing two rejections → finding a dangling pointer → a safe wrapper over a foreign call → an ownership handoff across the boundary.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Programs that use `libc` need the manifest line from the lesson. Expected output is given in `text` blocks. Exercise 5's two fragments do not compile and Exercise 6's is marked **do not run** — read those, do not execute them. Every other program here is sound and terminates, and none needs a C compiler.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Who guarantees what (comprehension)
+
+For each item, say who establishes it: the ABI, a representation hint, the Rust compiler, or you.
+
+| # | Item |
+| --- | --- |
+| 1 | Arguments arrive in the registers the far side expects |
+| 2 | Field two of a shared struct sits at a computable offset |
+| 3 | A pointer argument is non-null |
+| 4 | The exported symbol name does not collide with another library's |
+| 5 | A `CString`'s bytes contain no interior NUL |
+| 6 | The foreign function does not mutate the buffer while we read it |
+
+Then answer true or false:
+
+1. The linker rejects a declaration whose parameter types are wrong.
+2. Marking a foreign function `safe` makes it safe to call.
+3. A panic may unwind through an `extern "C"` frame.
+4. Undefined behaviour inside a C function affects only the C part of the program.
+
+:::details Hint
+
+Two rows are answered by something written in the source; the rest are promises no tool checks. Sort by whether a tool could possibly verify it.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Item | Established by |
+| --- | --- | --- |
+| 1 | argument passing | the ABI, `"C"` |
+| 2 | field offset | the representation hint, `repr(C)` |
+| 3 | non-null pointer | you, at the call site |
+| 4 | symbol uniqueness | you, when choosing the name |
+| 5 | no interior NUL | the constructor, which returns a `Result` |
+| 6 | no concurrent mutation | the foreign function's contract, which you must read |
+
+2. True/false:
+   1. **False.** Names are matched, types are not. A mismatch links and misbehaves.
+   2. **False.** It removes the `unsafe` at call sites and moves the entire obligation to whoever wrote the marker.
+   3. **False.** That is undefined behaviour; a `"C"` frame does not permit unwinding.
+   4. **False.** Undefined behaviour affects the whole program, in both directions.
+
+3. Why it matters: rows 3, 4 and 6 are the ones a `SAFETY:` comment has to address. The others are already handled by something you wrote or chose.
+
+:::
+
+## Exercise 2 ★ — Declare it, export it, call it (syntax)
+
+Write a complete program that exports a Rust function taking an `f64` and returning its absolute value, declares that same function in an `unsafe extern "C"` block, and calls it through the declaration. Then call the platform's integer absolute-value function through `libc` on `-3`. Add a `SAFETY:` comment to the declaration and to each call.
+
+Acceptance — exact output:
+
+```text
+3
+3
+```
+
+:::details Hint
+
+The definition needs a C-ABI body and an attribute wrapped in `unsafe(..)`. The declaration's parameter and return types must match it exactly.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the exported symbol and the declaration describe the same function, so the call goes out through the C calling convention and the linker resolves it back to the definition in this binary. Both calls are unsafe actions; neither function reads memory.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+#[unsafe(no_mangle)]
+extern "C" fn reading_magnitude(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+mod ffi {
+    // SAFETY: this signature matches the definition above exactly — same ABI,
+    // same parameter type, same return type.
+    unsafe extern "C" {
+        fn reading_magnitude(value: f64) -> f64;
+    }
+}
+
+fn main() {
+    // SAFETY: the declaration matches the definition, and the function reads
+    // no memory and has no precondition on its argument.
+    println!("{}", unsafe { reading_magnitude(-3.0) });
+
+    // SAFETY: `abs` reads no memory. Its C contract is undefined for the most
+    // negative `c_int`, which this call does not pass.
+    println!("{}", unsafe { libc::abs(-3) });
+}
+```
+
+3. Notes:
+   1. The definition must be `pub` and carry the attribute, or the symbol may not be emitted.
+   2. The float comparison is a plain conditional, not a library call, so the exported body has no dependency the far side would need.
+   3. A mismatch between the declaration and the definition would still link. That is the whole reason the block is `unsafe`.
+
+:::
+
+## Exercise 3 ★★ — Read the string round trip (code reading)
+
+Predict the exact output, then answer the three questions. The first string is the book's deliberate UTF-8 test datum, chosen because its byte count and character count differ.
+
+```rust
+use std::ffi::{CStr, CString};
+
+fn main() {
+    let label = CString::new("héllo").expect("no interior NUL");
+    println!("bytes {}", label.count_bytes());
+
+    let pointer = label.as_ptr();
+    // SAFETY: non-null and NUL-terminated, owned by `label`, which is live
+    // and unmutated for as long as `text` is used.
+    let text = unsafe { CStr::from_ptr(pointer) };
+    println!("chars {}", text.to_str().expect("valid UTF-8").chars().count());
+    println!("round trip {}", text.to_str().expect("valid UTF-8"));
+
+    println!("rejected {}", CString::new("a\0b").is_err());
+    println!("empty ok {}", CString::new("").is_ok());
+}
+```
+
+1. Why do the first two numbers differ?
+2. Which conversion could fail on input from a real C library, and why?
+3. What would change if `label` were dropped before `text` was used?
+
+:::details Hint
+
+A C string stores no length; it ends at the first zero byte. Counting bytes and counting characters are different operations on the same buffer.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the datum is six bytes and five scalar values, because one character is encoded in two bytes. The terminator is not counted by `count_bytes`. The interior-NUL input is rejected; the empty string is accepted, since a lone terminator is a valid C string.
+
+2. Expected output:
+
+```text
+bytes 6
+chars 5
+round trip héllo
+rejected true
+empty ok true
+```
+
+3. Answers:
+   1. `count_bytes` counts encoded bytes; `chars().count()` counts scalar values. One character occupies two bytes in UTF-8, so the counts differ by one.
+   2. `to_str` can fail: a C string carries no encoding promise, so its bytes may not be valid UTF-8. `CStr::from_ptr` itself does not check the encoding — it only requires a terminator.
+   3. The pointer would dangle and `text` would refer to freed memory. Using it is undefined behaviour with no diagnostic. The reference's lifetime is not tied to the owner by anything the compiler can see.
+
+:::
+
+## Exercise 4 ★★ — Compute the offsets (prediction)
+
+Assume a target where `align_of::<f64>() == 8`.
+
+```rust
+#[repr(C)]
+struct Record {
+    value: f64,
+    count: u32,
+    tag: u8,
+}
+```
+
+1. Give each field's offset, the struct's alignment and its size.
+2. Say where the padding is and how much.
+3. Give the same numbers for a target where `align_of::<f64>() == 4` and `align_of::<u32>() == 4`.
+4. Which of your answers survive removing the `repr(C)`?
+
+:::details Hint
+
+Walk the fields in declaration order. Each starts at the next multiple of its own alignment at or after the previous field's end; the struct's size rounds up to its own alignment.
+
+:::
+
+:::details Solution
+
+1. Reasoning: `value` occupies bytes 0 to 8. `count` needs alignment 4 and 8 is a multiple, so it sits at 8 and ends at 12. `tag` needs alignment 1, so it sits at 12 and ends at 13. The struct's alignment is the largest field alignment, 8, so the size rounds 13 up to 16.
+
+2. Answers for alignment 8:
+
+| # | Field | Offset | Size |
+| --- | --- | --- | --- |
+| 1 | `value` | 0 | 8 |
+| 2 | `count` | 8 | 4 |
+| 3 | `tag` | 12 | 1 |
+
+Alignment 8, size 16. Padding: three tail bytes after `tag`, none between fields.
+
+3. With both alignments 4: offsets 0, 8, 12; alignment 4; size 13, which is already a multiple of 4? No — 13 is not, so the size rounds to 16. Offsets unchanged, alignment 4, size 16, three tail bytes.
+
+4. Without `repr(C)`, **all** of it becomes an observation. The compiler may reorder the fields, and the only surviving guarantees are that the size is at least 13 and is a multiple of the struct's alignment. A C consumer's header would no longer describe the same object.
+
+:::
+
+## Exercise 5 ★★★ — Two rejections (error diagnosis)
+
+**Fragment 1** does not compile in edition 2024:
+
+```rust
+extern "C" {
+    fn reading_magnitude(value: f64) -> f64;
+}
+```
+
+**Fragment 2** does not compile in edition 2024:
+
+```rust
+#[no_mangle]
+pub extern "C" fn reading_magnitude(value: f64) -> f64 {
+    value
+}
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain what obligation each missing keyword was carrying.
+3. Give the corrected forms.
+4. A third mistake would compile: a declaration whose return type is `f32` while the definition returns `f64`. Explain what happens then, and why the compiler cannot help.
+
+:::details Hint
+
+Both rejections are about a claim nobody can check. Edition 2024 requires you to make that claim explicitly, in two different spellings.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: an external block must be qualified `unsafe`, because declaring it asserts that every signature inside matches the far side.
+   2. Fragment 2: an unsafe attribute must be wrapped in `unsafe(..)`, because exporting an unmangled symbol asserts that the name will not collide.
+
+2. The obligations: the block's author is vouching for signatures the compiler cannot see; the item's author is vouching for a name in a global namespace the compiler cannot survey. Neither is verifiable, so both are marked.
+
+3. Corrections:
+
+`src/main.rs`
+
+```rust
+unsafe extern "C" {
+    fn reading_magnitude(value: f64) -> f64;
+}
+
+mod ffi {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn reading_magnitude(value: f64) -> f64 {
+        value
+    }
+}
+
+fn main() {
+    // SAFETY: the declaration matches the definition, and the function reads
+    // no memory.
+    println!("{}", unsafe { reading_magnitude(21.5) });
+}
+```
+
+Expected output:
+
+```text
+21.5
+```
+
+4. The mismatched return type links successfully, because the linker matches the symbol name only. At runtime the caller reads the wrong representation from the return location — undefined behaviour, with no diagnostic. The compiler cannot help because the definition is in another compilation unit, or another language, and it has no way to compare them.
+
+:::
+
+## Exercise 6 ★★★ — The pointer that outlives its owner (debugging)
+
+:::danger Do not run
+
+The fragment below produces a dangling pointer. Using it is undefined behaviour and has no diagnostic. It is printed for audit only.
+
+:::
+
+```rust
+use std::ffi::CString;
+
+let pointer = CString::new("readings").expect("no interior NUL").as_ptr();
+// SAFETY: claimed, but false — nothing owns the buffer any more.
+let length = unsafe { libc::strlen(pointer as *const libc::c_char) };
+println!("{length}");
+```
+
+1. What is wrong, and at exactly which point does it become wrong?
+2. Why does the `SAFETY:` comment not help?
+3. Give the corrected program and its output.
+4. Name a second way to keep the buffer alive deliberately, and say what it costs.
+
+:::details Hint
+
+The `CString` is a temporary. Ask when a temporary in a `let` statement is dropped, and what `as_ptr` borrows.
+
+:::
+
+:::details Solution
+
+1. The `CString` is a temporary in the `let` statement and drops at the end of that statement, freeing its buffer. The pointer dangles from that moment; the following call reads freed memory.
+
+2. A `SAFETY:` comment records a claim; it does not make the claim true. The compiler checks that the unsafe action is marked, never that the justification holds. This is the same gap the first page of this Part demonstrated.
+
+3. Correction — give the owner a name whose scope covers every use:
+
+`src/main.rs`
+
+```rust
+use std::ffi::CString;
+
+fn main() {
+    let label = CString::new("readings").expect("no interior NUL");
+    let pointer = label.as_ptr();
+    // SAFETY: `pointer` is non-null and NUL-terminated, owned by `label`,
+    // which is live and unmutated for the whole call. `strlen` reads up to
+    // the terminator and writes nothing.
+    let length = unsafe { libc::strlen(pointer as *const libc::c_char) };
+    println!("{length}");
+}
+```
+
+Expected output:
+
+```text
+8
+```
+
+4. Leak the owner deliberately, converting it into a raw pointer that is never reclaimed, or turn it into a static-lifetime allocation. Either keeps the bytes valid forever, at the cost of never freeing them. That is a legitimate choice for a value handed to a C library that will hold it indefinitely — and it must be a decision, not an accident.
+
+:::
+
+## Exercise 7 ★★★★ — A safe wrapper over a foreign call (abstraction)
+
+Build a safe function `fn record_total(record: &Record) -> f64` over an exported C-ABI function that reads a record's value and count. Requirements:
+
+1. The exported function takes `*const Record`, handles null by returning zero, and is declared in an `unsafe extern "C"` block.
+2. `record_total` has a **safe** signature and contains the only `unsafe` block on the calling side.
+3. Every `unsafe` block carries a `SAFETY:` comment naming the facts that discharge it.
+4. The wrapper cannot be misused by any safe caller.
+
+Acceptance — this `main`:
+
+```rust
+fn main() {
+    let a = Record { value: 7.0, count: 1, tag: 0 };
+    let b = Record { value: 21.5, count: 1, tag: 0 };
+    let c = Record { value: -3.0, count: 1, tag: 0 };
+    println!("{}", record_total(&a) + record_total(&b) + record_total(&c));
+    println!("{}", record_total(&Record { value: 21.5, count: 3, tag: 1 }));
+}
+```
+
+prints exactly:
+
+```text
+25.5
+64.5
+```
+
+:::details Hint
+
+The wrapper takes a reference, so non-null, alignment, initialization and liveness are already proved before the call. That is the whole point of the safe signature.
+
+:::
+
+:::details Solution
+
+1. Reasoning: a `&Record` is guaranteed non-null, aligned, pointing at an initialized value, and live for the call. Converting it to a raw pointer preserves those properties, so every clause the foreign function requires is discharged by the parameter type rather than by a runtime check. No safe caller can supply a bad argument.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+#[repr(C)]
+struct Record {
+    value: f64,
+    count: u32,
+    tag: u8,
+}
+
+/// Returns value times count, or zero for a null pointer.
+#[unsafe(no_mangle)]
+extern "C" fn record_total_raw(pointer: *const Record) -> f64 {
+    if pointer.is_null() {
+        return 0.0;
+    }
+    // SAFETY: the caller guarantees the pointer is non-null, aligned for
+    // `Record`, and points at an initialized record that is not mutated for
+    // the duration of this call. Both field reads stay inside that object.
+    unsafe {
+        let record = &*pointer;
+        record.value * f64::from(record.count)
+    }
+}
+mod ffi {
+
+    // SAFETY: this signature matches the definition above exactly.
+
+    use crate::Record;
+    unsafe extern "C" {
+        fn record_total_raw(pointer: *const Record) -> f64;
+
+    }
+}
+
+fn record_total(record: &Record) -> f64 {
+    // SAFETY: `record` is a shared reference, so it is non-null, aligned,
+    // initialized and live for the whole call. The callee only reads, and
+    // the shared borrow forbids mutation while it runs.
+    unsafe { record_total_raw(record) }
+}
+
+fn main() {
+    let a = Record {
+        value: 7.0,
+        count: 1,
+        tag: 0,
+    };
+    let b = Record {
+        value: 21.5,
+        count: 1,
+        tag: 0,
+    };
+    let c = Record {
+        value: -3.0,
+        count: 1,
+        tag: 0,
+    };
+    println!("{}", record_total(&a) + record_total(&b) + record_total(&c));
+    println!(
+        "{}",
+        record_total(&Record {
+            value: 21.5,
+            count: 3,
+            tag: 1
+        })
+    );
+}
+```
+
+3. Notes:
+   1. The null check inside the exported function is for the *foreign* callers, who can pass anything. The safe wrapper never needs it — but the exported function must still be sound for a null pointer, because C will send one eventually.
+   2. `f64::from(u32)` is an exact widening conversion, so no precision is lost in the count.
+   3. The wrapper is the whole design lesson in six lines: the unsafe surface is one call, the safe surface is a reference, and the proof is the parameter type.
+
+:::
+
+## Exercise 8 ★★★★ — Handing ownership across the boundary (integrated, open-ended)
+
+Design and implement a string handoff: Rust builds a label, hands the buffer to a caller that will decide when to release it, and provides the function that releases it. Requirements:
+
+1. An exported function returns a pointer to a NUL-terminated buffer it allocates.
+2. A second exported function takes that pointer back and frees it, using the allocator that produced it.
+3. The round trip is demonstrated in `main` through the declarations, with no leak and no double free.
+4. The ownership convention is written in the doc comments: who allocates, who reads, who frees, exactly once.
+
+Acceptance — this `main` shape, with your two functions declared:
+
+```rust
+fn main() {
+    // your calls here: take the pointer, read it, hand it back
+}
+```
+
+must print exactly:
+
+```text
+label readings
+bytes 8
+released
+```
+
+Then argue: why may the caller not use the platform's `free`, and what would you export instead if the far side insisted on freeing with it?
+
+:::details Hint
+
+Two conversions move a `CString`'s buffer out of Rust's ownership and back in. Between them, nothing owns it — so exactly one call must take it back.
+
+:::
+
+:::details Solution
+
+1. Reasoning: converting a `CString` into a raw pointer relinquishes ownership without freeing; converting the same pointer back into a `CString` restores the single owner, which then frees on drop. Between those two calls the caller holds the only handle, so the convention must say: read it, then hand it back exactly once, and never touch it afterwards.
+
+2. Code:
+
+`src/main.rs`
+
+```rust
+use std::ffi::{CStr, CString};
+
+/// Builds a label and hands its buffer to the caller.
+///
+/// The caller owns the returned pointer. It is non-null and NUL-terminated,
+/// may be read until released, must not be written through, and must be
+/// passed to `label_release` exactly once. It must not be freed by any other
+/// deallocator.
+#[unsafe(no_mangle)]
+pub extern "C" fn label_create() -> *mut libc::c_char {
+    let label = CString::new("readings").expect("literal has no interior NUL");
+    label.into_raw()
+}
+
+/// Releases a buffer produced by `label_create`.
+///
+/// # Safety
+///
+/// `pointer` must be a value returned by `label_create` that has not already
+/// been released. After this call the pointer must not be used again.
+#[unsafe(no_mangle)]
+extern "C" fn label_release(pointer: *mut libc::c_char) {
+    if pointer.is_null() {
+        return;
+    }
+    // SAFETY: the caller guarantees this pointer came from `label_create`
+    // and has not been released, so it is the value `into_raw` produced.
+    // Rebuilding the `CString` restores the one owner, which frees once.
+    drop(unsafe { CString::from_raw(pointer) });
+}
+
+mod ffi {
+    // SAFETY: both signatures match the definitions above exactly.
+    unsafe extern "C" {
+        fn label_create() -> *mut libc::c_char;
+        fn label_release(pointer: *mut libc::c_char);
+
+    }
+}
+
+fn main() {
+    // SAFETY: `label_create` returns a non-null NUL-terminated buffer, and
+    // nothing else holds or mutates it while we read.
+    let pointer = unsafe { label_create() };
+    let text = unsafe { CStr::from_ptr(pointer) };
+    println!("label {}", text.to_str().expect("ASCII is valid UTF-8"));
+    println!("bytes {}", text.count_bytes());
+
+    // SAFETY: `pointer` is the value `label_create` returned and has not been
+    // released. Neither `pointer` nor `text` is used after this call.
+    unsafe { label_release(pointer) };
+    println!("released");
+}
+```
+
+3. Notes:
+   1. The `SAFETY:` comment on the release call has a second half that is easy to forget: *nothing uses the pointer afterwards*. The borrowed `text` is dead by then, which is what makes the call sound.
+   2. `label_release` tolerates null so a C caller's error path cannot crash it. That is a courtesy to the far side, not a Rust requirement.
+   3. Exactly one release per create. Two is a double free; zero is a leak. Neither has a diagnostic, which is why the convention belongs in the doc comment rather than in a reviewer's memory.
+
+4. Discussion and valid variants:
+   1. The platform's `free` may not reclaim a Rust allocation. The two allocators can carry different bookkeeping, and even when they share a heap today the pairing is not promised. Crossing them is undefined behaviour.
+   2. If the far side insists on freeing with `free`, allocate with the platform allocator in the first place — through the bindings crate's allocation function — and document that the buffer came from there. Then the pairing is honest. What you may not do is allocate on one side and free on the other.
+   3. Valid variants: return a length alongside the pointer so the caller need not scan; return a status code and write the pointer through an out-parameter; hand out a borrowed pointer to a buffer Rust keeps ownership of, with an explicit lifetime convention instead of a release function. Each is defensible — the requirement is that the convention is written down and that exactly one side owns the block at every moment.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] say who establishes each guarantee at a boundary, and which ones no tool checks;
+- [ ] export a Rust function, declare it, and call it through the C calling convention;
+- [ ] read a C-string round trip and explain the byte and character counts;
+- [ ] compute `repr(C)` offsets for a stated set of alignments;
+- [ ] diagnose the two edition-2024 rejections and say what each keyword asserts;
+- [ ] find a pointer that outlives its `CString` owner and repair the lifetime;
+- [ ] build a safe wrapper whose proof is its parameter type; and
+- [ ] design an ownership handoff with a matching release function and a written convention.
