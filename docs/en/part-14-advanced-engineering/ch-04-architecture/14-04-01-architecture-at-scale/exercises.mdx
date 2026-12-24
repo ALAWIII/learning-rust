@@ -1,0 +1,493 @@
+---
+title: "Exercises: Architecture at Scale"
+description: "Eight exercises on the dependency rule, adapters, error layering, inversion violations, registries, ports, and planning a workspace's growth."
+page_id: 14.04.01 · exercises
+location: Part 14 · Advanced Engineering → 4 · Architecture
+tier: Advanced
+Prerequisites: 14.04.01 lesson — Architecture at Scale
+time: "~90 min"
+format: Code and design — every program is complete and runnable
+---
+
+# Exercises: Architecture at Scale
+
+Eight problems, rising difficulty: vocabulary → writing an adapter → predicting error layers → reading the `From`/`source` wiring → diagnosing an inversion violation → adding a domain layer → designing a second port → planning the workspace's growth.
+
+:::note How to work
+
+Build the lesson's `a-scale` workspace and run it from the workspace root with `cargo run`. Exercises that extend the workspace print the changed or added file in full; type it into the same workspace. Expected output is given in `text` blocks; compare by eye. No exercise asserts a timing or a size; the carried messages are contracts.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — The dependency rule (comprehension)
+
+For each statement, answer true or false and name the reason:
+
+| # | Statement |
+| --- | --- |
+| 1 | `a-core` may name `LocalFetch` in a function body |
+| 2 | `a-adapters` depends on `a-core` |
+| 3 | The port's error type should be defined by each adapter |
+| 4 | `pub(crate)` items are part of the crate's public API |
+| 5 | A feature enabled by one workspace member can be disabled by another |
+| 6 | The composition root is the one place that chooses concrete adapters |
+
+:::details Hint
+
+Three are about who may name whom; two are about promises; one is about features.
+
+:::
+
+:::details Solution
+
+1. False. The core names no implementor; naming `LocalFetch` would reverse the dependency and weld the core to one source.
+2. True. Adapters implement the core's ports, so they depend on the core — inward.
+3. False. The port's error belongs to the core so the contract is stable across implementors; adapters translate into it.
+4. False. `pub(crate)` is internal sharing; the public API is the `pub` surface, typically a facade of re-exports.
+5. False. Features unify as a union; there is no per-member opt-out, which is why features must be additive.
+6. True. Exactly one place chooses adapters; everything else takes ports.
+
+:::
+
+## Exercise 2 ★ — Write a second adapter (syntax)
+
+Add a `StaticFetch` adapter serving one document under one target name. It must implement the core's `Fetch` port. Acceptance — wired into the shell exactly as `LocalFetch` is, `total_for(&static_fetch, "readings")` prints `total 25.5`, and any other target yields `missing target`.
+
+:::details Hint
+
+The adapter owns a target name and a document; `fetch` compares the requested target and returns the document or `FetchError::Missing`.
+
+:::
+
+:::details Solution
+
+Reasoning: an adapter is any implementor of the port. A single-document adapter is the smallest one; the core cannot tell it from the fixture map.
+
+Code — append to the adapters crate:
+
+`a-scale/a-adapters/src/lib.rs`
+
+```rust
+/// A single-document adapter: one target, one document.
+pub struct StaticFetch {
+    target: &'static str,
+    doc: &'static str,
+}
+
+impl StaticFetch {
+    pub fn readings() -> StaticFetch {
+        StaticFetch { target: "readings", doc: "7.0\n21.5\n-3.0\n" }
+    }
+}
+
+impl Fetch for StaticFetch {
+    fn fetch(&self, target: &str) -> Result<String, FetchError> {
+        if target == self.target {
+            Ok(self.doc.to_string())
+        } else {
+            Err(FetchError::Missing)
+        }
+    }
+}
+```
+
+And the shell's `run` body becomes:
+
+`a-scale/a-app/src/main.rs`
+
+```rust
+use std::error::Error;
+
+use a_adapters::StaticFetch;
+use a_core::total_for;
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let fetch = StaticFetch::readings();
+    let total = total_for(&fetch, "readings")?;
+    println!("total {total}");
+    match total_for(&fetch, "other") {
+        Ok(v) => println!("other ok {v}"),
+        Err(e) => println!("other err {e}"),
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+```
+
+Expected output:
+
+```text
+total 25.5
+other err missing target
+```
+
+Notes: the core is untouched — that is the point. The adapter translates "not my target" into the port's carried error. Any number of adapters can coexist; the shell chooses.
+
+:::
+
+## Exercise 3 ★★ — Predict the layers (prediction)
+
+Using the lesson's core and fixture adapter, predict the `Display` message and the `source`-chain length for each target. Chain length counts the error itself plus every cause.
+
+| # | Target |
+| --- | --- |
+| 1 | `readings` |
+| 2 | `missing` |
+| 3 | `empty` |
+| 4 | `bad` |
+
+:::details Hint
+
+`FetchError` has no source; `ParseError::NotANumber` carries the std parse error; `NoReadings` has no source.
+
+:::
+
+:::details Solution
+
+Reasoning: walk the layers. `TotalError` wraps the lower error and reports it through `source`; the lower error may report its own cause.
+
+1. `readings`: `Ok(25.5)` — no error, no chain.
+2. `missing`: message `missing target`, chain 2 — `TotalError::Fetch` then `FetchError::Missing` (no further source).
+3. `empty`: message `no readings`, chain 1 — `TotalError::NoReadings`, no source.
+4. `bad`: message `not a number`, chain 3 — `TotalError::Parse`, `ParseError::NotANumber`, then the std `ParseFloatError`.
+
+Notes: the messages are the carried contracts; the chain lengths follow from the `source` impls. The innermost std message is deliberately not printed — its wording is an implementation detail.
+
+:::
+
+## Exercise 4 ★★ — Read the seam wiring (code reading)
+
+Read the lesson's `TotalError`, its two `From` impls, and `total_for`. Answer:
+
+1. Why does `fetch.fetch(target)?` compile when `fetch` returns `FetchError` but `total_for` returns `TotalError`?
+2. What does `TotalError::source` return for each variant?
+3. Why does `TotalError`'s `Display` delegate to the wrapped error instead of writing its own messages?
+4. Where does the typed-to-opaque erasure happen, and what converts there?
+
+:::details Hint
+
+`?` converts through `From`; `source` preserves the chain; the shell's return type is the seam.
+
+:::
+
+:::details Solution
+
+1. `?` calls `From::from` on the error. The `From<FetchError> for TotalError` impl wraps it as `TotalError::Fetch`, so the types unify.
+2. `Fetch(e)` and `Parse(e)` return `Some(e)` — the wrapped error; `NoReadings` returns `None`.
+3. Delegation keeps each message written exactly once, in the layer that owns it. Rewording a lower layer then propagates automatically, and the carried wording survives.
+4. In `a-app`'s `run`, which returns `Result<(), Box<dyn Error>>`. The `?` on `total_for` converts `TotalError` into `Box<dyn Error>` through the library's blanket `From` for error types. Below that line everything is matchable; above it, printable.
+
+:::
+
+## Exercise 5 ★★ — The inversion violation (error diagnosis)
+
+A teammate edits the core to "make testing easier":
+
+`a-scale/a-core/src/lib.rs` — does not compile (dependency cycle)
+
+```rust
+use a_adapters::LocalFetch;
+
+pub fn demo() -> Result<f64, TotalError> {
+    let fetch = LocalFetch::fixture();
+    total_for(&fetch, "readings")
+}
+```
+
+1. Explain the two problems: one mechanical, one architectural.
+2. Give the repair that keeps the convenience without breaking the rule.
+
+:::details Hint
+
+The core cannot depend on its own adapter; and a core that names a concrete source has lost replaceability.
+
+:::
+
+:::details Solution
+
+Reasoning: `a-adapters` already depends on `a-core`. Adding `use a_adapters::LocalFetch` to the core creates a dependency cycle, which Cargo rejects — the mechanical problem. The architectural problem is worse: the core now names one concrete source, so swapping adapters means editing the core, and the hexagon's inward rule is broken.
+
+Repair — move the convenience to the shell, where concrete choices belong:
+
+`a-scale/a-app/src/main.rs`
+
+```rust
+use std::error::Error;
+
+use a_adapters::LocalFetch;
+use a_core::total_for;
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let fetch = LocalFetch::fixture();
+    let total = total_for(&fetch, "readings")?;
+    println!("total {total}");
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+```
+
+Notes: the core stays adapter-free; the shell owns the choice. If the core genuinely needs a convenience for tests, it takes a `&dyn Fetch` parameter — the caller supplies the adapter. A test fake is just another implementor, supplied from outside.
+
+:::
+
+## Exercise 6 ★★★ — Add a domain layer (refactoring)
+
+Extend the use case to reject non-finite readings with a new `TotalError::NonFinite` case whose message is `non-finite reading`, and add a `nan` fixture document. Acceptance: the `nan` target prints `nan err non-finite reading`; the `readings` target still prints `total 25.5`; all other carried outputs are unchanged.
+
+:::details Hint
+
+`parse_reading` accepts `NaN` as a valid float; the use case is the layer that decides the domain rejects it. Check `is_finite` after parsing.
+
+:::
+
+:::details Solution
+
+Reasoning: parsing and domain validation are different layers. The parser's contract accepts any float literal; the use case owns the domain rule "readings are finite". Adding the case to `TotalError` keeps the rule in the use-case layer, where callers match it.
+
+Code — the changed core items:
+
+`a-scale/a-core/src/lib.rs`
+
+```rust
+#[derive(Debug)]
+pub enum TotalError {
+    Fetch(FetchError),
+    Parse(ParseError),
+    NoReadings,
+    NonFinite,
+}
+
+impl fmt::Display for TotalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TotalError::Fetch(e) => write!(f, "{e}"),
+            TotalError::Parse(e) => write!(f, "{e}"),
+            TotalError::NoReadings => write!(f, "no readings"),
+            TotalError::NonFinite => write!(f, "non-finite reading"),
+        }
+    }
+}
+
+impl Error for TotalError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            TotalError::Fetch(e) => Some(e),
+            TotalError::Parse(e) => Some(e),
+            TotalError::NoReadings | TotalError::NonFinite => None,
+        }
+    }
+}
+
+pub fn total_for(fetch: &dyn Fetch, target: &str) -> Result<f64, TotalError> {
+    let doc = fetch.fetch(target)?;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for line in doc.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value = parse_reading(line)?;
+        if !value.is_finite() {
+            return Err(TotalError::NonFinite);
+        }
+        sum += value;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(TotalError::NoReadings);
+    }
+    Ok(sum)
+}
+```
+
+And the fixture gains one document:
+
+`a-scale/a-adapters/src/lib.rs`
+
+```rust
+impl LocalFetch {
+    pub fn fixture() -> LocalFetch {
+        LocalFetch {
+            docs: vec![
+                ("readings", "7.0\n21.5\n-3.0\n"),
+                ("empty", "\n"),
+                ("bad", "7.0\noops\n"),
+                ("nan", "NaN\n"),
+            ],
+        }
+    }
+}
+```
+
+Notes: the new message is a new contract, added at the layer that owns the rule; no carried message changed. The `From` impls are untouched — `NonFinite` is produced directly, not converted. Chain length for `nan` is 1, since `NonFinite` has no source. This is how a domain rule enters the architecture without disturbing the layers below it.
+
+:::
+
+## Exercise 7 ★★★ — Design a second port (abstraction)
+
+The core must now also *store* a summary. Design a `Store` port with an in-memory adapter, and a use case `total_and_store` that fetches, totals, and stores the result. Requirements: the port and its error live in the core; the adapter lives in `a-adapters`; the shell wires both. Acceptance: after one run, the in-memory store holds the canonical total, and a second run overwrites it. Several designs are valid.
+
+:::details Hint
+
+A store port needs one operation: record a target's total. The in-memory adapter can be a `RefCell` map behind `&self`, or a `Mutex` — pick one and say why.
+
+:::
+
+:::details Solution
+
+Reasoning: the core states the need (record a total) without naming storage. The adapter owns the mutable map; interior mutability lets the port take `&self`. A `RefCell` suits a single-threaded shell; a `Mutex` would suit a concurrent one. The use case orchestrates two ports.
+
+Code — core additions:
+
+`a-scale/a-core/src/lib.rs`
+
+```rust
+pub trait Store {
+    fn record(&self, target: &str, total: f64);
+}
+
+pub fn total_and_store(
+    fetch: &dyn Fetch,
+    store: &dyn Store,
+    target: &str,
+) -> Result<f64, TotalError> {
+    let total = total_for(fetch, target)?;
+    store.record(target, total);
+    Ok(total)
+}
+```
+
+Adapter additions:
+
+`a-scale/a-adapters/src/lib.rs`
+
+```rust
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use a_core::Store;
+
+pub struct MemoryStore {
+    totals: RefCell<HashMap<String, f64>>,
+}
+
+impl MemoryStore {
+    pub fn new() -> MemoryStore {
+        MemoryStore { totals: RefCell::new(HashMap::new()) }
+    }
+    pub fn get(&self, target: &str) -> Option<f64> {
+        self.totals.borrow().get(target).copied()
+    }
+}
+
+impl Store for MemoryStore {
+    fn record(&self, target: &str, total: f64) {
+        self.totals.borrow_mut().insert(target.to_string(), total);
+    }
+}
+```
+
+Shell wiring:
+
+`a-scale/a-app/src/main.rs`
+
+```rust
+use std::error::Error;
+
+use a_adapters::{LocalFetch, MemoryStore};
+use a_core::total_and_store;
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let fetch = LocalFetch::fixture();
+    let store = MemoryStore::new();
+    let total = total_and_store(&fetch, &store, "readings")?;
+    println!("total {total}");
+    println!("stored {:?}", store.get("readings"));
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+```
+
+Expected output:
+
+```text
+total 25.5
+stored Some(25.5)
+```
+
+Notes: the core now has two ports and still names no adapter. `Store::record` is infallible here; a fallible store would add a `StoreError` layer wrapped by the use case, exactly like `FetchError`. Valid variants: a `Mutex` map for a concurrent shell; a `Store` returning `Result`; storing a rendered summary instead of the raw total. What is not valid: the core naming `MemoryStore`, or the adapter defining the port.
+
+:::
+
+## Exercise 8 ★★★★ — Plan the growth (integrated, open-ended)
+
+Plan `a-scale`'s growth into a networked service. Deliver a written plan plus one port sketch. Requirements:
+
+1. Say where the async shell goes and which crates stay synchronous.
+2. Name the ports you would add and which crate owns each.
+3. Say how errors layer across the new boundary and where the erasure seam moves.
+4. State the feature policy for the new adapter crate and one CI gate the release page will own.
+
+:::details Hint
+
+The sync-core, async-shell rule places the runtime at the edge. A network fetcher is a driven adapter; the core's port may stay synchronous if the shell drives it from a blocking context, or become async at the edge.
+
+:::
+
+:::details Solution
+
+Reasoning: the hexagon's rule survives the growth; only the edge changes. The core stays synchronous and adapter-free; the runtime lives in the shell or a driving adapter.
+
+One valid plan:
+
+1. The async shell lives in `a-app` (or a new `a-server` member): it owns the runtime, accepts requests, and drives the core. `a-core` and the domain stay synchronous — async is for waiting, and the computation is not waiting.
+2. Ports: keep `Fetch` in `a-core`; add a network adapter crate `a-net` implementing `Fetch` against a client. If the core must await the fetch, the port becomes async at the edge and the core's use case is driven from the async shell; alternatively the shell fetches through a synchronous blocking adapter and passes the document to the pure core. Either keeps the dependency rule.
+3. Errors: the network adapter translates its I/O failures into the core's `FetchError` (possibly a new variant, added in the core). The use-case layer wraps as before; the erasure seam stays in the shell, one `?` wide.
+4. Feature policy: the network adapter's features are additive (for example a `tls` feature that enables TLS support, never a `no-tls` feature). CI gates the release page owns: the test suite, a formatting and lint gate, and an MSRV check against the declared `rust-version`.
+
+Port sketch — the core's contract, unchanged in shape:
+
+`a-scale/a-core/src/lib.rs`
+
+```rust
+pub trait Fetch {
+    fn fetch(&self, target: &str) -> Result<String, FetchError>;
+}
+```
+
+Notes: valid variants differ on whether the port itself becomes async; the invariant is that the core names no adapter and the runtime stays at the edge. What is not valid: putting the runtime in `a-core`, letting the network adapter define the port's error, or adding a negative feature. The deliverable is the plan and the port sketch — the growth is a new adapter and a new shell, not a rewritten core.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] state the dependency rule and who may name whom;
+- [ ] write a second adapter without touching the core;
+- [ ] predict error messages and source-chain lengths across layers;
+- [ ] read the `From`/`source` wiring and locate the erasure seam;
+- [ ] diagnose an inversion violation and repair it at the shell;
+- [ ] add a domain layer with a new case and no carried message changed;
+- [ ] design a second port with an in-memory adapter; and
+- [ ] plan the workspace's growth keeping the core synchronous and adapter-free.

@@ -1,0 +1,690 @@
+---
+title: Architecture at Scale
+description: "Ports and adapters in a three-crate workspace: the core defines the port, adapters implement it, the shell wires and erases errors at one seam — plus plugin registries and feature unification."
+page_id: 14.04.01
+location: Part 14 · Advanced Engineering → 4 · Architecture
+tier: Advanced
+Prerequisites: "14.03.01 — Compiler Pipeline"
+time: "~70 min lesson + ~90 min exercises"
+format: "Code and a workspace — you build a three-crate ports-and-adapters package and run it"
+---
+
+# Architecture at Scale
+
+Every capstone already built the seed of this page: a `Fetch` trait standing in for a network client, a local fixture implementing it, and a shell that wired the two together. That was ports and adapters in miniature, inside one core. This page generalizes it into a workspace where the *dependency direction is the architecture*: a core that defines what it needs and names no implementor, adapters that implement the ports and depend on the core, and one composition root that chooses the concrete pieces. The analyzer's contracts return unchanged — `missing target`, `no readings`, `empty input`, `not a number` — because an architecture that rewrites its messages is a replacement, not an upgrade. The index lists this page as conceptual; under the snippet policy that only means no crate is required, and the workspace below is fully runnable anyway.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Draw the ports-and-adapters dependency rule and say which way every compile-time dependency points.
+2. Build a virtual-root workspace with inherited metadata and a default member.
+3. Define a port and its error in the core, and implement it in an adapter crate.
+4. Layer errors across crates with `From` and `source`, and erase them at one application seam.
+5. Generalize the plugin registry into borrowed and owned forms and choose between them.
+6. Explain feature unification across a workspace and why features must be additive.
+7. Decide when a boundary should be a module and when it should be a crate.
+
+:::note What you will run
+
+Build the `a-scale` workspace printed in §§3–6 and run it from the workspace root with `cargo run` — the only command reminder on this page. The root is a virtual manifest, and `default-members` selects the binary member, so plain `cargo run` works there. Every file is printed inline. The output is deterministic; no timing, size or count is asserted as a contract beyond the carried messages and the canonical sum.
+
+:::
+
+## 1. Why architecture is about boundaries
+
+A small program can hold everything in one module and stay readable. Growth breaks that in three ways:
+
+1. **Knowledge spreads.** The parsing code learns about the file system; the report code learns about the network client; a change to either ripples through both.
+2. **Errors merge.** One program-wide error enum accumulates every case from every layer, and every caller must know every case to match exhaustively.
+3. **Choices harden.** The concrete source — a fixture today, a network client tomorrow — is named directly by the computation, so swapping it means editing the computation.
+
+The fix is not more folders. It is a rule about *who may name whom*: the computation states what it needs as an interface, the outside world implements that interface, and exactly one place chooses the concrete pieces. Everything else follows from that rule — testability (a fake is just another implementor), replaceability (a new adapter is a new crate, not an edit), and error discipline (each layer owns its cases).
+
+Rust enforces the rule with tools you already have: traits for the interfaces, privacy for the blast radius, crates for the hard boundaries, and `From`/`source` for the error seams. This page assembles them.
+
+## 2. Mental model: ports and adapters
+
+The shape is called **hexagonal architecture**, or ports and adapters. The name matters less than the picture:
+
+```mermaid
+flowchart TD
+    APP["a-app: composition root"]
+    AD["a-adapters: LocalFetch"]
+    subgraph CORE["a-core: the hexagon"]
+        USE["total_for: use case"]
+        PORT["Fetch: the port"]
+        DOM["domain types and typed errors"]
+    end
+    APP -->|"drives"| USE
+    USE -->|"calls through"| PORT
+    USE --> DOM
+    AD -->|"implements"| PORT
+```
+
+The vocabulary:
+
+1. **Port** — an interface the core defines, stating what it needs from the outside. Here, `Fetch`.
+2. **Adapter** — a concrete implementation of a port. Here, `LocalFetch`, a fixture map.
+3. **Use case** — a core function orchestrating domain work through ports. Here, `total_for`.
+4. **Composition root** — the one place that chooses adapters and wires them in. Here, `a-app`'s `main`.
+5. **Driving adapter** — calls into the core (the shell drives the use case). **Driven adapter** — the core calls out through it (the fetcher).
+
+The dependency rule: **compile-time dependencies point inward.** `a-adapters` depends on `a-core`; `a-app` depends on both; `a-core` depends on nothing outside the standard library. At run time the core's call reaches the adapter *through the port* — a vtable call on `&dyn Fetch`. That inversion is the whole trick: the core calls outward at run time without naming outward at compile time. This is **dependency inversion**, and Rust's trait objects are the mechanism you already know from the dispatch pages.
+
+## 3. The workspace topology
+
+Three crates under a virtual root. The root coordinates; it publishes nothing.
+
+`a-scale/` — file tree (not a file)
+
+```sh
+a-scale/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── a-core/
+│   ├── Cargo.toml
+│   └── src/
+│       └── lib.rs
+├── a-adapters/
+│   ├── Cargo.toml
+│   └── src/
+│       └── lib.rs
+└── a-app/
+    ├── Cargo.toml
+    └── src/
+        └── main.rs
+```
+
+`a-scale/Cargo.toml` — the virtual workspace root
+
+```toml
+[workspace]
+resolver = "3"
+members = ["a-core", "a-adapters", "a-app"]
+default-members = ["a-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+a-core = { path = "a-core" }
+a-adapters = { path = "a-adapters" }
+```
+
+`a-scale/rust-toolchain.toml` — the toolchain pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+`a-scale/a-core/Cargo.toml` — the core manifest
+
+```toml
+[package]
+name = "a-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+verbose = []
+```
+
+`a-scale/a-adapters/Cargo.toml` — the adapters manifest
+
+```toml
+[package]
+name = "a-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+a-core.workspace = true
+```
+
+`a-scale/a-app/Cargo.toml` — the shell manifest
+
+```toml
+[package]
+name = "a-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+a-core = { workspace = true, features = ["verbose"] }
+a-adapters.workspace = true
+```
+
+Read the decisions:
+
+1. **Virtual manifest** — no `[package]` at the root. A virtual workspace has no edition to infer the resolver from, so `resolver = "3"` is set explicitly; resolver 3 is the MSRV-aware one.
+2. **`default-members = ["a-app"]`** — at a virtual root, commands without a package selection would otherwise act on *all* members. This field makes plain `cargo run` pick the binary member.
+3. **Inheritance** — `version`, `edition` and `rust-version` live once in `[workspace.package]`; members inherit with `field.workspace = true`. The MSRV promise (`1.100`) and the toolchain pin (`1.100.1`) are different numbers on purpose: the release page owns that policy.
+4. **`[workspace.dependencies]`** — the path dependencies are declared once; members inherit them. `a-app` adds the `verbose` feature on top of the inherited dependency; features declared by members are additive with the workspace table's.
+5. **One lockfile, one `target/`, profiles only at the root** — the workspace facts from the packages pages, unchanged at scale.
+
+## 4. The core: a port and typed errors
+
+The core is the hexagon. It defines the port, the port's error, the domain errors, and the use case. It names no adapter.
+
+`a-scale/a-core/src/lib.rs` — the domain core
+
+```rust
+//! The domain core: pure computation, one port, typed errors.
+//! This crate depends on nothing outside the standard library.
+
+use std::error::Error;
+use std::fmt;
+
+/// The port: what the core needs from the outside world.
+/// The core names no implementor; adapters name the core.
+pub trait Fetch {
+    fn fetch(&self, target: &str) -> Result<String, FetchError>;
+}
+
+/// The port's error belongs to the core, so the contract is stable.
+#[derive(Debug)]
+pub enum FetchError {
+    Missing,
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FetchError::Missing => write!(f, "missing target"),
+        }
+    }
+}
+
+impl Error for FetchError {}
+
+/// The parse layer; messages preserved byte-for-byte.
+#[derive(Debug)]
+pub enum ParseError {
+    Empty,
+    NotANumber(std::num::ParseFloatError),
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::Empty => write!(f, "empty input"),
+            ParseError::NotANumber(_) => write!(f, "not a number"),
+        }
+    }
+}
+
+impl Error for ParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ParseError::NotANumber(e) => Some(e),
+            ParseError::Empty => None,
+        }
+    }
+}
+
+pub fn parse_reading(text: &str) -> Result<f64, ParseError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(ParseError::Empty);
+    }
+    trimmed.parse::<f64>().map_err(ParseError::NotANumber)
+}
+
+/// The use-case layer: wraps the two domain layers, adds its own case.
+#[derive(Debug)]
+pub enum TotalError {
+    Fetch(FetchError),
+    Parse(ParseError),
+    NoReadings,
+}
+
+impl fmt::Display for TotalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TotalError::Fetch(e) => write!(f, "{e}"),
+            TotalError::Parse(e) => write!(f, "{e}"),
+            TotalError::NoReadings => write!(f, "no readings"),
+        }
+    }
+}
+
+impl Error for TotalError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            TotalError::Fetch(e) => Some(e),
+            TotalError::Parse(e) => Some(e),
+            TotalError::NoReadings => None,
+        }
+    }
+}
+
+impl From<FetchError> for TotalError {
+    fn from(e: FetchError) -> TotalError {
+        TotalError::Fetch(e)
+    }
+}
+
+impl From<ParseError> for TotalError {
+    fn from(e: ParseError) -> TotalError {
+        TotalError::Parse(e)
+    }
+}
+
+/// The use case: fetch a document, parse one reading per non-blank
+/// line, total them. Blank lines are skipped; an all-blank document fails.
+pub fn total_for(fetch: &dyn Fetch, target: &str) -> Result<f64, TotalError> {
+    let doc = fetch.fetch(target)?;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for line in doc.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        sum += parse_reading(line)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(TotalError::NoReadings);
+    }
+    Ok(sum)
+}
+
+/// An additive capability, off by default. Enabling it only adds API.
+#[cfg(feature = "verbose")]
+pub fn banner() -> &'static str {
+    "verbose on"
+}
+```
+
+The error layering is the architecture in miniature:
+
+| # | Layer | Owner | Cases | Who matches it |
+| --- | --- | --- | --- | --- |
+| 1 | Parse | `a-core` | `Empty`, `NotANumber` with the std cause | callers of `parse_reading` |
+| 2 | Port | `a-core` | `Missing` | callers of `Fetch::fetch` |
+| 3 | Use case | `a-core` | wraps both, adds `NoReadings` | callers of `total_for` |
+| 4 | Application seam | `a-app` | `Box<dyn Error>` | `main`; printed, not matched |
+
+Four rules make the layers work:
+
+1. **One enum per layer.** Each layer's callers match only that layer's cases. The use-case enum wraps the lower ones instead of merging them.
+2. **`From` at the seams.** The two `From` impls are what let `?` convert `FetchError` and `ParseError` into `TotalError` inside `total_for`. No manual mapping at every call.
+3. **`source` preserves the chain.** `TotalError::Parse` reports the `ParseError`, which reports the std `ParseFloatError`. A caller can walk the whole chain without knowing the layers.
+4. **Messages live in one place.** `TotalError`'s `Display` delegates to the wrapped error, so `missing target` and `not a number` are written exactly once. The carried wording survives the re-layering byte-for-byte.
+
+Note the port's error belongs to the *core*, not the adapter: the contract must be stable across implementors. An adapter translates its internal failures into `FetchError`; it does not invent new public cases.
+
+## 5. Adapters: implementing the port
+
+The adapter crate depends on the core and implements its port. The core has no idea this crate exists.
+
+`a-scale/a-adapters/src/lib.rs` — the fixture adapter
+
+```rust
+//! Adapters implement the core's ports against concrete sources.
+//! This crate depends on a-core; a-core knows nothing about it.
+
+use a_core::{Fetch, FetchError};
+
+/// A fixture adapter: an in-memory map standing in for a real source.
+pub struct LocalFetch {
+    docs: Vec<(&'static str, &'static str)>,
+}
+
+impl LocalFetch {
+    pub fn fixture() -> LocalFetch {
+        LocalFetch {
+            docs: vec![
+                ("readings", "7.0\n21.5\n-3.0\n"),
+                ("empty", "\n"),
+                ("bad", "7.0\noops\n"),
+            ],
+        }
+    }
+}
+
+impl Fetch for LocalFetch {
+    fn fetch(&self, target: &str) -> Result<String, FetchError> {
+        for (name, doc) in &self.docs {
+            if *name == target {
+                return Ok(doc.to_string());
+            }
+        }
+        Err(FetchError::Missing)
+    }
+}
+```
+
+This is the capstones' `LocalFetch` generalized: the fixture documents are the same teaching shapes, the missing-target message is the carried one, and the adapter owns nothing but its data. A future network adapter would implement the same trait, translate its I/O failures into `FetchError`, and live in this crate or a sibling — without touching `a-core`. That is the payoff of the dependency rule: the computation is already written against the interface.
+
+The adapter is also where the testing page's fake lives: a test double is just another implementor of the port, asserted on state. The house form does not change at scale.
+
+## 6. The shell: wiring and the error seam
+
+The composition root chooses the concrete adapter, drives the use case, and erases typed errors at exactly one seam.
+
+`a-scale/a-app/src/main.rs` — the composition root
+
+```rust
+//! The shell: the composition root. It chooses adapters, wires them
+//! into the core, and erases typed errors at one seam.
+
+use std::error::Error;
+
+use a_adapters::LocalFetch;
+use a_core::total_for;
+
+fn chain_len(e: &dyn Error) -> usize {
+    let mut n = 1;
+    let mut src = e.source();
+    while let Some(cause) = src {
+        n += 1;
+        src = cause.source();
+    }
+    n
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    println!("{}", a_core::banner());
+    let fetch = LocalFetch::fixture();
+
+    let total = total_for(&fetch, "readings")?;
+    println!("total {total}");
+
+    for target in ["missing", "empty", "bad"] {
+        match total_for(&fetch, target) {
+            Ok(v) => println!("{target} ok {v}"),
+            Err(e) => {
+                println!("{target} err {e}");
+                if target == "bad" {
+                    println!("chain {}", chain_len(&e));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+```
+
+**Expected output — the `a-scale` shell (the carried messages and the canonical sum):**
+
+```text
+verbose on
+total 25.5
+missing err missing target
+empty err no readings
+bad err not a number
+chain 3
+```
+
+Read the decisions:
+
+1. **One erasure seam.** `run` returns `Result<(), Box<dyn Error>>`; the `?` on `total_for` converts `TotalError` through the library's blanket `From`. Below this line everything is matchable; above it, errors are printed. The typed-to-opaque seam is one `?` wide, exactly as the error pages taught.
+2. **The chain is real.** `chain 3` counts `TotalError`, `ParseError`, and the std `ParseFloatError` — three layers, each reachable through `source`. The count is printed instead of the innermost message because std's wording is an implementation detail, not a contract.
+3. **The shell owns the choices.** Which adapter, which targets, what to print — all here. The core would behave identically under any other `Fetch` implementor.
+4. **`verbose on`** comes from the feature-gated `banner`. The shell enabled `verbose`; the adapter crate did not. §8 explains why both see it.
+
+The upgrade map from the capstones, with every contract preserved:
+
+| # | Capstone element | `a-scale` generalization | Contract preserved |
+| --- | --- | --- | --- |
+| 1 | C2/C3's `Fetch` + `LocalFetch` inside the core | port in `a-core`, adapter in `a-adapters` | `missing target`; fixture documents |
+| 2 | C1's typed core errors | `ParseError` / `FetchError` / `TotalError` layers | `empty input`, `not a number`, `no readings` |
+| 3 | C1's `Box<dyn Error>` CLI seam | `run`'s single erasure seam | one opaque boundary |
+| 4 | C1's virtual-root workspace | `a-scale` root with inheritance | resolver 3, shared metadata |
+| 5 | P5's plugin registries | Program A's borrowed and owned forms | `[scale]`, `[offset]` banners |
+
+## 7. Plugin systems at scale
+
+The plugin engine from Part 07 is the same pattern with many implementors: a dyn-compatible contract, a registry, a host that knows only the trait. At scale the registry question is ownership. Program A runs both forms over a scalar so the shape is visible without the pipeline around it:
+
+`src/main.rs` — Program A
+
+```rust
+trait Plugin {
+    fn name(&self) -> &str;
+    fn apply(&self, value: f64) -> f64;
+}
+
+struct Scale(f64);
+struct Offset(f64);
+
+impl Plugin for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+    fn apply(&self, value: f64) -> f64 {
+        value * self.0
+    }
+}
+
+impl Plugin for Offset {
+    fn name(&self) -> &str {
+        "offset"
+    }
+    fn apply(&self, value: f64) -> f64 {
+        value + self.0
+    }
+}
+
+fn run_borrowed(plugins: &[&dyn Plugin], mut value: f64) -> f64 {
+    for p in plugins {
+        println!("[{}]", p.name());
+        value = p.apply(value);
+    }
+    value
+}
+
+fn run_owned(plugins: &[Box<dyn Plugin>], mut value: f64) -> f64 {
+    for p in plugins {
+        value = p.apply(value);
+    }
+    value
+}
+
+fn main() {
+    let scale = Scale(2.0);
+    let offset = Offset(1.0);
+    let borrowed: [&dyn Plugin; 2] = [&scale, &offset];
+    println!("borrowed {}", run_borrowed(&borrowed, 7.0));
+
+    let owned: Vec<Box<dyn Plugin>> = vec![Box::new(Scale(2.0)), Box::new(Offset(1.0))];
+    println!("owned {}", run_owned(&owned, 7.0));
+}
+```
+
+**Expected output — Program A (the carried banner forms; 7 times 2 plus 1):**
+
+```text
+[scale]
+[offset]
+borrowed 15
+owned 15
+```
+
+The two registries, and when each fits:
+
+| # | Registry | Type | Fits when |
+| --- | --- | --- | --- |
+| 1 | Borrowed | `&[&dyn Plugin]` | the caller owns the plugins and outlives the run; no allocation |
+| 2 | Owned | `Vec<Box<dyn Plugin>>` | the registry is built dynamically, loaded, or outlives its creator |
+
+Both are the same host code: a slice of trait objects, a loop, a vtable call per plugin. The contract stays dyn-compatible — no associated consts, no generic methods, no `Self: Sized` escapes on the dispatchable surface. At workspace scale the registry can live in the shell (which owns the concrete plugins) while the host loop lives in the core (which knows only the trait) — the same inversion as `Fetch`, with many implementors instead of one.
+
+One trade to keep honest: a trait-object registry pays an indirect call per plugin and requires dyn compatibility. When the implementor is fixed at compile time, a generic parameter monomorphizes instead — the compiler page's cost trade. Choose erasure at the seam where the choice is genuinely dynamic, not everywhere.
+
+## 8. Module boundaries and feature unification
+
+Not every boundary deserves a crate. The ladder:
+
+1. **Private module** — the default. Privacy is module-based; a private module's items are reachable only within it and its descendants. The blast radius of a change is the module.
+2. **`pub(crate)`** — internal sharing across modules without a public promise. Callers inside the crate may use it; downstream may not.
+3. **Facade** — a private internal tree with selected items republished at the root via `pub use`. The facade is the promise; the tree behind it can change.
+4. **Crate** — a hard boundary: separate compilation, an enforced dependency direction, independent versioning and reuse. It costs a manifest, a version, and a place in the feature graph.
+
+As the core grows, its flat file becomes a facade. The shape, as a reference sketch:
+
+`a-core/src/lib.rs` — facade shape (reference sketch, not the printed crate)
+
+```rust
+mod parse;
+mod report;
+
+pub use parse::{parse_reading, ParseError};
+pub use report::{total_for, TotalError};
+
+pub(crate) fn shared_helper() {}
+```
+
+The public surface is exactly the re-exports; `shared_helper` is internal sharing, not API. This is the file-layout page's facade pattern, now doing architectural work: the crate boundary and the module boundary reinforce each other.
+
+**Feature unification.** The `verbose` feature demonstrated the rule. `a-app` enables it on `a-core`; `a-adapters` does not. When Cargo builds the dependency graph, it builds *one* copy of `a-core` with the **union** of all features enabled on it — so `verbose` is on for every user of `a-core` in this build, including the adapter crate. Three consequences:
+
+1. **Features must be additive.** Enabling a feature may add capability; it must never remove or change existing behaviour. A "negative" feature would break every other member that did not ask for it.
+2. **A member cannot disable what another enabled.** There is no per-member opt-out of a unified feature; the union wins.
+3. **Features are per-package.** Enabling `verbose` on `a-core` does not enable a same-named feature on any other package.
+
+The resolver softens unification where it matters — build dependencies, proc macros and dev-dependencies do not share features with normal dependencies — but for ordinary dependencies in one build, the union is the rule. Inspect it with `cargo tree -e features` when the graph grows; that command is reference material, not a step here.
+
+## 9. Engineering notes
+
+1. **The dependency rule is testable.** The core compiles with no adapter in sight. If `a-core` ever needs `a-adapters` to build, the inversion is broken — fix the design, not the manifest.
+2. **One composition root.** Exactly one place chooses concrete adapters. Everything else takes ports. A second place choosing adapters is a second policy, and policies drift.
+3. **Ports stay small.** A port is the core's statement of need, not a mirror of the adapter's API. `Fetch` has one method because the core needs one operation.
+4. **Keep the core synchronous.** Async belongs at the waiting edge, in the shell or a driving adapter — the sync-core, async-shell rule from the async pages. A port that returns a future drags the runtime into the hexagon.
+5. **Crate boundaries are promises.** Split when you need enforced separation, independent reuse or separate compilation; keep a module boundary when you only need organization. Every crate adds version coordination and feature surface.
+6. **Workspace hygiene.** Inherit shared metadata, keep one lockfile, set profiles only at the root, and set the resolver explicitly in a virtual manifest. The release page turns these into gates.
+7. **Errors layer, then erase once.** Each layer owns its cases; `From` and `source` connect them; the application erases at one seam. A program-wide enum is the absence of this discipline, not a simplification.
+
+## 10. Common misconceptions
+
+:::warning Hexagonal architecture means more crates
+
+The pattern is a dependency direction, not a folder count. A module boundary can carry it; crates are for enforced separation and reuse. Start with modules and split when the boundary needs to be hard.
+
+:::
+
+:::warning The core should call the adapter directly
+
+A direct call names the adapter at compile time and welds the core to one source. The core defines the port; the adapter implements it; the call goes through the trait. That inversion is what makes the source replaceable.
+
+:::
+
+:::warning One program-wide error enum is simpler
+
+It merges every layer's cases into one type, so every caller must know every case, and every new layer edits the shared enum. Layered enums with `From` and `source` keep each domain matchable and erase once at the application seam.
+
+:::
+
+:::warning A member can disable a feature another member enabled
+
+Features unify as a union across the build. There is no per-member opt-out; a negative feature would break every other user of the dependency. Features must be additive.
+
+:::
+
+:::warning A trait-object registry is always the right plugin design
+
+Erasure costs an indirect call and requires dyn compatibility. When the implementor is fixed at compile time, a generic parameter monomorphizes instead. Choose erasure where the choice is genuinely dynamic.
+
+:::
+
+:::warning `pub(crate)` items are part of the API
+
+They are internal sharing, not a promise; downstream cannot name them. The facade — the `pub use` surface — is the promise. Keep it small and let the private tree change freely.
+
+:::
+
+## 11. Summary
+
+1. Architecture at scale is a dependency rule: compile-time dependencies point inward; the core defines ports and names no implementor.
+2. A port is the core's statement of need; an adapter implements it; the composition root chooses the concrete pieces. Run-time calls reach adapters through the port.
+3. A virtual-root workspace coordinates members with inherited metadata, one lockfile, an explicit resolver, and `default-members` for package selection.
+4. Errors layer: one enum per layer, `From` at the seams, `source` preserving the chain, messages written once, and one typed-to-opaque erasure seam in the application.
+5. Plugin registries come in borrowed and owned forms; both are the same host loop over a dyn-compatible contract. Erasure is a seam decision, not a default.
+6. Features unify as a union across the build and must be additive; a member cannot disable what another enabled.
+7. Boundaries ladder from private module to `pub(crate)` to facade to crate; each step buys enforcement and costs promise.
+
+### Self-check
+
+1. Which way do compile-time dependencies point in a hexagon, and how does a core call reach an adapter at run time?
+
+:::details Solution
+
+1. Inward: adapters and the shell depend on the core; the core depends on nothing outside.
+2. The core calls through the port trait; a trait object's vtable dispatches to the adapter's implementation.
+3. That inversion lets the core call outward at run time without naming outward at compile time.
+
+:::
+
+2. Why does the port's error type belong to the core rather than the adapter?
+
+:::details Solution
+
+1. The port is the core's contract; its error cases must be stable across every implementor.
+2. An adapter translates its internal failures into the port's error; it does not invent public cases.
+3. Callers match the port's error without knowing which adapter produced it.
+
+:::
+
+3. What does the application's single `Box<dyn Error>` seam buy, and what does it cost?
+
+:::details Solution
+
+1. It buys one place where any layered error becomes printable, so `main` needs no per-layer matching.
+2. It costs matchability above the seam: erased errors are reported, not matched.
+3. Below the seam everything stays typed; the erasure is one `?` wide.
+
+:::
+
+4. Two members enable different features on a shared dependency. What gets built?
+
+:::details Solution
+
+1. One copy of the dependency, with the union of all enabled features.
+2. Every user of it in this build sees the unified feature set; there is no per-member opt-out.
+3. That is why features must be additive — enabling one must never remove behaviour another member relies on.
+
+:::
+
+5. Borrowed versus owned plugin registry: when does each fit?
+
+:::details Solution
+
+1. Borrowed `&[&dyn Plugin]`: the caller owns the plugins and outlives the run; no allocation.
+2. Owned `Vec<Box<dyn Plugin>>`: the registry is built dynamically or outlives its creator.
+3. Both run the same host loop; the contract stays dyn-compatible either way.
+
+:::
+
+6. Why must `default-members` be set for plain `cargo run` at a virtual root?
+
+:::details Solution
+
+1. A virtual manifest has no root package, so without a selection commands act on all members.
+2. `default-members` names the packages to operate on when none is selected; here, the binary member.
+3. The resolver must also be set explicitly, since a virtual workspace has no edition to infer it from.
+
+:::
+
+## 12. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+1. [Cargo Book: Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html) — virtual manifests, `default-members`, inheritance, and the resolver requirement behind §3.
+2. [Cargo Book: Features](https://doc.rust-lang.org/cargo/reference/features.html) — feature unification as a union, the additivity rule, and member feature enablement behind §8.
+3. [std: `Error`](https://doc.rust-lang.org/std/error/trait.Error.html) — `source` and the blanket conversions that make the layered seams work.
+4. [Reference: Trait objects](https://doc.rust-lang.org/reference/types/trait-object.html) — the dyn-compatibility rules the port and the plugin contract rely on.
+5. [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the checklist behind small public surfaces and eager common-trait impls at crate boundaries.
