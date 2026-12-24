@@ -1,0 +1,600 @@
+---
+title: "Exercises: no_std"
+description: Eight exercises on the core/alloc/std split, predicting where code compiles, diagnosing a missing panic handler, finding a std leak, and building a fixed-buffer writer and a no_std report.
+page_id: 13.09.01 · exercises
+location: Part 13 · Unsafe Rust and Systems Programming → 9 · no_std
+tier: Advanced
+Prerequisites: 13.09.01 lesson — no_std
+time: "~75 min"
+format: Code and placement — every program is sound; the freestanding fragments are labelled and not compiled
+---
+
+# Exercises: no_std
+
+Eight problems, rising difficulty: vocabulary → a no_std function → reading the split → predicting where code compiles → diagnosing two failures → finding a std leak → a fixed-buffer writer → a no_std report.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks. Exercise 5's fragments are labelled **not compiled** — read them, do not try to build them as hosted programs. Every other program here is sound and terminates.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Which crate (comprehension)
+
+For each facility, name the crate it lives in — `core`, `alloc` or `std` — and the assumption that places it there.
+
+| # | Facility |
+| --- | --- |
+| 1 | `Option` and `Result` |
+| 2 | `Vec` and `String` |
+| 3 | `str::split_whitespace` |
+| 4 | `HashMap` |
+| 5 | `core::fmt::Write` |
+| 6 | `std::thread` |
+
+Then answer true or false:
+
+1. `#![no_std]` removes the possibility of a heap.
+2. `#![no_std]` changes the ownership rules.
+3. A `no_std` library should install the global allocator.
+4. `println!` is available in `core`.
+
+:::details Hint
+
+Ask what each facility assumes: nothing, an allocator, or an operating system. That question places every row.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Facility | Crate | Assumes |
+| --- | --- | --- | --- |
+| 1 | `Option`/`Result` | `core` | nothing |
+| 2 | `Vec`/`String` | `alloc` | a global allocator |
+| 3 | `split_whitespace` | `core` | nothing |
+| 4 | `HashMap` | `std` | an OS random seed |
+| 5 | `core::fmt::Write` | `core` | supplied storage |
+| 6 | `std::thread` | `std` | an OS scheduler |
+
+2. True/false:
+   1. **False.** `alloc` provides a heap on an allocator you supply.
+   2. **False.** The language is unchanged; only the platform-dependent library is removed.
+   3. **False.** The attribute is once-per-program; the binary installs it.
+   4. **False.** `println!` is `std`; the formatting machinery is `core`.
+
+3. Why it matters: every placement below follows from the assumption question, not from memorizing lists.
+
+:::
+
+## Exercise 2 ★ — A no_std function (syntax)
+
+Write a complete `#![no_std]` library function `fn mean(readings: &[f64]) -> Option<f64>` that returns the arithmetic mean, or `None` for an empty slice. Then write a `std` binary that calls it on the readings datum and on an empty slice, printing both with `{:?}`.
+
+Acceptance — exact output:
+
+```text
+Some(8.5)
+None
+```
+
+:::details Hint
+
+The mean needs only iteration and arithmetic — both `core`. The binary supplies the printing.
+
+:::
+
+:::details Solution
+
+1. Reasoning: summing and dividing are `core`; returning `Option` is `core`. The function needs no heap and no OS, so it compiles as `no_std`. The shell supplies `println!`.
+
+2. Code:
+
+`src/lib.rs`
+
+```rust
+#![no_std]
+
+pub fn mean(readings: &[f64]) -> Option<f64> {
+    if readings.is_empty() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    Some(sum / readings.len() as f64)
+}
+```
+
+`src/main.rs`
+
+```rust
+use n_demo::mean;
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("{:?}", mean(&readings));
+    println!("{:?}", mean(&[]));
+}
+```
+
+3. Notes:
+   1. `readings.len() as f64` is a numeric cast, `core`. The empty check avoids a division by zero, which for floats would be `NaN` rather than a panic — but returning `None` is the honest contract.
+   2. The library compiles without `std`; the binary is an ordinary host program. That is the development pattern for every `no_std` library.
+   3. `mean(&[])` infers the element type from the parameter, so no annotation is needed.
+
+:::
+
+## Exercise 3 ★★ — Read the split (code reading)
+
+The lesson's `n-demo` package is in scope. Predict the exact output, then answer: which lines come from the `no_std` core and which from the `std` shell?
+
+```rust
+use n_demo::{level_counts, parse_entry, service_count, Entry, Failure, ALL, FIXTURE};
+
+fn main() {
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    let mut failures: Vec<Failure> = Vec::new();
+    for (index, line) in FIXTURE.lines().enumerate() {
+        match parse_entry(line, index + 1) {
+            Some(Ok(entry)) => entries.push(entry),
+            Some(Err(failure)) => failures.push(failure),
+            None => {}
+        }
+    }
+    println!("entries {}", entries.len());
+    println!("failures {}", failures.len());
+    let counts = level_counts(&entries);
+    println!("info {}", counts[2]);
+    println!("warn {}", counts[3]);
+    println!("disk {}", service_count(&entries, "disk"));
+}
+```
+
+:::details Hint
+
+The core parses and counts; the shell collects and prints. The blank line is skipped, and line 8 is the only failure.
+
+:::
+
+:::details Solution
+
+1. Reasoning: seven entries parse, one failure at line 8, the blank line 7 skipped. `INFO` appears at lines 3 and 6, so count 2; `WARN` at lines 4 and 9, so count 2; `disk` at lines 4 and 9, so count 2.
+
+2. Expected output:
+
+```text
+entries 7
+failures 1
+info 2
+warn 2
+disk 2
+```
+
+3. Answers:
+   1. `parse_entry`, `level_counts`, `service_count`, `ALL`, `FIXTURE` and the types are the `no_std` core.
+   2. `Vec`, `println!`, `.lines()` on the host and the collection are the `std` shell.
+   3. The core never allocates; the shell owns the `Vec` and the output. The same core would run on a device with no shell.
+
+:::
+
+## Exercise 4 ★★ — Where does it compile (prediction)
+
+For each snippet, say whether it compiles in a `#![no_std]` crate with no `extern crate alloc`, and why.
+
+| # | Snippet |
+| --- | --- |
+| 1 | `let x: Option<i32> = Some(3);` |
+| 2 | `let v: Vec<i32> = Vec::new();` |
+| 3 | `let s = "a b".split_whitespace();` |
+| 4 | `println!("hi");` |
+| 5 | `let b = Box::new(3);` |
+| 6 | `let n = "42".parse::<i32>();` |
+
+:::details Hint
+
+`core` only, no allocator. Anything needing the heap or the OS is out until you opt in.
+
+:::
+
+:::details Solution
+
+1. Classification:
+
+| # | Snippet | Compiles | Why |
+| --- | --- | --- | --- |
+| 1 | `Option` | yes | `core` |
+| 2 | `Vec` | no | `alloc`, not opted in |
+| 3 | `split_whitespace` | yes | `core` |
+| 4 | `println!` | no | `std` |
+| 5 | `Box` | no | `alloc`, not opted in |
+| 6 | `parse::<i32>` | yes | `core` |
+
+2. Notes:
+   1. Rows 2 and 5 compile after `extern crate alloc;` and a global allocator in the final binary.
+   2. Row 4 never compiles in `no_std`; format into a buffer via `core::fmt::Write` instead.
+   3. The language is identical in every row — only the library availability differs.
+
+:::
+
+## Exercise 5 ★★★ — Two freestanding failures (error diagnosis)
+
+**Fragment 1** is a freestanding binary missing a required piece. It is labelled not compiled.
+
+`reference sketch — not compiled`
+
+```rust
+#![no_std]
+#![no_main]
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    loop {}
+}
+```
+
+**Fragment 2** has two panic handlers. It is labelled not compiled.
+
+`reference sketch — not compiled`
+
+```rust
+#![no_std]
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic_one(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+#[panic_handler]
+fn panic_two(_info: &PanicInfo) -> ! {
+    loop {}
+}
+```
+
+1. Name the rule each fragment breaks, in prose. Do not invent an error code.
+2. Explain why the panic handler must return `!`.
+3. Give the corrected form of fragment 1.
+4. State the rule fragment 2 breaks and how to fix it.
+
+:::details Hint
+
+A freestanding binary must supply a panic runtime, and there may be exactly one of it. The handler has no continuation to return to.
+
+:::
+
+:::details Solution
+
+1. Rules:
+   1. Fragment 1: a `no_std` binary that can panic needs a `#[panic_handler]`, and none is defined. The link fails for the missing panic runtime.
+   2. Fragment 2: exactly one `#[panic_handler]` may exist in the whole program. Two is a conflict.
+
+2. The handler returns `!` because there is no continuation after a panic on a freestanding target — no unwinder to return through. A handler that returned would leave the program undefined. Halting, resetting or looping forever all diverge.
+
+3. Correction — add the handler:
+
+`reference sketch — not compiled`
+
+```rust
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    loop {}
+}
+```
+
+4. Fragment 2 breaks the exactly-one rule. Delete one handler; a program has a single panic runtime. The fix is removal, not renaming — the attribute is what makes it the handler, and two of them conflict regardless of name.
+
+:::
+
+## Exercise 6 ★★★ — The std leak (debugging)
+
+This `#![no_std]` library fails to compile. Find the leak and fix it without adding `std`.
+
+`src/lib.rs`
+
+```rust
+#![no_std]
+
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+
+pub fn describe(readings: &[f64]) -> String {
+    let mut out = String::from("total: ");
+    out.push_str(&total(readings).to_string());
+    out
+}
+```
+
+1. What is wrong, and why does the compiler reject it?
+2. Give two fixes: one keeping the function in a `no_std` core, one moving it to the right layer.
+3. Which fix is right for a core that must run on a device with no allocator?
+
+:::details Hint
+
+`String` is `alloc`, not `core`. Ask whether the function belongs in the core at all, or whether it needs the heap opted in.
+
+:::
+
+:::details Solution
+
+1. `String` is in `alloc`, not `core`, and the crate has not opted into `alloc`. The name is not in scope, so the compiler rejects it. `to_string` is likewise `alloc`.
+
+2. Two fixes:
+   1. **Opt into alloc** — add `extern crate alloc;` and `use alloc::string::String;`, and the final binary supplies an allocator. The function stays, but the crate now requires a heap.
+   2. **Move it to the shell** — delete `describe` from the core and render in the `std` binary, which already has `String` and `println!`. The core stays allocation-free.
+
+3. For a device with no allocator, the second fix is right: the core computes `total`, and the rendering belongs to whatever layer has the resources. A core that must run everywhere should not assume a heap it may not have.
+
+`src/lib.rs`
+
+```rust
+#![no_std]
+
+pub fn total(readings: &[f64]) -> f64 {
+    let mut sum = 0.0;
+    for value in readings {
+        sum += *value;
+    }
+    sum
+}
+```
+
+`src/main.rs`
+
+```rust
+use n_demo::total;
+
+fn main() {
+    let readings = [7.0, 21.5, -3.0];
+    println!("total: {}", total(&readings));
+}
+```
+
+Expected output:
+
+```text
+total: 25.5
+```
+
+:::
+
+## Exercise 7 ★★★★ — A fixed-buffer writer (abstraction)
+
+Build `FixedBuf<const N: usize>`, a stack buffer implementing `core::fmt::Write`, so a `no_std` core can format without a heap. Requirements:
+
+1. `new()` starts empty; `write_str` appends and returns `Err(core::fmt::Error)` on overflow.
+2. `as_str()` returns the written text as `&str`.
+3. No allocation anywhere; the buffer is a fixed array.
+4. A `write!` into it works through the `core::fmt::Write` trait.
+
+Acceptance — this `main`:
+
+```rust
+use core::fmt::Write;
+use n_demo::FixedBuf;
+
+fn main() {
+    let mut buf: FixedBuf<32> = FixedBuf::new();
+    write!(buf, "total {}", 25.5).unwrap();
+    println!("{}", buf.as_str());
+    let mut small: FixedBuf<4> = FixedBuf::new();
+    println!("{}", write!(small, "toolong").is_err());
+}
+```
+
+prints exactly:
+
+```text
+total 25.5
+true
+```
+
+:::details Hint
+
+`core::fmt::Write` has one required method, `write_str`. Store a `[u8; N]` and a length; copy bytes in, reject overflow, and read back with `core::str::from_utf8`.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the trait's `write_str` is the only required method; the `write!` macro routes through it. A fixed byte array plus a length is all the storage needed, and `from_utf8` reads it back because the writer only ever receives valid `&str`.
+
+2. Code:
+
+`src/lib.rs`
+
+```rust
+#![no_std]
+
+use core::fmt::{self, Write};
+
+pub struct FixedBuf<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedBuf<N> {
+    pub fn new() -> FixedBuf<N> {
+        FixedBuf { bytes: [0u8; N], len: 0 }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).expect("writer only receives valid UTF-8")
+    }
+}
+
+impl<const N: usize> Write for FixedBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+```
+
+`src/main.rs`
+
+```rust
+use core::fmt::Write;
+use n_demo::FixedBuf;
+
+fn main() {
+    let mut buf: FixedBuf<32> = FixedBuf::new();
+    write!(buf, "total {}", 25.5).unwrap();
+    println!("{}", buf.as_str());
+    let mut small: FixedBuf<4> = FixedBuf::new();
+    println!("{}", write!(small, "toolong").is_err());
+}
+```
+
+3. Notes:
+   1. The overflow check is before the copy, so a failed write leaves the buffer unchanged — the invariant is that `bytes[..len]` is always the written text.
+   2. `from_utf8` cannot fail because `write_str` only receives `&str`, which is valid UTF-8; the `expect` documents that invariant rather than guarding a real case.
+   3. This is how a `no_std` program formats: into storage it owns, through the `core` trait, with no allocator. The `write!` macro is `core`, so it works here.
+
+:::
+
+## Exercise 8 ★★★★ — A no_std report (integrated, open-ended)
+
+Combine the analyzer core with the fixed-buffer writer to render a report entirely in `no_std`. Requirements:
+
+1. A `#![no_std]` function `render(entries: &[Entry<'_>], failures: &[Failure]) -> FixedBuf<128>` writes the entries count, the failures count, and each failure line, using `core::fmt::Write`.
+2. No allocation; the report lives in the fixed buffer.
+3. The `std` shell parses the fixture, calls `render`, and prints the buffer.
+4. The failure line keeps the exact `line {n}: {message}` rendering.
+
+Acceptance — the shell prints exactly:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+```
+
+Then argue: what would change if the report needed the per-level breakdown, and what is the buffer-size trade-off?
+
+:::details Hint
+
+The core already has `parse_entry` and the types. Add a `render` function using `write!` into a `FixedBuf`, and let the shell do the collecting and printing.
+
+:::
+
+:::details Solution
+
+1. Reasoning: the report is formatted into a fixed buffer through `core::fmt::Write`, so the rendering stays in `no_std`. The shell owns the `Vec` that collects entries and failures, calls the core's `render`, and prints the result. The failure line's format is the established contract.
+
+2. Code — add to the core:
+
+`src/lib.rs`
+
+```rust
+#![no_std]
+
+use core::fmt::Write;
+
+// Level, Entry, Failure, parse_entry, ALL, FIXTURE as in the lesson.
+
+pub struct FixedBuf<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedBuf<N> {
+    pub fn new() -> FixedBuf<N> {
+        FixedBuf { bytes: [0u8; N], len: 0 }
+    }
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).expect("valid UTF-8")
+    }
+}
+
+impl<const N: usize> Write for FixedBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(core::fmt::Error);
+        }
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+pub fn render(entries: &[Entry<'_>], failures: &[Failure]) -> FixedBuf<128> {
+    let mut buf = FixedBuf::new();
+    let _ = write!(buf, "entries {}\n", entries.len());
+    let _ = write!(buf, "failures {}\n", failures.len());
+    for failure in failures {
+        let _ = write!(buf, "line {}: {}\n", failure.line, failure.message);
+    }
+    buf
+}
+```
+
+`src/main.rs`
+
+```rust
+use n_demo::{parse_entry, render, Entry, Failure, FIXTURE};
+
+fn main() {
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    let mut failures: Vec<Failure> = Vec::new();
+    for (index, line) in FIXTURE.lines().enumerate() {
+        match parse_entry(line, index + 1) {
+            Some(Ok(entry)) => entries.push(entry),
+            Some(Err(failure)) => failures.push(failure),
+            None => {}
+        }
+    }
+    let report = render(&entries, &failures);
+    print!("{}", report.as_str());
+}
+```
+
+3. Notes:
+   1. The `let _ = write!(...)` discards the overflow result deliberately for this fixed-size report; a production version would check it and report a truncated report rather than silently dropping lines. The buffer is sized for the known fixture.
+   2. The failure line is byte-for-byte the established `line {n}: {message}` rendering. The counts are the fixture's contract.
+   3. The whole rendering is `no_std`: `write!` is `core`, the buffer is a fixed array, and no allocator is touched. The shell supplies only the collection and the printing.
+
+4. Discussion and valid variants:
+   1. Adding the per-level breakdown means five more `write!` lines using `level_counts` and `ALL`, and a larger buffer. The trade-off is buffer size against report completeness: a fixed buffer must be sized for the worst case, or the writer must report overflow.
+   2. A `Vec`-backed report would grow dynamically but requires `alloc` and an allocator. The fixed buffer is the right choice for a device with no heap; the `Vec` is right when one is available.
+   3. Valid variants: return `Result<FixedBuf<128>, core::fmt::Error>` to surface overflow; take a `&mut dyn Write` so the caller chooses the sink; render into a caller-supplied buffer instead of returning one. What is not valid is silently truncating without reporting it — the report contract must not lose a line unnoticed.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] place a facility in `core`, `alloc` or `std` by its assumption;
+- [ ] write a `no_std` function and exercise it from a `std` shell;
+- [ ] read the analyzer split and say which lines are core and which are shell;
+- [ ] predict where a snippet compiles in a `no_std` crate;
+- [ ] diagnose a missing panic handler and a duplicate one;
+- [ ] find a `std` leak in a `no_std` core and choose the right layer;
+- [ ] build a fixed-buffer writer through `core::fmt::Write`; and
+- [ ] render a `no_std` report preserving the failure-line contract.

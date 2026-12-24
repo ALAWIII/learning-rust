@@ -1,0 +1,579 @@
+---
+title: no_std
+description: The core/alloc/std split, what the no_std attribute actually removes, extracting an allocation-free analyzer core exercised by a std shell, and the freestanding skeleton a bare-metal target needs.
+page_id: 13.09.01
+location: Part 13 · Unsafe Rust and Systems Programming → 9 · no_std
+tier: Advanced
+Prerequisites: 13.08.01 — Atomics II
+time: "~60 min lesson + ~75 min exercises"
+format: One package printed inline — a no_std library, a std shell that exercises it, and a labelled freestanding skeleton that is not compiled
+---
+
+# no_std
+
+Every program you have written linked `std`, and `std` quietly assumed an operating system: a heap, files, threads, a clock, a way to print. Strip those assumptions away and most of Rust still works — the ownership system, generics, iterators, `Option` and `Result`, slices, formatting into a buffer you supply. What is left has a name, `core`, and a switch that selects it, `#![no_std]`. This page is about that switch: what it removes, what survives, how to extract a computing core that needs no operating system, and what a program must supply itself when there is no operating system to supply it. The analyzer you have carried since the collections chapter is the running example: its parsing and counting core turns out to need nothing but `core`, and this page proves it by compiling that core without `std`.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what `#![no_std]` removes and what it leaves in scope.
+2. Place a facility in `core`, `alloc` or `std` and justify the placement.
+3. Extract an allocation-free core from a program and exercise it from a `std` shell.
+4. Explain what `alloc` adds and the global allocator it requires.
+5. State what a freestanding binary must supply: a panic handler, an entry point, and an allocator if it uses `alloc`.
+6. Explain why a panic handler must not unwind and must not return.
+7. Keep a report contract byte-for-byte while moving the core beneath it.
+8. Name what stays closed: bootloaders, custom targets and inline assembly.
+
+:::note What you will run
+
+The package is printed entirely inline: a `#![no_std]` library and a `std` binary that exercises it. Create the files as shown and run `cargo run` — the only command reminder on this page. The library genuinely compiles without `std`; the shell is an ordinary host program. Two further listings — a freestanding skeleton and an `alloc`-using variant — are labelled **reference sketches, not part of the package, not compiled**; they show what a bare-metal target requires without asking you to install one. Nothing here was compiled or run by the author, so every number is hand-derived. No program exhibits undefined behaviour or hangs.
+
+:::
+
+## 1. Why remove the standard library
+
+Three situations make `std` unavailable or unwanted, and they are not exotic:
+
+1. **There is no operating system.** A microcontroller, a bootloader, a kernel, a hypervisor. Nothing provides a heap, a filesystem or a thread scheduler, so the parts of `std` that assume them cannot exist.
+2. **You are the thing that provides them.** Writing an allocator, a runtime or a driver means writing the code `std` would otherwise call. You cannot depend on the layer you are implementing.
+3. **You want a smaller, auditable core.** A library that parses, computes or validates often needs none of `std`. Declaring that with `#![no_std]` makes the dependency explicit and lets the same code run on a host and on a device.
+
+The traditional approach in C is to simply not link the C standard library, and to discover what you depended on when the link fails. Rust makes the decision a declaration: `#![no_std]` at the crate root swaps the prelude and removes the `std` dependency, and the compiler tells you immediately which facilities you reached for that are not in `core`.
+
+The fair comparison is about what is *guaranteed*, not what is missing. `core` is the same language with the same ownership rules, the same generics, the same iterators. It is not a restricted dialect. It is the part of the library that makes no assumption about the platform — and that part is large.
+
+:::important no_std is not "no allocation" by itself
+
+`#![no_std]` removes `std`, not the possibility of a heap. The `alloc` crate provides `Box`, `Vec`, `String` and the rest on top of a global allocator you supply. A `no_std` program can use all of them — it just has to bring its own allocator. The next sections separate the three layers precisely.
+
+:::
+
+## 2. Mental model: three crates, one language
+
+The standard library is three crates stacked, and `std` is the top one re-exporting the two below:
+
+| # | Crate | Assumes | Provides |
+| --- | --- | --- | --- |
+| 1 | `core` | nothing about the platform | ownership, generics, iterators, `Option`/`Result`, slices, `fmt`, atomics, `mem`, `ptr` |
+| 2 | `alloc` | a global allocator | `Box`, `Vec`, `String`, `Rc`, `Arc`, `BTreeMap`, `format!` |
+| 3 | `std` | an operating system | files, threads, networking, clocks, `println!`, `HashMap`, I/O traits |
+
+`std` re-exports `core` and `alloc`, so an ordinary program reaches all three through one name. A `#![no_std]` crate gets `core` in its prelude instead, and can opt into `alloc` explicitly. The language does not change at any layer — only which library items are in scope.
+
+```mermaid
+flowchart TD
+    S["std: operating system assumed"] --> A["alloc: a global allocator assumed"]
+    A --> C["core: no platform assumption"]
+    S --> H["files, threads, net, clocks, println, HashMap"]
+    A --> B["Box, Vec, String, Rc, Arc, format"]
+    C --> K["ownership, generics, iterators, Option, Result, fmt, atomics"]
+```
+
+The practical question for any facility is "what does it assume?". Parsing a `&str` assumes nothing, so it is `core`. Growing a `Vec` assumes an allocator, so it is `alloc`. Opening a file assumes an operating system, so it is `std`. When you extract a core, you are sorting your code by that question.
+
+## 3. The `#![no_std]` attribute and the prelude
+
+The attribute goes at the crate root, as an inner attribute:
+
+`src/lib.rs` — the crate-root attribute, illustrative
+
+```rust
+#![no_std]
+```
+
+Two things happen. The crate no longer links `std`, and the prelude becomes `core::prelude` instead of `std::prelude`. The two preludes share almost everything — `Option`, `Result`, `Vec` is *not* in either prelude, the iterator traits, the common markers. What drops out is the `std`-only surface: `println!`, `std::fs`, `std::thread`, and the I/O traits.
+
+To use the heap, opt in explicitly:
+
+`src/lib.rs` — opting into alloc, illustrative
+
+```rust
+#![no_std]
+extern crate alloc;
+
+use alloc::vec::Vec;
+```
+
+`extern crate alloc;` brings the crate into scope; it does not supply an allocator. Something in the final binary must still provide one, which is the freestanding section's subject. A `no_std` library that uses `alloc` states the requirement; the program that links it fulfils it.
+
+:::tip A no_std library is exercised by a std host
+
+You do not need a device to develop a `no_std` core. Write the library with `#![no_std]`, and write an ordinary `std` binary or test that calls it. The library compiles without `std`; the host supplies everything for running it. That is exactly the package this page builds, and it is how most `no_std` libraries are developed and tested.
+
+:::
+
+## 4. What lives where
+
+The split is by assumption, and a few placements surprise people:
+
+| # | Facility | Crate | Why |
+| --- | --- | --- | --- |
+| 1 | `Option`, `Result`, `?` | `core` | no platform assumption |
+| 2 | iterators, `for`, closures | `core` | pure language and library |
+| 3 | `str::trim`, `split_whitespace`, `parse::<f64>` | `core` | text processing needs no heap |
+| 4 | `core::fmt::Write` into a buffer | `core` | formatting into supplied storage |
+| 5 | atomics, `mem`, `ptr`, `UnsafeCell` | `core` | the unsafe toolkit is platform-free |
+| 6 | `Box`, `Vec`, `String`, `format!` | `alloc` | needs a global allocator |
+| 7 | `Rc`, `Arc`, `BTreeMap` | `alloc` | heap-backed, no OS needed |
+| 8 | `HashMap`, `println!`, files, threads | `std` | needs an OS and, for `HashMap`, a random seed |
+
+Row 3 is the one that makes this page's example work: the analyzer's parsing is all `core`. Row 8's `HashMap` is a common surprise — it is `std`, not `alloc`, because its default hasher draws a random seed from the operating system. A `no_std` program wanting a map reaches for `BTreeMap` from `alloc`, or a fixed table in `core`.
+
+`println!` is `std` because it writes to the process's standard output. The formatting *machinery* is `core` — `format_args!`, the `fmt` traits, `core::fmt::Write` — so a `no_std` program can format into a buffer it owns, just not print to a console that may not exist. Exercise 7 builds exactly that.
+
+## 5. Extracting the analyzer core
+
+The analyzer you have carried parses log lines into entries and counts them. None of that needs a heap: the entries borrow from the input text, the levels are a fixed enum, and the counts fit in fixed arrays. Here is the core, declared `#![no_std]`, using only `core`.
+
+File tree — the `n-demo` package:
+
+```sh
+n-demo/
+├── Cargo.toml
+├── rust-toolchain.toml
+└── src/
+    ├── lib.rs
+    └── main.rs
+```
+
+`Cargo.toml` — the package manifest
+
+```toml
+[package]
+name = "n-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+```
+
+`rust-toolchain.toml` — the project pin
+
+```toml
+[toolchain]
+channel = "1.100.1"
+```
+
+`src/lib.rs` — the no_std analyzer core
+
+```rust
+#![no_std]
+
+/// Severity levels in declaration order, so derived ordering is severity order.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+pub const ALL: [Level; 5] = [
+    Level::Trace,
+    Level::Debug,
+    Level::Info,
+    Level::Warn,
+    Level::Error,
+];
+
+impl Level {
+    pub fn parse(text: &str) -> Option<Level> {
+        match text {
+            "TRACE" => Some(Level::Trace),
+            "DEBUG" => Some(Level::Debug),
+            "INFO" => Some(Level::Info),
+            "WARN" => Some(Level::Warn),
+            "ERROR" => Some(Level::Error),
+            _ => None,
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Level::Trace => "TRACE",
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+        }
+    }
+}
+
+/// One parsed line, borrowing every field from the input text.
+#[derive(Debug)]
+pub struct Entry<'a> {
+    pub timestamp: &'a str,
+    pub level: Level,
+    pub service: &'a str,
+    pub message: &'a str,
+}
+
+/// A malformed non-blank line, with its 1-based line number.
+#[derive(Debug)]
+pub struct Failure {
+    pub line: usize,
+    pub message: &'static str,
+}
+
+/// Parses one line. Blank lines yield `None`; malformed lines yield a failure.
+pub fn parse_entry(line: &str, number: usize) -> Option<Result<Entry<'_>, Failure>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let timestamp = parts.next();
+    let level = parts.next();
+    let service = parts.next();
+    let message = parts.next();
+    let entry = match (timestamp, level, service, message) {
+        (Some(timestamp), Some(level), Some(service), Some(message)) => {
+            match Level::parse(level) {
+                Some(level) => Entry { timestamp, level, service, message },
+                None => {
+                    return Some(Err(Failure { line: number, message: "unknown level" }));
+                }
+            }
+        }
+        _ => {
+            return Some(Err(Failure {
+                line: number,
+                message: "expected: TIMESTAMP LEVEL SERVICE MESSAGE",
+            }));
+        }
+    };
+    Some(Ok(entry))
+}
+
+/// Counts entries at each level, in `ALL` order. No allocation.
+pub fn level_counts(entries: &[Entry<'_>]) -> [usize; 5] {
+    let mut counts = [0usize; 5];
+    for entry in entries {
+        for (index, level) in ALL.iter().enumerate() {
+            if entry.level == *level {
+                counts[index] += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// Counts entries for one service. No allocation.
+pub fn service_count(entries: &[Entry<'_>], service: &str) -> usize {
+    let mut count = 0;
+    for entry in entries {
+        if entry.service == service {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The bundled fixture, compiled into the crate.
+pub const FIXTURE: &str = "00:01 TRACE auth start\n\
+00:02 DEBUG cache warm\n\
+00:03 INFO auth ready\n\
+00:04 WARN disk slow\n\
+00:05 ERROR cache miss\n\
+00:06 INFO db open\n\
+\n\
+00:08 BOGUS db nope\n\
+00:09 WARN disk full\n";
+```
+
+Every item here is `core`: the enum, the borrowed struct, `trim`, `split_whitespace`, the fixed arrays, the iterators. There is no `String`, no `Vec`, no `format!`. The crate compiles with `#![no_std]` because it genuinely needs nothing else.
+
+The borrowed `Entry<'a>` is the design decision that makes this possible. The capstones' owned `Entry` stored `String` fields because they accumulated entries across a stream; this core borrows from one input slice, so it needs no heap. Both are valid; the borrowed form is the one that runs without an allocator.
+
+## 6. The std shell that exercises it
+
+The library is `no_std`; the binary is an ordinary host program. It supplies the heap, the collection and the printing, and calls the core unchanged.
+
+`src/main.rs` — the std shell
+
+```rust
+use n_demo::{level_counts, parse_entry, service_count, Entry, Failure, ALL, FIXTURE};
+
+fn main() {
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    let mut failures: Vec<Failure> = Vec::new();
+
+    for (index, line) in FIXTURE.lines().enumerate() {
+        match parse_entry(line, index + 1) {
+            Some(Ok(entry)) => entries.push(entry),
+            Some(Err(failure)) => failures.push(failure),
+            None => {}
+        }
+    }
+
+    println!("entries {}", entries.len());
+    println!("failures {}", failures.len());
+    for failure in &failures {
+        println!("line {}: {}", failure.line, failure.message);
+    }
+
+    let counts = level_counts(&entries);
+    for (level, count) in ALL.iter().zip(counts) {
+        println!("level {} {}", level.tag(), count);
+    }
+
+    for service in ["auth", "cache", "db", "disk"] {
+        println!("service {} {}", service, service_count(&entries, service));
+    }
+}
+```
+
+Expected output — the shell. The counts and the failure line are the fixture's contract; the per-level and per-service lines use the established renderings:
+
+```text
+entries 7
+failures 1
+line 8: unknown level
+level TRACE 1
+level DEBUG 1
+level INFO 2
+level WARN 2
+level ERROR 1
+service auth 2
+service cache 2
+service db 1
+service disk 2
+```
+
+The fixture's nine lines, seven entries, one failure, blank line 7 skipped silently, line 8 the only failure — all preserved. The full 12-line text report and the JSON summary `{"entries":7,"failures":1}` are assembled in the shell from these same counts, exactly as in the capstones; that rendering is `std`-layer work and is unchanged. What moved is the core beneath it, and the contract above it did not move at all.
+
+:::note The boundary is the lesson
+
+The core computes; the shell owns the heap, the collection and the output. That is the same core/shell split the capstones used, now with the core's platform independence made explicit by `#![no_std]`. A device could call `parse_entry` and `level_counts` directly, with no shell and no allocator, because those functions never asked for one.
+
+:::
+
+## 7. Adding alloc: the heap, opt-in
+
+A `no_std` core that needs owned data — accumulating entries across lines, building a `String` report — opts into `alloc`. The library states the requirement; the final binary supplies the allocator.
+
+`reference sketch — an alloc-using no_std library; not part of the package, not compiled`
+
+```rust
+#![no_std]
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub fn tags(entries: &[crate::Entry<'_>]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(entry.level.tag());
+    }
+    out
+}
+
+pub fn label(text: &str) -> String {
+    let mut out = String::from("level: ");
+    out.push_str(text);
+    out
+}
+```
+
+This library compiles as `no_std` and uses `Vec` and `String` freely. It does **not** install an allocator — a library must not, because the attribute is once-per-program and the choice belongs to the application. On a host, the `std` shell already provides the global allocator, so linking this library into the shell just works. On a bare-metal target, the binary must install one, which is the next section.
+
+The rule from the allocators page holds here unchanged: `#[global_allocator]` appears once in the final program. A `no_std` library that uses `alloc` is making a promise about its environment, not fulfilling it.
+
+## 8. Freestanding: what a binary must supply
+
+A freestanding binary has no operating system to provide the things `std` normally does. It must supply them itself. Here is the skeleton, labelled so it is clear it is not part of the runnable package.
+
+`reference sketch — a freestanding binary; not part of the package, not compiled, not run`
+
+```rust
+#![no_std]
+#![no_main]
+
+use core::panic::PanicInfo;
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    loop {}
+}
+```
+
+Four pieces, each replacing something `std` would provide:
+
+| # | Piece | Replaces | Obligation |
+| --- | --- | --- | --- |
+| 1 | `#![no_std]` | the `std` dependency | the crate uses only `core` and any opted-in `alloc` |
+| 2 | `#![no_main]` | the normal `main` entry and runtime startup | you define the entry point yourself |
+| 3 | `#[panic_handler]` | `std`'s panic runtime | exactly one per program; must diverge |
+| 4 | the entry symbol | the C runtime's `main` call | platform-specific name and calling convention |
+
+The panic handler is the one with a real contract. It is a function marked `#[panic_handler]`, taking `&PanicInfo` and returning `!` — it must never return, because there is nothing to return to. Exactly one may exist in the whole program; two is a link error, zero is a link error when a panic is possible. The `loop {}` here is a deliberate halt: on a device with no console, halting is a legitimate response to a panic. A real handler might log to a serial port, blink a code, or reset — but it must not return and must not unwind.
+
+This skeleton is **not compiled by this page** and needs a target with no operating system, a linker script and usually a bootloader to actually run. Those are the specialization track's subject. The point here is the shape: a freestanding program is a `no_std` core plus the handful of platform pieces `std` would otherwise supply.
+
+:::warning This page does not build a freestanding binary
+
+Compiling and running the skeleton needs a bare-metal target, a linker configuration and a way to load the image — none of which this page asks you to install. The runnable package is the `no_std` library plus the `std` shell, which runs anywhere Rust runs. The skeleton is a reference for what comes next, not a step.
+
+:::
+
+## 9. Panic without unwinding
+
+On a freestanding target there is usually no unwinder, so a panic cannot unwind. The panic handler is the whole story: it runs, and it must diverge. Two consequences follow.
+
+First, the panic strategy is effectively abort. The release-engineering page covers `panic = "abort"` on hosted targets; on a freestanding target it is the only option, because there is no runtime to unwind through. Destructors do not run on a panic — the handler is called instead, and it halts or resets.
+
+Second, RAII cleanup on the panic path does not happen. A guard whose destructor restores state will not run if a panic reaches the handler. That is the same limitation `panic = "abort"` has on a host, and the same design rule applies: do not rely on `Drop` for soundness, because the panic path may skip it.
+
+The handler's signature is the contract worth memorizing: `fn(&PanicInfo) -> !`. The `!` is not decoration — a handler that returned would leave the program in an undefined state, because the code that panicked has no continuation. Halting, resetting or looping forever are the defined options.
+
+## 10. Engineering notes
+
+**Sort by assumption, not by convenience.** When extracting a core, ask of each item what it assumes. Parsing assumes nothing; collecting assumes an allocator; printing assumes an OS. Put each in the layer its assumption demands, and the core falls out.
+
+**Borrow in the core, own at the edge.** A borrowed `Entry<'a>` needs no heap; an owned `Entry` with `String` fields does. The capstones owned because they accumulated across a stream; a core that parses one slice can borrow. Choose the borrowed form when the input outlives the processing.
+
+**Keep the report contract above the boundary.** Moving the core to `no_std` must not change a single printed message. The counts, the failure line, the level and service renderings, the JSON summary — all stay in the shell, byte-for-byte. The core computes; the contract is the shell's promise.
+
+**A library never installs the allocator.** `#[global_allocator]` is once-per-program. A `no_std` library using `alloc` states the requirement; the binary fulfils it. Installing one in a library takes the choice from every application that links it.
+
+**Test the core on the host.** A `no_std` library is developed and tested with a `std` harness, exactly as this page does. You do not need a device to know the parsing is correct; the device is only needed to know the platform pieces are correct.
+
+| # | Item | Role | Availability |
+| --- | --- | --- | --- |
+| 1 | `#![no_std]` | swaps the prelude, removes the `std` dependency | stable |
+| 2 | `extern crate alloc` | opts into the heap crate | stable |
+| 3 | `#[panic_handler]` | supplies the panic runtime | stable, freestanding |
+| 4 | `#![no_main]` | removes the normal entry point | stable, freestanding |
+| 5 | `core::fmt::Write` | formatting into a supplied buffer | stable |
+| 6 | custom target JSON, bootloaders, inline assembly | platform bring-up | specialization track |
+
+The specialization track owns the device-specific parts: choosing a target, writing a linker script, loading an image, interrupts and peripherals. This page's job is the language-level split and the core extraction; the bring-up is a track of its own.
+
+## 11. Common misconceptions
+
+:::warning no_std means no allocation
+
+It means no `std`. The `alloc` crate provides `Box`, `Vec`, `String` and the rest on a global allocator you supply. A `no_std` program can use all of them; it just brings its own allocator. `core` alone has no heap, but `no_std` plus `alloc` does.
+
+:::
+
+:::warning no_std is a restricted dialect of Rust
+
+It is the same language. Ownership, generics, iterators, `Option`, `Result`, slices, formatting, atomics — all `core`, all available. What is removed is the platform-dependent library, not the language.
+
+:::
+
+:::warning HashMap is available in alloc
+
+It is `std`, because its default hasher draws a random seed from the operating system. A `no_std` program wanting a map uses `BTreeMap` from `alloc`, or a fixed table in `core`.
+
+:::
+
+:::warning A no_std library should install a global allocator
+
+The attribute is once-per-program. A library that installs one conflicts with every other library that did and removes the application's choice. State the requirement; let the binary fulfil it.
+
+:::
+
+:::warning A panic handler can return after logging
+
+It must diverge — the `!` return type is the contract. There is no continuation after a panic on a freestanding target, so a handler that returned would leave the program undefined. Halt, reset or loop forever.
+
+:::
+
+:::warning println! works in no_std because formatting is core
+
+The formatting machinery is `core`; `println!` is `std`, because it writes to the process's standard output. A `no_std` program formats into a buffer it owns via `core::fmt::Write`, not to a console that may not exist.
+
+:::
+
+## 12. Summary
+
+- `#![no_std]` removes the `std` dependency and swaps the prelude to `core`. The language is unchanged; only the platform-dependent library is removed.
+- The library is three crates: `core` assumes nothing, `alloc` assumes a global allocator, `std` assumes an operating system. `std` re-exports the two below.
+- Sorting code by assumption extracts a core: parsing and counting are `core`, collecting is `alloc`, printing and files are `std`.
+- A borrowed `Entry<'a>` needs no heap; the analyzer's parsing and counting core compiles as `#![no_std]` and runs unchanged on a host or a device.
+- `alloc` adds `Box`, `Vec`, `String`, `format!` and requires a global allocator the binary supplies. A library states the requirement; it never installs the allocator.
+- A freestanding binary supplies what `std` would: a panic handler, an entry point, and an allocator if it uses `alloc`. The panic handler is `fn(&PanicInfo) -> !`, exactly one per program, never returning.
+- Without an unwinder, a panic halts; destructors do not run on the panic path, so soundness must not rely on `Drop`.
+- The report contract stays above the boundary, byte-for-byte. The core computes; the shell owns the heap, the output and the promise.
+
+### Self-check
+
+1. What does `#![no_std]` actually remove, and what stays in scope?
+
+:::details Solution
+
+1. It removes the `std` dependency and swaps the prelude from `std::prelude` to `core::prelude`.
+2. The language is unchanged: ownership, generics, iterators, `Option`, `Result`, slices, `fmt`, atomics all stay.
+3. What drops out is the platform-dependent surface: `println!`, files, threads, the I/O traits, `HashMap`.
+
+:::
+
+2. Place `Vec`, `str::trim`, `HashMap` and `core::fmt::Write` in the right crate.
+
+:::details Solution
+
+1. `Vec` is `alloc` — it needs a global allocator.
+2. `str::trim` is `core` — text processing needs no heap.
+3. `HashMap` is `std` — its default hasher draws an OS random seed.
+4. `core::fmt::Write` is `core` — formatting into supplied storage.
+
+:::
+
+3. Why does the analyzer core compile as `#![no_std]`?
+
+:::details Solution
+
+1. Every item it uses is `core`: the enum, the borrowed struct, `trim`, `split_whitespace`, fixed arrays, iterators.
+2. The `Entry` borrows from the input slice, so no `String` or `Vec` is needed.
+3. There is no `format!`, no collection, no I/O — nothing that assumes an allocator or an OS.
+
+:::
+
+4. What must a freestanding binary supply that a hosted program gets from `std`?
+
+:::details Solution
+
+1. A panic handler, `fn(&PanicInfo) -> !`, exactly one per program.
+2. An entry point, because `#![no_main]` removes the normal `main` and runtime startup.
+3. A global allocator if it uses `alloc`; the platform pieces `std` would otherwise provide.
+
+:::
+
+5. Why must the panic handler return `!`?
+
+:::details Solution
+
+1. There is no continuation after a panic on a freestanding target — no unwinder to return through.
+2. A handler that returned would leave the program in an undefined state.
+3. Halting, resetting or looping forever are the defined options; all diverge.
+
+:::
+
+6. A `no_std` library uses `Vec`. Who installs the allocator?
+
+:::details Solution
+
+1. The final binary, not the library. `#[global_allocator]` is once-per-program.
+2. The library states the requirement with `extern crate alloc`; the application fulfils it.
+3. On a host, the `std` shell already provides it; on a device, the binary installs one.
+
+:::
+
+## 13. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text. The Reference's chapters on language items and preludes, and the Embedded Rust Book, are the primary sources for the freestanding material summarised here.
+
+- [std: `alloc` module](https://doc.rust-lang.org/std/alloc/index.html) — the global-allocator attribute and the allocator the `alloc` crate requires.
+- [std: `Allocator`](https://doc.rust-lang.org/std/alloc/trait.Allocator.html) — the allocator trait a freestanding program may implement.
+- [Reference: Behavior considered undefined](https://doc.rust-lang.org/reference/behavior-considered-undefined.html) — the rules a freestanding program still obeys; `no_std` relaxes none of them.
+- [The Book, ch. 20.1: Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html) — the unsafe toolkit that is `core`, available without `std`.
+- [std: `ptr` module](https://doc.rust-lang.org/std/ptr/index.html) — the raw-pointer surface a freestanding program uses for memory-mapped hardware.
