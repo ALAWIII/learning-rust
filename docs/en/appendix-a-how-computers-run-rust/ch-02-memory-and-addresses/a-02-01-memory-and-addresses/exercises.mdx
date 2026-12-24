@@ -1,0 +1,248 @@
+---
+title: "Exercises: Memory and Addresses"
+description: Four exercises on rules versus observations, hand-computed repr(C) layouts, a stale-address diagnosis, and a layout inspector with an offset computer.
+page_id: A.02.01 · exercises
+location: Appendix A · How Computers Run Rust → 2 · Memory and Addresses
+tier: Core
+Prerequisites: A.02.01 lesson — Memory and Addresses
+time: "~40 min"
+format: Code and prediction — every program is complete and runnable
+---
+
+# Exercises: Memory and Addresses
+
+Four problems, rising difficulty: sorting rules from observations → computing `repr(C)` layouts by hand → diagnosing a stale address after `Vec` growth → building a layout inspector and an offset computer.
+
+:::note How to work
+
+Type each program into your own project and run it with `cargo run`. Expected output is given in `text` blocks; compare by eye. Where a value is a target-dependent observation, the exercise says so — check the guaranteed parts exactly. Every program is std-only and self-contained; none uses `unsafe`.
+
+:::
+
+Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
+
+## Exercise 1 ★ — Rule or observation (comprehension)
+
+For each statement, answer true or false and name the source: a language/Reference rule, a target-dependent observation, or a value forced by the rules.
+
+| # | Statement |
+| --- | --- |
+| 1 | Alignment is always a power of two |
+| 2 | `align_of::<i32>()` is 4 on every target |
+| 3 | Size is always a multiple of alignment |
+| 4 | A `Box`'s pointee address is the same before and after moving the box |
+| 5 | The stack grows downward on every target |
+| 6 | `align_of::<u8>()` is 1 |
+
+:::details Hint
+
+Three are rules or rule-forced values; two are observations; one is a guaranteed relationship. The `u8` case follows from size 1 plus the divisibility rule.
+
+:::
+
+:::details Solution
+
+1. True — rule. The Reference states alignment is always a power of two.
+2. False as a universal claim — observation. The std docs caution that `i32` alignment 4 does not hold on all platforms.
+3. True — rule. Size is always a multiple of alignment; 0 counts for any alignment.
+4. True — guaranteed relationship. Moving a box copies the pointer; the heap allocation stays put.
+5. False as a universal claim — observation. Downward growth is common but target-dependent; never assert it.
+6. True — forced by the rules. `u8` has size 1 (a Reference guarantee); alignment divides size and is at least 1, so it must be 1.
+
+Why it matters: every computation below rests on knowing which numbers you may assert and which you must measure.
+
+:::
+
+## Exercise 2 ★★ — Compute a repr(C) layout (calculation)
+
+Assume a target where `u8` aligns to 1, `u32` to 4, and `u64` to 8 (the common case). Compute by hand, then run the program to check:
+
+1. `#[repr(C)] struct Mixed { a: u8, b: u32, c: u8 }` — field offsets, size, alignment.
+2. The same fields reordered `a: u8, c: u8, b: u32` — offsets and size.
+3. `#[repr(C)] struct Pair { a: u8, b: u64 }` — offsets, size, alignment.
+
+`src/main.rs`
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(C)]
+struct Mixed {
+    a: u8,
+    b: u32,
+    c: u8,
+}
+
+#[repr(C)]
+struct Reordered {
+    a: u8,
+    c: u8,
+    b: u32,
+}
+
+#[repr(C)]
+struct Pair {
+    a: u8,
+    b: u64,
+}
+
+fn main() {
+    println!("Mixed size {} align {}", size_of::<Mixed>(), align_of::<Mixed>());
+    println!("Reordered size {} align {}", size_of::<Reordered>(), align_of::<Reordered>());
+    println!("Pair size {} align {}", size_of::<Pair>(), align_of::<Pair>());
+}
+```
+
+:::details Hint
+
+Walk declaration order: place each field at the next multiple of its alignment, then round the total up to the largest field alignment. Padding goes between fields and at the tail.
+
+:::
+
+:::details Solution
+
+Reasoning:
+
+1. `Mixed`: `a` at 0 (size 1); `b` needs alignment 4, so pad to 4, `b` at 4..8; `c` at 8..9; struct alignment 4, round 9 up to 12. Offsets 0, 4, 8; size 12, align 4.
+2. `Reordered`: `a` at 0, `c` at 1 (both align 1); `b` needs alignment 4, pad to 4, `b` at 4..8; size 8, align 4. Offsets 0, 1, 4.
+3. `Pair`: `a` at 0; `b` needs alignment 8, pad to 8, `b` at 8..16; size 16, align 8. Offsets 0, 8.
+
+Expected output — on the stated target these are the values; the alignment/size numbers are observations conditional on the primitive alignments, while the `repr(C)` algorithm is the guarantee:
+
+```text
+Mixed size 12 align 4
+Reordered size 8 align 4
+Pair size 16 align 8
+```
+
+Notes: reordering `Mixed` into `Reordered` removed 4 bytes of padding — the layout page's reason for field-order freedom under `repr(Rust)`. Under the default representation these offsets are not guaranteed; only `repr(C)` pins them. If your target aligns `u32` differently, the numbers change but the algorithm does not.
+
+:::
+
+## Exercise 3 ★★★ — The address that went stale (diagnosis)
+
+A programmer caches a `Vec`'s buffer address, pushes past capacity, and expects the address to be unchanged. Predict what actually happens, explain why a raw pointer into the old buffer would dangle, and connect it to the borrow checker's rejection of a borrow across `push`. Then give the safe repair.
+
+`src/main.rs`
+
+```rust
+fn main() {
+    let mut v = Vec::with_capacity(2);
+    v.push(7.0f64);
+    v.push(21.5);
+    let before = v.as_ptr() as usize;
+    v.push(-3.0);
+    let after = v.as_ptr() as usize;
+    println!("relocated: {}", before != after);
+}
+```
+
+:::details Hint
+
+`with_capacity(2)` guarantees room for at least two. After two pushes, `len == capacity`. What does the capacity contract say the third push must do?
+
+:::
+
+:::details Solution
+
+Reasoning: `with_capacity(2)` gives capacity at least 2. After two pushes `len == 2 == capacity`, so the third push must reallocate: a new buffer is allocated, the elements moved, and the old buffer freed. The new buffer has a different address, so `before != after`.
+
+Expected output — guaranteed:
+
+```text
+relocated: true
+```
+
+A raw pointer into the old buffer would dangle because the old allocation was freed; using it is use-after-free, the bug class from the ownership pages. The borrow checker rejects holding a reference across such a push for exactly this reason: `push`'s contract permits relocation, so a live reference into the buffer could be left pointing at freed memory. The checker reasons from the contract, not today's capacity — it is conservative.
+
+Safe repair: do not cache the address across the mutation. Re-fetch `v.as_ptr()` after the push, or keep a borrow and let the checker guard it. If you need a stable address across growth, that is a different data structure (for example, an arena whose nodes do not move, or a `Vec` of `Box`es where the pointees stay put).
+
+Notes: the addresses `before` and `after` are observations; the guaranteed fact is that they differ. Caching an address is only safe while nothing can move or free the data — which a `push` at capacity can.
+
+:::
+
+## Exercise 4 ★★★★ — A layout inspector and offset computer (integrated, open-ended)
+
+Build two pieces:
+
+1. A generic `fn layout<T>()` that prints a type's size and alignment and asserts the two rules (alignment is a power of two; size is a multiple of alignment).
+2. A `repr(C)` offset computer: given field sizes and alignments in declaration order, return the offsets and total size. Acceptance — it reproduces `Mixed` (offsets 0, 4, 8; size 12) and `Pair` (offsets 0, 8; size 16) under the stated alignment assumptions.
+
+Decide where the alignment assumption lives, justify it, and name one limitation of the offset computer. Several designs are valid.
+
+:::details Hint
+
+The offset computer walks declaration order: round the current offset up to each field's alignment, record it, advance by the field's size, then round the total up to the largest alignment. The rules are assertions; the primitive alignments are inputs.
+
+:::
+
+:::details Solution
+
+Reasoning: the inspector measures with `size_of`/`align_of` and asserts the universal rules. The offset computer implements the `repr(C)` algorithm over supplied (size, alignment) pairs — it does not measure primitives itself, so the alignment assumption is an explicit input.
+
+Code:
+
+`src/main.rs`
+
+```rust
+use std::mem::{align_of, size_of};
+
+fn layout<T>() {
+    let s = size_of::<T>();
+    let a = align_of::<T>();
+    assert!(a >= 1 && a.is_power_of_two());
+    assert!(s % a == 0);
+    println!("size {s} align {a}");
+}
+
+fn repr_c_offsets(fields: &[(usize, usize)]) -> (Vec<usize>, usize) {
+    let align = fields.iter().map(|&(_, a)| a).max().unwrap_or(1);
+    let mut off = 0;
+    let mut offsets = Vec::new();
+    for &(size, a) in fields {
+        if off % a != 0 {
+            off += a - off % a;
+        }
+        offsets.push(off);
+        off += size;
+    }
+    if off % align != 0 {
+        off += align - off % align;
+    }
+    (offsets, off)
+}
+
+fn main() {
+    layout::<u8>();
+    let mixed = repr_c_offsets(&[(1, 1), (4, 4), (1, 1)]);
+    println!("Mixed offsets {:?} size {}", mixed.0, mixed.1);
+    let pair = repr_c_offsets(&[(1, 1), (8, 8)]);
+    println!("Pair offsets {:?} size {}", pair.0, pair.1);
+}
+```
+
+Expected output — the `u8` line and the computed offsets/sizes are guaranteed under the stated alignment inputs; `layout::<u8>()` prints size 1 align 1:
+
+```text
+size 1 align 1
+Mixed offsets [0, 4, 8] size 12
+Pair offsets [0, 8] size 16
+```
+
+Notes:
+
+1. The alignment assumption lives in the *inputs* to `repr_c_offsets`, not in the algorithm. The algorithm is the `repr(C)` guarantee; the primitive alignments are observations supplied by the caller. That separation is the point: the computer is correct for any target once given that target's alignments.
+2. Limitations: the computer models `repr(C)` structs only — not enums, unions, or the default `repr(Rust)` (which may reorder). It also assumes the supplied alignments are powers of two; a real tool would validate that. For a zero-sized field the offset still advances correctly, and an empty field list yields size 0, alignment 1.
+3. Valid variants: return a struct instead of a tuple; take named fields; validate that each alignment is a power of two and reject otherwise; extend to `repr(align(N))` by raising the computed alignment. What is not valid: asserting the computed offsets for a `repr(Rust)` type, whose field order is not guaranteed.
+
+:::
+
+## Done? Check yourself
+
+You should now be able to:
+
+- [ ] separate the alignment/size rules from target-dependent values;
+- [ ] compute a `repr(C)` struct's offsets, size, and alignment by hand;
+- [ ] explain why a `Vec` push at capacity relocates the buffer and invalidates stale pointers;
+- [ ] describe what a stack frame holds and why each live frame's locals are distinct;
+- [ ] build a layout inspector that asserts the rules and an offset computer that implements the `repr(C)` algorithm.

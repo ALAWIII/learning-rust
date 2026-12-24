@@ -1,0 +1,375 @@
+---
+title: Memory and Addresses
+description: Addresses as byte indices, the address space as a map, alignment and size rules, stack frames, and the allocator-managed heap — the machine under the ownership you already know.
+page_id: A.02.01
+location: Appendix A · How Computers Run Rust → 2 · Memory and Addresses
+tier: Core
+Prerequisites: A.01.01 — Data Representation
+time: "~40 min lesson + ~40 min exercises"
+format: Code, traces, and one address-space diagram — you inspect where values live
+---
+
+# Memory and Addresses
+
+The data-representation page showed what a value's bits mean. This page shows where those bits sit. You have been using addresses all along without naming them: a `Box` is a pointer to a heap allocation, a slice is a pointer plus a length, a reference borrows a place, and `Pin` exists because some values must not change address. Each of those is a fact about memory, and this page makes the machine underneath explicit.
+
+The habit from the previous page carries straight over: sort **rules** from **observations**. That alignment is a power of two and that size is a multiple of alignment are rules, true on every target. That a particular `i32` happens to align to 4 bytes, or that a local lives at a particular address, is an observation about one machine on one run. This page never asserts an address, a frame size, or a heap layout; it prints addresses only as labelled observations and asserts only the relationships the language guarantees.
+
+Learning objectives. After this page and its exercises you can:
+
+1. Explain what an address is and why the address space is a map, not a single number.
+2. State the alignment and size rules and tell them apart from target-dependent values.
+3. Compute a `repr(C)` struct's field offsets, size, and alignment by hand.
+4. Describe what a call pushes onto the stack and why each live frame has its own locals.
+5. Explain the heap as an allocator-managed region and why moving a `Box` does not move its pointee.
+6. Predict when a `Vec` growth relocates its buffer and why that invalidates stale pointers.
+
+:::note What you will run
+
+Every program here is complete and std-only. Type it into your own project and run it with `cargo run` — the only command reminder on this page. Programs that print an address or a size/alignment value flag it as an observation; check the guaranteed relationships exactly and treat the numeric addresses and target-dependent widths as things to read off your own machine. Nothing here uses `unsafe`, allocates without bound, or recurses without a cap.
+
+:::
+
+## 1. Why memory layout shows through
+
+You have written fourteen Parts of Rust without once computing an address. The language keeps you out of that business: ownership decides who may touch a place, borrowing decides for how long, and the standard library manages the heap. But the machine is still there, and a few moments make it visible:
+
+- A `Box<T>` moves cheaply, and you want to know why moving the box does not move the value it points at.
+- A `Vec` push sometimes relocates every element, and the borrow checker rejects holding a reference across it — the iterator-invalidation promise from the ownership pages, made concrete.
+- A recursive function uses "more stack" the deeper it goes, and you want to know what a stack frame actually holds.
+- `Pin` forbids moving a value, and you want to know what "address-sensitive" means at the machine level.
+
+Each is a memory fact, not a Rust quirk. The specialization tracks, to be written — embedded boards, bare metal, a storage engine — make these facts even more concrete, but you do not need them here. The machine you already have is enough.
+
+## 2. Mental model: the address space is a map
+
+An **address** is a byte index: a number naming one byte in the process's memory. The **address space** is the whole range of addresses a process can name — a map, not a single number. Different regions of that map hold different kinds of data, and the operating system and allocator decide where each region sits.
+
+```mermaid
+flowchart TB
+    subgraph AS["Process address space (conceptual map)"]
+        T["code and statics: fixed for the whole run"]
+        subgraph ST["stack: one frame per live call"]
+            M["main frame: a Box header b"]
+            C["callee frame: its own locals"]
+        end
+        subgraph HP["heap: allocator-managed"]
+            H["b's allocation: 7.0"]
+        end
+    end
+    M -->|"points to"| H
+    M -->|"calls"| C
+```
+
+The diagram is a conceptual map. The regions are real, but their arrangement and their addresses are target- and run-dependent — never a layout to assert. What the diagram shows that *is* guaranteed: a `Box` header lives in a stack frame and points to a separate heap allocation, and calling a function adds a new stack frame.
+
+Four regions matter for this page:
+
+1. **Code and statics** — the program's instructions and its `static` items, fixed for the whole run. A `static` has one address for the entire program, as the variables page noted.
+2. **Stack** — one frame per live call, managed automatically. Each frame holds a call's locals; returning pops it.
+3. **Heap** — allocator-managed storage for values whose size or lifetime does not fit the stack's discipline. `Box`, `Vec`, and `String` own heap allocations.
+4. **Unmapped and guard regions** — addresses the process may not touch; reaching them is a fault, not a value.
+
+A pointer is more than its address. The raw-pointers page called the extra part **provenance**: the permission to access a region, with spatial, temporal, and mutability components. The numeric address is extractable as a `usize`, but the permission is what makes an access legal. Keep the two apart — an address alone grants nothing.
+
+## 3. Size and alignment: the rules
+
+Every type has a **size** (how many bytes one value occupies, including gaps) and an **alignment** (the byte boundary a value must start on). The Reference states three rules that hold on every target:
+
+| # | Rule | Status |
+| --- | --- | --- |
+| 1 | Alignment is at least 1 | Guarantee |
+| 2 | Alignment is a power of two | Guarantee |
+| 3 | Size is a multiple of alignment (0 counts for any alignment) | Guarantee |
+
+The *values* are a different matter. The Nomicon is explicit that primitives are usually aligned to their size, but this is platform-specific. The std docs for `align_of` even caution that `align_of::<i32>() == 4` does not pass on all platforms. So measure with `size_of` and `align_of`; never hardcode a primitive's alignment.
+
+One value *is* forced by the rules: `u8` has size 1 (a Reference guarantee), and since alignment divides size and is at least 1, `u8`'s alignment must be 1. That is a derivation, not an observation.
+
+Program A measures a few types and checks the rules:
+
+`src/main.rs` — Program A
+
+```rust
+use std::mem::{align_of, size_of};
+
+#[repr(C)]
+struct Mixed {
+    a: u8,
+    b: u32,
+    c: u8,
+}
+
+fn main() {
+    println!("u8: size {} align {}", size_of::<u8>(), align_of::<u8>());
+    println!("u32: size {} align {}", size_of::<u32>(), align_of::<u32>());
+    println!("f64: size {} align {}", size_of::<f64>(), align_of::<f64>());
+    println!("Mixed: size {} align {}", size_of::<Mixed>(), align_of::<Mixed>());
+    let mut ok = true;
+    for (s, a) in [
+        (size_of::<u8>(), align_of::<u8>()),
+        (size_of::<u32>(), align_of::<u32>()),
+        (size_of::<f64>(), align_of::<f64>()),
+        (size_of::<Mixed>(), align_of::<Mixed>()),
+    ] {
+        ok = ok && a >= 1 && a.is_power_of_two() && s % a == 0;
+    }
+    println!("rules hold: {ok}");
+}
+```
+
+Representative output — the `u8` line and `rules hold` are guaranteed; the `u32`, `f64`, and `Mixed` alignment/size values are observations on a target where `u32` aligns to 4 (the common case). Your target may differ:
+
+```text
+u8: size 1 align 1
+u32: size 4 align 4
+f64: size 8 align 8
+Mixed: size 12 align 4
+rules hold: true
+```
+
+The `rules hold: true` line is the point: whatever the values, alignment is a power of two and size is a multiple of it, everywhere.
+
+Now the `repr(C)` computation. Under `repr(C)`, fields sit in declaration order, each at the next multiple of its alignment, and the size rounds up to the struct's alignment (the largest field alignment). For `Mixed { a: u8, b: u32, c: u8 }` on a target where `u32` aligns to 4:
+
+| Field | Size | Align | Offset | Note |
+| --- | --- | --- | --- | --- |
+| `a` | 1 | 1 | 0 | starts at 0 |
+| `b` | 4 | 4 | 4 | 3 padding bytes after `a` |
+| `c` | 1 | 1 | 8 | right after `b` |
+| tail | — | — | — | 3 bytes round size 9 up to 12 |
+
+Size 12, alignment 4. Reorder the fields to `a: u8, c: u8, b: u32` and the padding shrinks: offsets 0, 1, 4, size 8. The layout page taught this; the machine reason is that each field must start on its own alignment boundary. Under the default `repr(Rust)`, the compiler may reorder fields freely, so these offsets are *not* guaranteed there — only `repr(C)` (or another explicit `repr`) pins them.
+
+For a dynamically sized value, `size_of_val` and `align_of_val` follow the metadata: `size_of_val` of a 13-byte slice is 13, even though the slice type has no static size. That is the fat-pointer story from the slices page, measured.
+
+## 4. Addresses and pointer relationships
+
+An address is a byte index, and you can extract it as a `usize` without dereferencing anything. Creating a raw pointer and casting it to an integer is safe; only *using* the pointer to read or write needs `unsafe`. Program B extracts addresses to check three relationships the language guarantees:
+
+`src/main.rs` — Program B
+
+```rust
+fn main() {
+    let b = Box::new(7.0f64);
+    let before = (&*b as *const f64) as usize;
+    let moved = b;
+    let after = (&*moved as *const f64) as usize;
+    println!("box move keeps pointee: {}", before == after);
+
+    let v = vec![7.0f64, 21.5, -3.0];
+    let slice: &[f64] = &v;
+    let data = slice.as_ptr() as usize;
+    let first = (&v[0] as *const f64) as usize;
+    println!("slice points at element 0: {}", data == first);
+
+    let mut w = Vec::with_capacity(2);
+    w.push(1.0f64);
+    w.push(2.0);
+    let old = w.as_ptr() as usize;
+    w.push(3.0);
+    let new = w.as_ptr() as usize;
+    println!("growth relocated buffer: {}", old != new);
+}
+```
+
+Expected output — all three lines are guaranteed relationships:
+
+```text
+box move keeps pointee: true
+slice points at element 0: true
+growth relocated buffer: true
+```
+
+The addresses themselves (`before`, `after`, `data`, `first`, `old`, `new`) are observations — print them and they differ on every run. What is guaranteed is the *relationships*:
+
+1. **Moving a `Box` copies the pointer.** The box is a stack header owning one heap allocation; moving it moves the header, not the allocation. The pointee's address is unchanged. This is the Box page's "moving a box copies the pointer," seen at the machine level.
+2. **A slice's data pointer is its first element's address.** A slice is a fat pointer — an address plus a length — and the address is element zero. The slices page's layout, confirmed.
+3. **A push at `len == capacity` relocates the buffer.** `with_capacity(2)` guarantees room for at least two; after two pushes the third hits `len == capacity` and must reallocate, so the new buffer has a different address. The Vec page's capacity contract, made visible.
+
+:::important An address is not permission
+
+Extracting an address as a `usize` is safe and tells you nothing about whether you may access it. The raw-pointers page's provenance is the permission; the address is just the number. A stale address — one whose allocation was freed or relocated — looks like a perfectly good number and grants nothing. This is why caching an address across a mutation is a bug even when the number still "looks right."
+
+:::
+
+## 5. Stack frames and what a call pushes
+
+The stack is a last-in, first-out region of the address space. Each live call owns a **stack frame**; returning pops it. A frame conceptually holds:
+
+| # | Contents | Role |
+| --- | --- | --- |
+| 1 | Return address | where to resume in the caller |
+| 2 | Saved registers | the caller's state to restore |
+| 3 | Locals | the callee's own bindings |
+| 4 | Argument and spill space | passed values and temporaries |
+
+The exact layout, size, and even whether a frame pointer is used are implementation details — never assert a frame size. What is guaranteed is that each live call has its own locals, distinct from every other live frame's. Program C shows that with a bounded recursion:
+
+`src/main.rs` — Program C
+
+```rust
+fn frame_addr(depth: u32, seen: &mut Vec<usize>) {
+    let local = depth;
+    seen.push((&local as *const u32) as usize);
+    if depth > 0 {
+        frame_addr(depth - 1, seen);
+    }
+}
+
+fn main() {
+    let mut seen = Vec::new();
+    frame_addr(3, &mut seen);
+    let distinct = seen.windows(2).all(|w| w[0] != w[1]);
+    println!("frames: {}", seen.len());
+    println!("all frame locals distinct: {distinct}");
+}
+```
+
+Expected output — both lines are guaranteed:
+
+```text
+frames: 4
+all frame locals distinct: true
+```
+
+Four calls (depth 3 down to 0), each with its own `local` at a distinct address. The addresses stored in `seen` are observations — print `seen` and you will see four different numbers, typically decreasing as the stack grows downward on most targets. The guaranteed facts are the count and the distinctness: each live frame's locals are separate storage. When a call returns, its frame is popped and its locals are gone — which is why returning a reference to a local is rejected, and why the stack is automatic while the heap is not.
+
+## 6. The heap as an allocator-managed region
+
+The heap is the region where allocations live until they are freed. Unlike the stack, it is not tied to call boundaries: a heap allocation outlives the call that made it, until its owner releases it. The allocators page named the machinery — a global allocator supplies `Box`, `Vec`, and `String`, and a block must be freed with the layout it was allocated with.
+
+A **heap allocation site** is the place in the code that requests a block: `Box::new`, `Vec::push` at capacity, `String::from`. Each site hands a layout (size and alignment) to the allocator and gets back a pointer. The allocator decides the address; you never choose it. Three consequences follow:
+
+1. **The address is an observation.** The allocator may return different addresses on different runs, and the default global allocator is unspecified. Never assert a heap address.
+2. **Ownership tracks the block.** A `Box` uniquely owns one allocation; dropping the box frees it. A `Vec` owns one buffer; growth allocates a new one, moves the elements, and frees the old. The ownership rules page's "one owner, drop at scope end" is exactly this discipline.
+3. **Freeing is explicit in the library, automatic in your code.** You do not call `free`; the owner's destructor does. That is RAII, and it is why safe Rust has no double-free or use-after-free — the compiler and the library together ensure each block is freed exactly once.
+
+The heap is not "slower" in a simple sense; it costs an allocation and a free, and its accesses may miss cache. The performance page treats that; here the point is the *discipline*: the heap is for values whose size or lifetime does not fit the stack's last-in, first-out shape.
+
+## 7. How the regions interact
+
+The regions are not isolated; the interesting bugs live at their boundaries. Three interactions tie the page together:
+
+1. **A stack header points to heap data.** A `Box`, `Vec`, or `String` value is a small stack header owning a heap allocation. Moving the header moves the pointer, not the data — Program B's first relationship. This is why a `Vec` move is cheap regardless of how many elements it holds.
+2. **Growth relocates heap data.** A `Vec` push at capacity allocates a new buffer, moves the elements, and frees the old — Program B's third relationship. Any pointer into the old buffer is now stale. The borrow checker rejects holding a reference across such a push because the contract permits relocation, not because it inspects today's capacity. That is iterator invalidation turned into a compile error.
+3. **Some values must not move.** A self-referential future holds a reference into its own data; moving the value byte-for-byte leaves that internal reference pointing at the old address. `Pin` is the library contract that forbids the move, and `Unpin` marks types happy to move. The Pin page's "address-sensitive state" is exactly a value whose correctness depends on its address not changing — a stack-or-heap fact, not compiler magic.
+
+:::note Why Pin is a library contract
+
+Pinning changes no codegen; it is a promise enforced by the type system and the library, not a fence the hardware builds. A pinned value still sits at some address in the stack or heap; `Pin` just stops safe code from moving it. The machine fact is that a move copies bytes to a new address; the library fact is that some values must not undergo that copy.
+
+:::
+
+## 8. Engineering notes
+
+A few habits keep memory facts from turning into bugs:
+
+1. **Measure, don't assume, layout.** Use `size_of` and `align_of` (and the `_val` forms for DSTs) rather than hardcoding a primitive's size or alignment. Assert the rules — power-of-two alignment, size a multiple of alignment — not the target-dependent values.
+2. **Use `repr(C)` when you need computable offsets.** The default representation promises nothing about field order. If you need a stable layout — for FFI or for reinterpretation — say so with `repr(C)` or `repr(transparent)`.
+3. **`repr(align)` separates, `repr(packed)` endangers.** Raising alignment with `repr(align(N))` can keep neighboring elements off one cache line — the false-sharing fix from the performance page. `repr(packed)` removes padding and the alignment guarantee together, so references to packed fields can be unaligned and illegal; reach for it only with a measured reason.
+4. **Never cache an address across a mutation.** A `Vec` push may relocate; a free may reclaim. Re-fetch the pointer after any operation that could move or free the data, or keep a borrow and let the checker guard it.
+5. **Prefer the stack for small, short-lived values.** Stack allocation is a pointer bump; heap allocation pays bookkeeping. But do not assume "stack is always faster" — the performance page's measurement loop is the arbiter.
+6. **Respect address-sensitive values.** If a value is pinned, do not move it. If you write one, the Pin page's obligations apply; the machine reason is that a move copies bytes to a new address and leaves internal references stale.
+
+## 9. Common misconceptions
+
+:::warning An address is a permission to access
+
+An address is a byte index; provenance is the permission. Extracting an address as a `usize` is safe and grants nothing. A stale address looks like a valid number and still grants nothing — using it is where the bug lives.
+
+:::
+
+:::warning `align_of::<i32>()` is 4 everywhere
+
+It is 4 on many targets, but the std docs explicitly caution it is not guaranteed on all platforms. Alignment values are observations; the rules (power of two, at least 1, size a multiple) are the guarantees.
+
+:::
+
+:::warning The stack is always faster than the heap
+
+Stack allocation is cheap, but "faster" depends on access pattern, cache behavior, and lifetime. A heap value reused across calls may beat re-initializing a stack value. Measure; do not assume.
+
+:::
+
+:::warning The address-space diagram is a guaranteed layout
+
+The diagram is a conceptual map. Region arrangement, addresses, and stack growth direction are target- and run-dependent. Only the relationships — a header points to its allocation, a call adds a frame — are guaranteed.
+
+:::
+
+:::warning Moving a Box moves its contents
+
+A `Box` is a stack header owning a heap allocation. Moving the box copies the pointer; the allocation stays put. The pointee's address is unchanged, which is why moving a box is cheap.
+
+:::
+
+:::warning Vec growth keeps element addresses
+
+A push at `len == capacity` reallocates, moves the elements, and frees the old buffer — element addresses change. That is why holding a reference across such a push is rejected, and why caching an element address across a push is a bug.
+
+:::
+
+## 10. Summary
+
+An address is a byte index; the address space is the map of all addresses a process can name, with code/statics, stack, heap, and unmapped regions. Alignment is at least 1 and a power of two; size is a multiple of alignment — rules, not values. Primitive alignments and sizes are observations except where the rules force them (`u8` aligns to 1). `repr(C)` gives declaration-order offsets and a computable size; the default representation does not. Each live call owns a stack frame with its own locals; returning pops it. The heap is allocator-managed storage for values whose size or lifetime does not fit the stack; ownership tracks each block and frees it exactly once. Moving a `Box` copies the pointer, a slice points at element zero, and a `Vec` push at capacity relocates the buffer — guaranteed relationships whose numeric addresses are observations. `Pin` exists because some values must not change address.
+
+### Self-check
+
+What are the three alignment/size rules, and are they guarantees or observations?
+
+:::details Solution
+
+Alignment is at least 1; alignment is a power of two; size is a multiple of alignment (0 counts for any alignment). All three are guarantees from the Reference, true on every target. The particular values for a type are observations unless a rule or `repr` forces them.
+
+:::
+
+What is an address, and why is the address space a map rather than a number?
+
+:::details Solution
+
+An address is a byte index naming one byte. The address space is the whole range of addresses a process can name, divided into regions (code/statics, stack, heap, unmapped). It is a map because different regions hold different kinds of data at different addresses, not a single location.
+
+:::
+
+What does a call push onto the stack, and what happens on return?
+
+:::details Solution
+
+A call pushes a frame holding the return address, saved registers, the callee's locals, and argument/spill space. On return the frame is popped and its locals are gone. The exact layout and size are implementation details; each live frame's locals are distinct.
+
+:::
+
+Who decides a heap allocation's address, and when is it freed?
+
+:::details Solution
+
+The allocator decides the address; you never choose it, and it is an observation. The block is freed when its owner is dropped — a `Box` on drop, a `Vec`'s old buffer on reallocation. RAII frees each block exactly once.
+
+:::
+
+Why does moving a `Box` not change its pointee's address?
+
+:::details Solution
+
+A `Box` is a stack header owning a heap allocation. Moving the box moves the header (the pointer), not the allocation. The pointee stays at its heap address, so the address is unchanged.
+
+:::
+
+Why does a `Vec` push sometimes invalidate element pointers?
+
+:::details Solution
+
+A push at `len == capacity` reallocates: a new buffer is allocated, elements moved, and the old buffer freed. Element addresses change, so any pointer into the old buffer is stale. The borrow checker rejects holding a reference across such a push because the contract permits relocation.
+
+:::
+
+## 11. 📚 Further reading
+
+Original explanations on this page; the sources below are references, not adapted text.
+
+- [The Rust Reference: type layout](https://doc.rust-lang.org/reference/type-layout.html) — the alignment and size rules, the primitive size table, and the `repr` guarantees.
+- [std: mem::size_of](https://doc.rust-lang.org/std/mem/fn.size_of.html) and [align_of](https://doc.rust-lang.org/std/mem/fn.align_of.html) — measuring layout, with the caution that primitive alignments are not portable.
+- [std: mem::size_of_val](https://doc.rust-lang.org/std/mem/fn.size_of_val.html) and [align_of_val](https://doc.rust-lang.org/std/mem/fn.align_of_val.html) — measuring a value, following metadata for dynamically sized types.
+- [Nomicon: repr(Rust)](https://doc.rust-lang.org/nomicon/repr-rust.html) — why the default representation gives no field-order guarantee.
+- [Nomicon: alternative representations](https://doc.rust-lang.org/nomicon/other-reprs.html) — `repr(C)`, `repr(transparent)`, `repr(packed)`, and `repr(align)`.
