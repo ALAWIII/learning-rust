@@ -24,7 +24,7 @@ Learning objectives. After this page and its exercises you can:
 
 :::note What you will run
 
-Every snippet is a complete program; put it in your own project and run it with `cargo run`. Two shapes are borrowed from later: `&'static str`, the type of a string literal, needs references and lifetimes (Part 03), and `!` is described here but fully treated later. `if` appears in its value form on this page; loops, `match` and the rest of control flow are 02.05.
+Every snippet is a complete program; put it in your own project and run it with `cargo run`.
 
 :::
 
@@ -136,7 +136,7 @@ fn main() {
 Three details:
 
 - The tail expression must be last. Anything after it is unreachable, and the compiler warns.
-- A block introduces a scope. Bindings inside it die at the closing brace, and shadowing inside it does not leak out (02.01.01).
+- A block introduces a scope. Bindings inside it die at the closing brace, and shadowing inside it does not leak out.
 - An empty block, or one whose last item ends with a semicolon, evaluates to `()`.
 
 :::tip Use a block to scope a computation
@@ -161,7 +161,8 @@ fn main() {
 above freezing
 ```
 
-Note what is absent: no parentheses around the condition, and no ternary operator. Rust has no `?:` because `if` already is one. The condition must be `bool` — there is no truthiness (02.02.02).
+Note what is absent: no parentheses around the condition, and no ternary operator.
+Rust has no `?:` because `if` already is one. The condition must be `bool` — there is no truthiness.
 
 Both arms must produce the same type, because the whole expression has one type:
 
@@ -180,7 +181,11 @@ expected integer, found `&str`
 
 :::important An if without else has type ()
 
-There is no second arm to produce a value, so the expression can only evaluate to unit. That is fine as a statement — `if flag { log(); }` — and an error wherever a non-unit value is required. If you need a value, you need an `else`, even if it is `else { 0 }`.
+An `if` expression without an `else` implicitly has a unit `()` result for the missing branch.
+Consequently, its then block must also evaluate to `()`.
+This is why `if flag { log(); }` is valid, but `if flag { 42 }` produces a type error.
+
+If you need the conditional to produce a value, provide an `else` branch.
 
 :::
 
@@ -210,7 +215,7 @@ Every parameter type and the return type must be written. There is no inference 
 
 - Type checking stays **local**. A body is checked against its own signature, not against every call site, so errors point at one place.
 - The signature is a **contract**. Changing a body cannot silently change what callers must pass.
-- The signature is **documentation** that the compiler enforces, which is why 01.04.01 told you to read signatures first.
+- The signature is **documentation** that the compiler enforces.
 
 Omitting `-> Type` means `-> ()`. Writing `-> ()` explicitly is allowed and identical.
 
@@ -220,7 +225,9 @@ Rust does not have default arguments, named arguments, overloading, or variadic 
 error[E0428]: the name `area` is defined multiple times
 ```
 
-The alternatives are ordinary: different names (`area_of_circle`, `area_of_rect`), an enum parameter, a struct of options, generics (07.01), or a builder. `println!` accepts a variable number of arguments because it is a macro, not a function — that distinction is Part 08.
+The alternatives are ordinary: different names (`area_of_circle`, `area_of_rect`), an enum parameter, a struct of options,
+[generics](../../../part-07-generics-and-traits/ch-01-generics/07-01-01-generics/lesson.mdx), or a builder.
+`println!` accepts a variable number of arguments because it is a [macro](../../../part-12-macros-and-metaprogramming/ch-01-macro-rules/12-01-01-macro-rules-basics/lesson.mdx), not a function.
 
 Argument count and types are checked at the call site:
 
@@ -260,13 +267,14 @@ The first two exits are **guard clauses**: reject a case, leave immediately, and
 
 Style guidance that the ecosystem enforces:
 
-- End with a tail expression. A trailing `return value;` is redundant, and Clippy flags it as `needless_return` (02.07).
+- End with a tail expression. A trailing `return value;` is redundant, and Clippy flags it as [`needless_return`](../../../part-02-core-basics/ch-07-style/02-07-01-style-and-tools/lesson.mdx).
 - Use `return` for early exits, especially guards, where it flattens nesting.
 - Both forms are expressions. `return` has type `!` (§8), which is why `let x = if bad { return; } else { 1 };` type-checks.
 
 :::warning return is not a function call
 
-`return` takes no parentheses: write `return value;`, not `return(value);`. The latter parses as returning the parenthesised expression, which happens to work and reads like a call. Keep the space.
+`return` takes no parentheses: write `return value;`, not `return(value);`.
+The latter parses as returning the parenthesised expression, which happens to work and reads like a call. Keep the space.
 
 :::
 
@@ -314,7 +322,9 @@ fn main() {
 
 :::important A by-value parameter is a copy of the caller's value
 
-`bumped` receives its own `n`. Mutating it changes nothing outside the function, and `mut` in a parameter list is an implementation detail of the body, not part of the contract callers see. To let a function modify the caller's data you need a mutable reference, and that is Part 03. For non-`Copy` types the same call *moves* the value instead of copying it, which is also Part 03.
+`bumped` receives its own `n`. Mutating it changes nothing outside the function, and `mut` in a parameter list is an implementation detail of the body,
+not part of the contract callers see. To let a function modify the caller's data you need a [mutable reference](../../../part-03-ownership/ch-01-strategies/03-01-01-memory-strategies/lesson.mdx).
+For non-`Copy` types the same call [moves](../../../part-03-ownership/ch-03-moves/03-03-01-move-semantics/lesson.mdx) the value instead of copying it.
 
 :::
 
@@ -358,8 +368,8 @@ This compiles. Calling it panics with the message. That is strictly better than 
 | --- | --- |
 | `()` | finished, nothing to report |
 | `!` | never finishes normally |
-| `Option<T>` | finished, value may be absent (04.03) |
-| `Result<T, E>` | finished, may have failed (Part 05) |
+| [`Option<T>`](../../../part-04-custom-data/ch-03-option-result/04-03-01-option-and-result/lesson.mdx) | finished, value may be absent |
+| [`Result<T, E>`](../../../part-04-custom-data/ch-03-option-result/04-03-01-option-and-result/lesson.mdx) | finished, may have failed |
 
 Reach for `panic!` when the situation is a bug in the program, and for `Result` when it is an expected failure the caller should handle.
 
@@ -384,7 +394,7 @@ fn main() {
 42
 ```
 
-A nested `fn` is scoped to the block, but it cannot capture anything from the enclosing function. It is an item, not a closure. If you need the surrounding variables, that is a closure (Part 07).
+A nested `fn` is scoped to the block, but it cannot capture anything from the enclosing function. It is an item, not a closure. If you need the surrounding variables, that is a [closure](../../../part-06-collections-strings-iterators-closures/ch-04-closures/06-04-01-closures/lesson.mdx).
 
 Each function also has its own unnameable, zero-sized *item type*. When you need to store or swap functions, coerce to a **function pointer**, written `fn(Args) -> Ret`:
 
@@ -456,7 +466,7 @@ Without the attribute, ignoring a returned `i32` is silent. `Result` is `#[must_
 ## 10. Engineering notes
 
 - **Design the signature first.** Types are the contract; write them, then the body. If the signature is awkward, the function is probably doing two things.
-- **Take the least specific type that works.** A function that only reads a sequence should take a slice rather than a fixed-size array or a `Vec`, so callers are not forced into one container (03.07).
+- **Take the least specific type that works.** A function that only reads a sequence should take a slice rather than a fixed-size array or a `Vec`, so callers are not forced into one container.
 - **Guards flatten.** Validate and `return` early; keep the main path at the lowest indentation. Deeply nested `if` pyramids are the shape refactoring removes.
 - **Recursion is not free.** Rust does not guarantee tail-call elimination, so a deep recursion can overflow the stack. Prefer iteration, or an explicit stack, for unbounded depth.
 - **Mark builders and constructors `#[must_use]`.** A returned value that is pointless to discard should say so.
@@ -541,7 +551,7 @@ It cannot. Items do not capture their environment; closures do. A nested `fn` th
 
 1. Still 10.
 2. The parameter is a separate binding holding a copy of the caller's value; `mut` applies to that local copy only.
-3. Affecting the caller requires a mutable reference, which is Part 03.
+3. Affecting the caller requires a mutable reference.
 
 :::
 

@@ -19,11 +19,6 @@ Put each snippet in your own project and run it with `cargo run`. Where output i
 
 :::
 
-:::note Syntax you have not learned yet
-
-`&'static str` is the type of a string literal; references and lifetimes are Part 03. `#[must_use]` is an attribute, introduced in the lesson and treated fully in Part 08. Everything else here is from Parts 01 and 02.
-
-:::
 
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
@@ -116,22 +111,6 @@ Two of these blocks compute a number and keep it; two compute the same number an
 
 2. Reasoning: `a` and `c` end with an expression, so the block yields it. `b` and `d` end with a semicolon, so the value is discarded and the block yields `()`. The inner `x` bindings are scoped to their blocks and never collide.
 
-   ```rust
-   fn main() {
-       let a = { 2 + 3 };
-       let b = { 2 + 3; };
-       let c = {
-           let x = 4;
-           x * x
-       };
-       let d = {
-           let x = 4;
-           x * x;
-       };
-       println!("{a} {b:?} {c} {d:?}");
-   }
-   ```
-
 Notes: `b` and `d` still performed the arithmetic; the work happened and the result was dropped. That is why the semicolon rule is about values, not about optimisation.
 
 :::
@@ -180,28 +159,6 @@ Evaluate the inner call first. Note that `f` returns a value from both arms, and
    ```
 
 2. Reasoning: `f(3)` takes the first arm, `3 * 2 = 6`. `f(-3)` takes the second, `-(-3) = 3`. `g(3)` is `f(3) + 1 = 7`. `g(-2)` is `f(-2) + 1 = 2 + 1 = 3`.
-
-   ```rust
-   fn f(n: i32) -> i32 {
-       if n > 0 {
-           n * 2
-       } else {
-           -n
-       }
-   }
-
-   fn g(n: i32) -> i32 {
-       let doubled = f(n);
-       doubled + 1
-   }
-
-   fn main() {
-       println!("{}", f(3));
-       println!("{}", f(-3));
-       println!("{}", g(3));
-       println!("{}", g(-2));
-   }
-   ```
 
 Notes: neither function writes `return`, and both are complete. Adding a semicolon after `doubled + 1` would break `g` with E0308 while leaving `f` untouched — the error is per body, not per file.
 
@@ -399,27 +356,7 @@ A parameter is a new binding inside the function. Ask where its storage lives.
 
 3. It is an irrefutable tuple pattern with a type annotation on the whole parameter. The pattern names the parts so the body can use `a` and `b` instead of `.0` and `.1`; the type is still `(i32, i32)`.
 
-   ```rust
-   fn bump(mut n: i32) -> i32 {
-       n += 1;
-       n
-   }
-
-   fn bump_pair((a, b): (i32, i32)) -> (i32, i32) {
-       (a + 1, b + 1)
-   }
-
-   fn main() {
-       let count = 10;
-       let pair = (1, 2);
-       println!("{}", bump(count));
-       println!("{count}");
-       println!("{:?}", bump_pair(pair));
-       println!("{pair:?}");
-   }
-   ```
-
-4. The parameter would become a mutable reference `&mut i32`, the caller would need `let mut count`, and the call would pass `&mut count`. `mut` on a by-value parameter is private to the body; `&mut` in the type is part of the contract. That is Part 03.
+4. The parameter would become a mutable reference `&mut i32`, the caller would need `let mut count`, and the call would pass `&mut count`. `mut` on a by-value parameter is private to the body; `&mut` in the type is part of the contract.
 
 Notes: `mut n` in the signature does not appear in the type callers see — `bump` still takes an `i32`. Reading signatures means reading types, not parameter modifiers.
 
@@ -484,7 +421,7 @@ fn main() {
    }
    ```
 
-   Output is `42` then `0`. A sentinel is acceptable only when `0` cannot be a real reading; otherwise the honest signature returns `Option<i32>` (04.03) or `Result<i32, E>` (Part 05).
+   Output is `42` then `0`. A sentinel is acceptable only when `0` cannot be a real reading; otherwise the honest signature returns `Option<i32>` or `Result<i32, E>`.
 
 4. `-> !` says the function never returns normally: it panics, loops forever, or exits. `-> ()` says it returns normally with nothing to report. Callers of a `!` function can be followed by code the compiler knows is unreachable; callers of a `()` function cannot.
 
@@ -533,7 +470,8 @@ A `const` item needs a compile-time value, and `const fn` is how you compute one
 
 3. A `const fn` is an ordinary function with an extra capability: when called in a constant context the compiler evaluates it during compilation, and when called normally it runs like any other function. The body must therefore stay within what constant evaluation supports.
 
-4. A runtime value cannot initialise a `const`: the compiler must know the value while compiling, so it rejects the attempt. Use a `let` binding for runtime values, and remember from 02.02.01 that constant evaluation always checks overflow, in every profile.
+4. A runtime value cannot initialise a `const`: the compiler must know the value while compiling, so it rejects the attempt.
+Use a `let` binding for runtime values, and remember from [`overflow`](../../../part-02-core-basics/ch-02-scalars/02-02-01-integers-overflow/lesson#what-overflow-is) lesson that constant evaluation always checks overflow, in every profile.
 
 Notes: this is the idiomatic way to build lookup tables — the arithmetic stays visible and checkable instead of being frozen into hand-computed literals that nobody dares edit.
 
@@ -594,7 +532,7 @@ Each function has its own type. What single type can hold both of them?
 
 3. A nested `fn` is an item, and items do not capture their environment. It can see other items and constants, but not the enclosing function's bindings.
 
-4. A closure — `|n| n * factor` — captures `factor` from the surrounding scope. Closures are Part 07; the point here is that "function that remembers something" is a different construct, not a nested `fn`.
+4. A [closure](../../../part-06-collections-strings-iterators-closures/ch-04-closures/06-04-01-closures/lesson.mdx) — `|n| n * factor` — captures `factor` from the surrounding scope. The point here is that "function that remembers something" is a different construct, not a nested `fn`.
 
 Notes: function pointers are the simplest form of indirection and cost one indirect call. Generics and closures usually optimise better because the target is known at compile time; reach for `fn` pointers when the choice genuinely happens at runtime.
 
@@ -622,7 +560,8 @@ plus a short justification of your classification order and of where you put `#[
 
 :::details Hint
 
-Check `is_finite()` before any comparison — remember from 02.02.02 what every comparison with `NaN` returns.
+Check `is_finite()` before any comparison — remember what every comparison with
+[`NaN`](../../../part-02-core-basics/ch-02-scalars/02-02-02-floats-bool-char/lesson#4-infinity-nan-and-signed-zero) returns.
 
 :::
 
@@ -673,7 +612,9 @@ Check `is_finite()` before any comparison — remember from 02.02.02 what every 
 
 4. `#[must_use]` justification: both functions are pure — calling one and discarding the result does nothing at all, so the attribute turns a silent mistake into a warning. A function called for its effect, such as the printing helper, should not carry it.
 
-Notes: `NaN * 9.0 / 5.0 + 32.0` is still `NaN`, so the conversion needs no special case; the policy lives in one place, `describe`. If you would rather not add the helper function, repeating the three `println!` calls in `main` is equally correct — a loop would be shorter still, and loops are the next page. The exact decimal output depends on the shortest round-trip display rule from 02.02.02, not on rounding you write yourself.
+Notes: `NaN * 9.0 / 5.0 + 32.0` is still `NaN`, so the conversion needs no special case; the policy lives in one place, `describe`.
+If you would rather not add the helper function, repeating the three `println!` calls in `main` is equally correct — a loop would be shorter still, and loops are the next page.
+The exact decimal output depends on the shortest round-trip display rule, not on rounding you write yourself.
 
 :::
 
