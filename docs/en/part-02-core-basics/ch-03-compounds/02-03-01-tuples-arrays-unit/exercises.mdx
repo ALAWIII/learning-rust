@@ -19,11 +19,6 @@ Put each snippet in your own project and run it with `cargo run`. Where output i
 
 :::
 
-:::note Syntax you have not learned yet
-
-`Option` shapes such as `Some(10)` and `None` (04.03), the `::<>` type argument on `size_of` (07.01), and slice methods reached through an array (03.07) appear below. You are practising compound types here, so running code whose every symbol you cannot yet explain is fine.
-
-:::
 
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
@@ -44,7 +39,7 @@ Give the full type of each expression, assuming no annotations and no other cons
 
 :::details Hint
 
-Two questions per row: are the element types the same, and is there a comma inside parentheses? Remember the scalar defaults from 02.02.
+Two questions per row: are the element types the same, and is there a comma inside parentheses?
 
 :::
 
@@ -120,24 +115,11 @@ Work out the type of `outer` first, then resolve one field at a time. Precedence
    (1, 2, 21)
    ```
 
-2. Reasoning: `outer` is `((i32, i32), i32)`. `outer.0` is the inner tuple `(1, 2)`, and its field `1` is `2`. Destructuring binds `a` to `(1, 2)` and `b` to `3`. In the last line `*` binds tighter than `+`, so `t.2` becomes `1 + 20 = 21`.
+2. Reasoning: `outer` is `((i32, i32), i32)`. `outer.0` is the inner tuple `(1, 2)`, and its field `1` is `2`. Destructuring binds `a` to `(1, 2)` and `b` to `3`.
+In the last line `*` binds tighter than `+`, so `t.2` becomes `1 + 20 = 21`.
 
-   ```rust
-   fn main() {
-       let outer = ((1, 2), 3);
-       println!("{}", (outer.0).1);
-       println!("{outer:?}");
 
-       let (a, b) = outer;
-       println!("{a:?} {b}");
-
-       let mut t = (1, 2, 3);
-       t.2 = t.0 + t.1 * 10;
-       println!("{t:?}");
-   }
-   ```
-
-Notes: `mut` on `t` covers every field; you cannot mark only `t.2` mutable. Writing `let (a, b) = outer;` a second time would shadow rather than assign — that distinction is 02.01.01.
+Notes: `mut` on `t` covers every field; you cannot mark only `t.2` mutable. Writing `let (a, b) = outer;` a second time would shadow rather than assign.
 
 :::
 
@@ -178,20 +160,7 @@ fn main() {
 
 2. Reasoning: `sort` orders ascending in place, `reverse` flips that order in place, `contains` searches for the value, and `first` returns an `Option` holding a reference to the current first element — which is 30 after the reverse. `len` is unchanged by any of these.
 
-   ```rust
-   fn main() {
-       let mut scores = [30, 10, 20];
-       scores.sort();
-       println!("{scores:?}");
-       scores.reverse();
-       println!("{scores:?}");
-       println!("{}", scores.contains(&20));
-       println!("{:?}", scores.first());
-       println!("{}", scores.len());
-   }
-   ```
-
-Notes: `sort` and `reverse` return `()`, which is why they are written as statements rather than chained. These are slice methods reached through the array; the same calls work on a `Vec` (06.01). `contains` takes a reference, hence `&20`.
+Notes: `sort` and `reverse` return `()`, which is why they are written as statements rather than chained. These are slice methods reached through the array; the same calls work on a `Vec`. `contains` takes a reference, hence `&20`.
 
 :::
 
@@ -389,7 +358,8 @@ fn main() {
 1. Predict the output.
 2. Explain what makes this hard to read, and why the compiler cannot help.
 3. Refactor it so every value has a name at the point of use, and the printed line reads `17 = 5 * 3 + 2`.
-4. The four values are two inputs and two derived results. Say which grouping you would keep as a tuple and which you would name, and what you would reach for if this value had to be passed between functions.
+4. The four values are two inputs and two derived results. Say which grouping you would keep
+as a tuple and which you would name, and what you would reach for if this value had to be passed between functions.
 
 :::details Hint
 
@@ -399,9 +369,10 @@ fn main() {
 
 :::details Solution
 
-1. Output is `17 5 3 2`: integer division truncates toward zero, and the remainder takes the sign of the left operand (02.02.01).
+1. Output is `17 5 3 2`: integer division truncates toward zero, and the remainder takes the sign of the left operand.
 
-2. Nothing in the code says what position 2 means. The type is `(i32, i32, i32, i32)`, so the compiler sees four interchangeable integers and cannot catch a swapped `.2` and `.3`. The meaning lives only in the author's head.
+2. Nothing in the code says what position 2 means. The type is `(i32, i32, i32, i32)`,
+so the compiler sees four interchangeable integers and cannot catch a swapped `.2` and `.3`. The meaning lives only in the author's head.
 
 3. Name the inputs, then destructure the results:
 
@@ -420,9 +391,12 @@ fn main() {
    17 = 5 * 3 + 2
    ```
 
-4. Keep the derived pair as a tuple — quotient and remainder are a natural two-value result, and destructuring names them immediately at the call site. Name the inputs as ordinary bindings. If the value had to travel between functions or sit in a collection, a struct with named fields (04.01) is the right move, because the names then travel with the type instead of being recreated at every use.
+4. Keep the derived pair as a tuple — quotient and remainder are a natural two-value result, and destructuring names them immediately at the call site.
+Name the inputs as ordinary bindings. If the value had to travel between functions or sit in a collection, a [struct](../../../part-04-custom-data/ch-01-structs/04-01-01-structs-and-methods/lesson.mdx) with named fields is the right move,
+because the names then travel with the type instead of being recreated at every use.
 
-Notes: a good rule of thumb is that a tuple may cross a function boundary if it is destructured immediately and has two, at most three, fields. Beyond that, the readability cost compounds at every call site.
+Notes: a good rule of thumb is that a tuple may cross a function boundary if it is destructured immediately and has two, at most three, fields.
+Beyond that, the readability cost compounds at every call site.
 
 :::
 
@@ -470,11 +444,13 @@ Rows of equal length, one element type, fixed at compile time. Count bytes as ro
 
    The repeat expression fills each row, and the outer repeat copies that row three times — legal because `f64` is `Copy`. Twelve readings at eight bytes each is 96.
 
-3. With runtime dimensions the length can no longer live in the type, so use `Vec<Vec<f64>>` or a flat `Vec<f64>` with an explicit width; the flat version keeps the elements contiguous and is usually the better choice (06.01).
+3. With runtime dimensions the length can no longer live in the type, so use `Vec<Vec<f64>>` or a flat `Vec<f64>`
+with an explicit width; the flat version keeps the elements contiguous and is usually the better choice.
 
 4. Each `println!` evaluates to `()`, the unit type, which occupies zero bytes. It performs an effect and reports nothing, which is exactly what unit is for.
 
-Notes: indices are zero-based, so row 1 column 1 is the second cell of the second row. If you prefer one-based naming in the output, convert at the boundary rather than in the storage — mixing the two conventions inside the data structure is how off-by-one bugs survive review.
+Notes: indices are zero-based, so row 1 column 1 is the second cell of the second row.
+If you prefer one-based naming in the output, convert at the boundary rather than in the storage — mixing the two conventions inside the data structure is how off-by-one bugs survive review.
 
 :::
 
