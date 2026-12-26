@@ -11,7 +11,9 @@ format: Prediction and measurement — you predict exact output, then run it
 
 # Floats, bool, and char
 
-Integers count. These three types do the jobs integers cannot: measure, decide, and name a unit of text. Each looks familiar from other languages, and each carries one rule that will bite you if you assume the familiar behaviour. Floats are precise about their imprecision. `bool` refuses to be a number. `char` is neither a byte nor what a reader would call a character.
+Integers count. These three types do the jobs integers cannot: measure, decide, and name a unit of text. Each looks familiar from other languages,
+and each carries one rule that will bite you if you assume the familiar behaviour. `Floats` are precise about their imprecision.
+`bool` refuses to be a number. `char` is neither a byte nor what a reader would call a character.
 
 Learning objectives. After this page and its exercises you can:
 
@@ -24,7 +26,7 @@ Learning objectives. After this page and its exercises you can:
 
 :::note What you will run
 
-Every snippet is a complete program; put it in your own project and run it with `cargo run`. A few use shapes explained later: the `{:?}` and `{:.20}` format specs (02.06), `Option` (04.03), `str::chars` (06.02), and the `::<>` type argument on `size_of` (07.01). Reading a shape you cannot fully explain yet is the skill from 01.04.01 — use it here.
+Every snippet is a complete program; put it in your own project and run it with `cargo run`.
 
 :::
 
@@ -79,7 +81,7 @@ fn main() {
 0.30000000000000004441
 ```
 
-`{:.20}` requests twenty digits after the decimal point (format specs: 02.06). The stored values were always these; the default display just prints the shortest decimal that round-trips back to the same bits.
+`{:.20}` requests twenty digits after the decimal point (see [formatting](../../ch-06-formatting/02-06-01-printing-formatting/lesson.mdx)). The stored values were always these; the default display just prints the shortest decimal that round-trips back to the same bits.
 
 Mechanics worth fixing now:
 
@@ -127,7 +129,7 @@ fn main() {
 true
 ```
 
-`f32` has 24 bits of significand, so above 2^24 the gap between neighbours is 2. Adding one lands exactly halfway and rounds back to where it started. `f64` has 53 bits and behaves the same way above 2^53.
+`f32` has 24 bits of significand, so above 2<sup>24</sup> the gap between neighbours is 2. Adding one lands exactly halfway and rounds back to where it started. `f64` has 53 bits and behaves the same way above 2<sup>53</sup>.
 
 :::important Integers stop being consecutive long before they stop being large
 
@@ -190,7 +192,11 @@ false
 
 Every comparison involving `NaN` is false except `!=`. `NaN` also propagates: feed it into arithmetic and it comes back out. Test for it with `x.is_nan()`, never with `x == f64::NAN`. Related predicates: `is_finite()`, `is_infinite()`, `is_normal()`, `is_sign_negative()`.
 
-This is why `f64` implements `PartialEq` and `PartialOrd` but **not** `Eq`, `Ord`, or `Hash`. The language is telling you that a total order does not exist. Two consequences you will meet later: sorting a collection of floats needs an explicit ordering, and a float cannot be a hash-map key (06.03, 06.06).
+This is why `f64` implements `PartialEq` and `PartialOrd` but **not** `Eq`, `Ord`, or `Hash`.
+The language is telling you that a total order does not exist.
+Two consequences you will meet later: [sorting](../../../part-06-collections-strings-iterators-closures/ch-06-sorting/06-06-01-sorting-and-searching/lesson.mdx)
+a collection of floats needs an explicit ordering, and a float cannot be a
+[hash-map key](../../../part-06-collections-strings-iterators-closures/ch-03-maps-sets/06-03-01-hashmap-and-hashset/lesson.mdx).
 
 When you need an order anyway, the standard library provides two:
 
@@ -309,7 +315,7 @@ fn main() {
 
 Note the mismatch: IEEE-754 *arithmetic* rounds ties to even, but the `round` method rounds ties away from zero, because that is what most callers expect. If you are reproducing a numerical result, `round_ties_even` is the one that matches the hardware.
 
-Conversions follow the rules from 02.02.01, with one addition:
+Conversions follow the rules from [casting rules](../../ch-02-scalars/02-02-01-integers-overflow/lesson#casting-with-as), with one addition:
 
 ```rust
 fn main() {
@@ -332,7 +338,7 @@ fn main() {
 ```
 
 - Float to integer with `as` **truncates toward zero**, then **saturates** to the target's range. Out-of-range values clamp; `NaN` becomes 0. No panic, no warning.
-- Integer to float with `as` rounds to the nearest representable value, which is why 2^53 + 1 arrives as 2^53.
+- Integer to float with `as` rounds to the nearest representable value, which is why 2<sup>53</sup> + 1 arrives as 2<sup>53</sup>.
 - Lossless directions have `From`: `f64::from(7i32)` works and cannot lose information. There is no `f64::from(some_i64)`, because it could.
 
 ## 6. bool: two values, no truthiness
@@ -403,7 +409,10 @@ fn main() {
 8
 ```
 
-`Option<bool>` fitting in one byte is a layout optimisation, not a language guarantee: because `bool` has only two valid bit patterns, the compiler can use a spare pattern to encode `None`. Treat it as an implementation detail you may observe, not a rule to build on. `Option` itself is 04.03; the `::<>` syntax that names the type argument is 07.01.
+[`Option<bool>`](../../../part-05-errors-testing/ch-01-philosophy/05-01-01-panic-vs-result/lesson.mdx)
+fitting in one byte is a layout optimisation, not a language guarantee: because `bool` has only two valid bit patterns, the compiler can use a spare pattern to encode `None`.
+Treat it as an implementation detail you may observe, not a rule to build on.
+We will visit the [`::<>`](../../../part-07-generics-and-traits/ch-01-generics/07-01-01-generics/lesson.mdx) syntax that names the type argument in future chapters.
 
 ## 7. char: one Unicode scalar value
 
@@ -449,7 +458,7 @@ flowchart LR
     T --> E["o, 1 byte"]
 ```
 
-Five scalar values, six bytes. That single fact explains most string surprises in Rust: `len()` counts bytes, indexing by "character number" is not a constant-time operation, and a byte offset is not a character offset (03.07, 06.02).
+Five scalar values, six bytes. That single fact explains most string surprises in Rust: `len()` counts bytes, indexing by "character number" is not a constant-time operation, and a byte offset is not a character offset.
 
 Conversions are explicit and checked where they must be:
 
@@ -519,10 +528,10 @@ Grapheme clusters — a base letter plus its accents, a flag made of two regiona
 - **`f32` or `f64`?** Default to `f64` for anything you compute. Choose `f32` when memory bandwidth or SIMD width dominates: graphics, audio buffers, large model tensors. Halving the storage is usually the win, not the arithmetic itself.
 - **Money is not a float.** `0.01` is not representable in binary any more than `0.1` is. Use integer minor units, or a decimal type from the ecosystem.
 - **Reproducibility has a boundary.** Addition, subtraction, multiplication, division and `sqrt` are correctly rounded by IEEE-754 and reproduce across conforming targets. Transcendental functions such as `sin`, `exp` and `powf` go through the platform math library and may differ in the last bits. `mul_add` may use a fused instruction and round once instead of twice. Rust does not reassociate your expressions, so `(a + b) + c` is evaluated in that order.
-- **Validate at the edge.** Parse, then check `is_finite()` before the value enters your domain logic. JSON has no `NaN` or infinity, so a serialisation boundary forces a policy decision anyway (09.04).
+- **Validate at the edge.** Parse, then check `is_finite()` before the value enters your domain logic. JSON has no `NaN` or infinity, so a [serialisation](../../../part-09-professional-rust-practice/ch-04-serde/09-04-01-serialization/lesson.mdx) boundary forces a policy decision anyway.
 - **Do not use floats as keys or identities.** `f64` is neither `Eq` nor `Hash`, and the reason is mathematical, not bureaucratic.
-- **Boolean parameters age badly.** `configure(true, false)` is unreadable at the call site. Enums with named variants (04.02) usually express the same choice better.
-- **Name your text unit in the API.** A function called `truncate(s, n)` is ambiguous; `truncate_bytes` and `truncate_chars` are not. Truncating at a non-boundary is rejected by the string APIs, which is a feature (03.07).
+- **Boolean parameters age badly.** `configure(true, false)` is unreadable at the call site. [Enums](../../../part-04-custom-data/ch-02-enums/04-02-01-enums-and-adts/lesson.mdx) with named variants usually express the same choice better.
+- **Name your text unit in the API.** A function called `truncate(s, n)` is ambiguous; `truncate_bytes` and `truncate_chars` are not. Truncating at a non-boundary is rejected by the string APIs, which is a feature.
 
 ## 9. Common misconceptions
 
@@ -565,7 +574,7 @@ A `char` is one Unicode scalar value stored in four bytes; inside a string it oc
 ## 10. Summary
 
 - `f32` and `f64` are IEEE-754 binary32 and binary64: a sign, an exponent and a base-two mantissa. Fractions whose denominator is not a power of two are rounded on sight.
-- Precision runs out at 2^24 for `f32` and 2^53 for `f64`; above that, consecutive integers are no longer representable.
+- Precision runs out at 2<sup>24</sup> for `f32` and 2<sup>53</sup> for `f64`; above that, consecutive integers are no longer representable.
 - Float arithmetic never panics: overflow gives infinity, undefined operations give `NaN`, and division by zero is defined.
 - `NaN` is unordered and propagates, which is why `f64` is `PartialOrd` but not `Ord`. Use `is_nan` to test and `total_cmp` to sort.
 - Compare computed floats with a tolerance that scales with magnitude, chosen from the domain; keep exact equality for exactly representable values.
