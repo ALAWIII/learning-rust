@@ -104,7 +104,7 @@ Two of these parse successfully into values that are still unusable. One of them
    }
    ```
 
-Notes: four different failures, one message, one code path. That is the design paying off. If you wanted distinct messages, you would need to keep the parse result rather than collapse it — which is Part 05.
+Notes: four different failures, one message, one code path. That is the design paying off. If you wanted distinct messages, you would need to keep the parse result rather than collapse it.
 
 :::
 
@@ -141,7 +141,7 @@ Answer for the lesson's `main`.
    let celsius = command.parse::<f64>().unwrap_or(f64::NAN);
    ```
 
-Notes: `trim` returns a borrowed view of the same string rather than a new allocation. References are Part 03; the habit to keep now is "trim once, use the trimmed value".
+Notes: `trim` returns a borrowed view of the same string rather than a new allocation. the habit to keep now is "trim once, use the trimmed value".
 
 :::
 
@@ -186,7 +186,8 @@ One is a buffering symptom, one only shows when a function is called directly, a
    }
    ```
 
-3. **A reading of `0.04` is reported as freezing.** `0.04 * 10.0` is about `0.4`, `round()` gives `0.0`, dividing by ten gives `0.0`, and `0.0 <= FREEZING_C` holds. The true reading is above freezing and below 15, so the correct label is `cold`. Fix by classifying the original value and rounding only inside `format!`:
+3. **A reading of `0.04` is reported as freezing.** `0.04 * 10.0` is about `0.4`, `round()` gives `0.0`, dividing by ten gives `0.0`, and `0.0 <= FREEZING_C` holds.
+The true reading is above freezing and below 15, so the correct label is `cold`. Fix by classifying the original value and rounding only inside `format!`:
 
    ```rust
    let label = classify(celsius);
@@ -244,11 +245,11 @@ Requirements:
    println!("{}", report(celsius));
    ```
 
-2. Behaviour: `add 200 30` gives `230`; `add 250 10` gives `overflow`, because 260 exceeds `u8::MAX`; `21.5` still gives the temperature report. `checked_add` returns `None` rather than panicking or wrapping, so the answer is the same in every build profile (02.02.01).
+2. Behaviour: `add 200 30` gives `230`; `add 250 10` gives `overflow`, because 260 exceeds `u8::MAX`; `21.5` still gives the temperature report. `checked_add` returns `None` rather than panicking or wrapping, so the answer is the same in every build profile.
 
-3. What it hides: `unwrap_or(0)` turns a missing or malformed argument into zero, so `add 250 oops` silently reports `250`. That is a worse policy than the temperature path, where unusable input is rejected rather than replaced. The fix is to keep the parse results and report a distinct message for each failure, which needs `Result` and `match` (Part 05, Part 04).
+3. What it hides: `unwrap_or(0)` turns a missing or malformed argument into zero, so `add 250 oops` silently reports `250`. That is a worse policy than the temperature path, where unusable input is rejected rather than replaced. The fix is to keep the parse results and report a distinct message for each failure, which needs `Result` and `match`.
 
-Notes: `continue` skips the rest of the body and starts the next iteration, which keeps the two commands from falling into each other (02.05.01). Resist widening to `u16` to "fix" the overflow — the overflow report is the feature.
+Notes: `continue` skips the rest of the body and starts the next iteration, which keeps the two commands from falling into each other. Resist widening to `u16` to "fix" the overflow — the overflow report is the feature.
 
 :::
 
@@ -322,7 +323,7 @@ loop {
 
 4. Hoisting is worth it when you are reading a very large number of lines and want to reuse the allocation. The lesson's version — a fresh `String` inside the loop — is safer because the empty state is guaranteed by construction rather than by remembering a call. Correctness first; measure before optimising.
 
-Notes: this is a classic Rust beginner bug, and it is not a memory-safety bug — the compiler cannot catch it because appending is exactly what `read_line` promises. Part 03 explains why the API takes `&mut String` at all.
+Notes: this is a classic Rust beginner bug, and it is not a memory-safety bug — the compiler cannot catch it because appending is exactly what `read_line` promises.
 
 :::
 
@@ -397,9 +398,9 @@ Accumulators live outside the loop. Update them only on the path where the readi
 
 2. Verification: `21.5`, `-3`, `100` accumulate to a count of 3 and a sum of 118.5; `stats` prints `3 readings, sum 118.5 °C, average 39.5 °C`. Entering `abc` prints `invalid reading` and leaves both accumulators untouched.
 
-3. Why the guard: with no readings the average would be `0.0 / 0.0`, which is `NaN`, and the output would read `NaN °C` — a number presented as a measurement. `no readings` is the honest answer (02.02.02).
+3. Why the guard: with no readings the average would be `0.0 / 0.0`, which is `NaN`, and the output would read `NaN °C` — a number presented as a measurement. `no readings` is the honest answer.
 
-4. Why `usize`: a count of things is a `usize`, matching every length API in the standard library. The division needs `count as f64` because Rust never mixes numeric types implicitly, and the cast is lossless for any realistic count (02.02.01).
+4. Why `usize`: a count of things is a `usize`, matching every length API in the standard library. The division needs `count as f64` because Rust never mixes numeric types implicitly, and the cast is lossless for any realistic count.
 
 Notes: the accumulators are `mut` because they genuinely change; the per-reading values stay immutable. The sum keeps full precision and only the printed form is rounded — the same boundary rule as `report`.
 
@@ -425,17 +426,17 @@ A script wants a single invocation with no prompt and a usable exit status. A pe
 
 :::details Solution
 
-1. Interface: support both. With arguments, convert once, print the result, and exit — no prompt, no banner, so the output can be piped. With no arguments, run the interactive loop. Prompts and the banner belong on stderr in argument mode so stdout carries only the result (02.06.01). Argument reading is Part 09.
+1. Interface: support both. With arguments, convert once, print the result, and exit — no prompt, no banner, so the output can be piped. With no arguments, run the interactive loop. Prompts and the banner belong on `stderr` in argument mode so `stdout` carries only the result.
 
-2. Error strategy: report distinct reasons. "not a number", "out of range", and "missing argument" are different user actions. Carry them in an error enum and return `Result` from the parsing function instead of collapsing to `NaN`; the temperature core keeps its `is_finite()` policy for values that arrive from elsewhere. `Result` is Part 05, enums are Part 04.
+2. Error strategy: report distinct reasons. "not a number", "out of range", and "missing argument" are different user actions. Carry them in an error enum and return `Result` from the parsing function instead of collapsing to `NaN`; the temperature core keeps its `is_finite()` policy for values that arrive from elsewhere.
 
-3. File layout: a `convert` module for the pure functions and constants, a `cli` module for argument handling, and `main` reduced to choosing a mode and reporting failures. Modules and visibility are Part 04.
+3. File layout: a `convert` module for the pure functions and constants, a `cli` module for argument handling, and `main` reduced to choosing a mode and reporting failures.
 
-4. Test plan: every row of the acceptance table becomes an `assert_eq!` on `report`, plus boundaries at exactly `0.0` and `15.0`, a value just above each, negative zero, both infinities, `NaN`, and unparseable text. Tests are Part 05; because the core is pure, none of them need a terminal.
+4. Test plan: every row of the acceptance table becomes an `assert_eq!` on `report`, plus boundaries at exactly `0.0` and `15.0`, a value just above each, negative zero, both infinities, `NaN`, and unparseable text. Because the core is pure, none of them need a terminal.
 
 5. Deliberately not added: a configuration file for the thresholds. Two named constants are reviewable and testable; a config file adds parsing, validation, error paths and a search order, none of which the current specification asks for. Revisit when a second user needs different thresholds.
 
-Notes: several plans are defensible. What is not defensible is adding features before deciding what the program owes its users on failure — that decision is what Part 05 exists to support.
+Notes: several plans are defensible. What is not defensible is adding features before deciding what the program owes its users on failure.
 
 :::
 

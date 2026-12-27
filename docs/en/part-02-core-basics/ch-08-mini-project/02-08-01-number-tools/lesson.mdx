@@ -11,7 +11,9 @@ format: Build and extend — you assemble one program, then grow it
 
 # Mini-project P1: Number Tools
 
-Every page in Part 2 gave you one piece: bindings, integers, floats, compounds, expressions, control flow, formatting, style. This page puts them together into a program that does something a person would actually use, and — more importantly — into a program whose decisions are all deliberate. Nothing here is new syntax. The work is choosing types, choosing policies, and keeping the parts separate.
+Every page in Part 2 gave you one piece: bindings, integers, floats, compounds, expressions, control flow, formatting, style.
+This page puts them together into a program that does something a person would actually use, and — more importantly — into a program whose decisions are all deliberate.
+Nothing here is new syntax. The work is choosing types, choosing policies, and keeping the parts separate.
 
 Learning objectives. After this page and its exercises you can:
 
@@ -24,7 +26,8 @@ Learning objectives. After this page and its exercises you can:
 
 :::note What you will build and run
 
-This page produces one program. Put the complete listing from §6 into `src/main.rs` of your own project and run it with `cargo run`. It reads from the terminal, so it waits for you: type a number and press Enter, type `q` and press Enter to quit. The exercises then extend that same program.
+This page produces one program. Put the complete listing from §6 into `src/main.rs` of your own project and run it with `cargo run`.
+It reads from the terminal, so it waits for you: type a number and press Enter, type `q` and press Enter to quit. The exercises then extend that same program.
 
 :::
 
@@ -32,7 +35,9 @@ This page produces one program. Put the complete listing from §6 into `src/main
 
 The specification, deliberately small:
 
-> Read a Celsius temperature from the user. Print it with one decimal, its Fahrenheit equivalent with one decimal, and a classification: `freezing` at or below 0, `cold` below 15, `mild` otherwise. Anything that is not a usable number reports `invalid reading`. Repeat until the user quits or input ends.
+> Read a Celsius temperature from the user.
+Print it with one decimal, its Fahrenheit equivalent with one decimal, and a classification: `freezing` at or below 0, `cold` below 15, `mild` otherwise.
+Anything that is not a usable number reports `invalid reading`. Repeat until the user quits or input ends.
 
 Acceptance, stated before any code:
 
@@ -53,14 +58,14 @@ Writing the acceptance table first is the whole discipline of Part 2 in one move
 
 | Decision | Choice | Why |
 | --- | --- | --- |
-| Reading type | `f64` | fractional measurement; the default float (02.02.02) |
-| Thresholds | `const FREEZING_C`, `const COLD_BELOW_C` | named rules, not magic numbers in branches (02.01.01) |
+| Reading type | `f64` | fractional measurement; the default [float](../../../part-02-core-basics/ch-02-scalars/02-02-02-floats-bool-char/lesson.mdx) |
+| Thresholds | `const FREEZING_C`, `const COLD_BELOW_C` | named rules, not magic numbers in branches |
 | Classification type | `&'static str` | fixed labels owned by the program, no allocation |
-| Invalid values | rejected by `is_finite()` before any comparison | every comparison with `NaN` is false (02.02.02) |
+| Invalid values | rejected by `is_finite()` before any comparison | every comparison with [`NaN`](../../../part-02-core-basics/ch-02-scalars/02-02-02-floats-bool-char/lesson.mdx) is false |
 | Unparseable text | becomes `NaN`, then hits the same policy | one rejection path instead of two |
-| Display precision | `{:.1}` at the output boundary only | presentation must not change stored values (02.06.01) |
+| Display precision | `{:.1}` at the output boundary only | presentation must not change stored values |
 | Return shapes | pure functions return values; only the shell prints | testable core, replaceable shell |
-| Repetition | `loop` with `break` | exit lives inside the body (02.05.01) |
+| Repetition | `loop` with `break` | exit lives inside the body |
 
 Two of these deserve emphasis.
 
@@ -118,14 +123,14 @@ fn main() {
 invalid reading
 ```
 
-That `main` is a temporary harness, not the finished program. It exists so you can check the core before any input code is written — the habit from 02.07.01, applied.
+That `main` is a temporary harness, not the finished program. It exists so you can check the core before any input code is written.
 
 Details worth noticing:
 
-- Every function carries `#[must_use]`. Calling one and discarding the result does nothing at all, so the compiler should say so (02.04.01).
-- `classify` uses guard clauses and a tail expression: reject, reject, reject, then the normal answer (02.04.01).
+- Every function carries `#[must_use]`. Calling one and discarding the result does nothing at all, so the compiler should say so.
+- `classify` uses guard clauses and a tail expression: reject, reject, reject, then the normal answer.
 - `classify` checks `is_finite()` even though `report` already did. It is a public-shaped function that can be called on its own; it must not depend on its caller having validated. A guard that only works because of who calls it today is a bug waiting for a second caller.
-- `report` returns an owned `String` because it builds text. `classify` returns `&'static str` because its labels are literals compiled into the program. Those are different ownership situations, and Part 03 explains them properly.
+- `report` returns an owned `String` because it builds text. `classify` returns `&'static str` because its labels are literals compiled into the program. Those are different [ownership](../../../part-03-ownership/ch-02-ownership/03-02-01-ownership-rules/lesson.mdx) situations.
 
 ## 4. Checking the core by hand
 
@@ -153,7 +158,7 @@ invalid reading
 invalid reading
 ```
 
-Seven cases, seven lines, compared by eye against §1. This is a manual test plan. In Part 05 you will write these as `assert_eq!` statements that the machine checks for you, and the structure of the program will not have to change — that is the payoff for keeping the core pure.
+Seven cases, seven lines, compared by eye against §1. This is a manual test plan.
 
 :::tip Test the boundaries, not just the middle
 
@@ -165,7 +170,7 @@ Seven cases, seven lines, compared by eye against §1. This is a manual test pla
 
 Now the part that talks to a person. Four problems have to be solved, and none of them are about temperature.
 
-**The prompt must appear before you wait.** `print!` writes without a newline, and stdout is line-buffered, so the prompt can sit in the buffer while the program blocks on input. Flush it (02.06.01).
+**The prompt must appear before you wait.** `print!` writes without a newline, and stdout is line-buffered, so the prompt can sit in the buffer while the program blocks on input. Flush it.
 
 **The line arrives with its newline.** `read_line` appends what the user typed, including the line ending. `trim()` removes leading and trailing whitespace, which also handles Windows-style `\r\n`.
 
@@ -201,9 +206,10 @@ fn main() {
 
 Three shapes here are borrowed from later, and it is worth being explicit about what they cost:
 
-- `io::stdin().read_line(&mut line)` hands the standard input a mutable reference to a string it will write into. References and `&mut` are Part 03; for now read it as "fill this string".
-- `.unwrap()` on the flush and `.unwrap_or(0)` on the read are `Result` methods (Part 05). `unwrap` would panic on an I/O failure; `unwrap_or(0)` turns a failure into the same zero-byte case as EOF, which exits cleanly. That is a deliberate policy choice, not a shortcut: this program cannot do anything useful if the terminal is broken.
-- `.parse::<f64>()` names the type to parse into. The `::<>` syntax is 07.01. `unwrap_or(f64::NAN)` is the single rejection path from §2: bad text becomes `NaN`, and the core already knows what to do with `NaN`.
+- `io::stdin().read_line(&mut line)` hands the standard input a [mutable reference](../../../part-03-ownership/ch-05-borrowing/03-05-01-references-borrowing/lesson.mdx) to a string it will write into.
+- `.unwrap()` on the flush and `.unwrap_or(0)` on the read are [`Result`](../../../part-04-custom-data/ch-03-option-result/04-03-01-option-and-result/lesson.mdx) methods. `unwrap` would panic on an I/O failure; `unwrap_or(0)` turns a failure into the same zero-byte case as EOF, which exits cleanly.
+That is a deliberate policy choice, not a shortcut: this program cannot do anything useful if the terminal is broken.
+- `.parse::<f64>()` names the type to parse into. `unwrap_or(f64::NAN)` is the single rejection path from §2: bad text becomes `NaN`, and the core already knows what to do with `NaN`.
 
 :::important Parse failure is not the only invalid input
 
@@ -300,7 +306,7 @@ Two behaviours to verify explicitly, because they are the ones beginners miss:
 1. Type nothing and press Enter. You get `invalid reading`, not a crash and not a hang.
 2. Send end of file instead of `q` — Ctrl-D on Unix-like systems, Ctrl-Z then Enter on Windows. The program prints a newline and exits rather than looping forever.
 
-Then run the Part 2 toolchain over it: `cargo fmt`, then `cargo clippy`. The listing is already formatted and lint-clean in shape; if Clippy flags something in your transcription, read the lint before changing the code (02.07.01).
+Then run the toolchain over it: `cargo fmt`, then `cargo clippy`. The listing is already formatted and lint-clean in shape; if Clippy flags something in your transcription, read the [lint](../../../part-02-core-basics/ch-07-style/02-07-01-style-and-tools/lesson.mdx) before changing the code.
 
 ## 8. What this program cannot do yet
 
@@ -308,17 +314,19 @@ Being precise about the limits is part of the deliverable. Each gap maps to a la
 
 | Limit | What it would take | Where |
 | --- | --- | --- |
-| Bad input gets one generic message | a real error type carrying the reason | Part 05 |
-| No command-line arguments, only stdin | `std::env::args` and argument parsing | Part 09 |
-| Checks are manual and by eye | `assert_eq!` tests and doc tests | Part 05 |
-| Everything in one file | modules and visibility | Part 04 |
-| One tool only | more commands, then a dispatch table | exercises, then Part 06 |
-| `unwrap` on flush can panic | propagating `Result` from `main` | Part 05 |
-| No saved history | collections and file I/O | Part 06, Part 09 |
+| Bad input gets one generic message | a real error type carrying the reason | [Part 05](../../../part-05-errors-testing/ch-01-philosophy/05-01-01-panic-vs-result/lesson.mdx) |
+| No command-line arguments, only stdin | `std::env::args` and argument parsing | [Part 09](../../../part-09-professional-rust-practice/ch-01-api-design/09-01-01-api-design/lesson.mdx) |
+| Checks are manual and by eye | `assert_eq!` tests and doc tests | [Part 05](../../../part-05-errors-testing/ch-04-unit-tests/05-04-01-unit-testing/lesson.mdx) |
+| Everything in one file | modules and visibility | [Part 05](../../../part-05-errors-testing/ch-06-modules/05-06-01-modules-and-visibility/lesson.mdx) |
+| One tool only | more commands, then a dispatch table | exercises |
+| `unwrap` on flush can panic | propagating `Result` from `main` | [Part 05](../../../part-05-errors-testing/ch-02-question-mark-operator/05-02-01-the-question-mark-operator/lesson.mdx) |
+| No saved history | collections and file I/O | [Part 09](../../../part-09-professional-rust-practice/ch-03-tracing/09-03-01-logging-and-tracing/lesson.mdx) |
 
 :::warning A swallowed error is a design decision, not a free win
 
-`unwrap_or(f64::NAN)` is right for this program because every unusable input deserves the same answer. It would be wrong in an importer, where the user needs to know *which* line failed and why. Collapsing errors is a choice you make per program, and Part 05 gives you the tools to make the other choice.
+`unwrap_or(f64::NAN)` is right for this program because every unusable input deserves the same answer.
+It would be wrong in an importer, where the user needs to know *which* line failed and why.
+Collapsing errors is a choice you make per program.
 
 :::
 
