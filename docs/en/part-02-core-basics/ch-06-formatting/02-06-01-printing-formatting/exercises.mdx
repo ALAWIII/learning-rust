@@ -47,7 +47,8 @@ Two questions per row: where does it go, and do you get a value back or an effec
 5. `writeln!` with `use std::fmt::Write;` — writes into an existing string.
 6. `panic!` — same format machinery, diverging type `!`.
 
-Notes: all six share one format-string grammar. Learning the specification once pays off in every one of them, including in error messages in Part 05.
+Notes: all six share one format-string grammar. Learning the specification once pays off in every one of them,
+including in error messages.
 
 :::
 
@@ -85,18 +86,6 @@ fn main() {
    ```
 
 2. Reasoning: `Display` on a string prints the text; `Debug` adds quotes. `Display` on `1.0` prints `1`, while `Debug` prints `1.0` to make the type visible. Arrays and tuples have no `Display` implementation at all, so `{:?}` is the only option.
-
-   ```rust
-   fn main() {
-       let text = "hi";
-       let whole = 1.0;
-       let values = [1, 2];
-       println!("{text}|{text:?}");
-       println!("{whole}|{whole:?}");
-       println!("{values:?}");
-       println!("{:?}", (1, "x"));
-   }
-   ```
 
 Notes: replacing `{values:?}` with `{values}` is a compile error, E0277, because `[i32; 2]` does not implement `Display`. That is a design decision in the standard library, not an omission.
 
@@ -137,16 +126,6 @@ Explicit indices can repeat. Captured identifiers come from scope. Doubled brace
 
 2. Reasoning: `{0}` is reused for the first and third slots. The implicit `{}` pair takes 10 and 20 in order. Named arguments are matched by name, not position. In the last line `{n}` captures the binding, the bare `{}` takes the single positional argument `8`, and `{{escaped}}` prints literal braces.
 
-   ```rust
-   fn main() {
-       println!("{0}-{1}-{0}", "a", "b");
-       println!("{} {}", 10, 20);
-       println!("{name}={value}", name = "x", value = 3);
-       let n = 7;
-       println!("{n} {} {{escaped}}", 8);
-   }
-   ```
-
 Notes: captured identifiers and positional arguments coexist happily; the implicit ones are numbered among themselves, ignoring named and captured slots.
 
 :::
@@ -184,20 +163,12 @@ fn main() {
    0.333 1.2345e4
    ```
 
-2. Reasoning: 255 is `ff` in hex, `377` in octal, `11111111` in binary; `{:#X}` uses the uppercase prefix `0X` and uppercase digits. `{:+}` forces a sign on positive values. `{:08}` puts the sign first and fills the digits with zeros to width 8; `{:0>8}` pads the whole rendering, sign included, so the zeros end up in front of the minus.
+2. Reasoning: 255 is `ff` in hex, `377` in octal, `11111111` in binary; `{:#X}` uses the uppercase prefix `0X` and uppercase digits.
+`{:+}` forces a sign on positive values. `{:08}` puts the sign first and fills the digits with zeros to width 8; `{:0>8}` pads the whole rendering, sign included,
+so the zeros end up in front of the minus.
 
-   ```rust
-   fn main() {
-       let n = 255;
-       println!("{n:x} {n:#X} {n:b} {n:o}");
-       println!("{:+} {:+}", 5, -5);
-       println!("[{:08}]", -42);
-       println!("[{:0>8}]", -42);
-       println!("{:.3} {:e}", 1.0 / 3.0, 12345.0);
-   }
-   ```
-
-Notes: `{:.3}` rounds to three decimals; `{:e}` is scientific notation with a lowercase `e` and no leading zeros in the exponent. Use the `0` flag for numbers and reserve fill characters for decoration.
+Notes: `{:.3}` rounds to three decimals; `{:e}` is scientific notation with a lowercase `e` and no leading zeros in the exponent.
+Use the `0` flag for numbers and reserve fill characters for decoration.
 
 :::
 
@@ -370,9 +341,11 @@ An empty string formatted with a fill character, left alignment and a runtime wi
 
 3. How the bar works: `{:*<width$}` formats the empty string with fill `*`, left alignment, and a width taken from the named argument `width`. Padding an empty value to width *n* produces exactly *n* fill characters. No allocation, no loop.
 
-4. Why `usize`: a width supplied at runtime must be `usize`, because it is a count. An `i32` literal would be rejected; annotating the first element fixes the inference for the whole array (02.02.01).
+4. Why `usize`: a width supplied at runtime must be `usize`, because it is a count. An `i32` literal would be rejected;
+annotating the first element fixes the inference for the whole array.
 
-Notes: `count.to_string().len()` style tricks and `"*".repeat(count)` also work, but `repeat` allocates a `String` per row (06.02). The formatting approach is the cheapest and keeps the layout in one place.
+Notes: `count.to_string().len()` style tricks and `"*".repeat(count)` also work, but `repeat` allocates a [`String`](../../../part-06-collections-strings-iterators-closures/ch-02-strings/06-02-01-strings-in-depth/lesson.mdx) per row.
+The formatting approach is the cheapest and keeps the layout in one place.
 
 :::
 
@@ -400,7 +373,9 @@ Separate the three decisions: channel, precision, and buffering. They are indepe
 
 :::details Solution
 
-1. A model policy: results go to stdout so they can be piped; warnings go to stderr so they stay visible when stdout is redirected; the report shows one decimal because the instrument's resolution is 0.1 °C, while stored values keep full precision and are never rounded before comparison; any prompt printed without a newline is flushed before the program blocks on input.
+1. A model policy: results go to stdout so they can be piped; warnings go to stderr so they stay visible when stdout is redirected;
+the report shows one decimal because the instrument's resolution is 0.1 °C, while stored values keep full precision and are never rounded before comparison;
+any prompt printed without a newline is flushed before the program blocks on input.
 
 2. Implementation:
 
@@ -431,9 +406,11 @@ Separate the three decisions: channel, precision, and buffering. They are indepe
    warning: invalid reading skipped
    ```
 
-3. Every comparison with `NaN` is false, so `reading < 0.0` and `reading >= 0.0` are both false and an invalid reading would fall through whichever branch you wrote (02.02.02). `is_finite()` tests the value's class directly and also catches infinities.
+3. Every comparison with `NaN` is false, so `reading < 0.0` and `reading >= 0.0` are both false and an invalid reading would fall through whichever branch you wrote.
+`is_finite()` tests the value's class directly and also catches infinities.
 
-4. Critique: the `format!` is unnecessary — `println!("{reading:.1} °C")` prints the same text without allocating a `String` per row. Keeping it makes the allocation visible for the exercise, but production code should print directly. For a million lines, lock stdout once and use `writeln!` on the handle, ideally through a buffered writer, rather than paying a lock and a flush check per `println!` (09.05).
+4. Critique: the `format!` is unnecessary — `println!("{reading:.1} °C")` prints the same text without allocating a `String` per row. Keeping it makes the allocation visible for the exercise, but production code should print directly.
+For a million lines, lock stdout once and use `writeln!` on the handle, ideally through a buffered writer, rather than paying a lock and a flush check per `println!`.
 
 Notes: several policies are defensible; what is not defensible is leaving the choices implicit. If a warning ever ends up on stdout, a downstream program will try to parse it as data — that is the failure this policy exists to prevent.
 

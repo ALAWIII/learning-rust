@@ -22,15 +22,10 @@ Learning objectives. After this page and its exercises you can:
 5. Supply width and precision at runtime.
 6. Predict what buffering does to your output, and when to flush.
 
-:::note What you will run
-
-Every snippet is a complete program; put it in your own project and run it with `cargo run`. Several use shapes from later: `String` and `format!` allocation (Part 03, 06.02), `#[derive(Debug)]` on a struct (04.01, 07.04), `unwrap` on a `Result` (Part 05), and the `std::fmt::Write` trait (Part 07). Formatting is the topic; those shapes are the scaffolding.
-
-:::
-
 ## 1. Why printing is a macro
 
-The `!` is not decoration. `println!` is a macro invocation, and macros expand into code at compile time (Part 12). For formatting, that has three concrete consequences.
+The `!` is not decoration. `println!` is a macro invocation, and [macros](../../../part-12-macros-and-metaprogramming/ch-01-macro-rules/12-01-01-macro-rules-basics/lesson.mdx)
+expand into code at compile time. For formatting, that has three concrete consequences.
 
 **The format string is checked while compiling.** The compiler parses it, counts the placeholders, matches them against the arguments, and checks that each argument's type supports the requested formatting. A typo is a compile error, not a runtime surprise.
 
@@ -46,7 +41,7 @@ Trimmed:
 error: argument never used
 ```
 
-**The argument count is flexible.** Rust functions have fixed arity (02.04.01). A macro can accept any number of arguments, which is why `println!` can take one, three, or ten.
+**The argument count is flexible.** Rust functions have fixed arity. A macro can accept any number of arguments, which is why `println!` can take one, three, or ten.
 
 **The format string must be a literal.** Because it is parsed at compile time, it cannot be a value computed at runtime:
 
@@ -76,7 +71,7 @@ Write `println!("{message}")` instead. If you genuinely need a runtime-chosen fo
 | `writeln!` | a writer you supply | yes | `Result` |
 | `panic!` | stops the thread | — | `!` |
 
-They all share the same format-string machinery. Learn the specification once and it works everywhere, including in `panic!` messages and in the error types of Part 05.
+They all share the same format-string machinery. Learn the specification once and it works everywhere, including in `panic!` messages and in the [error types](docs/en/part-05-errors-testing/ch-03-error-types/05-03-01-custom-error-types/lesson.mdx).
 
 ```rust
 fn main() {
@@ -94,15 +89,18 @@ abc
 done
 ```
 
-`println!()` with no arguments prints just a newline. All the printing macros evaluate to `()`, which is why they appear as statements (02.04.01).
+`println!()` with no arguments prints just a newline. All the printing macros evaluate to `()`, which is why they appear as statements.
 
 :::important Diagnostics belong on stderr
 
-Program output goes to stdout; warnings, progress and errors go to stderr. That separation lets a user pipe your data into another program while still seeing your diagnostics on the terminal. `eprintln!` is not a lesser `println!` — it is the correct channel for anything that is not the program's result.
+Program output goes to stdout; warnings, progress and errors go to stderr. That separation lets a user pipe your data into another program while still seeing your diagnostics on the terminal.
+`eprintln!` is not a lesser `println!` — it is the correct channel for anything that is not the program's result.
 
 :::
 
-`dbg!` also writes to stderr, but it prints the expression, its value, and the source location, and gives the value back so you can wrap an expression without changing it. It is a debugging tool, covered in 05.08, not a printing style.
+`dbg!` also writes to stderr, but it prints the expression, its value, and the source location,
+and gives the value back so you can wrap an expression without changing it.
+It is a [debugging](../../../part-05-errors-testing/ch-08-debugging/05-08-01-debugging/lesson.mdx) tool, not a printing style.
 
 ## 3. Display and Debug
 
@@ -171,7 +169,7 @@ fn main() {
 ]
 ```
 
-Your own types get `Debug` by deriving it. Structs are 04.01 and traits are Part 07; the shape is worth seeing now:
+Your own types get `Debug` by deriving it. the shape is worth seeing now:
 
 ```rust
 #[derive(Debug)]
@@ -190,11 +188,12 @@ fn main() {
 Reading { value: 21.5, unit: 'C' }
 ```
 
-`Display` is never derived — you write it, because only you know how the value should read to a user (07.04).
+`Display` is never derived — you write it, because only you know how the value should read to a user.
 
 :::tip Debug is not a serialization format
 
-`{:?}` output is for humans reading logs and test failures. It is not stable across versions and not meant to be parsed. When you need a machine-readable form, that is serialization (09.04), not `Debug`.
+`{:?}` output is for humans reading logs and test failures. It is not stable across versions and not meant to be parsed.
+When you need a machine-readable form, that is [serialization](../../../part-09-professional-rust-practice/ch-04-serde/09-04-01-serialization/lesson.mdx), not `Debug`.
 
 :::
 
@@ -310,11 +309,13 @@ fn main() {
 3.333333333333333E-1
 ```
 
-`e` and `E` are scientific notation. Note that the default `{}` prints the shortest decimal that round-trips (02.02.02), which is why it looks long; `.2` is a presentation decision, not a change to the stored value.
+`e` and `E` are scientific notation. Note that the default `{}` prints the shortest decimal that round-trips, which is why it looks long;
+`.2` is a presentation decision, not a change to the stored value.
 
 :::warning Round for display, not for comparison
 
-Formatting to two decimals does not change the value. Compare with a tolerance chosen from the domain (02.02.02), and format only at the moment you show the number. Rounding early and then comparing hides bugs.
+Formatting to two decimals does not change the value. Compare with a tolerance chosen from the domain,
+and format only at the moment you show the number. Rounding early and then comparing hides bugs.
 
 :::
 
@@ -357,7 +358,9 @@ fn main() {
 [     hello]
 ```
 
-The same `.5` means "five decimal places" on a float and "at most five characters" on a string. Truncation counts characters, not bytes, so it will not split a multi-byte character (02.02.02) — but it can still cut a grapheme cluster in half, because `char` is not what a reader calls a character.
+The same `.5` means "five decimal places" on a float and "at most five characters" on a string.
+Truncation counts characters, not bytes, so it will not split a multi-byte character —
+but it can still cut a grapheme cluster in half, because `char` is not what a reader calls a character.
 
 Width and precision compose: truncate first, then pad to the minimum width.
 
@@ -390,7 +393,7 @@ Four forms:
 3. `{:1$}` — argument 1 supplies the width for argument 0.
 4. `{:.*}` — the next argument supplies the precision, and the one after it is the value.
 
-The supplied value must be `usize`. An `i32` counter will not do; convert or declare it as `usize` (02.02.01).
+The supplied value must be `usize`. An `i32` counter will not do; convert or declare it as `usize`.
 
 A useful consequence: you can build a bar of any length without a loop, by formatting an empty string with a fill character and a runtime width. Exercise 7 uses exactly that.
 
@@ -413,7 +416,8 @@ Oslo: 21.5 °C
 14
 ```
 
-The length is 14 bytes, not 13 characters, because `°` takes two bytes in UTF-8 (02.02.02). `format!` allocates; that is the cost of handing you an owned string.
+The length is 14 bytes, not 13 characters, because `°` takes two bytes in UTF-8.
+`format!` allocates; that is the cost of handing you an owned string.
 
 To append into an existing string, use `writeln!` with the formatting trait in scope:
 
@@ -435,9 +439,11 @@ row 2
 row 3
 ```
 
-`writeln!` returns a `Result` because writing can fail in general; writing into a `String` cannot, which is why `unwrap` is safe here (Part 05 discusses when that reasoning is legitimate). The `use std::fmt::Write;` line brings the trait's methods into scope — traits are Part 07.
+`writeln!` returns a `Result` because writing can fail in general; writing into a `String` cannot, which is why `unwrap` is safe here.
+The `use std::fmt::Write;` line brings the [trait's](../../../part-07-generics-and-traits/ch-02-traits/07-02-01-defining-traits/lesson.mdx) methods into scope.
 
-There is also `format_args!`, which prepares the arguments without allocating. You will meet it when writing macros and logging adapters; ordinary code uses `format!` or prints directly.
+There is also `format_args!`, which prepares the arguments without allocating. You will meet it when writing macros and logging adapters;
+ordinary code uses `format!` or prints directly.
 
 ## 10. Streams, buffering, and cost
 
@@ -463,18 +469,22 @@ fn main() {
 no newline yet ...and now a newline
 ```
 
-You will need this in the mini-project at 02.08, where a prompt must be visible before the program reads a line.
+You will need this in the [mini-project](../../../part-02-core-basics/ch-08-mini-project/02-08-01-number-tools/lesson.mdx),
+where a prompt must be visible before the program reads a line.
 
-For bulk output, lock stdout once and write to the handle, rather than calling `println!` per line; buffered writers are 09.05. And do not build a `String` with `format!` only to print it immediately — print directly and skip the allocation.
+For [bulk output](../../../part-09-professional-rust-practice/ch-05-io/09-05-01-files-and-io/lesson.mdx),
+lock stdout once and write to the handle, rather than calling `println!` per line.
+And do not build a `String` with `format!` only to print it immediately — print directly and skip the allocation.
 
 ## 11. Engineering notes
 
 - **Decide the audience first.** User-facing result: `Display`, stdout. Developer-facing detail: `Debug`, stderr or a log.
 - **Keep presentation out of the model.** Store full-precision values; format at the boundary. A `.1` in a report must not become a `.1` in the data.
-- **Prefer captured identifiers.** `println!("{total}")` reads better than `println!("{}", total)`, and Clippy suggests it (02.07).
+- **Prefer captured identifiers.** `println!("{total}")` reads better than `println!("{}", total)`, and Clippy suggests it.
 - **Use `Debug` for test failures.** `assert_eq!` prints its operands with `Debug`, which is why deriving it on your types is near-universal.
 - **Never parse `Debug` output.** It is not a format you control; it changes with the type and the standard library.
-- **Printing is not logging.** Levels, spans, subscribers and structured fields are 09.03. A `println!` left in production code is a debugging artifact.
+- **Printing is not logging.** Levels, spans, subscribers and structured fields are [logging and tracing](../../../part-09-professional-rust-practice/ch-03-tracing/09-03-01-logging-and-tracing/lesson.mdx).
+A `println!` left in production code is a debugging artifact.
 - **Align columns with width, not with spaces.** Hand-counted spaces break the moment a value gets longer.
 
 ## 12. Common misconceptions
@@ -493,7 +503,8 @@ It is a macro. That is why the format string is checked at compile time, why the
 
 :::warning `{:?}` is just a more detailed {}
 
-They call different traits with different purposes. `Debug` adds quotes to strings and structure to compounds; `Display` is the presentation you design for users. For integers they coincide, which is why the difference is easy to miss until a string appears.
+They call different traits with different purposes. `Debug` adds quotes to strings and structure to compounds;
+`Display` is the presentation you design for users. For integers they coincide, which is why the difference is easy to miss until a string appears.
 
 :::
 
