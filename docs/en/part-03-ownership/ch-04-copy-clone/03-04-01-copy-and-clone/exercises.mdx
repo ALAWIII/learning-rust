@@ -19,12 +19,6 @@ Put runnable snippets in your own project and run with `cargo run`. Expected out
 
 :::
 
-:::note Syntax you have not learned yet
-
-`Reading` is the struct shape from 02.06.01; `Sample` is the `String`-field struct from this page's lesson (full struct treatment 04.01). Shared and mutable references appear only as classification items; they are covered in 03.05.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Copy or not (comprehension)
@@ -58,8 +52,8 @@ For each type, say whether it is `Copy` and give the one-line reason.
 8. No — owns a heap buffer.
 9. No — one non-`Copy` part disqualifies the whole.
 10. No — the element type is not `Copy`.
-11. Yes — copying a shared reference gives two read-only views (03.05).
-12. No — exclusive access cannot be duplicated (03.05).
+11. Yes — copying a shared reference gives two read-only views.
+12. No — exclusive access cannot be duplicated.
 
 Why it matters: the answer is structural. Check the parts, and the whole follows.
 
@@ -130,7 +124,7 @@ The element type decides the array's behavior. `i32` copies; `String` moves.
 2. Yes. `[String; 2]` is not `Copy`, so `let b = a;` moved the whole array; `a` is unusable.
 3. Two buffers, both owned through `b`. The move transferred ownership of the array — and with it the elements' buffers — without duplicating anything.
 
-Why it matters: this is the 02.03.01 promise discharged: `Copy` is why array assignment duplicated the numbers, and its absence is why the `String` array moves.
+Why it matters: `Copy` is why array assignment duplicated the numbers, and its absence is why the `String` array moves.
 
 :::
 
@@ -219,7 +213,7 @@ Snippet 1 fails on a field's type. Snippet 2 fails on a missing companion trait.
 
 1. `Copy` requires every field to be `Copy`; `String` is not. The compiler refuses the derive, naming the `String` field. Fix: `#[derive(Debug, Clone)]` and use `.clone()` explicitly.
 2. `Copy` requires `Clone`. All fields are `Copy`, but the derive lists only `Copy`; the compiler reports that `Reading` does not implement `Clone`. Fix: `#[derive(Debug, Copy, Clone)]`.
-3. A repeat expression duplicates one evaluated value and requires the element type to be `Copy`; `String` is not. Fix: write the elements out — `[String::new(), String::new(), String::new()]` — or build a `Vec` (06.01). A const-block form also exists (12.04).
+3. A repeat expression duplicates one evaluated value and requires the element type to be `Copy`; `String` is not. Fix: write the elements out — `[String::new(), String::new(), String::new()]` — or build a [`Vec`](../../../part-06-collections-strings-iterators-closures/ch-01-vec/06-01-01-vec/lesson.mdx).
 
 Why it matters: each refusal protects the same invariant — no silent duplication of owned resources.
 
@@ -227,7 +221,7 @@ Why it matters: each refusal protects the same invariant — no silent duplicati
 
 ## Exercise 6 ★★★ — The moved reading (debugging)
 
-This program is refused. `Reading` has only the derive from 02.06.01.
+This program is refused.
 
 ```rust
 #[derive(Debug)]
@@ -250,7 +244,7 @@ fn main() {
 1. Why is the final `println!` refused?
 2. Give the fix that makes `Reading` cheap to duplicate, and the resulting output.
 3. Give a fix that keeps `Reading` non-`Copy` and still lets the caller print afterwards.
-4. Which fix will become idiomatic after 03.05, and why?
+4. Which fix will become [idiomatic](../../../part-03-ownership/ch-05-borrowing/03-05-01-references-borrowing/lesson.mdx), and why?
 
 :::details Solution
 
@@ -263,7 +257,7 @@ Reading { value: 21.5, is_valid: true }
 ```
 
 3. Return ownership (`fn store(r: Reading) -> Reading`) and rebind, or clone explicitly at the call: `store(r.clone());` with `Clone` derived.
-4. Borrowing: `fn store(r: &Reading)` reads without taking ownership — no duplication at all. References are 03.05.
+4. Borrowing: `fn store(r: &Reading)` reads without taking ownership — no duplication at all.
 
 Why it matters: for small plain-data types, `Copy` removes the ceremony entirely; for owning types, borrowing is usually better than cloning.
 
@@ -291,7 +285,7 @@ fn main() {
 
 :::details Hint
 
-Formatting macros borrow their arguments (03.03). Ask whether the intermediate `String` is needed at all.
+Formatting macros borrow their arguments. Ask whether the intermediate `String` is needed at all.
 
 :::
 
@@ -340,8 +334,8 @@ For each type, decide: derive `Copy, Clone`, derive `Clone` only, or neither —
 
 Then answer:
 
-4. Why can none of these be `Copy` if it implements a custom destructor (08.03)?
-5. Steelman the position "just derive `Clone` on everything and clone whenever the compiler complains". What does it cost, and what does borrowing (03.05) offer instead?
+4. Why can none of these be `Copy` if it implements a custom destructor?
+5. Steelman the position "just derive `Clone` on everything and clone whenever the compiler complains". What does it cost, and what does borrowing offer instead?
 
 :::details Hint
 
@@ -355,7 +349,7 @@ A model answer — other defences are valid:
 
 1. `Copy, Clone`. Plain scalar fields, small, passed frequently; bitwise duplication is trivial and removes all move ceremony.
 2. `Clone` only. The `String` field disqualifies `Copy` regardless of preference; explicit clones make the occasional allocation visible.
-3. Neither is the interesting option: the type is technically `Copy`-able, but each copy moves 80 KB. Derive `Clone` if independent copies are genuinely needed; otherwise pass by reference (03.05) so analysis functions read without duplicating. `Copy` on a large type is a footgun, not a feature.
+3. Neither is the interesting option: the type is technically `Copy`-able, but each copy moves 80 KB. Derive `Clone` if independent copies are genuinely needed; otherwise pass by reference so analysis functions read without duplicating. `Copy` on a large type is a footgun, not a feature.
 4. A custom destructor encodes unique cleanup responsibility; free duplication would run it per copy. The compiler forbids `Copy` on any type implementing `Drop`.
 5. The steelman: it compiles quickly and never fights the borrow checker. The cost: hidden allocations wherever a clone was sprinkled to silence an error, degraded performance in hot paths, and a design that never asks who should own the data. Borrowing offers access without duplication — no allocation, no copy, and the ownership story stays clear. Cloning to silence the compiler is a design smell, not a fix.
 
