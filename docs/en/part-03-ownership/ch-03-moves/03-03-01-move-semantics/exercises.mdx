@@ -19,12 +19,6 @@ Put runnable snippets in your own project and run with `cargo run`. Expected out
 
 :::
 
-:::note Syntax you have not learned yet
-
-One exercise recalls the `Reading` struct shape from 02.06.01 (full treatment 04.01). `Option` and `Some` appear only to reason about why `unwrap` consumes; they are covered in 04.03. `clone` is mentioned as a forward reference to 03.04, not used in runnable code.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Move, copy, or borrow (comprehension)
@@ -229,9 +223,9 @@ Snippet 1 is a use-after-move. Snippet 2 uses a partially moved whole. Snippet 3
 
 :::details Solution
 
-1. One owner at a time: `s` moved into `t`. The compiler reports a use of moved value (E0382), pointing at the move and the later use. Fixes: print `t`; or return ownership from wherever it went; or borrow (`let t = &s;` — 03.05).
-2. A partially moved compound cannot be used as a whole. The compiler reports use of a partially moved value. Fixes: use the remaining field (`t.1`); or avoid moving `t.0`; or clone the field if two owners are genuinely needed (03.04).
-3. Arrays cannot be partially moved by index; initialization is tracked per field, not per element. The compiler refuses to move out of the array element. Fixes: consume the whole array by value (`for s in arr`); or borrow the element (`&arr[0]` — 03.05); or use `Vec`/slices/`mem::take` later (06.01, 03.07, 08.03).
+1. One owner at a time: `s` moved into `t`. The compiler reports a use of moved value (E0382), pointing at the move and the later use. Fixes: print `t`; or return ownership from wherever it went; or borrow (`let t = &s;`).
+2. A partially moved compound cannot be used as a whole. The compiler reports use of a partially moved value. Fixes: use the remaining field (`t.1`); or avoid moving `t.0`; or clone the field if two owners are genuinely needed.
+3. Arrays cannot be partially moved by index; initialization is tracked per field, not per element. The compiler refuses to move out of the array element. Fixes: consume the whole array by value (`for s in arr`); or borrow the element (`&arr[0]`).
 
 Why it matters: all three are compile-time refusals of would-be runtime bugs — use-after-free, incomplete values, and untracked holes.
 
@@ -256,7 +250,7 @@ fn main() {
 1. Why is the final `println!` refused?
 2. Fix it by returning ownership from `shout`.
 3. Show the tuple round-trip if `shout` also needs to report the length.
-4. Name the idiomatic fix arriving in 03.05.
+4. Name the idiomatic fix.
 
 :::details Hint
 
@@ -292,7 +286,7 @@ fn shout(s: String) -> (String, usize) {
 }
 ```
 
-4. Borrow instead: `fn shout(s: &String)` or, idiomatically, `fn shout(s: &str)`, so the caller keeps ownership. References are 03.05; `&str` is 03.07.
+4. Borrow instead: `fn shout(s: &String)` or, idiomatically, `fn shout(s: &str)`, so the caller keeps ownership.
 
 Why it matters: a by-value parameter consumes unless it returns the value. The round-trip works but is ceremony; borrowing removes it.
 
@@ -392,7 +386,7 @@ Partial moves work through nested tuple fields. The numeric fields are `Copy` an
 
 2. `records` as a whole is not usable — both `String` fields were moved out. `records.0.1` and `records.1.1` are usable: they are `Copy` fields that were never moved.
 3. Two `String` drops: `a` and `b` each drop inside `consume_len`, at its scope end.
-4. No. An array of tuples cannot be partially moved by index; initialization is tracked per field, not per element. You would consume the array by value or use later tools (06.01, 08.03).
+4. No. An array of tuples cannot be partially moved by index; initialization is tracked per field, not per element. You would consume the array by value or use later tools.
 
 Why it matters: partial moves let you extract owned pieces from nested compounds while leaving `Copy` data in place — no cloning, no runtime tracking.
 
@@ -400,9 +394,9 @@ Why it matters: partial moves let you extract owned pieces from nested compounds
 
 ## Exercise 10 ★★★★ — Consuming receivers and API choice (integrated, open-ended)
 
-1. Explain why `Option::unwrap` takes `self` rather than `&self`, using the move rules. (`Option` is covered in 04.03; consider `Option<String>`.)
+1. Explain why [`Option::unwrap`](../../../part-04-custom-data/ch-03-option-result/04-03-01-option-and-result/lesson.mdx) takes `self` rather than `&self`, using the move rules.
 2. A caller writes `let maybe = Some(String::from("report"));` and wants the `String` but also wants to call `maybe.is_none()` afterwards. Explain why that is impossible with `unwrap`, and give two redesigns.
-3. For `fn process(data: String) -> usize` where the caller needs `data` afterwards, list three strategies and their trade-offs. Which becomes idiomatic after 03.05?
+3. For `fn process(data: String) -> usize` where the caller needs `data` afterwards, list three strategies and their trade-offs. Which becomes idiomatic?
 
 :::details Hint
 
@@ -414,9 +408,9 @@ Moving the interior out of a value invalidates the whole. Think about what each 
 
 A model answer — other defensible choices exist:
 
-1. `unwrap` returns the inner value by ownership, so it must move the `String` out of the option. A value whose interior has been moved out cannot remain usable; taking `self` by value is the only signature that can transfer that ownership. A `&self` receiver could read the interior but not give it away. (For `Copy` contents the option itself is `Copy`, so nothing is invalidated — 03.04.)
-2. After `unwrap`, `maybe` is moved, so `is_none()` is refused. Redesigns: clone the contents before consuming, producing an independent buffer (03.04); or borrow the contents instead of extracting them, keeping the option intact (03.05, and `Option`'s borrowing methods in 04.03); or restructure so the option is consumed once and not reused.
-3. Three strategies: return ownership alongside the result (a tuple round-trip — works, but ceremony); clone the data so the caller keeps its own buffer (explicit cost, two allocations); borrow the data with a reference so the caller keeps ownership and the function only reads (no allocation, no round-trip). Borrowing becomes idiomatic after 03.05.
+1. `unwrap` returns the inner value by ownership, so it must move the `String` out of the option. A value whose interior has been moved out cannot remain usable; taking `self` by value is the only signature that can transfer that ownership. A `&self` receiver could read the interior but not give it away. (For `Copy` contents the option itself is `Copy`, so nothing is invalidated.)
+2. After `unwrap`, `maybe` is moved, so `is_none()` is refused. Redesigns: clone the contents before consuming, producing an independent buffer; or borrow the contents instead of extracting them, keeping the option intact; or restructure so the option is consumed once and not reused.
+3. Three strategies: return ownership alongside the result (a tuple round-trip — works, but ceremony); clone the data so the caller keeps its own buffer (explicit cost, two allocations); borrow the data with a reference so the caller keeps ownership and the function only reads (no allocation, no round-trip).
 
 Why it matters: the receiver and parameter types are an ownership contract. Choosing them is API design, and the move rules tell you exactly what each choice costs the caller.
 

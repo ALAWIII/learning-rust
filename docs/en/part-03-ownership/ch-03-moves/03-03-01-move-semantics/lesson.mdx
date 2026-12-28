@@ -11,9 +11,9 @@ format: Rules and traces — annotated code, usability tables, and ownership rou
 
 # Move Semantics
 
-03.02 gave you the three rules. This page is the verb that keeps rule 2 — one owner at a time — true when a value changes hands. A **move** transfers responsibility for a value without duplicating the resource it owns. You will see every place a move happens, what the compiler tracks afterwards, and what remains usable.
-
-The running examples stay the same: `String` for a value that owns a heap buffer, integers for values that do not, tuples for compounds you can take apart, and the `Reading` struct you first met in 02.06.01.
+This page is the verb that keeps rule 2 — one owner at a time — true when a value changes hands.
+A **move** transfers responsibility for a value without duplicating the resource it owns.
+You will see every place a move happens, what the compiler tracks afterwards, and what remains usable.
 
 **Learning objectives.** After this page and its exercises you can:
 
@@ -24,15 +24,10 @@ The running examples stay the same: `String` for a value that owns a heap buffer
 5. Explain why a consuming receiver written `self`, like `Option::unwrap`, invalidates its value.
 6. Separate the compile-time usability rule from runtime byte copies and from implementation details.
 
-:::note What you will run
-
-Snippets use Part 2 syntax plus the ownership and move rules from 03.02 and this page. Put them in your own project and run with `cargo run`. One snippet recalls the `Reading` struct shape from 02.06.01; full struct treatment is 04.01. `Option` appears only to read why `unwrap` consumes its value; it is covered in 04.03. Diagnostics shown are trimmed and paraphrased, and flagged as such.
-
-:::
-
 ## 1. Why moves exist
 
-Rule 2 says there is only one owner at a time. That rule needs a transfer operation: a way to hand responsibility from one binding to another. The naive transfer — copy the value — fails for a type that owns a resource. 03.02 showed why for `String`: copying the stack-side pointer, length and capacity would leave two bindings pointing at one heap buffer, and both would free it at scope end. That is a double free.
+Rule 2 says there is only one owner at a time. That rule needs a transfer operation: a way to hand responsibility from one binding to another.
+The naive transfer — copy the value — fails for a type that owns a resource. For `String`: copying the stack-side pointer, length and capacity would leave two bindings pointing at one heap buffer, and both would free it at scope end. That is a double free.
 
 Rust's answer is to copy the *representation* and invalidate the *source*. The new binding becomes the sole owner; the old binding stops being usable. This is a move. It is ownership transfer, not data duplication: the heap buffer is never copied by a move, no matter how large it is.
 
@@ -63,7 +58,7 @@ Keep three layers apart:
 
 The cost of moving a `String` is independent of its buffer length: a fixed, small number of machine words — on a typical 64-bit target, 24 bytes — whether the buffer holds five bytes or five megabytes. That figure is an implementation detail, not a guarantee; the guarantee is that the heap is not duplicated.
 
-Types that own nothing heap-allocated — integers, `bool`, `char`, and compounds of them — do not move on assignment; they copy, and both bindings stay usable. The full `Copy`/`Clone` rules are 03.04. For now: owning types move, plain scalars copy.
+Types that own nothing heap-allocated — integers, `bool`, `char`, and compounds of them — do not move on assignment; they copy, and both bindings stay usable.
 
 ## 3. Where moves happen
 
@@ -97,7 +92,7 @@ b = a;              // drops "old", then moves a into b
 println!("{b}");    // new
 ```
 
-The old value of `b` is dropped at the assignment (03.02), and `a` is invalidated by the move. One buffer survives.
+The old value of `b` is dropped at the assignment, and `a` is invalidated by the move. One buffer survives.
 
 ### 3.2 Calls and returns
 
@@ -126,7 +121,7 @@ println!("{s}");
 println!("{s}");   // still usable
 ```
 
-The formatting macros borrow their arguments; they do not take ownership. That is why you can print a `String` repeatedly. A call moves its argument only when the parameter is by value — read the receiver and the parameter types (01.04.01).
+The formatting macros borrow their arguments; they do not take ownership. That is why you can print a `String` repeatedly. A call moves its argument only when the parameter is by value — read the receiver and the parameter types.
 
 ### 3.4 By-value loops
 
@@ -138,7 +133,8 @@ for w in words {     // each String moves out into w
 // words is consumed; its elements were moved
 ```
 
-Iterating an owned array by value moves each element out when the element type is non-`Copy`. The borrowing forms — `for w in &words` and `&mut words` — keep the array usable and are covered in 03.05 and 03.07.
+Iterating an owned array by value moves each element out when the element type is non-`Copy`.
+The borrowing forms — `for w in &words` and `&mut words`.
 
 ## 4. Partial moves
 
@@ -161,7 +157,8 @@ println!("{}", t.1);  // ok: the i32 field was not moved
 
 Two consequences worth knowing:
 
-1. **Drop is per field.** When `t`'s scope ends, only the fields still initialized are dropped. The moved `String` drops once, through `s`; the `i32` needs no cleanup. The compiler tracks initialization per field, statically — there is no runtime bookkeeping.
+1. **Drop is per field.** When `t`'s scope ends, only the fields still initialized are dropped. The moved `String` drops once, through `s`;
+the `i32` needs no cleanup. The compiler tracks initialization per field, statically — there is no runtime bookkeeping.
 2. **You can repair a partial move.** Reassigning the moved-out field restores the whole, if the binding is `mut`:
 
 ```rust
@@ -173,7 +170,7 @@ println!("{:?}", t);          // ok: t is whole again
 
 ### 4.1 Struct fields follow the same rule
 
-The `Reading` shape from 02.06.01 — full struct treatment in 04.01:
+The [struct](../../../part-04-custom-data/ch-01-structs/04-01-01-structs-and-methods/lesson.mdx) `Reading` shape from Part 2:
 
 ```rust
 #[derive(Debug)]
@@ -193,15 +190,17 @@ fn main() {
 }
 ```
 
-Two different things happen here. Reading a `Copy` field copies it and leaves the struct intact. Assigning the whole struct moves it, because `Reading` does not implement `Copy` — deriving it is 03.04. A struct with a non-`Copy` field, such as a `String`, partial-moves exactly like the tuple above; you will build one in 03.04.
+Two different things happen here. Reading a `Copy` field copies it and leaves the struct intact.
+Assigning the whole struct moves it, because `Reading` does not implement `Copy`. A struct with a non-`Copy` field, such as a `String`, partial-moves exactly like the tuple above.
 
 ### 4.2 Limits on moving out
 
 You can move out only of a value you own, and only along paths the compiler tracks per field:
 
-1. **Arrays cannot be partially moved by index.** `let s = arr[0];` for a non-`Copy` array is refused: the compiler tracks initialization per field, not per element, and an index is not a field. Consume the whole array by value, or use the tools that come later — `Vec` (06.01), slices (03.07), and `mem::take`/`replace` (08.03).
-2. **You cannot move out of a borrow.** A reference gives access, not ownership; taking a value out through one would leave the owner incomplete. Borrowing is 03.05.
-3. **A type with a custom destructor cannot be partially moved.** If a type implements `Drop` (08.03), its destructor expects the whole value, so fields cannot be moved out individually.
+1. **Arrays cannot be partially moved by index.** `let s = arr[0];` for a non-`Copy` array is refused: the compiler tracks initialization per field, not per element, and an index is not a field.
+Consume the whole array by value, or use the tools that come later.
+2. **You cannot move out of a borrow.** A reference gives access, not ownership; taking a value out through one would leave the owner incomplete.
+3. **A type with a custom destructor cannot be partially moved.** If a type implements [`Drop`](../../../part-08-smart-pointers-and-resource-management/ch-03-drop/08-03-01-drop-and-raii/lesson.mdx), its destructor expects the whole value, so fields cannot be moved out individually.
 
 ## 5. Ownership round-trips and consuming receivers
 
@@ -223,14 +222,14 @@ fn main() {
 }
 ```
 
-This works, but threading ownership in and out of every call is ceremony. 03.05 introduces references precisely so a function can use a value without taking ownership.
+This works, but threading ownership in and out of every call is ceremony.
 
 ### 5.2 Why `unwrap` consumes
 
-01.04.01 read the signature `pub fn unwrap(self) -> T` and noted that `self` means the method takes ownership. Now you can say why. `Option` and its `Some`/`None` variants are covered in 04.03; Part 02 already met them through checked arithmetic.
+Signature `pub fn unwrap(self) -> T` and noted that `self` means the method takes ownership.
 
 ```rust
-let maybe = Some(String::from("report")); // Option<String>, covered in 04.03
+let maybe = Some(String::from("report")); // Option<String>
 let s = maybe.unwrap();                   // moves the String out
 println!("{s}");
 // maybe.is_none();                       // refused: maybe was moved
@@ -238,13 +237,13 @@ println!("{s}");
 
 `unwrap` extracts the inner value *by ownership*. To hand you the `String`, it must move the `String` out of the option — and a value whose interior has been moved out cannot remain usable. Taking `self` by value is the only signature that can do this. A `&self` receiver could read the interior but could not give you ownership of it.
 
-One nuance for 03.04: when the contents are `Copy`, the option itself is `Copy`, so `unwrap` copies and nothing is invalidated. The consumption matters for non-`Copy` contents like `String`.
+One nuance: when the contents are `Copy`, the option itself is `Copy`, so `unwrap` copies and nothing is invalidated. The consumption matters for non-`Copy` contents like `String`.
 
 ## 6. Engineering notes
 
-1. **Moves are cheap; clones are not.** Moving a `String` copies a few words; duplicating its buffer copies every byte. When you can transfer responsibility, move. When you genuinely need two independent buffers, clone — explicitly, with the cost visible (03.04).
+1. **Moves are cheap; clones are not.** Moving a `String` copies a few words; duplicating its buffer copies every byte. When you can transfer responsibility, move. When you genuinely need two independent buffers, clone — explicitly, with the cost visible.
 2. **Partial moves extract without copying the rest.** Taking one `String` field out of a tuple or struct avoids cloning the other fields. Reach for it when you need one owned piece and the rest is disposable.
-3. **API design is ownership design.** Take ownership when the function will store or consume the value; return ownership to give it back; borrow when the function only reads or temporarily mutates. The borrow option, arriving in 03.05, is what makes most APIs ergonomic.
+3. **API design is ownership design.** Take ownership when the function will store or consume the value; return ownership to give it back; borrow when the function only reads or temporarily mutates. The `borrow` option is what makes most APIs ergonomic.
 4. **No runtime bookkeeping.** The compiler tracks initialization per field at compile time. Your binary carries no "is this moved" flags; the rules cost nothing at runtime.
 
 ## 7. Common misconceptions
@@ -336,7 +335,7 @@ Not by index. The compiler tracks initialization per field, not per array elemen
 
 1. Arrays cannot be partially moved by index.
 2. The compiler tracks initialization per field, not per element; an index is not a field.
-3. Consume the whole array by value, or use `Vec`, slices, or `mem::take` (06.01, 03.07, 08.03).
+3. Consume the whole array by value, or use [`Vec`](../../../part-06-collections-strings-iterators-closures/ch-01-vec/06-01-01-vec/lesson.mdx), [slices](../../../part-03-ownership/ch-07-slices/03-07-01-slices/lesson.mdx), or [`mem::take`](../../../part-08-smart-pointers-and-resource-management/ch-03-drop/08-03-01-drop-and-raii/lesson.mdx).
 
 :::
 
