@@ -19,12 +19,6 @@ Put runnable snippets in your own project and run with `cargo run`. Expected out
 
 :::
 
-:::note Syntax you have not learned yet
-
-`Sample` is the `String`-field struct from 03.04 (full treatment 04.01). `trim` returns a borrowed view (03.07). `swap` is a slice method reached through an array, as in 02.03.01; the slice API is 03.07 and 06.06. `split_at_mut` is named only as a forward reference.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Match the diagnostic (comprehension)
@@ -46,7 +40,7 @@ For each diagnostic headline, name the rule violated and the first fix you would
 2. Two mutable loans on one place. First fix: use one mutable loan and reuse it, or take shared loans if only reading.
 3. Assignment would drop a value a live loan reads. First fix: end the read before assigning.
 4. Ownership would transfer while a loan is live. First fix: finish reading, then move.
-5. The source is no longer the owner (03.03). First fix: use the destination binding, or borrow instead of moving.
+5. The source is no longer the owner. First fix: use the destination binding, or borrow instead of moving.
 6. The view would outlive its temporary owner. First fix: give the owner a name with `let`.
 
 Why it matters: the headline identifies the pattern; the pattern identifies the cheapest fix.
@@ -196,7 +190,7 @@ hello
 hello!
 ```
 
-3. Clone the snapshot: `let snapshot = s.clone();` before mutating, then print `snapshot`. Cost: one allocation plus a copy of the bytes (03.04). Correct only if you genuinely need the old text.
+3. Clone the snapshot: `let snapshot = s.clone();` before mutating, then print `snapshot`. Cost: one allocation plus a copy of the bytes. Correct only if you genuinely need the old text.
 4. Drop `r` and print `s` where `r` was printed — but note that changes *what* is printed if the mutation happens first. Right when the reference was never needed, only a read.
 
 Why it matters: three fixes, three different costs and semantics. The cheapest one is a line move.
@@ -295,7 +289,7 @@ println!("{t}");
 
 :::details Hint
 
-Assignment drops the old value (03.02). A move transfers the responsibility to drop it (03.03). Both are fatal to a live reader.
+Assignment drops the old value. A move transfers the responsibility to drop it. Both are fatal to a live reader.
 
 :::
 
@@ -474,7 +468,7 @@ fn main() {
 
 2. The checker treats `values[i]` as one place regardless of index, so it sees two mutable loans on the same place (E0499). It cannot prove the indices differ — a completeness limit, not a real bug.
 3. `swap` takes a single `&mut` loan on the array and two `usize` arguments. One loan, no conflict; the positions are ordinary data.
-4. `split_at_mut` — the slice API, 03.07 and 06.06.
+4. `split_at_mut` — the slice API.
 5.
 
 ```rust
@@ -544,8 +538,8 @@ A model answer — other defensible redesigns exist:
 1. Line 1: a shared loan is live across a mutable access (E0502). Line 2: ownership moves while a shared loan is live (E0505). Line 3: two mutable loans on one place (E0499).
 2. Fixes and trade-offs:
    1. Move `println!("{view}")` above the mutation — free, but the printed text is the pre-mutation value. Or clone a snapshot — costs an allocation, gives independence.
-   2. Finish reading before the move — free, requires reordering. Or keep `buf` and borrow it later instead of moving — free, changes who owns the buffer afterwards (03.10).
-   3. Use indices and assign directly — free, no loans held. Or `split_at_mut` for two disjoint mutable views (03.07) — free, but needs the slice API.
+   2. Finish reading before the move — free, requires reordering. Or keep `buf` and borrow it later instead of moving — free, changes who owns the buffer afterwards.
+   3. Use indices and assign directly — free, no loans held.
 3.
 
 ```rust
@@ -572,7 +566,7 @@ data!
 ```
 
 4. Conflict 3. Distinct array indices are genuinely disjoint, so the program is safe; the checker cannot prove it because it does not track individual elements. Conflicts 1 and 2 are real use-after-free hazards.
-5. Interior mutability (`Cell`, `RefCell` — 08.05) does permit mutation through shared references, and for a `Copy` type like `i32` a `Cell` would work. But it is the wrong tool here: it adds a wrapper and, for `RefCell`, moves the check to runtime with a possible panic, all to avoid writing `a[0] += 1`. Reach for it when the *design* requires shared mutation, not to route around a proof limitation.
+5. Interior mutability (`Cell`, `RefCell`) does permit mutation through shared references, and for a `Copy` type like `i32` a `Cell` would work. But it is the wrong tool here: it adds a wrapper and, for `RefCell`, moves the check to runtime with a possible panic, all to avoid writing `a[0] += 1`. Reach for it when the *design* requires shared mutation, not to route around a proof limitation.
 
 Why it matters: the checker's refusals are not all the same kind. Distinguishing a real hazard from a completeness limit tells you whether to reorder, redesign, or use a different tool.
 
