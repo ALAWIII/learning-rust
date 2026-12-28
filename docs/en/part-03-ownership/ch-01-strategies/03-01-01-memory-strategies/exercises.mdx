@@ -19,11 +19,6 @@ The C fragments are read-only — never compile or run them; undefined behaviour
 
 :::
 
-:::note Syntax you have not learned yet
-
-Previews use `&`, `Vec` and collection methods. Those are covered in 03.05 and 06.01. Here you practice recognizing what a refusal prevents, not writing the code.
-
-:::
 
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
@@ -207,9 +202,9 @@ Ask what each snippet would be in C: a stale pointer after a transfer, a write d
 
 :::details Solution
 
-1. The use-after-free family. `s` was moved into `t`; using `s` afterwards would access a value whose ownership has transferred. One owner per value; moves invalidate the source. Explained in 03.03.
-2. The aliasing family behind iterator invalidation. `r` is a shared borrow still live at the `println!`; `push_str` needs mutable access. Shared XOR mutable refuses the overlap. Explained in 03.05, with the analysis refined in 03.06.
-3. Iterator invalidation itself. `first` is a view into `v`'s buffer; `push` may relocate it and needs exclusive access while `first` is live. Same rule as 2, applied to growth. Explained in 03.05; `Vec` in 06.01.
+1. The use-after-free family. `s` was moved into `t`; using `s` afterwards would access a value whose ownership has transferred. One owner per value; moves invalidate the source.
+2. The aliasing family behind iterator invalidation. `r` is a shared borrow still live at the `println!`; `push_str` needs mutable access. Shared XOR mutable refuses the overlap. With the analysis refined in 03.06.
+3. Iterator invalidation itself. `first` is a view into `v`'s buffer; `push` may relocate it and needs exclusive access while `first` is live. Same rule as 2, applied to growth.
 
 Notes: all three refusals happen at compile time. In C, each fragment would compile and misbehave at runtime — that difference is the entire proposal of Part 3.
 
@@ -257,7 +252,8 @@ if (!read_file(path, buf)) {
 }
 ```
 
-4. With one owner per allocation, cleanup is tied to the owner's scope, not to hand-placed calls on each path. Every exit — success, failure, early return — leaves the scope, and the value is dropped exactly once. The bug class disappears because there is no path on which a human must remember to free. Rust's rules and drop placement are 03.02.
+4. With one owner per allocation, cleanup is tied to the owner's scope, not to hand-placed calls on each path. Every exit — success, failure, early return — leaves the scope, and the value is dropped exactly once.
+The bug class disappears because there is no path on which a human must remember to free.
 
 Why it matters: error paths are where manual management fails most often, because they are the paths tests exercise least.
 
@@ -285,7 +281,8 @@ A model answer — other defences are valid:
 
 1. Ownership (or disciplined manual management). Reasons: cleanup timing is deterministic, and there are no collector pauses to blow the 5 ms budget. Cost: compile-time design effort; some patterns need restructuring. A tracing GC is the wrong tool here regardless of its average throughput — the budget is about the worst case, not the average.
 2. Garbage collection, for example Python. Reasons: no lifetime design at all, and the fastest path from question to answer. Cost: runtime overhead and non-deterministic cleanup — both irrelevant for a throwaway script.
-3. Genuine trade-off. A tracing GC reclaims cycles automatically — the strongest case for GC in this entire exercise. Rust's `Rc` cycles leak by design (08.04); the Rust answer is a design change: `Weak` for back-references, or an arena with indices (08.07). Cost of the Rust choice: you must design the ownership graph up front. Cost of the GC choice: pauses and overhead for the whole service, forever.
+3. Genuine trade-off. A tracing GC reclaims cycles automatically — the strongest case for GC in this entire exercise. Rust's `Rc` cycles leak by design; the Rust answer is a design change: `Weak` for back-references, or an [arena](../../../part-08-smart-pointers-and-resource-management/ch-07-data-structures/08-07-01-linked-lists-done-right/lesson.mdx) with indices. Cost of the Rust choice: you must design the ownership graph up front.
+Cost of the GC choice: pauses and overhead for the whole service, forever.
 
 Why it matters: strategy choice is requirements engineering. "Which is best" is unanswerable; "which failure can this system not tolerate" is answerable.
 
@@ -312,7 +309,6 @@ int *make_window(int n) {
 1. Identify both bugs and the exact inputs that trigger each.
 2. Classify each: undefined behaviour, or safe-but-wasteful? Justify with the forbidden-access test.
 3. Explain why the two bugs belong to different categories even though both are "memory bugs".
-4. Sketch, in prose, how an ownership-based redesign removes both — name the Part 03 pages whose rules do the work. What would the function return instead of a raw pointer?
 
 :::details Hint
 
@@ -325,7 +321,6 @@ Walk the three return statements separately. For each, ask: who owns the allocat
 1. Bug 1: `n` from 1 to 4 returns `local`, a stack array — a dangling pointer the moment the function returns. Bug 2: `n` above 1024 returns `NULL` without freeing `tmp` — the allocation leaks on every such call.
 2. Bug 1 is undefined behaviour *when the caller accesses the result*: the access targets a dead stack frame. Bug 2 is safe-but-wasteful: the memory stays allocated and unreachable; no forbidden access ever occurs.
 3. The categories differ because safety is about accesses, not efficiency. The dangling return enables a forbidden access; the leak enables none. One is a security-grade bug, the other a resource bug — both real, only one unsound.
-4. Redesign: one owner per allocation; the returned value is an owned, growable buffer whose cleanup is tied to its owner's scope, so every exit path drops exactly once and no stack memory ever escapes. Moves (03.03) transfer ownership to the caller; drop at scope end (03.02) reclaims `tmp` on the rejecting path automatically. The rejection itself would be reported as a value — absence or failure, `Option`/`Result` in 04.03 and Part 05 — instead of an in-band `NULL`. No raw pointer crosses the boundary at all.
 
 Why it matters: this is the whole chapter in one function — a lifetime bug and a resource bug, side by side, with the guarantee boundary running exactly between them.
 
