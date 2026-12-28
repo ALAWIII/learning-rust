@@ -181,7 +181,7 @@ fn main() {
 1. After `let a`: `a` owns it. During `consume`: the parameter `s` owns it (ownership moved in). After the call: nobody — `s` was dropped when `consume` returned; `a` is moved-from.
 2. One allocation (`String::from`), one drop.
 3. The drop happens at the end of `consume`'s scope, when the parameter `s` goes out of scope. `consume` returns only the `usize`, not the `String`.
-4. The compiler refuses: `a` was moved into `consume`, so reading it afterwards is a use-after-move (E0382). To keep `a` usable you would borrow instead — 03.05.
+4. The compiler refuses: `a` was moved into `consume`, so reading it afterwards is a use-after-move (E0382). To keep `a` usable you would borrow instead.
 
 Why it matters: a by-value parameter takes ownership and drops it unless it returns the value. This is the trace behind every "why can't I use this after the call" error.
 
@@ -223,7 +223,7 @@ Snippet 1 is about ownership transfer. Snippet 2 is about whether the binding is
 
 :::details Solution
 
-1. Rule 2: one owner at a time. `let t = s` moves ownership; `s` is no longer usable. The compiler reports a borrow of moved value (E0382), pointing at the move and at the later use. Fixes: print `t` only; or clone if two independent buffers are genuinely needed (`let t = s.clone();` — 03.04); or borrow (`let t = &s;` — 03.05).
+1. Rule 2: one owner at a time. `let t = s` moves ownership; `s` is no longer usable. The compiler reports a borrow of moved value (E0382), pointing at the move and at the later use. Fixes: print `t` only; or clone if two independent buffers are genuinely needed (`let t = s.clone();`); or borrow (`let t = &s;`).
 2. Definite initialization: the compiler must prove `s` is assigned on every path before use. The `if` without `else` leaves a path where `s` is uninitialized, so it reports use of a possibly-uninitialized binding (E0381). Fixes: initialize at declaration (`let s = String::new();`), or add an `else` branch that assigns, or restructure so the use is inside the initialized path.
 
 Why it matters: these are the two most common ownership-adjacent refusals you will meet, and both are compile-time — never a runtime surprise.
@@ -424,7 +424,8 @@ A model answer — other defensible choices exist:
 1. Option A: before the call the caller owns nothing relevant; during the call the function owns the buffer it creates; after, the caller owns the returned `String`. If the caller writes `build_report();` as a statement, the returned temporary drops at the end of that statement. Option B: the caller owns `buf` before; it moves into the parameter (the caller's binding becomes unusable); the callee owns it during; ownership returns to the caller. If the return is ignored, the returned value drops at the end of the statement, and the original binding was already moved.
 2. Option A is simpler for this caller: each call yields a fresh owned `String`. To free the first before building the second, reassign a `mut` binding (`report = build_report();`), which drops the old value immediately. Option B adds a move in and out without benefit when the caller has no buffer to reuse.
 3. Shadowing does not free the first report at the shadow point. Both `String` values stay alive until the enclosing scope ends; the first drops then, after the second (reverse declaration order). To free immediately, use reassignment or an inner block — not shadowing.
-4. Neither guarantees freedom from leaks in all designs (a reference-count cycle can leak — 08.04), nor that destructors run on forced termination (`process::exit`, abort). Neither says anything about capacity growth during building.
+4. Neither guarantees freedom from leaks in all designs, nor that destructors run on forced termination (`process::exit`, abort).
+Neither says anything about capacity growth during building.
 
 Why it matters: ownership design is deciding who is responsible at each instant and where responsibility ends. The rules make the answer checkable; shadowing is not a cleanup mechanism.
 

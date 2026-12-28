@@ -11,7 +11,7 @@ format: Rules and traces — annotated code, a layout diagram, and drop timeline
 
 # Ownership Rules
 
-03.01.01 ended with a map: every memory bug class, and the Rust mechanism that removes it. This page starts filling in the first column. Ownership is the foundation — three rules, stated precisely, that make use-after-free and double free unrepresentable in safe code. Everything else in Part 3 is a consequence or a refinement of these rules.
+the previous lesson ended with a map: every memory bug class, and the Rust mechanism that removes it. This page starts filling in the first column. Ownership is the foundation — three rules, stated precisely, that make use-after-free and double free unrepresentable in safe code. Everything else in Part 3 is a consequence or a refinement of these rules.
 
 The running example is `String`, because it is the simplest type you already know that owns something worth freeing: a heap buffer. Integers will serve as the contrast — values with nothing to clean up.
 
@@ -24,17 +24,14 @@ The running example is `String`, because it is the simplest type you already kno
 5. Trace ownership across a function call and a return.
 6. Distinguish the language's drop guarantee from the library's allocation behaviour and from implementation details.
 
-:::note What you will run
-
-Every snippet uses Part 2 syntax plus the ownership rules introduced here. Put them in your own project and run with `cargo run`. Expected output is given where it matters. One diagnostic is shown trimmed and paraphrased — it is flagged as such, and the rule it reports is stated in prose.
-
-:::
-
 ## 1. Why this page exists
 
-Manual memory management fails in exactly three ways, as 03.01.01 showed: free too early, free twice, or never free. All three are failures of *bookkeeping* — keeping track of who is responsible for an allocation and whether they have already acted. The discipline does not scale across a team and a decade, and the ~70% security-bug figures are the receipt.
+Manual memory management fails in exactly three ways: free too early, free twice, or never free. All three are failures of *bookkeeping* — keeping track of who is responsible for an allocation and whether they have already acted. The discipline does not scale across a team and a decade, and the ~70% security-bug figures are the receipt.
 
-Ownership replaces that bookkeeping with a compile-time check. The insight is small: if every allocation has exactly one responsible party, and that party's responsibility ends at a syntactically visible point, then "who frees this, and when" has a machine-checkable answer. No runtime collector, no reference counts, no pauses. The rules are the whole mechanism; the rest of Part 3 is what happens when you want to share access without transferring responsibility.
+Ownership replaces that bookkeeping with a compile-time check.
+The insight is small: if every allocation has exactly one responsible party, and that party's responsibility ends at a syntactically visible point, then "who frees this, and when" has a machine-checkable answer.
+No runtime collector, no reference counts, no pauses.
+The rules are the whole mechanism; the rest of Part 3 is what happens when you want to share access without transferring responsibility.
 
 ## 2. The three rules
 
@@ -48,17 +45,24 @@ Ownership replaces that bookkeeping with a compile-time check. The insight is sm
 
 Three words need precision before the rules do any work.
 
-**Value.** The data itself — the `String` with its buffer, the integer, the array. Not the name. A value can exist without a name (a temporary), and a name can be rebound to a different value.
+**Value.** The data itself — the `String` with its buffer, the integer, the array. Not the name.
+A value can exist without a name (a temporary), and a name can be rebound to a different value.
 
-**Owner.** The binding currently responsible for the value. In this page the owner is always a `let` binding or a function parameter. Values can also be owned by struct fields and collection elements; those are covered in 04.01 and 06.01, and the rules apply to them identically.
+**Owner.** The binding currently responsible for the value. In this page the owner is always a `let` binding or a function parameter.
+Values can also be owned by [struct](../../../part-04-custom-data/ch-01-structs/04-01-01-structs-and-methods/lesson.mdx) fields and collection elements, and the rules apply to them identically.
 
-**Drop.** Running the value's destructor — the cleanup code for its type. For `String`, drop frees the heap buffer. For `i32`, there is nothing to free, so drop is a no-op. The compiler inserts the drop call; you never write it. The full destructor machinery, including how to write your own, is 08.03.
+**Drop.** Running the value's destructor — the cleanup code for its type.
+For `String`, drop frees the heap buffer.
+For `i32`, there is nothing to free, so drop is a no-op. The compiler inserts the drop call; you never write it.
 
-Rule 2 is the one that prevents double free. If ownership transfers, the source binding stops being the owner — it becomes unusable, and the compiler will not let you read or drop through it again. Rule 3 is the one that prevents leaks-by-forgetting: cleanup is tied to a syntactic point, not to a programmer's memory.
+Rule 2 is the one that prevents double free.
+If ownership transfers, the source binding stops being the owner — it becomes unusable, and the compiler will not let you read or drop through it again.
+Rule 3 is the one that prevents leaks-by-forgetting: cleanup is tied to a syntactic point, not to a programmer's memory.
 
 ## 3. Scope and drop
 
-A **scope** is the region from a binding's declaration to the end of its enclosing block (02.01.01). Drop happens when control leaves that region — not necessarily at the end of the function.
+A **scope** is the region from a binding's declaration to the end of its enclosing block.
+Drop happens when control leaves that region — not necessarily at the end of the function.
 
 ### 3.1 Blocks are scopes
 
@@ -110,7 +114,9 @@ let s = String::from("second"); // "first" is NOT dropped here
 println!("{s}");
 ```
 
-A second `let` with the same name creates a *new binding*. The first binding is hidden, not ended — its value is still initialized and still associated with the enclosing block. Both values drop at scope end, in reverse declaration order: `second` first, then `first`. This discharges the promise from 02.01.01: shadowing hides a name; it does not free the old value.
+A second `let` with the same name creates a *new binding*. The first binding is hidden, not ended — its value is still initialized and still associated with the enclosing block.
+Both values drop at scope end, in reverse declaration order: `second` first, then `first`.
+This discharges the promise that shadowing hides a name; it does not free the old value.
 
 :::warning Shadowing is not a cleanup tool
 
@@ -120,7 +126,8 @@ If you need the old value freed before the scope ends, use reassignment on a `mu
 
 ### 3.5 Every exit path
 
-Drop is inserted at *every* point where control leaves a scope: normal fall-through, an early `return`, a `break` or `continue` that exits the block, and unwinding after a panic. You do not write cleanup on the error path; the scope handles it. This is why the C error-path bug from 03.01.01's exercises cannot occur in safe Rust.
+Drop is inserted at *every* point where control leaves a scope: normal fall-through, an early `return`, a `break` or `continue` that exits the block, and unwinding after a panic. You do not write cleanup on the error path; the scope handles it.
+This is why the C error-path bug cannot occur in safe Rust.
 
 There are limits, and they are worth stating honestly: `std::process::exit` and `std::process::abort` terminate without running destructors, and a panic configured to abort does the same. Drop is guaranteed for normal scope exit and unwinding, not for every conceivable termination.
 
@@ -141,7 +148,7 @@ flowchart LR
     space h e l l o space"]
 ```
 
-The diagram is conceptual. The default representation does not guarantee field order (02.03.01); the pointer-length-capacity triple is the documented model, not a layout promise.
+The diagram is conceptual. The default representation does not guarantee field order; the pointer-length-capacity triple is the documented model, not a layout promise.
 
 Three facts to keep separate:
 
@@ -151,7 +158,7 @@ Three facts to keep separate:
 | Length is the byte count in use; capacity is the buffer size; length is at most capacity | Documented guarantee |
 | The exact capacity after `String::from`, and the growth factor on `push_str` | Implementation detail — do not rely on it |
 
-`len()` counts **bytes**, not characters (02.02.02). `" hello "` is seven bytes: five letters and two spaces. `"héllo"` would be six bytes, because `é` occupies two in UTF-8.
+`len()` counts **bytes**, not characters. `" hello "` is seven bytes: five letters and two spaces. `"héllo"` would be six bytes, because `é` occupies two in UTF-8.
 
 ### 4.1 Construction and allocation
 
@@ -161,13 +168,16 @@ Three facts to keep separate:
 | `"text".to_string()` | Yes | An owned `String` |
 | `format!("{x}")` | Yes | An owned `String` |
 | `String::new()` | No — empty, zero capacity | An owned, empty `String` |
-| `"text"` (a literal) | No — bytes live in the binary | A `&'static str`, borrowed text (03.07, 03.09) |
+| `"text"` (a literal) | No — bytes live in the binary | A `&'static str`, borrowed text |
 
 `String::with_capacity(n)` allocates room for at least `n` bytes up front, avoiding repeated reallocation as you append. The capacity you get may exceed `n`; the guarantee is the lower bound.
 
 ### 4.2 Growing
 
-`push_str` appends to the buffer. If the current capacity suffices, no reallocation happens. If it does not, the buffer grows — typically by allocating a larger block, copying, and freeing the old one. The growth factor is unspecified; only `len <= capacity` is guaranteed. This is the same relocation hazard behind iterator invalidation (03.01.01), and 03.05 will show how borrowing rules make it safe.
+`push_str` appends to the buffer. If the current capacity suffices, no reallocation happens.
+If it does not, the buffer grows — typically by allocating a larger block, copying, and freeing the old one.
+The growth factor is unspecified; only `len <= capacity` is guaranteed.
+This is the same relocation hazard behind iterator invalidation.
 
 ## 5. Ownership in motion
 
@@ -205,7 +215,8 @@ let s2 = s1;
 println!("{s2}");
 ```
 
-`s1` and `s2` would both point at the same heap buffer if Rust copied the stack triple. Both would then try to free it at scope end — a double free. Rust's answer is rule 2: the assignment **moves** ownership. The stack triple is copied to `s2`, and `s1` is invalidated. Only `s2` is the owner; only `s2` drops the buffer.
+`s1` and `s2` would both point at the same heap buffer if Rust copied the stack triple. Both would then try to free it at scope end — a double free.
+Rust's answer is rule 2: the assignment **moves** ownership. The stack triple is copied to `s2`, and `s1` is invalidated. Only `s2` is the owner; only `s2` drops the buffer.
 
 Using `s1` afterwards is refused:
 
@@ -224,7 +235,7 @@ error[E0382]: borrow of moved value: `s1`
   | println!("{s1}");  value borrowed here after move
 ```
 
-The rule in prose: after a move, the source binding is not the owner and cannot be read, borrowed, or dropped. Moves in full — including partial moves and moves through calls and returns — are 03.03.
+The rule in prose: after a move, the source binding is not the owner and cannot be read, borrowed, or dropped.
 
 ### 5.3 Integers copy
 
@@ -234,7 +245,9 @@ let y = x;
 println!("{x} {y}"); // both usable
 ```
 
-`i32` is `Copy`: assignment duplicates the value, and both bindings remain owners of their own independent copies. There is no heap buffer, no double-free risk, and nothing to invalidate. The full `Copy`/`Clone` distinction is 03.04; for now, the rule of thumb is that types owning heap memory move, and plain scalar types copy.
+`i32` is `Copy`: assignment duplicates the value, and both bindings remain owners of their own independent copies.
+There is no heap buffer, no double-free risk, and nothing to invalidate.
+The rule of thumb is that types owning heap memory move, and plain scalar types copy.
 
 ### 5.4 Across a function boundary
 
@@ -253,14 +266,14 @@ fn main() {
 
 Passing `a` by value moves it into the parameter; `a` is unusable in `main` afterwards. The function owns the value for the duration of the call. Returning it moves ownership back out to `b`. One allocation, one owner at every instant, one drop.
 
-This is also why passing a large array by value is expensive (02.03.01): `[f64; 10_000]` is `Copy`, so the call copies 80 KB. Borrowing — 03.05 — exists to let a function use a value without taking ownership.
+This is also why passing a large array by value is expensive: `[f64; 10_000]` is `Copy`, so the call copies 80 KB. Borrowing — exists to let a function use a value without taking ownership.
 
 ## 6. Engineering notes
 
 1. **Deterministic cleanup.** You know the exact point a buffer is freed: the end of its owner's scope, or the reassignment that replaces it. This is what makes Rust suitable for latency-sensitive code where a collector pause is unacceptable.
 2. **Resources beyond memory.** The same scope-end mechanism closes files, releases locks and flushes buffers. The pattern is called RAII; 08.03 covers writing destructors for your own types. In this page, `String`'s buffer is the resource.
-3. **Allocation is the cost, not ownership.** The ownership checks add no runtime work. What costs time is the heap allocation in `String::from`, `to_string` and `format!`, and the copying when a buffer grows. Reuse a `mut String` with `clear` and `push_str` when you would otherwise allocate in a loop; borrow with `&str` when you only need to read (03.05, 03.07).
-4. **Leaks are still possible.** Ownership prevents double free and use-after-free; it does not prevent every leak. Reference-count cycles leak by design (08.04), and `mem::forget` can suppress a drop safely. The guarantee is about forbidden accesses, not about maximal efficiency.
+3. **Allocation is the cost, not ownership.** The ownership checks add no runtime work. What costs time is the heap allocation in `String::from`, `to_string` and `format!`, and the copying when a buffer grows. Reuse a `mut String` with `clear` and `push_str` when you would otherwise allocate in a loop; borrow with `&str` when you only need to read.
+4. **Leaks are still possible.** Ownership prevents double free and use-after-free; it does not prevent every leak. Reference-count cycles leak by design, and `mem::forget` can suppress a drop safely. The guarantee is about forbidden accesses, not about maximal efficiency.
 
 ## 7. Common misconceptions
 
@@ -278,7 +291,7 @@ It does not. The shadowed value stays alive until the enclosing scope ends. Shad
 
 :::warning Rust tracks owners with reference counts at runtime
 
-There are no counts and no runtime tracking for ordinary ownership. The compiler determines the owner statically and inserts drop calls. Reference counting exists as an opt-in library type (`Rc`, 08.04), not as the default mechanism.
+There are no counts and no runtime tracking for ordinary ownership. The compiler determines the owner statically and inserts drop calls. [Reference counting](../../../part-08-smart-pointers-and-resource-management/ch-04-rc-weak/08-04-01-rc-and-weak/lesson.mdx) exists as an opt-in library type, not as the default mechanism.
 
 :::
 
