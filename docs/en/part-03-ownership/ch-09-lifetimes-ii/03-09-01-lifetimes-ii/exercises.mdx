@@ -19,12 +19,6 @@ Put runnable snippets in your own project and run with `cargo run`. Expected out
 
 :::
 
-:::note Syntax you have not learned yet
-
-The `impl` header used here is the minimal shape introduced in this page's lesson; methods and associated functions in full are 04.01.01. `Box::leak` and `mem::forget` are named only as forward references (08.01, 08.03). Generic bounds `T: 'a` are 07.10.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Two meanings of 'static (comprehension)
@@ -150,7 +144,7 @@ The struct stores a loan. Its usable region must be inside the owner's live regi
 
 2. Yes. `owned` drops at the end of the inner block, but `e` holds a view into it and line X uses `e` afterwards. The struct would outlive its owner.
 3. Fix 1: declare `owned` before the block so its region contains `e`'s uses — no allocation, but the caller must keep the buffer alive. Fix 2: change the field to `String` and store `owned.trim().to_string()` — one allocation, and the struct depends on nothing.
-4. No. The struct stores a fat pointer into the existing buffer; `trim` does not allocate (03.07).
+4. No. The struct stores a fat pointer into the existing buffer; `trim` does not allocate.
 
 Why it matters: a borrowing struct is a loan with a name. The same region reasoning applies, one level up from a plain reference.
 
@@ -320,7 +314,7 @@ ccc
 
 2. The elements' lifetime `'a`. The slice borrow has its own elided lifetime, distinct from `'a`.
 3. The struct's view points into the text elements, which outlive the slice borrow. The slice borrow ends inside the block; the text is still live.
-4. `words[0]` panics on an empty slice. Handle it by returning `Option<Excerpt<'a>>` (04.03) or by documenting and checking a non-empty precondition with `is_empty`.
+4. `words[0]` panics on an empty slice. Handle it by returning `Option<Excerpt<'a>>` or by documenting and checking a non-empty precondition with `is_empty`.
 5. No. `'a` would be bounded by that `String`'s life, and the struct could not be used after it drops.
 
 Why it matters: nested references have separate regions, and a struct inherits the region of the data it stores — not of the container it came from.
@@ -427,10 +421,10 @@ A model answer — other defences are valid:
 3. `Banner { text: &'static str }`. The message is a literal, so a static view is exact and free. `Excerpt<'static>` from the lesson is the same shape.
 4. `Token<'a>` needs a parameter and is bounded by the source buffer. `CacheEntry` needs none and is bounded only by its own scope. `Banner` names `'static` explicitly; its usable region is the whole run.
 5. `CacheEntry` and `Banner` satisfy `T: 'static` — no borrowed data shorter than static. `Token<'a>` does not, unless `'a` is `'static`. To pass a token, produce an owned copy of its text (a `String` field) rather than leaking the source.
-6. A self-referential construction would require borrowing the field before moving the value into the struct, and the loan cannot survive that move; any later move of the struct would invalidate it. Alternatives: own the data and expose a method returning a view, or store indices into a buffer owned elsewhere (03.06, 08.07).
+6. A self-referential construction would require borrowing the field before moving the value into the struct, and the loan cannot survive that move; any later move of the struct would invalidate it. Alternatives: own the data and expose a method returning a view, or store indices into a buffer owned elsewhere.
 7. The steelman: no lifetime parameters anywhere, no region errors, values are freely storable and movable, and signatures stay simple. The cost: an allocation and a copy per value, which for a parser producing thousands of tokens is the dominant cost. It is the right call whenever the value must outlive its source — case 2 — or when the data is small and the simplicity is worth more than the copy.
 
-Why it matters: the owned-versus-borrowed decision is made once, in the field types, and every signature that touches the struct inherits it. 03.10 turns this into a general method.
+Why it matters: the owned-versus-borrowed decision is made once, in the field types, and every signature that touches the struct inherits it.
 
 :::
 

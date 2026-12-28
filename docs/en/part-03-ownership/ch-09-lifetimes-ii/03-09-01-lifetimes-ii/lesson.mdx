@@ -11,7 +11,7 @@ format: Types and regions — annotated structs, scope traces, and bound tables
 
 # Lifetimes II
 
-03.08 tied a returned reference to an input. This page moves the same reasoning into data: a struct can *hold* a reference, and then the struct itself is bounded by the borrowed data's life. You will also meet `'static`, which has two different meanings that are constantly confused, and the outlives bound that lets one region stand in for another.
+This page moves the same reasoning into data: a struct can *hold* a reference, and then the struct itself is bounded by the borrowed data's life. You will also meet `'static`, which has two different meanings that are constantly confused, and the outlives bound that lets one region stand in for another.
 
 Everything here is still compile-time region reasoning. Lifetime parameters have no runtime representation; they add nothing to your binary.
 
@@ -24,15 +24,9 @@ Everything here is still compile-time region reasoning. Lifetime parameters have
 5. Read and write an outlives bound `'b: 'a`, and say when it is needed.
 6. Explain why a struct cannot safely hold a reference into its own data, and name the alternatives.
 
-:::note What you will run
-
-Snippets use Part 2 syntax plus ownership, borrowing, slices and function lifetimes from 03.02–03.08. Put them in your own project and run with `cargo run`. Expected output is given where it matters. This page introduces one new syntax form — the `impl` header — in a clearly marked minimal shape; everything else about methods is 04.01.01. Refusals are described in prose; diagnostics are not reproduced.
-
-:::
-
 ## 1. Why this page exists
 
-A function that returns a view is bounded by its input, and 03.08 made that explicit. But views do not only travel through return values — they get *stored*. A parsed record pointing into a source buffer, a token holding a slice of a line, a configuration entry referencing a literal: all of these are structs with references inside.
+A function that returns a view is bounded by its input. But views do not only travel through return values — they get *stored*. A parsed record pointing into a source buffer, a token holding a slice of a line, a configuration entry referencing a literal: all of these are structs with references inside.
 
 Once a reference lives in a struct, two questions appear that functions did not raise:
 
@@ -43,7 +37,7 @@ And separately, `'static` shows up in error messages and in library signatures. 
 
 ## 2. Structs that borrow
 
-A struct needs a lifetime parameter only when it holds a reference, directly or through a field's type. `Reading` from 03.04 owns its `f64` and `bool`, so it needs none. A struct holding a text view needs one:
+A struct needs a lifetime parameter only when it holds a reference, directly or through a field's type. `Reading` struct owns its `f64` and `bool`, so it needs none. A struct holding a text view needs one:
 
 ```rust
 struct Excerpt<'a> {
@@ -80,7 +74,7 @@ Output:
 [hello world]
 ```
 
-`trim` returns a view into `owned` (03.07), so `e` borrows `owned`. Nothing is copied and nothing is allocated by the struct — it stores a fat pointer (03.07).
+`trim` returns a view into `owned`, so `e` borrows `owned`. Nothing is copied and nothing is allocated by the struct — it stores a fat pointer.
 
 ### 2.2 The refusal
 
@@ -95,7 +89,7 @@ fn main() {
 }
 ```
 
-This is the same hazard as returning a reference to a local (03.08), one level up. The struct is not special: it is a value containing a loan, and the loan's region must contain every use of the struct.
+This is the same hazard as returning a reference to a local, one level up. The struct is not special: it is a value containing a loan, and the loan's region must contain every use of the struct.
 
 Two fixes, and the choice is a design decision:
 
@@ -104,7 +98,7 @@ Two fixes, and the choice is a design decision:
 
 ### 2.3 A struct with two views
 
-Each reference can have its own parameter, exactly as function inputs do (03.08):
+Each reference can have its own parameter, exactly as function inputs do:
 
 ```rust
 struct Pair<'a, 'b> {
@@ -119,7 +113,7 @@ Use one parameter when the fields must share a region, and two when they are ind
 
 :::note New syntax, minimal form
 
-`impl` blocks — methods, associated functions, receivers in full — are covered in 04.01.01. Here you need exactly one shape:
+[`impl` blocks — methods, associated functions, receivers](../../../part-04-custom-data/ch-01-structs/04-01-01-structs-and-methods/lesson.mdx). Here you need exactly one shape:
 
 ```rust
 impl<'a> Excerpt<'a> {
@@ -127,7 +121,7 @@ impl<'a> Excerpt<'a> {
 }
 ```
 
-The lifetime is declared on the `impl` and repeated on the type. Receivers are the ones you have been reading since 01.04.01 and using since 03.05: `&self` reads, `&mut self` changes in place, `self` consumes. Nothing else about `impl` is used on this page.
+The lifetime is declared on the `impl` and repeated on the type. Receivers are the ones you have been reading: `&self` reads, `&mut self` changes in place, `self` consumes. Nothing else about `impl` is used on this page.
 
 :::
 
@@ -149,7 +143,7 @@ impl<'a> Excerpt<'a> {
 }
 ```
 
-1. `tied` uses elision. Rule 3 from 03.08 assigns the output the lifetime of `&self`, so the result is bounded by **the borrow of the struct**.
+1. `tied` uses elision. Rule 3 from previous lesson assigns the output the lifetime of `&self`, so the result is bounded by **the borrow of the struct**.
 2. `free` writes `'a` explicitly, so the result is bounded by **the borrowed text**, independent of how long the struct is borrowed.
 
 Both compile. They differ in what callers may do:
@@ -194,8 +188,8 @@ This is the distinction to get right.
 
 Three sources:
 
-1. **String literals.** Their bytes are in the binary, so `"hello"` has type `&'static str`. This discharges the promise from 02.02.02 and 02.04.01.
-2. **`static` items** (02.01.01). They have one fixed address for the whole run:
+1. **String literals.** Their bytes are in the binary, so `"hello"` has type `&'static str`.
+2. **`static` items**. They have one fixed address for the whole run:
 
 ```rust
 static LABEL: &str = "ready";
@@ -206,7 +200,7 @@ fn main() {
 }
 ```
 
-3. **Deliberate leaking.** Memory that is never freed is valid forever, so leaking produces `'static`. That is a real technique with a real cost — a leak, which is safe but wasteful (03.01.01). The tools are `Box::leak` (08.01) and `mem::forget` (08.03).
+3. **Deliberate leaking.** Memory that is never freed is valid forever, so leaking produces `'static`. That is a real technique with a real cost — a leak, which is safe but wasteful. The tools are [`Box::leak`](../../../part-08-smart-pointers-and-resource-management/ch-01-box/08-01-01-box/lesson.mdx) and [`mem::forget`](../../../part-08-smart-pointers-and-resource-management/ch-03-drop/08-03-01-drop-and-raii/lesson.mdx).
 
 `'static` is the longest region, so a `&'static str` may be used wherever a shorter `&'a str` is expected. That is why literals fit into every text-view API you have written.
 
@@ -223,7 +217,8 @@ The bound `T: 'static` does **not** say "this value lives forever". It says "thi
 | `Excerpt<'a>` with a non-static `'a` | no | holds a borrowed view with a shorter life |
 | `&'a str` with a non-static `'a` | no | same reason |
 
-A `String` satisfies `String: 'static` and is still dropped at the end of its scope. Both facts are true; they answer different questions. This is why APIs that need to store a value indefinitely — spawning a thread (Part 10), boxing an error (Part 05) — ask for `T: 'static` rather than for a static reference: they need the *absence of borrowed data*, not immortality.
+A `String` satisfies `String: 'static` and is still dropped at the end of its scope. Both facts are true; they answer different questions.
+This is why APIs that need to store a value indefinitely — [spawning a thread](../../../part-10-concurrency/ch-01-threads/10-01-01-threads/lesson.mdx), [boxing an error](../../../part-05-errors-testing/ch-01-philosophy/05-01-01-panic-vs-result/lesson.mdx) — ask for `T: 'static` rather than for a static reference: they need the *absence of borrowed data*, not immortality.
 
 ### 4.3 What 'static is not
 
@@ -262,9 +257,11 @@ Without the bound the signature is refused: the body may return `b`, whose regio
 | `'b: 'a` | `b` must outlive `a`; result tied to `a` | `b` must live at least as long as `a` |
 | one shared `'a` on both inputs | result tied to both | both must live as long as the result's uses |
 
-The bound is the more precise statement, and precision is what 03.08 taught you to prefer.
+The bound is the more precise statement, and precision is what taught you to prefer.
 
-There is a second kind of bound, `T: 'a`, meaning "every reference inside `T` lives at least `'a`". The compiler already requires it implicitly for `&'a T` to be well-formed; writing it explicitly belongs to generics and is covered in 07.10. `'static` in bound position, `T: 'static`, is the same mechanism with the longest region.
+There is a second kind of bound, `T: 'a`, meaning "every reference inside `T` lives at least `'a`".
+The compiler already requires it implicitly for `&'a T` to be well-formed.
+`'static` in bound position, `T: 'static`, is the same mechanism with the longest region.
 
 ## 6. What a struct cannot borrow
 
@@ -277,26 +274,20 @@ struct SelfRef<'a> {
 }
 ```
 
-The declaration is accepted. What you cannot do is construct a value whose `view` points into its own `data`. To create the reference you would have to borrow `data` before moving it into the struct — and moving a `String` moves the stack-side pointer, length and capacity while the heap buffer stays put, but the *owner* changes, and the borrow checker will not let a loan on the field survive the move into the struct. Any operation that moved the struct afterwards would be a use-after-free waiting to happen (03.01.01).
+The declaration is accepted. What you cannot do is construct a value whose `view` points into its own `data`.
+To create the reference you would have to borrow `data` before moving it into the struct — and moving a `String` moves the stack-side pointer, length and capacity while the heap buffer stays put, but the *owner* changes, and the borrow checker will not let a loan on the field survive the move into the struct.
+Any operation that moved the struct afterwards would be a use-after-free.
 
-This is the self-referential-struct problem, and it is a genuine design limit rather than a missing annotation. The alternatives, all covered later:
-
-| Approach | Idea | Page |
-| --- | --- | --- |
-| own the data, borrow on demand | store `String`, return `&str` from a method | 03.10 |
-| indices instead of references | store positions into a buffer held elsewhere | 03.06, 08.07 |
-| arena | one owner holds all nodes; handles are indices | 08.07 |
-| pinning | make the value unmovable so internal references stay valid | 11.04 |
-
-The first row is the one to reach for now, and it needs nothing you have not learned.
+This is the self-referential-struct problem, and it is a genuine design limit rather than a missing annotation.
 
 ## 7. Engineering notes
 
-1. **Prefer owned fields unless borrowing is the point.** A struct with a lifetime parameter infects every signature that names it. Borrowing structs are excellent for parsers and views over a buffer you already own; they are friction for anything stored long-term.
+1. **Prefer owned fields unless borrowing is the point.** A struct with a lifetime parameter infects every signature that names it. Borrowing structs are excellent for parsers and views over a buffer you already own;
+they are friction for anything stored long-term.
 2. **Return the data's lifetime from view methods.** `fn text(&self) -> &'a str` is a looser, more useful contract than the elided form.
 3. **Read `T: 'static` as "no borrowed data".** When a library asks for it, the answer is usually to pass an owned value, not to leak something.
 4. **Keep owners outside the values that borrow them.** Declare the buffer first, then the parsing structures. Scope order is the cheapest fix.
-5. **Do not design around self-reference.** Store indices or own the data. The pinning route exists but is a specialist tool (11.04).
+5. **Do not design around self-reference.** Store indices or own the data. The [pinning](../../../part-11-asynchronous-programming/ch-04-pin/11-04-01-pin-and-unpin/lesson.mdx) route exists but is a specialist tool.
 
 ## 8. Common misconceptions
 
@@ -342,8 +333,8 @@ They are compile-time regions. A struct with a lifetime parameter has the same l
 2. The parameter is part of the type: `Excerpt<'a>` in declarations, signatures and the `impl` header. Independent fields can take independent parameters.
 3. The minimal `impl` shape is `impl<'a> Excerpt<'a>`. A method returning the struct's borrowed view should write `&'a str` rather than rely on the `&self` elision tie.
 4. `&'static T` is a reference valid for the whole run — literals, `static` items, deliberate leaks. `T: 'static` is a bound saying the type holds no shorter borrowed data; owned types satisfy it.
-5. `'b: 'a` is an outlives bound: `'b` is at least as long as `'a`, so a `&'b` value may stand in where `&'a` is required. `T: 'a` is the same idea for types (07.10).
-6. A struct cannot safely borrow its own data. Own the data and borrow on demand, use indices, or reach for arenas (08.07) and pinning (11.04).
+5. `'b: 'a` is an outlives bound: `'b` is at least as long as `'a`, so a `&'b` value may stand in where `&'a` is required. `T: 'a` is the same idea for types.
+6. A struct cannot safely borrow its own data. Own the data and borrow on demand, use indices, or reach for [arenas](../../../part-08-smart-pointers-and-resource-management/ch-07-data-structures/08-07-01-linked-lists-done-right/lesson.mdx) and [pinning](../../../part-11-asynchronous-programming/ch-04-pin/11-04-01-pin-and-unpin/lesson.mdx) .
 
 ### Self-check
 
@@ -363,7 +354,7 @@ They are compile-time regions. A struct with a lifetime parameter has the same l
 
 1. No. The bound is about the type: `String` holds no borrowed data with a shorter life.
 2. It says the value *could* live indefinitely, not that it does.
-3. Drop timing is a separate rule (03.02).
+3. Drop timing is a separate rule.
 
 :::
 
@@ -393,7 +384,7 @@ They are compile-time regions. A struct with a lifetime parameter has the same l
 
 1. Creating the loan would require borrowing the field before the value is moved into the struct, and the loan cannot survive that move.
 2. Any later move of the struct would invalidate the internal reference.
-3. Own the data and borrow on demand, or use indices or an arena (08.07).
+3. Own the data and borrow on demand, or use indices or an [arena](../../../part-08-smart-pointers-and-resource-management/ch-07-data-structures/08-07-01-linked-lists-done-right/lesson.mdx).
 
 :::
 
