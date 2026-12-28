@@ -11,7 +11,7 @@ format: Views and boundaries — annotated code, a layout diagram, and UTF-8 tab
 
 # Slices
 
-03.05 gave you references to whole values. 03.06 gave you the region reasoning that makes them safe. A **slice** is the next step: a borrowed view into a *contiguous part* of a sequence, without copying it and without taking ownership.
+A **slice** is the next step: a borrowed view into a *contiguous part* of a sequence, without copying it and without taking ownership.
 
 There are two slice families you will use constantly: `&[T]` for elements, and `&str` for UTF-8 text. They are the idiomatic parameter types for functions that read sequences or text, because they accept arrays, vectors, owned strings, literals, and sub-ranges through one uniform view.
 
@@ -23,12 +23,6 @@ There are two slice families you will use constantly: `&[T]` for elements, and `
 4. Explain why string indices are byte indices, and why slicing at a non-boundary is rejected.
 5. Use `trim`, `as_bytes`, `is_char_boundary`, and `split_at_mut` correctly.
 6. Choose `&str` and `&[T]` in APIs, and keep the owner alive while a view is used.
-
-:::note What you will run
-
-Snippets use Part 2 syntax plus ownership and borrowing from 03.02–03.06. Put them in your own project and run with `cargo run`. Expected output is given where it matters. `chars()` and iterator methods appear as shapes already used in Part 02; iterators in full are 06.05. Returning views from functions uses lifetime elision, covered in 03.08. Refusals are described in prose; diagnostics are not reproduced.
-
-:::
 
 ## 1. Why slices exist
 
@@ -57,7 +51,7 @@ A slice is a **dynamically sized view** into contiguous elements. The slice type
 | `str` | UTF-8 text slice | no | no |
 | `&str` | shared text view | no | reference is sized |
 
-A slice reference is a **fat pointer**: conceptually an address plus a length. A reference to a sized type like `&String` or `&[i32; 3]` is thin: just an address. The exact representation and field order are implementation details (13.03); the guarantee is that the reference is valid for the length it carries.
+A slice reference is a **fat pointer**: conceptually an address plus a length. A reference to a sized type like `&String` or `&[i32; 3]` is thin: just an address. The exact representation and field order are implementation details; the guarantee is that the reference is valid for the length it carries.
 
 ```mermaid
 flowchart LR
@@ -70,7 +64,7 @@ Dropping a slice reference does not drop the elements. The owner drops them. A s
 
 ### 2.1 Array reference versus slice reference
 
-`&[i32; 3]` knows the length in the type. `&[i32]` carries the length with the reference. The compiler converts `&[i32; 3]` to `&[i32]` automatically where a slice is expected; the coercion machinery is 07.08 and 08.02.
+`&[i32; 3]` knows the length in the type. `&[i32]` carries the length with the reference. The compiler converts `&[i32; 3]` to `&[i32]` automatically where a slice is expected.
 
 ```rust
 fn total(xs: &[i32]) -> i32 {
@@ -97,7 +91,7 @@ Output:
 
 ## 3. Creating and using slices
 
-Range syntax from 02.05 is slicing syntax here. The forms `..`, `a..`, `..b`, `a..b`, `..=b`, `a..=b` describe bounds; they are not iterable sequences in this context.
+The forms `..`, `a..`, `..b`, `a..b`, `..=b`, `a..=b` describe bounds; they are not iterable sequences in this context.
 
 ```rust
 let a = [10, 20, 30, 40];
@@ -135,11 +129,11 @@ m[0] = 10;
 println!("{:?}", a); // [10, 2, 3]
 ```
 
-The same XOR rule applies: while `m` is live, no other access to `a` overlaps it. Because `m` is a slice reference, passing it onward reborrows rather than moves (03.05).
+The same XOR rule applies: while `m` is live, no other access to `a` overlaps it. Because `m` is a slice reference, passing it onward reborrows rather than moves.
 
 ### 3.2 Disjoint mutable halves
 
-03.06 showed that two mutable borrows of distinct array indices are refused because the checker cannot prove the indices differ. The slice API provides the sanctioned proof:
+Two mutable borrows of distinct array indices are refused because the checker cannot prove the indices differ. The slice API provides the sanctioned proof:
 
 ```rust
 let mut a = [1, 2, 3, 4];
@@ -153,7 +147,7 @@ println!("{:?}", a); // [11, 2, 103, 4]
 
 ### 3.3 Iteration
 
-02.05 promised the borrowing forms; 03.05 used them on arrays. On slices they are the natural form:
+On slices they are the natural form:
 
 ```rust
 let a = [1, 2, 3];
@@ -168,11 +162,11 @@ for x in &mut b[..] {  // x: &mut i32
 println!("{:?}", b); // [10, 20, 30]
 ```
 
-A by-value `for x in slice` is not available for a borrowed slice; you iterate by reference or use an owning collection. Iterators in full are 06.05.
+A by-value `for x in slice` is not available for a borrowed slice; you iterate by reference or use an owning collection.
 
 ## 4. Text slices and UTF-8 boundaries
 
-`str` is UTF-8 text. `&str` is a borrowed view into it. A string literal has type `&'static str`: its bytes are in the binary and live for the whole program. The `'static` notation is covered in 03.09; for now, read it as "the text lives as long as the program".
+`str` is UTF-8 text. `&str` is a borrowed view into it. A string literal has type `&'static str`: its bytes are in the binary and live for the whole program. For `'static` notation; read it as "the text lives as long as the program".
 
 ```rust
 let owned = String::from("héllo");
@@ -182,7 +176,7 @@ let literal: &str = "héllo";   // static text
 
 ### 4.1 Indices are byte indices
 
-`len()` counts bytes. `chars().count()` counts Unicode scalar values. A reader-perceived character may be a grapheme cluster spanning several scalar values. These are three different units (02.02.02).
+`len()` counts bytes. `chars().count()` counts Unicode scalar values. A reader-perceived character may be a grapheme cluster spanning several scalar values.
 
 | Text | `len()` | `chars().count()` | Byte boundaries |
 | --- | --- | --- | --- |
@@ -190,7 +184,7 @@ let literal: &str = "héllo";   // static text
 | `"é"` | 2 | 1 | 0, 2 |
 | `"e\u{301}"` | 3 | 2 | 0, 1, 3 |
 
-`"é"` is one scalar value encoded in two bytes. `"e\u{301}"` is `e` plus a combining acute accent: two scalar values, three bytes, one perceived character. They may look identical when rendered, but they are different byte sequences and are not equal without normalization (02.02.02).
+`"é"` is one scalar value encoded in two bytes. `"e\u{301}"` is `e` plus a combining acute accent: two scalar values, three bytes, one perceived character. They may look identical when rendered, but they are different byte sequences and are not equal without normalization.
 
 Slicing uses byte indices and must land on boundaries:
 
@@ -202,11 +196,11 @@ println!("{}", &s[1..3]); // é
 // println!("{}", &s[0..2]); // panics: byte 2 is inside é
 ```
 
-The operation is rejected with a panic rather than producing invalid UTF-8. In const evaluation, the same mistake is a compile-time error. For a non-panicking check, `is_char_boundary(i)` reports whether `i` is a boundary; `get(i..j)` returns an `Option` (04.03).
+The operation is rejected with a panic rather than producing invalid UTF-8. In const evaluation, the same mistake is a compile-time error. For a non-panicking check, `is_char_boundary(i)` reports whether `i` is a boundary; `get(i..j)` returns an `Option`.
 
 ### 4.2 trim returns a view
 
-02.08.01 promised this: `trim()` returns a borrowed view into the same text, with surrounding whitespace removed. It does not allocate.
+`trim()` returns a borrowed view into the same text, with surrounding whitespace removed. It does not allocate.
 
 ```rust
 let owned = String::from(" hello ");
@@ -226,7 +220,7 @@ let view = owned.trim();
 println!("[{view}]");
 ```
 
-This is the temporary-dropped pattern from 03.06. Give the owner a name.
+This is the temporary-dropped pattern. Give the owner a name.
 
 ### 4.3 Bytes, scalar values, and mutable text
 
@@ -248,7 +242,7 @@ m.make_ascii_uppercase();
 println!("{s}"); // HELLO
 ```
 
-You cannot push through `&mut str`; growth belongs to `String`. Strings in depth are 06.02.
+You cannot push through `&mut str`; growth belongs to `String`.
 
 ## 5. Slices in APIs
 
@@ -275,7 +269,7 @@ HELLO
 HE
 ```
 
-The conversion from `&String` to `&str` is deref coercion (08.02). The API decision is ownership: the function reads, so it takes a view.
+The conversion from `&String` to `&str` is [deref coercion](../../../part-08-smart-pointers-and-resource-management/ch-02-deref/08-02-01-deref/lesson.mdx). The API decision is ownership: the function reads, so it takes a view.
 
 ### 5.2 Returning a view
 
@@ -287,7 +281,7 @@ fn trimmed(s: &str) -> &str {
 }
 ```
 
-The returned view is tied to the input. The compiler accepts this signature by elision rules covered in 03.08. It cannot return a view of a local `String` it created itself; that owner would drop at the end of the function (03.06).
+The returned view is tied to the input. The compiler accepts this signature by [elision rules](../../../part-03-ownership/ch-08-lifetimes-i/03-08-01-lifetimes-i/lesson.mdx). It cannot return a view of a local `String` it created itself; that owner would drop at the end of the function.
 
 ### 5.3 Keep the owner alive
 
@@ -300,12 +294,12 @@ let snapshot: String = view.to_string(); // allocates; independent
 println!("{snapshot}");
 ```
 
-`to_string()` on a view allocates; `trim()` does not. The cost is visible (03.04).
+`to_string()` on a view allocates; `trim()` does not. The cost is visible.
 
 ## 6. Engineering notes
 
 1. **Use `&str` and `&[T]` for read-only parameters.** They accept the widest range of inputs without copying. Use `&mut [T]` for in-place algorithms; use `String` or `Vec` when the function stores or grows data.
-2. **Byte indices are not character indices.** For ASCII protocols, byte indexing is fine. For user-facing text, use boundary checks or scalar-value iteration; grapheme clustering is a crate-level concern (06.02).
+2. **Byte indices are not character indices.** For ASCII protocols, byte indexing is fine. For user-facing text, use boundary checks or scalar-value iteration; grapheme clustering is a crate-level concern.
 3. **Views keep owners alive.** A `trim` result or sub-slice is a loan. Do not mutate or drop the owner while the view is live; name temporaries before borrowing them.
 4. **Prefer slice methods over index gymnastics.** `split_at_mut`, `swap`, and iteration encode proofs and bounds checks that hand-written index loops often get wrong.
 5. **Empty slices are useful.** They represent "no elements" without null, without allocation, and without a special case in the type.
