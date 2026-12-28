@@ -11,9 +11,9 @@ format: Contracts and regions — annotated signatures, scope traces, and elisio
 
 # Lifetimes I
 
-03.06 showed a refusal you could not yet fix: a function returning a reference to a local value. 03.07 showed signatures that return views and said the compiler accepts them "by elision". This page explains both. A **lifetime** is the region where a reference is valid. Most of the time the compiler computes it for you; at function boundaries you sometimes have to write the connection down.
+It was shown that a refusal you could not yet fix: a function returning a reference to a local value. Also it has been shown that signatures that return views and said the compiler accepts them "by elision". This page explains both. A **lifetime** is the region where a reference is valid. Most of the time the compiler computes it for you; at function boundaries you sometimes have to write the connection down.
 
-Lifetimes are not a new mechanism. They are the same borrow checking from 03.05–03.06, extended across function boundaries. Nothing about them runs in your program.
+Lifetimes are not a new mechanism. They are the same borrow checking from previous lessons, extended across function boundaries. Nothing about them runs in your program.
 
 **Learning objectives.** After this page and its exercises you can:
 
@@ -23,12 +23,6 @@ Lifetimes are not a new mechanism. They are the same borrow checking from 03.05�
 4. Apply the three elision rules and know when they fail.
 5. Explain why annotations constrain rather than extend life, and why returning a reference to a local is refused.
 6. Choose between returning a view and returning an owned value.
-
-:::note What you will run
-
-Snippets use Part 2 syntax plus ownership, borrowing and slices from 03.02–03.07. Put them in your own project and run with `cargo run`. Expected output is given where it matters. `'static` appears only as a forward reference (03.09). Methods and `impl` blocks are 04.01; the elision rule involving `&self` is stated here but not exercised with code. Refusals are described in prose; diagnostics are not reproduced.
-
-:::
 
 ## 1. Why lifetimes exist
 
@@ -40,7 +34,9 @@ Lifetimes are the names for those connections. They are compile-time regions, no
 
 ## 2. The mental model: regions, not durations
 
-Every reference has a region where it is valid. Every owner has a scope where its value is live. The rule from 03.05 is: the reference's region must be inside the owner's live region.
+Every reference has a region where it is valid. Every owner has a scope where its value is live.
+
+The rule is: the reference's region must be inside the owner's live region.
 
 ```mermaid
 flowchart TD
@@ -151,7 +147,7 @@ x!
 x!
 ```
 
-The exclusive loan is returned to the caller and ends at its last use, exactly as in 03.06. Elision would infer this signature too.
+The exclusive loan is returned to the caller and ends at its last use. Elision would infer this signature too.
 
 ### 3.4 What cannot be fixed by annotation
 
@@ -187,7 +183,7 @@ If, after applying these rules, an output lifetime is still unknown, the signatu
 | `fn lit() -> &str` | refused: no input lifetime | none applies |
 | `fn lit() -> &'static str` | accepted: explicit `'static` | written |
 
-Two clarifications. Rule 1 gives *distinct* lifetimes to distinct inputs; elision does not merge them. Rule 3 is why methods that return views usually need no annotations (methods in full are 04.01). And a string literal can be returned as `&'static str` because its bytes live for the whole program; `'static` is covered in 03.09.
+Two clarifications. Rule 1 gives *distinct* lifetimes to distinct inputs; elision does not merge them. Rule 3 is why methods that return views usually need no annotations. And a string literal can be returned as `&'static str` because its bytes live for the whole program.
 
 ## 5. Choosing views or owned values
 
@@ -196,7 +192,7 @@ The decision is ownership, not syntax:
 1. **Return a view** when the result points into an input the caller owns. Elision or one lifetime usually suffices.
 2. **Return owned data** when the function creates the data. A local `String` cannot be returned as a view.
 3. **Tie the output to the right input.** If only one input can be returned, use independent lifetimes so callers are not over-constrained.
-4. **Do not reach for `'static` to silence a dangling error.** It is a claim about the data's life, not a repair (03.09).
+4. **Do not reach for `'static` to silence a dangling error.** It is a claim about the data's life, not a repair.
 
 ```rust
 fn label(c: f64) -> String {
@@ -257,7 +253,7 @@ Rule 1 gives each elided input its own lifetime. Sharing happens only when you w
 
 :::warning Adding 'static fixes a dangling reference
 
-`'static` claims the data lives for the whole program. A local `String` does not. The claim would be false, and the checker refuses it. Return owned data instead (03.09).
+`'static` claims the data lives for the whole program. A local `String` does not. The claim would be false, and the checker refuses it. Return owned data instead.
 
 :::
 
@@ -274,7 +270,7 @@ They are compile-time regions. Nothing about lifetimes is stored or checked in t
 3. Returning one of two inputs with a shared lifetime limits the result to the shorter input; independent lifetimes tie it to one input only.
 4. Elision is three signature-only rules: fresh input lifetimes, single-input output assignment, and `self` output assignment. If they fail, annotate.
 5. Annotations constrain; they never extend life. Returning a reference to a local is refused regardless of annotation.
-6. Return views of inputs; return owned data when the function creates it. `'static` is a life claim, not a repair (03.09).
+6. Return views of inputs; return owned data when the function creates it. `'static` is a life claim, not a repair.
 
 ### Self-check
 
