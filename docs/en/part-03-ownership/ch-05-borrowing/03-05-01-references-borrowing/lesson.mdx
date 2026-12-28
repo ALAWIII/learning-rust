@@ -11,7 +11,7 @@ format: Rules and contracts — annotated code, an access-rule diagram, and rece
 
 # References and Borrowing
 
-Moves keep ownership safe, but 03.03 showed the cost: a function that only wants to read a value takes it, and you must thread ownership back out through a tuple. Cloning avoids the round-trip by paying for a copy. Neither is what you usually want.
+Moves keep ownership safe, but the cost was showed: a function that only wants to read a value takes it, and you must thread ownership back out through a tuple. Cloning avoids the round-trip by paying for a copy. Neither is what you usually want.
 
 A **reference** gives a function temporary access without transferring ownership. There are two kinds, and one rule governs them: at any moment a value may have many readers or one writer, never both. That rule is the whole of borrowing, and it is the same rule that will make data races unrepresentable in Part 10.
 
@@ -24,15 +24,9 @@ A **reference** gives a function temporary access without transferring ownership
 5. Use the borrowing forms of `for` and explain when the collection survives the loop.
 6. Explain why `read_line` takes `&mut String`, and why passing a large array by value is expensive.
 
-:::note What you will run
-
-Snippets use Part 2 syntax plus ownership from 03.02–03.04. Put them in your own project and run with `cargo run`. `&str` appears only as a forward reference (03.07); signatures here use `&String`. The `*` operator is introduced minimally for reading and writing through a reference; its trait machinery is 08.02. Refusals are described in prose — no compiler output is reproduced.
-
-:::
-
 ## 1. Why this page exists
 
-03.03 ended with a function that had to hand ownership back:
+[`moves`](../../../part-03-ownership/ch-03-moves/03-03-01-move-semantics/lesson.mdx) lesson ended with a function that had to hand ownership back:
 
 ```rust
 fn tag(mut s: String) -> (String, usize) {
@@ -59,7 +53,7 @@ A reference is a value that points at another value, with rules the compiler enf
 1. `&T` — a **shared reference**. Read-only access. Any number may exist at once.
 2. `&mut T` — a **mutable reference**. Read and write access. Exactly one, and no shared reference to the same value may be live at the same time.
 
-In safe code the compiler guarantees a reference is non-null, properly aligned, and points at a live, valid value. Those are not conventions you must uphold — they are what the checks buy you. Raw pointers, which carry none of these guarantees, are Part 13.
+In safe code the compiler guarantees a reference is non-null, properly aligned, and points at a live, valid value. Those are not conventions you must uphold — they are what the checks buy you. [Raw pointers](../../../part-13-unsafe-rust-and-systems-programming/ch-02-raw-pointers/13-02-01-raw-pointers/lesson.mdx), which carry none of these guarantees.
 
 ### 2.1 Creating and reading
 
@@ -80,7 +74,7 @@ println!("{}", r.len()); // 6 — len takes &self; the call follows r
 println!("{r}");         // formatting borrows too
 ```
 
-That automatic following is compiler behaviour; the trait machinery behind it (`Deref`) is 08.02.
+That automatic following is compiler behaviour; the trait machinery behind it is [`Deref`](../../../part-08-smart-pointers-and-resource-management/ch-02-deref/08-02-01-deref/lesson.mdx).
 
 ### 2.2 Creating and writing
 
@@ -94,7 +88,7 @@ m.push_str(" two");          // write through the reference
 println!("{s}");             // three
 ```
 
-Two things to notice. The binding `m` is *not* declared `mut`, yet writing through it works: `mut` on a reference binding controls reassigning the reference itself, not access to the target. And the assignment `*m = ...` drops the old value immediately — the same rule as reassignment in 03.02.
+Two things to notice. The binding `m` is *not* declared `mut`, yet writing through it works: `mut` on a reference binding controls reassigning the reference itself, not access to the target. And the assignment `*m = ...` drops the old value immediately — the same rule as reassignment.
 
 import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx';
 
@@ -108,7 +102,7 @@ import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx';
 
 03.04 already classified them: `&T` is `Copy`, so copying a shared reference gives two views of the same value — safe precisely because both are read-only. `&mut T` is not `Copy`: duplicating exclusive access would break the rule in §3.
 
-A reference to a sized type is typically one machine word — an implementation detail, not a guarantee. References to unsized types like `str` and `[T]` carry a length as well; those fat pointers are 03.07.
+A reference to a sized type is typically one machine word — an implementation detail, not a guarantee. References to unsized types like `str` and `[T]` carry a length as well; those are fat pointers.
 
 ## 3. The rule: aliasing XOR mutability
 
@@ -137,8 +131,8 @@ flowchart TD
 
 Three independent reasons, and they are worth separating:
 
-1. **Readers must be able to trust what they read.** 03.01.01's iterator invalidation is exactly this failure: a view into a buffer, then a growth that relocates it. Growing needs mutable access; holding an element reference is a shared borrow; the rule refuses the overlap.
-2. **Data races become unrepresentable.** A race is unsynchronized concurrent access with at least one write. The same XOR rule, applied across threads with `Send` and `Sync`, is what makes safe Rust race-free (Part 10).
+1. **Readers must be able to trust what they read.** iterator invalidation is exactly this failure: a view into a buffer, then a growth that relocates it. Growing needs mutable access; holding an element reference is a shared borrow; the rule refuses the overlap.
+2. **Data races become unrepresentable.** A race is unsynchronized concurrent access with at least one write. The same XOR rule, applied across threads with `Send` and `Sync`, is what makes safe Rust race-free.
 3. **The optimizer may rely on it.** Because `&mut T` is exclusive, the compiler may assume nothing else reads or writes that memory while it is live. The Reference states these aliasing requirements as rules that `unsafe` code must uphold; breaking them is undefined behaviour. Safe code cannot break them at all.
 
 ### 3.2 "Live" means until the last use
@@ -153,11 +147,11 @@ s.push_str("!");   // mutable access now fine
 println!("{s}");   // hello!
 ```
 
-This is non-lexical lifetimes (NLL): a **compile-time analysis** of where each borrow is actually used, not a runtime mechanism and nothing that executes in your binary. The analysis, its limits and its diagnostics are 03.06.
+This is non-lexical lifetimes [NLL](../../../part-03-ownership/ch-06-borrow-checker/03-06-01-borrow-checker/lesson.mdx): a **compile-time analysis** of where each borrow is actually used, not a runtime mechanism and nothing that executes in your binary.
 
 ### 3.3 The controlled exception
 
-The rule governs `&` and `&mut`. Standard-library types with *interior mutability* — `Cell` and `RefCell` — allow mutation through a shared reference under their own checked discipline. They are a deliberate, contained exception, covered in 08.05; nothing in this page needs them.
+The rule governs `&` and `&mut`. Standard-library types with *interior mutability* — `Cell` and `RefCell` — allow mutation through a shared reference under their own checked discipline. They are a deliberate, contained exception.
 
 ## 4. Borrowing in function contracts
 
@@ -193,11 +187,11 @@ fn main() {
 | `String` | `f(a)` | no | yes, its own copy | no |
 | `mut String` | `f(a)` | no | yes, its own copy | no |
 
-In idiomatic code the read-only parameter would be `&str`, not `&String` — a borrowed text view that also accepts literals and slices. That type, and the conversion that makes it work, are 03.07 and 08.02. The ownership reasoning is identical.
+In idiomatic code the read-only parameter would be `&str`, not `&String` — a borrowed text view that also accepts literals and slices.  The ownership reasoning is identical.
 
 ### 4.2 mut on a by-value parameter is invisible
 
-02.04.01 promised this. Compare the last two rows of the table: `String` and `mut String` look different in the definition and are **identical to the caller**. Both take ownership; `mut` only lets the function body reassign or mutate its own local value. It is not part of the contract, it does not appear in the function's type, and the caller cannot tell.
+Compare the last two rows of the table: `String` and `mut String` look different in the definition and are **identical to the caller**. Both take ownership; `mut` only lets the function body reassign or mutate its own local value. It is not part of the contract, it does not appear in the function's type, and the caller cannot tell.
 
 `&mut String` is different: it is written in the type, so it is part of the contract. The caller must supply a mutable value and knows the function may change it.
 
@@ -209,7 +203,7 @@ If a caller must see the change, the parameter has to be `&mut`. If the function
 
 ### 4.3 Why read_line takes &mut String
 
-02.06.01 and 02.08.01 used this call without explanation:
+Part 2 used this call without explanation:
 
 ```rust
 io::stdin().read_line(&mut input).unwrap();
@@ -219,12 +213,12 @@ The shape is `read_line(&self, buf: &mut String) -> io::Result<usize>`. Now ever
 
 1. `&mut String` — the function writes into *your* buffer, so it needs exclusive access, and it must not take ownership: you keep the buffer and reuse it on the next iteration.
 2. `&self` — reading from stdin does not consume the handle.
-3. The returned count is bytes read; zero means end of file (02.08.01). `io::Result` in full is Part 05 and 09.05.
+3. The returned count is bytes read; zero means end of file.
 4. It **appends** rather than replacing — which is why the P1 loop cleared the buffer between reads. With ownership taken instead, every read would need the buffer handed back.
 
 ### 4.4 Passing a large array by value
 
-02.03.01 promised the number. `[f64; 10_000]` is `Copy`, so passing it by value duplicates 10,000 × 8 = 80,000 bytes of stack data on every call. Borrowing passes one pointer:
+`[f64; 10_000]` is `Copy`, so passing it by value duplicates 10,000 × 8 = 80,000 bytes of stack data on every call. Borrowing passes one pointer:
 
 ```rust
 fn average(values: &[f64; 10_000]) -> f64 {
@@ -236,7 +230,7 @@ fn average(values: &[f64; 10_000]) -> f64 {
 }
 ```
 
-The reference form also works for any length once you use a slice, `&[f64]` — 03.07. `Copy` removes the ownership ceremony, not the memory traffic (03.04).
+The reference form also works for any length once you use a slice, `&[f64]`. `Copy` removes the ownership ceremony, not the memory traffic.
 
 ### 4.5 Passing a mutable reference onward
 
@@ -262,8 +256,6 @@ The compiler inserts a **reborrow** — a fresh, shorter exclusive loan of the s
 
 ### 5.1 The three iteration forms
 
-02.05.01 promised these:
-
 ```rust
 let mut values = [1, 2, 3];
 
@@ -285,11 +277,11 @@ println!("{:?}", values); // still usable: [i32; 3] is Copy
 | `for v in &mut values` | `&mut T` | intact, elements changed |
 | `for v in values` | `T` | moved — unless the array is `Copy`, then copied |
 
-The last row is the precision 03.04 bought you: with `[String; 2]` the by-value loop moves each element out and the array is consumed; with `[i32; 3]` it copies and the array survives. Slice iteration and `&str` are 03.07.
+With `[String; 2]` the by-value loop moves each element out and the array is consumed; with `[i32; 3]` it copies and the array survives.
 
 ### 5.2 Borrows are of places, not whole variables
 
-The borrow checker tracks *places*, so disjoint fields can be borrowed independently. Using `Sample` from 03.04:
+The borrow checker tracks *places*, so disjoint fields can be borrowed independently:
 
 ```rust
 let mut s = Sample { label: String::from("alpha"), value: 3.0 };
@@ -299,17 +291,17 @@ a.push_str("!");
 println!("{a} {b}");
 ```
 
-This is allowed: the two borrows do not overlap. Borrowing the *whole* struct while a field is borrowed is not. The place-level precision, and the errors when places do overlap, are 03.06.
+This is allowed: the two borrows do not overlap. Borrowing the *whole* struct while a field is borrowed is not.
 
 ### 5.3 You cannot move out of a borrow
 
-03.03 stated the limit; here is the reason:
+Here is the reason:
 
 ```rust
 let s = String::from("data");
 let r = &s;
 // let t = *r;   // refused: cannot move out of a shared reference
-let t = r.clone(); // fine: an independent copy (03.04)
+let t = r.clone(); // fine: an independent copy
 println!("{s} {t}");
 ```
 
@@ -317,8 +309,8 @@ Moving the value out would leave the owner holding an incomplete value while it 
 
 ## 6. Engineering notes
 
-1. **Default to `&` for reading, `&mut` for in-place change, owned for storing or consuming.** This one decision, made per parameter, is most of ergonomic API design; 03.10 turns it into a method.
-2. **Borrow instead of cloning in hot paths.** A clone inside a loop is an allocation per iteration (03.04). A borrow is a pointer.
+1. **Default to `&` for reading, `&mut` for in-place change, owned for storing or consuming.** This one decision, made per parameter, is most of ergonomic API design.
+2. **Borrow instead of cloning in hot paths.** A clone inside a loop is an allocation per iteration. A borrow is a pointer.
 3. **Reuse buffers.** Because `&mut` leaves ownership with you, one `String` can serve a whole loop: `clear()` then refill. That is the shape of the P1 input loop, and the reason `read_line` appends.
 4. **Exclusive access is a visible contract.** Taking `&mut` tells callers the value may change and requires them to hold it mutably. Taking `mut` by value tells them nothing — choose deliberately.
 5. **The checks are free at runtime.** Borrow checking is compile-time analysis. Nothing in your binary counts readers or writers; the only runtime cost of a borrow is the pointer itself.
@@ -333,13 +325,13 @@ No. `let m = &mut s;` allows `m.push_str(...)` and `*m = ...`. Declaring `let mu
 
 :::warning A borrow lasts until the end of the scope
 
-It lasts until its last use. Mutation after the last read is fine, and that is not a loophole — it is the NLL analysis (03.06). Nothing about it happens at runtime.
+It lasts until its last use. Mutation after the last read is fine, and that is not a loophole — it is the [NLL analysis](../../../part-03-ownership/ch-06-borrow-checker/03-06-01-borrow-checker/lesson.mdx). Nothing about it happens at runtime.
 
 :::
 
 :::warning A reference is just a C pointer
 
-A C pointer may be null, dangling, misaligned or arithmetic-mangled. A Rust reference in safe code is none of those, and its lifetime is checked. Raw pointers exist for the cases that need them (Part 13).
+A C pointer may be null, dangling, misaligned or arithmetic-mangled. A Rust reference in safe code is none of those, and its lifetime is checked.
 
 :::
 
@@ -365,7 +357,7 @@ Only `&mut` does that. `mut` on a by-value parameter mutates the function's own 
 
 1. `&T` grants shared read access; `&mut T` grants exclusive read-write access. Neither transfers ownership.
 2. The rule is aliasing XOR mutability: many readers or one writer, never both, while a borrow is live.
-3. Liveness runs to the last use, not the scope end — a compile-time analysis (NLL, 03.06), with no runtime layer.
+3. Liveness runs to the last use, not the scope end — a compile-time analysis (NLL), with no runtime layer.
 4. In safe code references are non-null, aligned and point at live valid values; you cannot move out of one.
 5. Parameter choice is a contract: `&` reads, `&mut` changes in place, by value takes ownership; `mut` on a by-value parameter is invisible to callers.
 6. Borrowing forms of `for` keep the collection intact; the by-value form consumes it unless the array is `Copy`. Borrows track places, so disjoint fields do not conflict.
@@ -388,7 +380,7 @@ Only `&mut` does that. `mut` on a by-value parameter mutates the function's own 
 
 1. No — the shared borrow's last use is the print, so it ends there.
 2. The mutation happens after the borrow is no longer live.
-3. This is the NLL analysis at compile time (03.06).
+3. This is the [NLL analysis](../../../part-03-ownership/ch-06-borrow-checker/03-06-01-borrow-checker/lesson.mdx) at compile time.
 
 :::
 
@@ -408,7 +400,7 @@ Only `&mut` does that. `mut` on a by-value parameter mutates the function's own 
 
 1. Yes for `[i32; 3]`: the array is `Copy`, so the loop copies it.
 2. No for `[String; 2]`: the loop moves each element out, consuming the array.
-3. The element type decides, exactly as in 03.04.
+3. The element type decides.
 
 :::
 

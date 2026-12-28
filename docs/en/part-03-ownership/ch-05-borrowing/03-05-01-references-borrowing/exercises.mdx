@@ -19,12 +19,6 @@ Put runnable snippets in your own project and run with `cargo run`. Expected out
 
 :::
 
-:::note Syntax you have not learned yet
-
-`Sample` is the `String`-field struct from 03.04 (full struct treatment 04.01). `&str` appears only as a forward reference to 03.07. The `*` operator is used as introduced in this page's lesson.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Read the contract (comprehension)
@@ -137,7 +131,7 @@ hello
 hello!
 ```
 
-3. At its last use — the first `println!` — not at the end of `main`. This is the NLL analysis (03.06).
+3. At its last use — the first `println!` — not at the end of `main`. This is the [NLL analysis](../../../part-03-ownership/ch-06-borrow-checker/03-06-01-borrow-checker/lesson.mdx).
 4. Move the `println!("{r}")` after `s.push_str("!")`. Then the shared borrow is live across the mutation and the compiler refuses.
 
 Why it matters: "same scope" is the wrong mental model; "overlapping live regions" is the right one.
@@ -169,7 +163,7 @@ fn main() {
 
 :::details Hint
 
-The by-value loop takes the array; whether that is a move or a copy depends on the element type (03.04).
+The by-value loop takes the array; whether that is a move or a copy depends on the element type.
 
 :::
 
@@ -190,8 +184,6 @@ The by-value loop takes the array; whether that is a move or a copy depends on t
 2. `&i32`, then `&mut i32`, then `i32`.
 3. `[i32; 3]` is `Copy`, so the by-value loop copied the array rather than moving it.
 4. `[String; 2]` is not `Copy`: the by-value loop moves each element out, the array is consumed, and the final `println!` is refused. The two borrowing loops would still work.
-
-Why it matters: this discharges the 02.05.01 promise, and the last part is 03.04's structural rule showing up in a loop.
 
 :::
 
@@ -215,7 +207,7 @@ fn main() {
 
 :::details Hint
 
-Distinguish mutating the target from reassigning the reference. Then apply the reassignment rule from 03.02.
+Distinguish mutating the target from reassigning the reference. Then apply the reassignment rule.
 
 :::
 
@@ -229,7 +221,7 @@ three
 ```
 
 2. `mut` on a reference binding controls reassigning the reference itself. Writing through `*m` or calling a `&mut self` method needs only that the reference is mutable and the owner is a mutable binding.
-3. At the assignment `*m = String::from("three")` — assignment drops the old value immediately (03.02).
+3. At the assignment `*m = String::from("three")` — assignment drops the old value immediately.
 4. `m`'s last use is that assignment, so the exclusive borrow ends there; `s` is accessible afterwards.
 
 Why it matters: two separate meanings of `mut`, plus liveness, plus drop-on-assignment — three rules in five lines.
@@ -335,7 +327,7 @@ report [ok]
 
 4. `mut` on a by-value parameter is invisible to callers: it is not part of the function's type or contract. Only `&mut` in the signature promises a change the caller can see.
 
-Why it matters: this discharges the 02.04.01 promise, and it is the most common ownership mistake made by programmers arriving from languages with implicit reference parameters.
+Why it matters: it is the most common ownership mistake made by programmers arriving from languages with implicit reference parameters.
 
 :::
 
@@ -392,7 +384,7 @@ fn main() {
 ```
 
 Allocations from the calls: two before, zero after. (`é` is two bytes, so `héllo` is six.)
-4. `&str` — a borrowed text view that also accepts literals and slices. Covered in 03.07, with the conversion in 08.02.
+4. `&str` — a borrowed text view that also accepts literals and slices.
 
 Why it matters: a clone added to satisfy the compiler is usually a signal that the parameter should have been a borrow.
 
@@ -480,14 +472,14 @@ Match the access the function actually needs to the cheapest form that provides 
 
 A model answer — other defences are valid:
 
-1. A shared borrow (`&String` here, `&str` idiomatically — 03.07). Read-only, no allocation, caller keeps the value.
+1. A shared borrow (`&String` here, `&str` idiomatically). Read-only, no allocation, caller keeps the value.
 2. `&mut String`. The change must be visible to the caller and the buffer must stay theirs so it can be cleared and reused each iteration — exactly the `read_line` pattern.
 3. Owned `String`. The value is stored and outlives the call, so ownership must transfer; borrowing would leave a reference to something the caller may drop. Cloning inside instead would hide the cost.
 4. `count_bytes(&s)` — keeps it, unchanged. `normalize_in_place(&mut buf)` — keeps it, changed; `buf` must be a mutable binding. `store_label(s)` — gives it up; the stored value now owns the buffer.
 5. The steelman: uniform signatures, no borrow conflicts, no lifetime questions, and the function can do whatever it likes with its own value. The cost: every call either loses the value or forces a clone, so read-only work allocates and hot loops degrade. It is genuinely right when the function stores or consumes the value — case 3 — or when the caller was finished with it anyway.
 6. `&mut` appears in the function's type, so it is checkable at every call site and the caller must supply mutable access. `mut` on a by-value parameter is a property of the callee's local binding; it is not in the type, callers cannot see it, and it changes nothing about their value.
 
-Why it matters: this is the whole page as a design skill. Access needs decide the parameter form, and the parameter form decides what callers pay. 03.10 turns it into a repeatable method.
+Why it matters: this is the whole page as a design skill. Access needs decide the parameter form, and the parameter form decides what callers pay.
 
 :::
 
