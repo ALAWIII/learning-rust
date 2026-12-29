@@ -13,7 +13,8 @@ format: Design method — decision tables, signature catalogues, and a worked re
 
 Part 03 gave you the rules: one owner, moves, copies, borrows, regions, lifetimes. This page turns them into decisions. Every signature you write is a promise about who owns what, who may change it, and what the caller pays. Making that promise deliberately — rather than by fighting the compiler until it accepts something — is the skill that separates working Rust from good Rust.
 
-The running example is the temperature core from P1 (02.08.01). You will redesign it end to end, and the redesign will be justified line by line rather than by taste.
+The running example is the temperature core from [P1](../../../part-02-core-basics/ch-08-mini-project/02-08-01-number-tools/lesson.mdx).
+You will redesign it end to end, and the redesign will be justified line by line rather than by taste.
 
 **Learning objectives.** After this page and its exercises you can:
 
@@ -23,12 +24,6 @@ The running example is the temperature core from P1 (02.08.01). You will redesig
 4. Recognize the standard anti-patterns: over-narrow parameters, defensive clones, round-trip ownership, fake `'static`.
 5. Audit a signature set for allocations and for what the caller keeps.
 6. Redesign an owned-everywhere API into an ownership-aware one without changing its behaviour.
-
-:::note What you will run
-
-Snippets use Part 2 syntax plus everything from 03.02–03.09. Put them in your own project and run with `cargo run`. Expected output is given where it matters. There are no `impl` blocks on this page — methods are 04.01.01, so every example is a free function. `Cow`, `Vec`, `Option` and `Result` appear only as forward references. Refusals are described in prose; diagnostics are not reproduced.
-
-:::
 
 ## 1. Why this page exists
 
@@ -59,11 +54,11 @@ And one question per return:
 | store or consume text | `String` | no | — | no (ownership moves) |
 | small plain data | `f64`, `Reading` | yes (copied) | no | no |
 
-Two notes on the last row. A small `Copy` type is cheaper to copy than to borrow: an `f64` is eight bytes, and a reference is also eight bytes plus an indirection. Borrowing plain scalars is a pessimization, not a refinement. And `Reading` became `Copy` in 03.04 precisely so it could be passed this way.
+Two notes on the last row. A small `Copy` type is cheaper to copy than to borrow: an `f64` is eight bytes, and a reference is also eight bytes plus an indirection. Borrowing plain scalars is a pessimization, not a refinement.
 
 :::tip Ask the three questions before writing the signature
 
-Keep, change, read. Then ask where the result comes from. Four questions decide almost every signature in Part 03, and they are the same four you will use for methods in 04.01.
+Keep, change, read. Then ask where the result comes from.
 
 :::
 
@@ -77,7 +72,8 @@ fn shout(s: &str) -> String {
 }
 ```
 
-`&str` accepts literals, `&String` through coercion, and sub-slices (03.07). `&String` accepts only a reference to an owned `String` — strictly narrower, with no benefit. The conversion that makes the wide form work is deref coercion (08.02).
+`&str` accepts literals, `&String` through coercion, and sub-slices. `&String` accepts only a reference to an owned `String` — strictly narrower, with no benefit.
+The conversion that makes the wide form work is deref coercion.
 
 ### 3.2 Read-only elements: `&[T]`, not `&[T; N]`
 
@@ -91,7 +87,8 @@ fn total(xs: &[f64]) -> f64 {
 }
 ```
 
-The slice accepts arrays of any length, sub-ranges, and later vectors (06.01). Fixing the length in the type is a constraint you should impose only when the algorithm genuinely requires it.
+The slice accepts arrays of any length, sub-ranges, and later vectors.
+Fixing the length in the type is a constraint you should impose only when the algorithm genuinely requires it.
 
 ### 3.3 In-place change: `&mut`
 
@@ -103,7 +100,7 @@ fn to_fahrenheit_in_place(readings: &mut [f64]) {
 }
 ```
 
-No allocation, no copy of the sequence, and the caller sees the change. This is the shape `read_line` uses (03.05) and the shape numerical code should default to.
+No allocation, no copy of the sequence, and the caller sees the change. This is the shape `read_line` and the shape numerical code should default to.
 
 ### 3.4 Store or consume: owned
 
@@ -117,9 +114,9 @@ The value outlives the call, so ownership must transfer. Borrowing here would pu
 
 ### 3.5 What not to do
 
-`mut` on a by-value parameter is invisible to callers (03.05). It mutates the function's own value and promises nothing. If the caller must see the change, the parameter is `&mut`.
+`mut` on a by-value parameter is invisible to callers. It mutates the function's own value and promises nothing. If the caller must see the change, the parameter is `&mut`.
 
-Taking ownership and returning it unchanged is a **round-trip**: the caller pays a move in, a move out, and the ceremony of rebinding, for nothing. Before 03.05 that was the only option; now it is an anti-pattern unless the function genuinely needs to own the value temporarily.
+Taking ownership and returning it unchanged is a **round-trip**: the caller pays a move in, a move out, and the ceremony of rebinding, for nothing. Now it is an anti-pattern unless the function genuinely needs to own the value temporarily.
 
 ## 4. Return patterns
 
@@ -129,8 +126,8 @@ Taking ownership and returning it unchanged is a **round-trip**: the caller pays
 | text this function builds | `String` | the caller must own what was created here |
 | a fixed label known at compile time | `&'static str` | the bytes are in the binary; no allocation |
 | an in-place mutation, for chaining | `&mut T` tied to the input | exclusive access handed back |
-| a view of a local | never | the owner drops at return (03.08) |
-| sometimes borrowed, sometimes owned | `Cow` (08.06) | the honest type for that contract |
+| a view of a local | never | the owner drops at return |
+| sometimes borrowed, sometimes owned | `Cow` | the honest type for that contract |
 
 The third row is the one most often missed. A function returning one of a fixed set of labels does not need to allocate:
 
@@ -146,9 +143,11 @@ fn classify(c: f64) -> &'static str {
 }
 ```
 
-`'static` here is a true claim, not a workaround: string literals live for the whole program (03.09). Contrast with the fake `'static` in §7.
+`'static` here is a true claim, not a workaround: string literals live for the whole program. Contrast with the fake `'static` in §7.
 
-The last row deserves a note now. Some APIs genuinely cannot decide: a normalization function returns the input unchanged when there is nothing to change, and a new buffer otherwise. Returning `String` always allocates; returning `&str` cannot express the second case. `Cow` is the type built for exactly this, and it is covered in 08.06 — this page is its prerequisite.
+The last row deserves a note now. Some APIs genuinely cannot decide: a normalization function returns the input unchanged when there is nothing to change, and a new buffer otherwise.
+Returning `String` always allocates; returning `&str` cannot express the second case.
+`Cow` is the type built for exactly this.
 
 ## 5. Struct fields: owned or borrowed
 
@@ -159,11 +158,13 @@ The decision is made once, in the field types, and every signature that names th
 | `Sample { label: String, value: f64 }` | owned | no lifetime parameter; storable, returnable, cacheable; one allocation per label |
 | `Excerpt<'a> { text: &'a str }` | borrowed | no allocation; cannot outlive the text; every signature naming it carries `'a` |
 
-Both are correct designs for different jobs. A parser producing thousands of tokens over one buffer should borrow — copying each token would dominate the cost. A cache entry that outlives its source must own.
+Both are correct designs for different jobs. A parser producing thousands of tokens over one buffer should borrow — copying each token would dominate the cost.
+A cache entry that outlives its source must own.
 
-The cost of borrowing is **propagation**: a lifetime parameter on a struct appears in every function that takes or returns it, in every struct that contains it, and in every collection of it. That is not a reason to avoid borrowing; it is a reason to borrow only when the data genuinely lives elsewhere and long enough.
+The cost of borrowing is **propagation**: a lifetime parameter on a struct appears in every function that takes or returns it, in every struct that contains it, and in every collection of it.
+That is not a reason to avoid borrowing; it is a reason to borrow only when the data genuinely lives elsewhere and long enough.
 
-The alternative to a self-referential struct is the same one from 03.09: own the data and expose a view on demand, or store indices into a buffer owned elsewhere (08.07).
+The alternative to a self-referential struct is: own the data and expose a view on demand, or store indices into a buffer owned elsewhere.
 
 ## 6. Worked redesign: the P1 core
 
@@ -205,7 +206,7 @@ Now apply the method to each item.
 | unit conversion over readings | changes the caller's elements | `&mut [f64]` | new |
 | storing a label | keeps the text | owned `String` field | `Sample` unchanged |
 
-The redesigned core:
+The complete redesigned program:
 
 ```rust
 const FREEZING_C: f64 = 0.0;
@@ -283,8 +284,8 @@ Four things to notice, each a decision rather than an accident:
 
 1. **`classify` allocates nothing.** Three labels, three literals, zero heap traffic. The owned version allocated once per call.
 2. **`report` still allocates, and should.** It builds text the caller owns. Returning a view here would be a dangling reference.
-3. **`readings` survives the first loop.** `[f64; 3]` is `Copy`, so the by-value `for` copied it (03.04, 03.05). `let mut converted = readings;` is likewise a copy, not a move — the original is still usable.
-4. **`summarize` guards the empty case.** Dividing by a zero length would produce `NaN` (02.02.02), which is a value, not an error. Returning a message is a policy choice; reporting absence as a value is `Option` (04.03) and reporting failure is `Result` (Part 05). The guard clause shape is from 02.04.01.
+3. **`readings` survives the first loop.** `[f64; 3]` is `Copy`, so the by-value `for` copied it. `let mut converted = readings;` is likewise a copy, not a move — the original is still usable.
+4. **`summarize` guards the empty case.** Dividing by a zero length would produce `NaN`, which is a value, not an error. Returning a message is a policy choice; reporting absence as a value is `Option` and reporting failure is `Result`.
 
 The mean of the converted readings is `(44.6 + 70.7 + 26.6) / 3`. In exact arithmetic that is `141.9 / 3 = 47.3`; the printed value is rounded to one decimal by `{:.1}`, so the display is `47.3` regardless of the last-bit error in the sum. Boundary formatting stays at the edge, as P1 established.
 
@@ -292,30 +293,32 @@ The mean of the converted readings is `(44.6 + 70.7 + 26.6) / 3`. In exact arith
 
 | Anti-pattern | Why it is wrong | Fix |
 | --- | --- | --- |
-| `fn f(s: &String)` for reading | narrower than `&str`, no benefit | `&str` (03.07) |
+| `fn f(s: &String)` for reading | narrower than `&str`, no benefit | `&str` |
 | `fn f(xs: &[f64; 3])` for reading | fixes the length for no reason | `&[f64]` |
-| `.clone()` added to silence a borrow error | hides an allocation and deletes the design information | shorten the region, split borrows, or use an index (03.06) |
+| `.clone()` added to silence a borrow error | hides an allocation and deletes the design information | shorten the region, split borrows, or use an index |
 | taking `String` then returning it unchanged | round-trip ceremony for nothing | `&` or `&mut` |
-| `-> &'static str` to escape a lifetime error | the claim is false for local data | return owned, or tie to an input (03.09) |
-| one shared `'a` when only one input is returned | over-constrains callers | independent lifetimes (03.08) |
+| `-> &'static str` to escape a lifetime error | the claim is false for local data | return owned, or tie to an input |
+| one shared `'a` when only one input is returned | over-constrains callers | independent lifetimes |
 | `&mut` where `&` suffices | demands exclusive access and a mutable binding for a read | `&` |
 | borrowing a small `Copy` scalar | an indirection to avoid copying eight bytes | by value |
-| a lifetime parameter on a storable struct | propagates everywhere and blocks storage | owned field, or indices (08.07) |
+| a lifetime parameter on a storable struct | propagates everywhere and blocks storage | owned field, or indices |
 
 :::warning Cloning to silence is a design signal, not a fix
 
-Sometimes an independent snapshot is genuinely required, and then `clone()` is the honest, visible answer (03.04). The anti-pattern is cloning before you have read the diagnostic's three spans (03.06). Make the decision after understanding the conflict, not instead of understanding it.
+Sometimes an independent snapshot is genuinely required, and then `clone()` is the honest, visible answer.
+The anti-pattern is cloning before you have read the diagnostic's three spans.
+Make the decision after understanding the conflict, not instead of understanding it.
 
 :::
 
 ## 8. Engineering notes
 
 1. **Audit allocations at the boundary.** For each public function, ask: does calling this allocate? A read-only function that allocates is usually a design mistake, and the fix is a signature change, not a micro-optimization.
-2. **Write the contract in the doc comment.** "Borrows the text; allocates only for the result" is a sentence callers need. Documentation practice is 09.02.
+2. **Write the contract in the doc comment.** "Borrows the text; allocates only for the result" is a sentence callers need.
 3. **Prefer the least constraining correct signature.** Independent lifetimes over shared ones; `&str` over `&String`; `&[T]` over `&[T; N]`. Every constraint you add is a constraint on every caller.
 4. **Return owned from constructors, views from inspectors.** This one rule prevents most dangling-return errors before they happen.
-5. **Revisit signatures when the data flow changes.** A function that used to store its argument and no longer does should stop taking ownership. Ownership contracts are part of the API, and changing them is a semver-relevant decision (09.01).
-6. **Large `Copy` values are the exception.** Copying `[f64; 10_000]` moves 80,000 bytes. `Copy` removes the ownership ceremony, not the memory traffic — borrow large values even when they are `Copy` (03.04, 03.05).
+5. **Revisit signatures when the data flow changes.** A function that used to store its argument and no longer does should stop taking ownership. Ownership contracts are part of the API, and changing them is a semver-relevant decision.
+6. **Large `Copy` values are the exception.** Copying `[f64; 10_000]` moves 80,000 bytes. `Copy` removes the ownership ceremony, not the memory traffic — borrow large values even when they are `Copy`.
 
 ## 9. Common misconceptions
 
@@ -359,7 +362,7 @@ The compiler checks safety, not fit. An owned-everywhere API is safe and allocat
 
 1. Three questions per parameter — keep, change, read — and one per return: where does the data come from.
 2. Read-only text takes `&str`; read-only elements take `&[T]`; in-place change takes `&mut`; storing or consuming takes ownership; small `Copy` scalars go by value.
-3. Return a view of an input, owned data for anything created here, and `&'static str` for fixed labels. Never a view of a local. `Cow` covers the genuinely either-or case (08.06).
+3. Return a view of an input, owned data for anything created here, and `&'static str` for fixed labels. Never a view of a local.
 4. Struct fields decide propagation: owned fields are storable and cost an allocation; borrowed fields are free and carry a lifetime everywhere.
 5. The P1 redesign removes an allocation per classification, keeps `report` owned because it builds text, borrows sequences for reading, and mutates in place for conversion — with behaviour unchanged.
 6. The anti-patterns are over-narrow parameters, defensive clones, round-trip ownership, fake `'static`, over-constrained lifetimes, and borrowed scalars.
@@ -420,6 +423,6 @@ The compiler checks safety, not fit. An owned-everywhere API is safe and allocat
 
 Original explanations on this page; the sources below are references, not adapted text.
 
-1. [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the ecosystem's conventions for signatures, naming and borrowed-versus-owned APIs; full treatment in 09.01.
+1. [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — the ecosystem's conventions for signatures, naming and borrowed-versus-owned APIs.
 2. [std::string::String](https://doc.rust-lang.org/std/string/struct.String.html) — a model API: `&str` in, owned `String` out where text is built, views where it is not.
 3. [The Book, ch. 4.1 — What Is Ownership](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html) — the rules this page turns into decisions.

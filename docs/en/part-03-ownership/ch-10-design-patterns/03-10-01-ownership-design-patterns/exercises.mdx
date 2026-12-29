@@ -19,12 +19,6 @@ Put runnable snippets in your own project and run with `cargo run`. Expected out
 
 :::
 
-:::note Syntax you have not learned yet
-
-There are no `impl` blocks here; every example is a free function. `Sample` is the `String`-field struct from 03.04 and `Excerpt` the borrowing struct from 03.09; methods are 04.01.01. `Cow`, `Vec`, `Option` and `Result` appear only as forward references.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Keep, change, or read (comprehension)
@@ -50,7 +44,7 @@ For each function, choose the parameter form and say whether the call allocates 
 4. `f64` by value — small `Copy` scalar; no allocation.
 5. `&[f64]` — read, any length; no allocation.
 6. `&mut [f64]` — change in place; no allocation.
-7. `Reading` by value — it is `Copy` (03.04); no allocation.
+7. `Reading` by value — it is `Copy`; no allocation.
 8. `String` — consume; the buffer is dropped inside, no new allocation.
 
 Why it matters: the three questions decide the form, and the form decides the boundary cost.
@@ -85,7 +79,7 @@ Ask keep, change, read for each parameter; then ask where the result comes from.
 6. `fn trimmed(s: &str) -> &str`
 7. `fn left_only<'a, 'b>(a: &'a str, b: &'b str) -> &'a str`
 
-Why it matters: six of the seven need no lifetime annotation. Elision does the work when the contract is simple (03.08).
+Why it matters: six of the seven need no lifetime annotation. [Elision](../../../part-03-ownership/ch-08-lifetimes-i/03-08-01-lifetimes-i/lesson.mdx) does the work when the contract is simple.
 
 :::
 
@@ -108,7 +102,7 @@ For each signature, say what the caller keeps, what the caller must supply, and 
 2. Keeps the array; must supply exactly a three-element array reference; no allocation. Over-narrow: `&[f64]` accepts any length and sub-ranges.
 3. Loses the value and gets it back; no allocation. Round-trip ownership: `&str` or `&String` would avoid the ceremony entirely.
 4. Keeps the value but must hold it mutably and grant exclusive access; no allocation. Over-constrained: `&` suffices for a read.
-5. Keeps both, but the result is bounded by both inputs. Over-constrained: independent lifetimes with the output tied to `a` (03.08).
+5. Keeps both, but the result is bounded by both inputs. Over-constrained: independent lifetimes with the output tied to `a`.
 6. Keeps the value; no allocation. Borrowed scalar: by value is cheaper for eight `Copy` bytes.
 
 Why it matters: all six compile. None is a safety problem; every one is a contract problem.
@@ -173,7 +167,7 @@ freezing
 
 (7.0 is above 0.0 and below 10.0; 21.5 is above both; −3.0 is at or below 0.0.)
 2. `classify_before`: three — one per call. `classify_after`: zero.
-3. Yes. `[f64; 3]` is `Copy`, so the by-value `for` copied the array (03.04, 03.05).
+3. Yes. `[f64; 3]` is `Copy`, so the by-value `for` copied the array.
 4. The returned values are string literals, whose bytes are in the binary for the whole program run. The claim is accurate, unlike returning `&'static str` from a local `String`.
 
 Why it matters: a return-type change removed every allocation without changing behaviour. That is signature design, not optimization.
@@ -360,7 +354,7 @@ A model answer — other defences are valid:
 5. `fn is_cold(c: f64) -> bool`. Small `Copy` scalar by value; no allocation.
 6. `struct Entry { label: String, value: f64 }`. Stored long-term, so it must own its text.
 7. `normalize_owned` allocates by contract; `append_marker` may reallocate on growth. `byte_len`, `first_word` and `is_cold` cannot allocate — nothing is created.
-8. None needs an annotation: `first_word` has one input lifetime, so elision rule 2 applies (03.08). An annotation would be needed only if the result could come from one of several inputs, or if a struct carried a lifetime.
+8. None needs an annotation: `first_word` has one input lifetime, so elision rule 2 applies. An annotation would be needed only if the result could come from one of several inputs, or if a struct carried a lifetime.
 9. An `Excerpt<'a>` field would bound every entry to its source text's life and put `'a` on every signature touching the collection. The collection outlives the sources, so ownership is required.
 
 Why it matters: the module's whole ownership story follows from four questions, asked once per item.
@@ -415,7 +409,8 @@ A model answer — other defensible designs exist:
 
 1. `celsius_to_fahrenheit` unchanged: reads a small `Copy` scalar, returns a scalar. `report` unchanged: it builds text, so owned is correct. `classify` changes to `-> &'static str`: it returns one of three fixed literals, so no allocation is needed.
 2. `fn summarize(readings: &[f64]) -> String` and `fn to_fahrenheit_in_place(readings: &mut [f64])`.
-3. Design 1: guard clause returning a message — `if readings.is_empty() { return String::from("no readings"); }`. Simple, no new types, but the caller cannot distinguish "no readings" from a real summary without comparing text. Design 2: return `Option<String>` (04.03) or `Result<String, E>` (Part 05), making absence explicit in the type. Better contract, needs types not yet covered. Without either, dividing by a zero length yields `NaN` — a value, not an error (02.02.02).
+3. Design 1: guard clause returning a message — `if readings.is_empty() { return String::from("no readings"); }`. Simple, no new types, but the caller cannot distinguish "no readings" from a real summary without comparing text. Design 2: return [`Option<String>`](../../../part-04-custom-data/ch-03-option-result/04-03-01-option-and-result/lesson.mdx) or [`Result<String, E>`](../../../part-04-custom-data/ch-03-option-result/04-03-01-option-and-result/lesson.mdx) ,
+making absence explicit in the type. Better contract, needs types not yet covered. Without either, dividing by a zero length yields `NaN` — a value, not an error.
 4.
 
 ```rust
@@ -444,9 +439,11 @@ Output:
 
 (25.5 / 3 = 8.5; the converted mean is 141.9 / 3 = 47.3, printed with one decimal.)
 5. Before: three allocations, one per call. After: zero.
-6. The steelman: a uniform `String` return keeps every signature simple, allows the label to be built dynamically later (localization, formatting), and avoids `'static` appearing in the API. If labels will become runtime-generated, owned is the future-proof contract and changing it later is a breaking change. The cost today is one allocation per call — measurable in a hot loop, irrelevant in a CLI that prints three lines. Choose based on where the code is going, not on a rule.
+6. The steelman: a uniform `String` return keeps every signature simple, allows the label to be built dynamically later (localization, formatting), and avoids `'static` appearing in the API.
+If labels will become runtime-generated, owned is the future-proof contract and changing it later is a breaking change.
+The cost today is one allocation per call — measurable in a hot loop, irrelevant in a CLI that prints three lines. Choose based on where the code is going, not on a rule.
 
-Why it matters: this is Part 03 in one exercise. The rules became a method, the method became signatures, and the signatures became a measurable difference in cost with identical behaviour.
+Why it matters: The rules became a method, the method became signatures, and the signatures became a measurable difference in cost with identical behaviour.
 
 :::
 
