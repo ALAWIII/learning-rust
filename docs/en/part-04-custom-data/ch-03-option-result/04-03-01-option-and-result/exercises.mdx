@@ -13,12 +13,6 @@ format: Code practice — choose, predict, diagnose and refactor snippets in you
 
 Eight problems, rising difficulty: choosing the type → constructing and querying → non-panicking access → tracing combinators → diagnosing refusals and panics → replacing a sentinel → upgrading a builder → designing a summary API.
 
-:::note How to work
-
-Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Only the non-closure combinators from the lesson are needed; the one `match` in Exercise 8 uses the read-only preview shape, whose full treatment is 04.04.01.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Absence or failure (comprehension)
@@ -175,7 +169,7 @@ Question: `b` is used twice after consuming calls, and `a` survives its own. Why
 
 :::details Hint
 
-Every extractor takes `self`. Whether that is a move or a copy depends on the type (03.04). `ok` drops the error; `err` drops the success; `ok_or` supplies one.
+Every extractor takes `self`. `ok` drops the error; `err` drops the success; `ok_or` supplies one.
 
 :::
 
@@ -198,7 +192,8 @@ bad
 true
 ```
 
-6. `Option<f64>` is `Copy` because `f64` is, so the consuming calls copy and the bindings survive. With `Option<String>` the first consuming call would move, and the second use would be refused.
+6. `Option<f64>` is `Copy` because `f64` is, so the consuming calls copy and the bindings survive.
+With `Option<String>` the first consuming call would move, and the second use would be refused.
 
 Why it matters: the receiver tells you the call takes ownership; the type tells you whether that costs you the binding.
 
@@ -206,7 +201,8 @@ Why it matters: the receiver tells you the call takes ownership; the type tells 
 
 ## Exercise 5 ★★★ — Two refusals and a panic (error diagnosis)
 
-Each snippet behaves differently. For each, say whether the problem is a compile-time refusal or a runtime panic, state the rule, and give a minimal fix. Describe rules in prose; do not invent error codes.
+Each snippet behaves differently. For each, say whether the problem is a compile-time refusal or a runtime panic, state the rule, and give a minimal fix.
+Describe rules in prose; do not invent error codes.
 
 Snippet 1:
 
@@ -240,7 +236,7 @@ One is a move, one is inference, one is a documented library panic. Only two of 
 
 1. Snippet 1 — compile-time refusal. `unwrap` takes `self`, and `Option<String>` is not `Copy`, so `o` is moved and cannot be printed afterwards. Fix: print `o` before unwrapping, or unwrap a clone (`o.clone().unwrap()`), or borrow instead of consuming.
 2. Snippet 2 — compile-time refusal. Nothing determines the payload type of `None`, so inference fails. Fix: `let x: Option<f64> = None;`.
-3. Snippet 3 — compiles, then panics at runtime. `unwrap` documents a panic on `None`. Fix: `b.unwrap_or(0.0)` if a fallback is meaningful, or handle the absence explicitly; whether a panic is acceptable here is 05.01's policy decision.
+3. Snippet 3 — compiles, then panics at runtime. `unwrap` documents a panic on `None`. Fix: `b.unwrap_or(0.0)` if a fallback is meaningful, or handle the absence explicitly.
 
 Why it matters: the first two are the ownership and inference rules you already know; the third is a library contract you read in the Panics section. Confusing them wastes time debugging the wrong layer.
 
@@ -317,13 +313,13 @@ fn main() {
 true
 ```
 
-4. Notes: the fallback moved from the function to the caller, which is where the policy belongs. A caller that must not silently substitute zero can use `expect` with an invariant message, or propagate a `Result` instead — that decision is 05.01.
+4. Notes: the fallback moved from the function to the caller, which is where the policy belongs. A caller that must not silently substitute zero can use `expect` with an invariant message, or propagate a `Result` instead.
 
 :::
 
 ## Exercise 7 ★★★★ — Upgrade the builder to Option fields (abstraction)
 
-The builder from 04.01.02 stores plain fields with defaults, so it cannot tell "the caller left this alone" from "the caller chose the default value". Rebuild it with `Option` fields so that distinction exists.
+The builder from [associated functions lesson](../../../part-04-custom-data/ch-01-structs/04-01-02-associated-functions-builders/lesson.mdx) stores plain fields with defaults, so it cannot tell "the caller left this alone" from "the caller chose the default value". Rebuild it with `Option` fields so that distinction exists.
 
 Requirements:
 
@@ -406,7 +402,8 @@ true
 Report 2
 ```
 
-4. Notes: `build(self)` owns the builder, so `self.title.unwrap_or(...)` moves the `String` out — a partial move of an owned value (03.03), which is allowed. `unwrap_or(String::from("Report"))` allocates the fallback even when it is unused; `unwrap_or_else` avoids that but takes a closure (06.04). This is the upgrade 04.01.02 promised.
+4. Notes: `build(self)` owns the builder, so `self.title.unwrap_or(...)` moves the `String` out — a partial move of an owned value, which is allowed.
+`unwrap_or(String::from("Report"))` allocates the fallback even when it is unused; `unwrap_or_else` avoids that but takes a closure.
 
 :::
 
@@ -417,17 +414,18 @@ Design two functions over a slice of readings:
 1. `mean(readings: &[f64]) -> Option<f64>` — `None` for an empty slice.
 2. `summarize(readings: &[f64]) -> Result<String, &'static str>` — `Err("no readings")` for an empty slice, otherwise `Ok` with the mean formatted to two decimals as `mean 8.50`.
 
-Acceptance: for `[7.0, 21.5, -3.0]` the summary is `mean 8.50`; for an empty slice the summary is an error and `mean` is `None`. No `Vec`, no iterators, no `?` — those are 06.01, 06.05, and 05.02. Several designs are valid; argue where you put the emptiness check.
+Acceptance: for `[7.0, 21.5, -3.0]` the summary is `mean 8.50`; for an empty slice the summary is an error and `mean` is `None`. No `Vec`, no iterators, no `?`. Several designs are valid; argue where you put the emptiness check.
 
 :::details Hint
 
-Sum with a `for` loop over the slice and divide by `readings.len() as f64`. `ok_or` turns the `Option` from `mean` into a `Result`. The one place a `match` preview helps is formatting the two cases differently.
+Sum with a `for` loop over the slice and divide by `readings.len() as f64`. `ok_or` turns the `Option` from `mean` into a `Result`.
+The one place a `match` preview helps is formatting the two cases differently.
 
 :::
 
 :::details Solution
 
-1. Reasoning: emptiness is absence for `mean` and a reportable failure for `summarize`, so the two return types differ deliberately. Checking emptiness once in `summarize` and once in `mean` is a small duplication that 05.02's `?` will remove.
+1. Reasoning: emptiness is absence for `mean` and a reportable failure for `summarize`, so the two return types differ deliberately. Checking emptiness once in `summarize` and once in `mean` is a small duplication that [`?`](../../../part-05-errors-testing/ch-02-question-mark-operator/05-02-01-the-question-mark-operator/lesson.mdx) will remove.
 
 2. Code (one valid design):
 
@@ -444,8 +442,10 @@ fn mean(readings: &[f64]) -> Option<f64> {
 }
 
 fn summarize(readings: &[f64]) -> Result<String, &'static str> {
-    let value = mean(readings).ok_or("no readings")?;
-    Ok(format!("mean {value:.2}"))
+    match mean(readings) {
+        Some(value) => Ok(format!("mean {value:.2}")),
+        None => Err("no readings"),
+    }
 }
 
 fn main() {
@@ -465,18 +465,7 @@ unavailable
 true
 ```
 
-4. Notes: the total is `7.0 + 21.5 - 3.0 = 25.5`, and `25.5 / 3 = 8.5`, printed as `8.50`. **The `?` above is a forward reference to 05.02** — if you have not read that page, replace the `summarize` body with the preview form below, which uses only what this page taught:
-
-```rust
-fn summarize(readings: &[f64]) -> Result<String, &'static str> {
-    match mean(readings) {
-        Some(value) => Ok(format!("mean {value:.2}")),
-        None => Err("no readings"),
-    }
-}
-```
-
-5. Alternatives: guarding with `if readings.is_empty()` and then `unwrap_or(0.0)` also works and avoids `match`, at the cost of a redundant fallback. Putting the check only in `summarize` and letting `mean` return `0.0` for empty would be wrong — it hides absence behind a number, which is the sentinel problem again.
+4. Alternatives: guarding with `if readings.is_empty()` and then `unwrap_or(0.0)` also works and avoids `match`, at the cost of a redundant fallback. Putting the check only in `summarize` and letting `mean` return `0.0` for empty would be wrong — it hides absence behind a number, which is the sentinel problem again.
 
 :::
 
