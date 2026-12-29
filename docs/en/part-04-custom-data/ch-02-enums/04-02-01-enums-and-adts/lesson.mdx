@@ -26,13 +26,18 @@ This is the complement of the struct you just learned, and it is the tool that l
 
 :::note What you will run
 
-Snippets go in your own project; run them with `cargo run`. This page introduces new enums; the `Reading` struct from earlier pages appears only as the contrast that motivates them. The `match` blocks here are a deliberately limited preview — the full pattern language is 04.04.01.
+Snippets go in your own project; run them with `cargo run`. This page introduces new enums;
+the `Reading` struct from earlier pages appears only as the contrast that motivates them.
+The [`match`](../../../part-04-custom-data/ch-04-patterns/04-04-01-match-and-patterns/lesson.mdx) blocks here are a deliberately limited preview.
 
 :::
 
 ## 1. Why enums
 
-You have carried `struct Reading { value: f64, is_valid: bool }` since Part 2. It bundles a measurement with a flag saying whether to trust it. But the struct is an AND: it always holds both fields, so it can represent a reading flagged valid whose value is meaningless, or a reading flagged invalid that still carries a number. Nothing stops the combination; your code has to keep checking the flag and remembering what the value means in each case.
+You have carried `struct Reading { value: f64, is_valid: bool }` since Part 2.
+It bundles a measurement with a flag saying whether to trust it.
+But the struct is an AND: it always holds both fields, so it can represent a reading flagged valid whose value is meaningless, or a reading flagged invalid that still carries a number.
+Nothing stops the combination; your code has to keep checking the flag and remembering what the value means in each case.
 
 The honest shape is an OR: a measurement is *either* a good number *or* a fault. An enum states that directly:
 
@@ -44,9 +49,12 @@ enum Measurement {
 }
 ```
 
-Now there is no value that is "good but meaningless." `Good` always carries a number; `Faulted` carries none, because there is nowhere to put one. The invalid combination is not rejected at runtime — it cannot be written. This is the design pressure Part 3 pointed at, and 04.05 makes it a method.
+Now there is no value that is "good but meaningless." `Good` always carries a number; `Faulted` carries none, because there is nowhere to put one.
+The invalid combination is not rejected at runtime — it cannot be written.
 
-Enums are not a Rust novelty; many languages have a version of them. What Rust adds is that each variant can carry data of its own, and the compiler checks that you handle every variant when you inspect one. That combination — alternatives with payloads, checked exhaustively — is what makes them a modeling tool rather than a list of constants.
+Enums are not a Rust novelty; many languages have a version of them.
+What Rust adds is that each variant can carry data of its own, and the compiler checks that you handle every variant when you inspect one.
+That combination — alternatives with payloads, checked exhaustively — is what makes them a modeling tool rather than a list of constants.
 
 ## 2. The mental model: an enum is an OR
 
@@ -57,10 +65,12 @@ A struct value contains every field simultaneously: a product of its field types
 | A value holds | every field at once | exactly one variant |
 | You declare | fields | variants |
 | Possible values | product of the field choices | sum of the variant choices |
-| You inspect | `.field` directly | by matching the variant (04.04) |
+| You inspect | `.field` directly | by [matching](../../../part-04-custom-data/ch-04-patterns/04-04-01-match-and-patterns/lesson.mdx) the variant |
 | Grows by | adding a field | adding a variant |
 
-Read `Measurement` as "a `Good` carrying an `f64`, OR a `Faulted` carrying nothing." The set of values it can hold is the union of the values each variant can hold. That is why the family is called a *sum type*, and why structs and tuples — which combine values multiplicatively — are *product types*. Together they are the algebraic data types: you build a domain by adding alternatives (sums) and bundling fields (products).
+Read `Measurement` as "a `Good` carrying an `f64`, OR a `Faulted` carrying nothing." The set of values it can hold is the union of the values each variant can hold.
+That is why the family is called a *sum type*, and why structs and tuples — which combine values multiplicatively — are *product types*.
+Together they are the algebraic data types: you build a domain by adding alternatives (sums) and bundling fields (products).
 
 Keep the two shapes straight when you model. "A name AND a value AND a flag" is a struct. "A reading OR a fault OR a calibration" is an enum. Reaching for a struct with a "which kind?" flag when the data is really alternatives is the most common modeling mistake, and it is exactly what the `Reading` flag was.
 
@@ -92,7 +102,8 @@ Three points:
 2. **All variants share the enum's type.** `q`, `m`, `w`, and `c` are all `Message`, even though they carry different data. A function taking `Message` accepts any of them.
 3. **A variant is not a type.** You cannot write a binding of type `Message::Move`; the type is `Message`. The variant is a way of constructing and identifying values, not a separate type you can name in a signature.
 
-Derives work on enums as on structs. `#[derive(Debug)]` lets you print any variant with `{:?}`; `Copy` and `Clone` apply when every payload is `Copy`. `Measurement` above derives all three because its only payload is `f64`. An enum holding a `String` cannot be `Copy`, for the same structural reason as a struct (03.04).
+Derives work on enums as on structs. `#[derive(Debug)]` lets you print any variant with `{:?}`; `Copy` and `Clone` apply when every payload is `Copy`.
+`Measurement` above derives all three because its only payload is `f64`. An enum holding a `String` cannot be `Copy`, for the same structural reason as a struct.
 
 ## 4. Values, ownership, and moves
 
@@ -109,17 +120,13 @@ let w2 = w1;                  // move: w1 is unusable (String is not Copy)
 println!("{:?}", w2);
 ```
 
-A non-`Copy` enum moves as a whole, and you can move a payload out of it the same way you move a field out of a struct — by consuming the value. You cannot move a payload out of a borrowed enum, just as you cannot move a field out of a borrowed struct (03.05). The variant's data lives inside the enum value, owned by it.
+A non-`Copy` enum moves as a whole, and you can move a payload out of it the same way you move a field out of a struct — by consuming the value.
+You cannot move a payload out of a borrowed enum, just as you cannot move a field out of a borrowed struct. The variant's data lives inside the enum value, owned by it.
 
 ## 5. Inspecting variants: a read-only match preview
 
-To use the data in a variant you must first find out which variant you have. The tool for that is `match`. The full pattern language — guards, wildcards, nested patterns, bindings modes — is 04.04.01. Here you use a fixed, minimal shape, only to read enums:
+To use the data in a variant you must first find out which variant you have. The tool for that is [`match`](../../../part-04-custom-data/ch-04-patterns/04-04-01-match-and-patterns/lesson.mdx).
 
-:::note This is a read-only preview of match
-
-Every `match` on this page uses one arm per variant, plain identifier bindings listed in full, and arms that are expressions. No guards, no `|`, no `@`, no ranges, no `_`, no nested patterns. The matched value is `Copy` or consumed. The complete treatment, including matching borrowed data and the exhaustiveness rules in depth, is 04.04.01. Treat these blocks as a borrowed shape, not as the full feature.
-
-:::
 
 ```rust
 fn describe(m: Measurement) -> &'static str {
@@ -140,7 +147,8 @@ a good reading
 a fault
 ```
 
-Read the shape: `match` takes a value, each arm names one variant and binds its payload to a plain identifier (`value`), and the arm's right-hand side is an expression whose value becomes the value of the whole `match`. One arm runs — the one whose variant matches.
+Read the shape: `match` takes a value, each arm names one variant and binds its payload to a plain identifier (`value`),
+and the arm's right-hand side is an expression whose value becomes the value of the whole `match`. One arm runs — the one whose variant matches.
 
 Two facts about this shape are language guarantees, not conventions:
 
@@ -165,7 +173,7 @@ fn main() {
 }
 ```
 
-The `Quit` arm binds `reason` by value, moving the `String` out of `cmd`; the enum is consumed. This is the partial-move rule from 03.03 applied to a variant's payload. Matching a borrowed enum without consuming it — the common case in real code — uses binding modes covered in 04.04.01; the preview deliberately stays to `Copy` or consumed values.
+The `Quit` arm binds `reason` by value, moving the `String` out of `cmd`; the enum is consumed. This is the partial-move rule applied to a variant's payload. Matching a borrowed enum without consuming it — the common case in real code — uses binding modes; the preview deliberately stays to `Copy` or consumed values.
 
 ## 6. Layout: tag plus payload, conceptually
 
@@ -185,7 +193,9 @@ For `Message`, the payload region must be able to hold the largest variant — `
 
 :::important The exact size is an implementation detail
 
-The tag-pluspayload model is conceptual. The compiler may reorder, pack, or eliminate the tag when a variant has an unused bit pattern — a *niche*. For example, a reference is never null, so `Option<&str>` can use the null pattern to mark `None` and store the reference directly, with no separate tag. That is niche optimization, a compiler behavior, not a language guarantee. Exact sizes, alignment, and niche filling are covered in 13.03; do not rely on a particular byte count in portable code.
+The tag-pluspayload model is conceptual. The compiler may reorder, pack, or eliminate the tag when a variant has an unused bit pattern — a *niche*.
+For example, a reference is never null, so `Option<&str>` can use the null pattern to mark `None` and store the reference directly, with no separate tag.
+That is niche optimization, a compiler behavior, not a language guarantee. Do not rely on a particular byte count in portable code.
 
 :::
 
@@ -257,9 +267,9 @@ running
 done
 ```
 
-A `Done` job has no progress field to be wrong about; a `Queued` job has none either. The illegal states are not checked for — they are unrepresentable. (The `percent` binding is unused in this preview; prefix it with `_` to silence the lint, or use it. The full binding rules are 04.04.01.)
+A `Done` job has no progress field to be wrong about; a `Queued` job has none either. The illegal states are not checked for — they are unrepresentable. (The `percent` binding is unused in this preview; prefix it with `_` to silence the lint, or use it.)
 
-Transitions become functions that consume one state and return the next: `fn start(job: Job) -> Job` turns `Queued` into `Running(0)`. Because the input is consumed, you cannot keep using the old state after the transition — the type system enforces the state machine's direction. The mini-project in 04.06 builds a whole inventory this way.
+Transitions become functions that consume one state and return the next: `fn start(job: Job) -> Job` turns `Queued` into `Running(0)`. Because the input is consumed, you cannot keep using the old state after the transition — the type system enforces the state machine's direction.
 
 ## 9. Engineering notes
 
@@ -276,13 +286,11 @@ impl Measurement {
 }
 ```
 
-Here the matched value is a reference (`self` is `&Self`), and the preview binds the payload without using it; matching borrowed data in general is 04.04.01. The point is that behavior attaches to the enum, not to each variant.
+Here the matched value is a reference (`self` is `&Self`), and the preview binds the payload without using it. The point is that behavior attaches to the enum, not to each variant.
 
-**Adding a variant is a breaking change for exhaustive matches.** That is usually what you want: the compiler points at every `match` that must now handle the new case. Within your own crate this is a feature, not a nuisance; for a public API it is a semver consideration (09.01).
+**Adding a variant is a breaking change for exhaustive matches.** That is usually what you want: the compiler points at every `match` that must now handle the new case. Within your own crate this is a feature, not a nuisance.
 
-**An enum is a closed set.** You cannot add a variant from another crate. When you need an open set of cases that downstream code can extend, that is a trait (07.02), not an enum. Choose an enum when the alternatives are known and fixed; choose a trait when they are open.
-
-**Choose the shape by the question.** "All of these at once" is a struct; "exactly one of these" is an enum; "one of these, or none" is `Option` (04.03); "success or failure" is `Result` (04.03). The modeling page (04.05) turns these choices into a procedure.
+**An enum is a closed set.** You cannot add a variant from another crate. When you need an open set of cases that downstream code can extend, that is a trait, not an enum. Choose an enum when the alternatives are known and fixed; choose a trait when they are open.
 
 ## 10. Common misconceptions
 
@@ -294,7 +302,7 @@ The discriminant is an implementation detail. An enum is a distinct type whose v
 
 :::warning I can read a variant's payload without matching
 
-The payload only exists in the context of its variant. To reach it you must match (or use a combinator on `Option`/`Result`, 04.03). There is no `.0` on an enum value that might be a different variant.
+The payload only exists in the context of its variant. To reach it you must match. There is no `.0` on an enum value that might be a different variant.
 
 :::
 
@@ -306,7 +314,7 @@ Every exhaustive `match` on the enum must handle the new variant or fail to comp
 
 :::warning An enum is always tag plus largest payload
 
-That is the conceptual model. Niche optimization can remove the tag, and the compiler may pack fields. Exact size is an implementation detail (13.03), not something to rely on.
+That is the conceptual model. Niche optimization can remove the tag, and the compiler may pack fields.
 
 :::
 
@@ -321,8 +329,8 @@ A variant is not a type you can name in a signature. `Message::Move` constructs 
 - An enum is an OR: a value is exactly one variant from a closed list; each variant may carry unit, tuple-like, or struct-like data.
 - Structs and tuples are product types (AND); enums are sum types (OR); together they are algebraic data types, and you can count a type's values by adding variants and multiplying fields.
 - Inspecting a variant requires `match`; the preview here uses one arm per variant with plain bindings. Exhaustiveness is a language guarantee: every variant must be covered.
-- A `Copy` enum is copied by a match; a non-`Copy` payload bound by value is moved out, consuming the enum. Matching borrowed data is 04.04.01.
-- Conceptually an enum is a discriminant plus a payload region sized for the largest variant; niche optimization and exact size are implementation details (13.03).
+- A `Copy` enum is copied by a match; a non-`Copy` payload bound by value is moved out, consuming the enum.
+- Conceptually an enum is a discriminant plus a payload region sized for the largest variant.
 - Modeling states as variants makes illegal states unrepresentable: each state carries only the data it can have, and transitions consume the old state.
 
 ### Self-check
@@ -363,7 +371,7 @@ A variant is not a type you can name in a signature. `Message::Move` constructs 
 
 1. It is the same size on the current compiler, via niche optimization.
 2. That is a compiler behavior, not a language guarantee.
-3. Exact layout and niche filling are implementation details covered in 13.03.
+3. Exact [layout](../../../part-13-unsafe-rust-and-systems-programming/ch-03-layout/13-03-01-memory-layout/lesson.mdx) and niche filling are implementation details.
 
 :::
 
