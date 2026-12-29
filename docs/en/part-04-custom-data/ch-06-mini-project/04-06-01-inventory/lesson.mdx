@@ -77,7 +77,7 @@ flowchart TD
 
 Two things the picture makes obvious that prose hides. First, `Sold` has no outgoing arrow — it is a final state, so the rejection is a property of the model, not an oversight. Second, every rejection lands in the same place: nothing happens. That is a single policy, applied uniformly, which is exactly what you want from a state machine.
 
-The count travels with the state. `Reserved(3)` means three units are held; there is no separate "quantity" field that could disagree with the state. That is 04.05.01's lesson doing real work: the flag-and-field model would let a reserved item report zero units, and this one cannot.
+The count travels with the state. `Reserved(3)` means three units are held; there is no separate "quantity" field that could disagree with the state. The flag-and-field model would let a reserved item report zero units, and this one cannot.
 
 ## 3. The model: newtype, states, events, item
 
@@ -127,14 +127,14 @@ struct Item {
 
 Read the derives as decisions, not decoration:
 
-- `Stock` and `Event` are `Copy` because every payload is `u32`. That lets the transition function take them by value and the caller keep using them — the 03.04 structural rule paying off.
-- `Stock` derives `PartialEq` so §7 can compare outcomes with `assert_eq!`. Deriving is allowed here; implementing traits by hand is 07.02.
+- `Stock` and `Event` are `Copy` because every payload is `u32`. That lets the transition function take them by value and the caller keep using them.
+- `Stock` derives `PartialEq` so §7 can compare outcomes with `assert_eq!`. Deriving is allowed here.
 - `Item` is not `Copy`, because `Sku` holds a `String`. It derives `Clone` for the cases where duplication is genuinely wanted.
-- `Sku` has no `Default` derive. As 04.05.01 warned, that would build a blank SKU without calling `new`.
+- `Sku` has no `Default` derive. That would build a blank SKU without calling `new`.
 
 :::note The invariant is still a convention here
 
-`Sku(String::new())` compiles in this single file. Privacy across module boundaries (05.06) is what turns the constructor into the only way in. Until then, the constructor is the sanctioned route and the comment says so.
+`Sku(String::new())` compiles in this single file. [Privacy](../../../part-05-errors-testing/ch-06-modules/05-06-01-modules-and-visibility/lesson.mdx) across module boundaries is what turns the constructor into the only way in. Until then, the constructor is the sanctioned route and the comment says so.
 
 :::
 
@@ -169,12 +169,12 @@ fn needs_restock(stock: Stock) -> bool {
 Five details worth naming:
 
 1. **Matching the pair** turns the specification's rows into arms. One `match` on `(stock, event)` is the whole table.
-2. **Order is semantics.** `Available(0)` comes before the general `Available(n)`, and `Restock(0)` before `Restock(k)`. Reverse either pair and the specific case becomes unreachable — the compiler warns (04.04.01).
-3. **The nested match handles overflow.** `checked_add` returns `Option<u32>` (02.02.01); converting that to a `Result` here keeps the failure inside the same contract. A plain `n + k` would panic in a dev build and wrap in release — neither is a policy you want in a stock count.
+2. **Order is semantics.** `Available(0)` comes before the general `Available(n)`, and `Restock(0)` before `Restock(k)`. Reverse either pair and the specific case becomes unreachable — the compiler warns.
+3. **The nested match handles overflow.** `checked_add` returns `Option<u32>`; converting that to a `Result` here keeps the failure inside the same contract. A plain `n + k` would panic in a dev build and wrap in release — neither is a policy you want in a stock count.
 4. **`Sold(_)` with a wildcard event** expresses "final" in one arm rather than four.
 5. **The catch-all is doing real work.** Guards and literals cannot prove coverage over a pair of enums with payloads, so `_` is required. It means "the specification did not list this", which is exactly the intended reading.
 
-`needs_restock` is a one-line predicate: `matches!` with a guard, no bindings escaping. Writing it as a four-arm `match` returning `true` and `false` would be noise (04.04.01).
+`needs_restock` is a one-line predicate: `matches!` with a guard, no bindings escaping. Writing it as a four-arm `match` returning `true` and `false` would be noise.
 
 ## 5. The mutating layer, and the property that matters
 
@@ -249,11 +249,11 @@ impl Store {
 
 Three more things to read:
 
-- **`find` returns `Option<&mut Item>`.** Absence, not failure — a missing SKU is a normal lookup outcome (04.03.01). Elision ties the returned borrow to the `&mut self` borrow, so the item cannot outlive the store's loan.
+- **`find` returns `Option<&mut Item>`.** Absence, not failure — a missing SKU is a normal lookup outcome. Elision ties the returned borrow to the `&mut self` borrow, so the item cannot outlive the store's loan.
 - **`for item in &mut self.items`** iterates by mutable reference, yielding `&mut Item`. Nothing is consumed; the array survives.
-- **`total_available` uses `if let` without `else`.** Only one state contributes, and the other two genuinely need no response — the case where opting out of exhaustiveness is right (04.04.02).
+- **`total_available` uses `if let` without `else`.** Only one state contributes, and the other two genuinely need no response — the case where opting out of exhaustiveness is right.
 
-The roster is a fixed array of three items. A growable roster is `Vec` (06.01); this program builds its items once and then only changes their states, which is enough to exercise the machine.
+The roster is a fixed array of three items. A growable roster is `Vec`; this program builds its items once and then only changes their states, which is enough to exercise the machine.
 
 ## 6. The shell
 
@@ -321,17 +321,17 @@ Trace it against the model rather than memorising it: A-1 moves three units from
 
 Three constructs earn their place here:
 
-1. **`let ... else`** for the precondition. The lookup either produces an item or the program stops; the binding then lives for the rest of the block (04.04.02).
+1. **`let ... else`** for the precondition. The lookup either produces an item or the program stops; the binding then lives for the rest of the block.
 2. **A let chain** for "find it, and only if it is low". Two conditions, one flat block, short-circuiting so the predicate never runs on a missing item.
 3. **A nested `match`** for C-3, where both the lookup and the transition can fail and each needs its own message.
 
 :::note Borrows end at their last use
 
-`store.find(...)` loans the store mutably. Each loan ends when that `item` is last used, so the next `find` and the final `report` are free to borrow again (03.06). Holding an item across a `store.report()` call would be refused — one mutable loan, no shared loan while it is live.
+`store.find(...)` loans the store mutably. Each loan ends when that `item` is last used, so the next `find` and the final `report` are free to borrow again. Holding an item across a `store.report()` call would be refused — one mutable loan, no shared loan while it is live.
 
 :::
 
-The `unwrap` calls on `Sku::new` are on literals known to be non-blank. Whether that is acceptable in real code is a policy decision, and it is 05.01's subject, not this page's.
+The `unwrap` calls on `Sku::new` are on literals known to be non-blank.
 
 ## 7. Checking it against the table
 
@@ -387,17 +387,17 @@ all nine rows pass
 
 :::note These are assertions, not tests
 
-They run inside `main` and stop at the first failure. Organising them as `#[test]` functions that all run independently, with `cargo test`, is 05.04. The habit to keep now is the one P1 taught: the table exists before the code, and every row gets a check.
+They run inside `main` and stop at the first failure. Organising them as `#[test]` functions that all run independently, with [`cargo test`](../../../part-05-errors-testing/ch-04-unit-tests/05-04-01-unit-testing/lesson.mdx). The habit to keep now is the one P1 taught: the table exists before the code, and every row gets a check.
 
 :::
 
 ## 8. Engineering notes
 
-**What is deliberately missing.** No `Vec`, so the roster is fixed (06.01). No `?`, so failures are threaded by hand (05.02). No modules, so the newtype's invariant is a convention (05.06). No test harness (05.04). No custom error type — `&'static str` is a placeholder for one (05.03). Each of those is a page, not an oversight, and P3 assembles them.
+**What is deliberately missing.** No `Vec`, so the roster is fixed. No `?`, so failures are threaded by hand. No modules, so the newtype's invariant is a convention. No test harness. No custom error type — `&'static str` is a placeholder for one. Each of those is a page, not an oversight, and P3 assembles them.
 
 **Keep the core pure.** `transition` prints nothing and mutates nothing, so it is checkable without a terminal and reusable in any shell. The moment a transition function starts logging, testing it means capturing output.
 
-**One policy per question.** Rejection is uniform: nothing changes, a reason comes back. Whether "unknown sku" and "sold is final" should be distinguishable by the caller is a real design question — with `&'static str` they are only distinguishable by text, which is fragile. A proper error enum is 05.03.
+**One policy per question.** Rejection is uniform: nothing changes, a reason comes back. Whether "unknown sku" and "sold is final" should be distinguishable by the caller is a real design question — with `&'static str` they are only distinguishable by text, which is fragile.
 
 **Counts are `u32` and addition is checked.** The overflow row is in the acceptance table because it is a domain rule, not a paranoia. Any arithmetic on a stored count deserves the same question.
 
@@ -471,7 +471,7 @@ It matches nine rows and leaves five subsystems out on purpose. Naming what is m
 :::details Solution
 
 1. A missing SKU is absence, not a failure needing explanation.
-2. `Option` says "there may be nothing here" (04.03.01).
+2. `Option` says "there may be nothing here".
 3. The caller supplies its own message or policy at the call site.
 
 :::

@@ -13,12 +13,6 @@ format: Project practice — extend, trace, diagnose and refactor the inventory 
 
 Eight problems, rising difficulty: reading the table → extending the machine → tracing rejection → predicting output → diagnosing refusals → extracting the pure core → running a script → designing a store-level API.
 
-:::note How to work
-
-Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Every exercise assumes the types and `transition` from the lesson are in scope unless it redefines them.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Read the table (comprehension)
@@ -318,7 +312,7 @@ One is about competing borrows, one about what a binding's type becomes under a 
 
 :::details Solution
 
-1. Snippet 1: `item` holds a mutable loan of `store` that is still live at the last line, so `store.report()` cannot take a shared loan while it is held (03.05). Fix: use `item` before calling `report`, or drop the item binding's last use earlier by reordering.
+1. Snippet 1: `item` holds a mutable loan of `store` that is still live at the last line, so `store.report()` cannot take a shared loan while it is held. Fix: use `item` before calling `report`, or drop the item binding's last use earlier by reordering.
 2. Snippet 2: matching `&item.stock` makes `n` a `&u32` by default binding mode, and `sum += n` expects a `u32`. Fix: match `item.stock` directly (`Stock` is `Copy`), or write `sum += *n`.
 3. Snippet 3: `transition` returns `Result<Stock, &'static str>`, not `Stock`, so the assignment is a type mismatch. Fix: match the result and assign only in the `Ok` arm — which also restores the "rejection changes nothing" property that this version silently loses.
 
@@ -480,7 +474,7 @@ Sold(2) after 2
 Available(5) after 3
 ```
 
-4. Notes: in the first run the third event was fetched and rejected, so the cursor advanced past it even though nothing was applied — the scrutinee is evaluated before the second link is tested (04.04.02). The second run ends because the script is exhausted, not because of a rejection. A design that reported *why* it stopped would return a third value or a `Result`; that is a reasonable extension.
+4. Notes: in the first run the third event was fetched and rejected, so the cursor advanced past it even though nothing was applied — the scrutinee is evaluated before the second link is tested. The second run ends because the script is exhausted, not because of a rejection. A design that reported *why* it stopped would return a third value or a `Result`; that is a reasonable extension.
 
 :::
 
@@ -579,7 +573,7 @@ sold is final
 2 3 1
 ```
 
-4. On the design question: with `&'static str` the only way to tell the two failures apart is to compare text, which breaks the moment a message is reworded. A caller that must react differently — retry a lookup, but never retry a sold item — needs an error enum with a variant per case. That is 05.03, and it is the strongest reason to upgrade this program's error type. An `Option<Result<..>>` split is another honest shape: outer absence for the lookup, inner failure for the transition.
+4. On the design question: with `&'static str` the only way to tell the two failures apart is to compare text, which breaks the moment a message is reworded. A caller that must react differently — retry a lookup, but never retry a sold item — needs an error enum with a variant per case. That is [Custom Error Types](../../../part-05-errors-testing/ch-03-error-types/05-03-01-custom-error-types/lesson.mdx), and it is the strongest reason to upgrade this program's error type. An `Option<Result<..>>` split is another honest shape: outer absence for the lookup, inner failure for the transition.
 
 5. Note that `counts` has no catch-all: adding a state breaks it at compile time, which is what you want for a total that must account for every unit. `total_available` in the lesson deliberately does not, and that difference is a decision worth writing down.
 
