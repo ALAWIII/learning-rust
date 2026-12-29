@@ -13,12 +13,6 @@ format: Design practice — count, write, diagnose and refactor models in your o
 
 Eight problems, rising difficulty: counting states → writing a newtype → reading a flag model → tracing validation → diagnosing refusals → refactoring a flag into an enum → designing an invariant → integrating both techniques.
 
-:::note How to work
-
-Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. Everything needed was taught in this Part; no trait implementations, generics or collections are required.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Count the surplus (comprehension)
@@ -126,7 +120,7 @@ fn main() {
 1.75
 ```
 
-4. Notes: `1.75` is exactly representable in binary (02.02.02), so `175.0` is exact and `{:.0}` prints `175`. `let c: Centimeters = m;` is refused — the types are distinct despite identical representations. That refusal is the point of the exercise.
+4. Notes: `1.75` is exactly representable in binary, so `175.0` is exact and `{:.0}` prints `175`. `let c: Centimeters = m;` is refused — the types are distinct despite identical representations. That refusal is the point of the exercise.
 
 :::
 
@@ -242,7 +236,7 @@ Then answer: why does this constructor store the trimmed text rather than the or
 1. `"  Ada  "` trims to `"Ada"`, non-empty → `Some`.
 2. `"   "` trims to `""`, empty → `None`.
 3. `"héllo"` trims to itself, non-empty → `Some`.
-4. `a.len()` is 3; `c.len()` is 6, because `é` occupies two bytes (03.07).
+4. `a.len()` is 3; `c.len()` is 6, because `é` occupies two bytes.
 
 Expected output:
 
@@ -253,8 +247,8 @@ true
 [héllo] 6
 ```
 
-5. Storing the trimmed text normalises at the boundary, so every later reader sees the canonical form and no caller has to trim again. Storing the original is also defensible if the whitespace is meaningful — it is a documented policy choice, as in 04.01.02's normalising builder.
-6. `Name` is not `Copy`: it holds a `String` (03.04). `Clone` is derived, so duplication is available and allocates.
+5. Storing the trimmed text normalises at the boundary, so every later reader sees the canonical form and no caller has to trim again. Storing the original is also defensible if the whitespace is meaningful — it is a documented policy choice.
+6. `Name` is not `Copy`: it holds a `String`. `Clone` is derived, so duplication is available and allocates.
 
 :::
 
@@ -293,7 +287,7 @@ One is about nominal typing, one about constructing a struct-like variant, one a
 
 1. Snippet 1: `Fahrenheit` and `Celsius` are distinct nominal types despite identical representations. Fix: convert explicitly, or accept the value as `Fahrenheit`. There is deliberately no implicit conversion.
 2. Snippet 2: `Sold` is a struct-like variant with a required `buyer` field. Fix: `Stock::Sold { buyer: String::from("Ada") }`.
-3. Snippet 3: `l.0` tries to move a `String` out of a shared reference, which is refused (03.05). Fix: `l.0.clone()`, or `l.as_str().to_string()` if you want to go through the accessor.
+3. Snippet 3: `l.0` tries to move a `String` out of a shared reference, which is refused. Fix: `l.0.clone()`, or `l.as_str().to_string()` if you want to go through the accessor.
 
 Why it matters: the first two refusals are the model working as designed; only the third is a mistake in the code rather than in the call.
 
@@ -354,7 +348,7 @@ paid by Ada
 unpaid, 9.50
 ```
 
-4. Notes: `payer` is a plain `String`, not an `Option`, because inside `Paid` it always exists. The third `println!` from Exercise 3 is gone — not suppressed, but unconstructible. Keeping `price` in both variants is a deliberate duplication: it is meaningful in both states, so it is not surplus. Matching `&Ticket` uses default binding modes (04.04.01), so nothing is moved.
+4. Notes: `payer` is a plain `String`, not an `Option`, because inside `Paid` it always exists. The third `println!` from Exercise 3 is gone — not suppressed, but unconstructible. Keeping `price` in both variants is a deliberate duplication: it is meaningful in both states, so it is not surplus. Matching `&Ticket` uses default binding modes, so nothing is moved.
 
 :::
 
@@ -378,7 +372,7 @@ Then answer: why does the constructor need no upper-bound check? Name one derive
 
 :::details Solution
 
-1. Reasoning: the caller benefits from knowing *why* a port was rejected, so `Result` with a fixed message is the better contract (04.03.01). `Option` would be defensible if the only question were acceptance.
+1. Reasoning: the caller benefits from knowing *why* a port was rejected, so `Result` with a fixed message is the better contract. `Option` would be defensible if the only question were acceptance.
 
 2. Code (one valid design):
 
@@ -422,7 +416,7 @@ fn main() {
 
 4. No upper-bound check is needed because `u16` cannot exceed 65535 — the primitive already excludes everything above it. Let the representation carry what it already guarantees, and check only the surplus.
 5. `#[derive(Default)]` would produce `Port(0)`, a privileged value, without calling `new`. `Copy` and `Clone` are safe: duplicating a valid port yields a valid port.
-6. Within one module `Port(80)` still compiles, so the invariant is a convention until the field is private (05.06). An alternative design makes privileged ports a separate type rather than an error — legitimate if the domain genuinely handles both.
+6. Within one module `Port(80)` still compiles, so the invariant is a convention until the field is private. An alternative design makes privileged ports a separate type rather than an error — legitimate if the domain genuinely handles both.
 
 :::
 
@@ -436,7 +430,7 @@ Requirements:
 2. `Stock` has `Available(u32)` and `Sold { buyer: String }`.
 3. `Item` holds a `Label` and a `Stock`, with `report(&self) -> String`.
 4. Two items report as shown; a blank name is rejected.
-5. No `Vec` (06.01) and no trait implementations (07.02).
+5. No `Vec` and no trait implementations.
 
 Acceptance: the output below, and no constructible `Item` whose name is blank or whose sold state lacks a buyer.
 
@@ -517,8 +511,8 @@ gadget: sold to Ada
 true
 ```
 
-4. Notes: the `unwrap` calls are on values known present in this demo; whether that is acceptable in real code is the policy decision of 05.01. `for item in &items` borrows the array, so nothing is consumed. Matching `&self.stock` uses default binding modes, so the `String` buyer is not moved out.
-5. Open question worth arguing: should `Sold` also record a price? Adding it breaks every `Sold` constructor, which the compiler will point at — and it does not reintroduce any illegal state, because a price is meaningful in that state. Adding an `is_sold` flag alongside the enum *would* reintroduce the surplus. That difference is the whole lesson. 04.06.01 builds the full state machine on this shape.
+4. Notes: the `unwrap` calls are on values known present in this demo. `for item in &items` borrows the array, so nothing is consumed. Matching `&self.stock` uses default binding modes, so the `String` buyer is not moved out.
+5. Open question worth arguing: should `Sold` also record a price? Adding it breaks every `Sold` constructor, which the compiler will point at — and it does not reintroduce any illegal state, because a price is meaningful in that state. Adding an `is_sold` flag alongside the enum *would* reintroduce the surplus. That difference is the whole lesson.
 
 :::
 

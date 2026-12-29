@@ -24,17 +24,11 @@ Two techniques carry most of the weight. The first removes values your domain fo
 5. Write a validating constructor, and state precisely where its guarantee stops.
 6. Weigh the cost of a stronger model against the bugs it removes.
 
-:::note What you will run
-
-Snippets go in your own project; run them with `cargo run`. The readings array `[7.0, 21.5, -3.0]` returns, and the temperature constants are this example's values. The inventory model here is the small version of what 04.06.01 builds.
-
-:::
-
 ## 1. Why model with types
 
 Every program has a domain: the things it talks about and the states those things can be in. Every type admits a set of values. Bugs cluster in the gap between the two — the values your type allows that your domain does not.
 
-You have already met the gap twice. In 02.05 a sentinel `-999.0` stood for "no reading", and nothing stopped arithmetic on it. Since 02.06, `struct Reading { value: f64, is_valid: bool }` has carried a flag, and nothing stopped a reading flagged valid whose value was meaningless. Both are the same defect: the type admits more than the domain does, and your code pays for it in checks, comments and discipline.
+You have already met the gap twice. In Part 2 a sentinel `-999.0` stood for "no reading", and nothing stopped arithmetic on it. Since Part 2, `struct Reading { value: f64, is_valid: bool }` has carried a flag, and nothing stopped a reading flagged valid whose value was meaningless. Both are the same defect: the type admits more than the domain does, and your code pays for it in checks, comments and discipline.
 
 Checks are not worthless. But a check runs when it runs, on the paths you remembered, and a reader cannot tell from the signature whether it happened. A type that excludes the bad values is checked everywhere, at compile time, for free — and it documents itself.
 
@@ -52,7 +46,7 @@ Read every type as the set of values it can hold:
 | a struct | the product of its fields' sets |
 | an enum | the sum of its variants' sets |
 
-That is the algebra from 04.02.01, now used as a design instrument. A model is a mapping from domain states to type values, and you can ask two questions about it:
+That is the algebra, now used as a design instrument. A model is a mapping from domain states to type values, and you can ask two questions about it:
 
 1. **Is every domain state representable?** If not, the model is too small — you will need sentinels or extra conventions.
 2. **Is every representable value a domain state?** If not, the model is too large — the surplus is where bugs live.
@@ -149,17 +143,15 @@ The four-row table collapses to two rows, both legal. The illegal values were no
 
 :::important What this does and does not guarantee
 
-The guarantee is about **values that exist**: every `Stock` you can construct is meaningful. It is not a guarantee that inputs are valid. Someone will still type an empty name or a negative quantity; that data is rejected at the boundary into `Option` or `Result` (04.03.01), and only then becomes a `Stock`. Strong types move the checking to one place — they do not delete it.
+The guarantee is about **values that exist**: every `Stock` you can construct is meaningful. It is not a guarantee that inputs are valid. Someone will still type an empty name or a negative quantity; that data is rejected at the boundary into `Option` or `Result`, and only then becomes a `Stock`. Strong types move the checking to one place — they do not delete it.
 
 :::
-
-Note also that `describe` needs no fallback arm. In 04.04.01's exercises a status model needed a catch-all for inconsistent combinations; here there are none to catch. The `_` arm you delete is the bug class you removed.
 
 ## 5. Newtype: giving a primitive a meaning
 
 The second technique addresses a different gap. `f64` admits every float, and your domain distinguishes Celsius from Fahrenheit, metres from seconds, a raw reading from a calibrated one. Those are all `f64`, so the compiler cannot tell them apart — and mixing them is a silent, expensive class of bug.
 
-A **newtype** is a single-field tuple struct (04.01.01) that gives one representation a distinct identity:
+A **newtype** is a single-field tuple struct that gives one representation a distinct identity:
 
 ```rust
 #[derive(Debug, Copy, Clone)]
@@ -167,7 +159,11 @@ struct Celsius(f64);
 
 #[derive(Debug, Copy, Clone)]
 struct Fahrenheit(f64);
-
+impl Fahrenheit {
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
 impl Celsius {
     fn new(degrees: f64) -> Self {
         Self(degrees)
@@ -177,7 +173,7 @@ impl Celsius {
         self.0
     }
 
-    fn to_fahrenheit(&self) -> Fahrenheit {
+    fn to_fahrenheit(self) -> Fahrenheit {
         Fahrenheit(self.0 * 9.0 / 5.0 + 32.0)
     }
 }
@@ -203,7 +199,7 @@ fn main() {
 
 `Celsius` and `Fahrenheit` have identical representations and are entirely different types. A function taking `Celsius` refuses a `Fahrenheit`, and refuses a bare `f64`. Conversion is an explicit, named operation — which is exactly where a unit bug becomes visible instead of plausible.
 
-Three naming conventions make the shape readable, and they are conventions from the API Guidelines rather than language rules (09.01):
+Three naming conventions make the shape readable, and they are conventions from the API Guidelines rather than language rules:
 
 | Prefix | Meaning | Example here |
 | --- | --- | --- |
@@ -214,11 +210,11 @@ Three naming conventions make the shape readable, and they are conventions from 
 
 :::note A newtype is not a type alias
 
-`type Celsius = f64;` introduces another name for the same type and checks nothing; `Celsius` and `f64` would be interchangeable. A newtype introduces a genuinely new type. Type aliases in full are 07.09.
+`type Celsius = f64;` introduces another name for the same type and checks nothing; `Celsius` and `f64` would be interchangeable. A newtype introduces a genuinely new type.
 
 :::
 
-The distinction is compile-time. A newtype adds no tag and no indirection — it is not an enum — and its exact layout is an implementation detail (13.03).
+The distinction is compile-time. A newtype adds no tag and no indirection — it is not an enum — and its exact layout is an implementation detail.
 
 ## 6. Validated newtypes, and where the guarantee stops
 
@@ -259,19 +255,19 @@ true
 [core]
 ```
 
-This is often called a smart constructor: an associated function (04.01.02) that returns `Option<Self>` or `Result<Self, E>` instead of `Self`, because construction can fail. Choose between them by the 04.03.01 rule — `Option` when rejection needs no explanation, `Result` when the caller needs a reason.
+This is often called a smart constructor: an associated function that returns `Option<Self>` or `Result<Self, E>` instead of `Self`, because construction can fail.
 
-`as_str` returns a borrowed view tied to `&self` by elision (04.01.01), so the label keeps ownership of its text. The accessor is the read path; there is no setter, so nothing can invalidate the value afterwards.
+`as_str` returns a borrowed view tied to `&self` by elision, so the label keeps ownership of its text. The accessor is the read path; there is no setter, so nothing can invalidate the value afterwards.
 
 :::important The guarantee stops at the module boundary
 
-In a single file, `Label(String::new())` still compiles: the tuple field is reachable from anywhere in the same module, so a caller can bypass the constructor. Here the invariant is a **documented convention**, not an enforced guarantee. What enforces it is privacy — put the type in its own module, keep the field private, and export only the constructor and accessors. Modules and visibility are 05.06. Until then, treat the constructor as the only sanctioned way in, and say so in a comment.
+In a single file, `Label(String::new())` still compiles: the tuple field is reachable from anywhere in the same module, so a caller can bypass the constructor. Here the invariant is a **documented convention**, not an enforced guarantee. What enforces it is privacy — put the type in its own module, keep the field private, and export only the constructor and accessors.
 
 :::
 
 :::warning Deriving Default would bypass the constructor
 
-`#[derive(Default)]` on `Label` produces an empty string without calling `new`, breaking the invariant on the spot. The same applies to any derive or code path that builds the value directly. `Clone` and `Copy` are safe here — duplicating a valid value yields a valid value — but a derive that invents a value from nothing is not. The `Default` contract is 07.04.
+`#[derive(Default)]` on `Label` produces an empty string without calling `new`, breaking the invariant on the spot. The same applies to any derive or code path that builds the value directly. `Clone` and `Copy` are safe here — duplicating a valid value yields a valid value — but a derive that invents a value from nothing is not.
 
 :::
 
@@ -287,7 +283,7 @@ Stronger models are not free. Each technique buys something and charges somethin
 | Newtype | meaning checked at every call | wrapping and unwrapping; no operators without methods |
 | Validating constructor | invalid values rejected once | every construction returns `Option` or `Result` |
 
-The newtype cost is real and worth naming: `Celsius + Celsius` does not work, because arithmetic operators are traits you would have to implement (07.05). Until then you write `a.value() + b.value()` and re-wrap, or add a method. That ceremony is the price of the check, and for a unit you mix up once a year it is worth paying.
+The newtype cost is real and worth naming: `Celsius + Celsius` does not work, because arithmetic operators are traits you would have to implement. Until then you write `a.value() + b.value()` and re-wrap, or add a method. That ceremony is the price of the check, and for a unit you mix up once a year it is worth paying.
 
 A procedure you can run on any model:
 
@@ -303,7 +299,7 @@ And know when not to bother. Two genuinely independent facts belong in a struct 
 
 :::note Growth is where the check pays
 
-Adding a variant breaks every exhaustive `match` (04.04.01), so the compiler points at each site that must decide about the new state. Adding a payload to an existing variant breaks its constructors, so it points at each site that builds one. Both are the model telling you where the domain changed. A flag-based struct tells you nothing.
+Adding a variant breaks every exhaustive `match`, so the compiler points at each site that must decide about the new state. Adding a payload to an existing variant breaks its constructors, so it points at each site that builds one. Both are the model telling you where the domain changed. A flag-based struct tells you nothing.
 
 :::
 
@@ -323,7 +319,7 @@ Invalid input still arrives. It is rejected at the boundary into `Option` or `Re
 
 :::warning A validating constructor enforces the invariant
 
-Not within the same module, where the field is reachable. Privacy across module boundaries (05.06) is what turns the convention into a guarantee. Until then it is a documented rule, and derives like `Default` can break it.
+Not within the same module, where the field is reachable. Privacy across module boundaries is what turns the convention into a guarantee. Until then it is a documented rule, and derives like `Default` can break it.
 
 :::
 
@@ -335,7 +331,7 @@ Every extra type costs conversions, wrapping and reader overhead. Model the stat
 
 :::warning A newtype costs a runtime wrapper
 
-The check is compile-time. There is no tag and no indirection; a single-field tuple struct is not an enum. Exact layout is an implementation detail (13.03), not something the distinction changes.
+The check is compile-time. There is no tag and no indirection; a single-field tuple struct is not an enum.
 
 :::
 
@@ -345,7 +341,7 @@ The check is compile-time. There is no tag and no indirection; a single-field tu
 - The smell is a flag plus fields that only matter for some flag values. The fix is a sum: one variant per state, each carrying only its own data.
 - Removing illegal states removes the catch-all arms that existed to handle them, and makes every constructible value meaningful.
 - A newtype is a single-field tuple struct giving a representation a distinct identity; conversions become named operations, and mixing meanings is refused.
-- A validating constructor returns `Option<Self>` or `Result<Self, E>` and checks once at the boundary. Within one module the invariant is a convention; privacy (05.06) makes it a guarantee.
+- A validating constructor returns `Option<Self>` or `Result<Self, E>` and checks once at the boundary. Within one module the invariant is a convention; privacy makes it a guarantee.
 - Stronger models cost conversions and ceremony. Pay for the states that cross boundaries, and stop when the surplus is gone.
 
 ### Self-check
@@ -386,7 +382,7 @@ The check is compile-time. There is no tag and no indirection; a single-field tu
 
 1. Yes. `Label(String::new())` builds one directly; the field is reachable in the same module.
 2. The constructor is a documented convention here, not an enforced invariant.
-3. Privacy across modules (05.06) is what enforces it.
+3. Privacy across modules is what enforces it.
 
 :::
 
