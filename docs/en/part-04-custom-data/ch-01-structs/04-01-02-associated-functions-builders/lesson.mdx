@@ -11,9 +11,11 @@ format: Code and contracts — you write constructors and a consuming builder, t
 
 # Associated Functions and Builders
 
-A struct literal gives you a value, but it asks the caller to know every field and to supply them in a valid combination. Two tools soften that: associated functions that construct values for you, and — when configuration grows — a builder that accumulates choices and produces the value in one final step.
+A struct literal gives you a value, but it asks the caller to know every field and to supply them in a valid combination.
+Two tools soften that: associated functions that construct values for you, and — when configuration grows — a builder that accumulates choices and produces the value in one final step.
 
-This page opens the functions that live on a type rather than on an instance, and uses them to build the first builder of the book. The builder here holds plain fields with documented defaults; the `Option`-based refinement is deferred to 04.03.01, and the page says exactly why.
+This page opens the functions that live on a type rather than on an instance, and uses them to build the first builder of the book.
+The builder here holds plain fields with documented defaults.
 
 **Learning objectives. After this page and its exercises you can:**
 
@@ -24,12 +26,6 @@ This page opens the functions that live on a type rather than on an instance, an
 5. Explain what a consuming chain does to the caller's binding, and contrast it with mutating setters.
 6. Decide when a builder earns its keep over a struct literal or a constructor.
 
-:::note What you will run
-
-Snippets go in your own project; run them with `cargo run`. `Reading` carries over from 04.01.01 with its existing derives. This page adds a small configuration type, `ReportConfig`, and its builder. Nothing earlier is re-derived or changed.
-
-:::
-
 ## 1. Why constructors and builders
 
 Consider `Reading { value, is_valid }`. A caller can write `Reading { value: 21.5, is_valid: false }` — a "valid-looking" reading flagged invalid, or the reverse. The literal lets every combination through, including ones your program never intends. A constructor names the combinations you actually want:
@@ -37,13 +33,13 @@ Consider `Reading { value, is_valid }`. A caller can write `Reading { value: 21.
 - `Reading::new(21.5)` — a valid reading.
 - `Reading::invalid(-999.0)` — a reading you already know to distrust.
 
-The constructor does not make illegal states impossible (that is 04.05's job); it makes the intended states easy and the accidental ones less likely. It also gives the construction a name you can search for and change in one place.
+The constructor does not make illegal states impossible; it makes the intended states easy and the accidental ones less likely. It also gives the construction a name you can search for and change in one place.
 
 A builder solves a different problem: a value with several optional settings. Instead of a function taking six positional arguments whose order you must memorize, you start from defaults and name each choice: `Builder::new().title("Report").precision(2).build()`. The two tools compose — a builder's `new` is itself a constructor.
 
 ## 2. Associated functions: behavior on the type
 
-Every function inside an `impl` block is an associated function. Those with a `self` receiver are methods (04.01.01); those without one are called on the type itself:
+Every function inside an `impl` block is an associated function. Those with a `self` receiver are methods; those without one are called on the type itself:
 
 ```rust
 impl Reading {
@@ -101,7 +97,8 @@ Reading { value: 21.5, is_valid: true }
 Reading { value: -999.0, is_valid: false }
 ```
 
-Both return `Self` by value. The caller receives ownership and can move, copy, or borrow the result as usual. This is the 03.08 and 03.10 rule in practice: a constructor returns an owned value, never a reference to something it created locally — there is nothing for such a reference to point at once the constructor returns.
+Both return `Self` by value. The caller receives ownership and can move, copy, or borrow the result as usual.
+This is the rule in practice: a constructor returns an owned value, never a reference to something it created locally — there is nothing for such a reference to point at once the constructor returns.
 
 You can offer as many named constructors as the domain needs: `Reading::new`, `Reading::invalid`, and later perhaps a parsing constructor. Each is a distinct associated function; none is privileged by the language. When a construction can fail, the constructor returns a `Result` instead of panicking — but that is Part 05's decision, and this page's constructors do not fail.
 
@@ -159,7 +156,7 @@ impl Builder {
 Read the receivers, because they are the whole design:
 
 - `new()` is a constructor returning the builder with defaults.
-- Each setter takes `mut self` — ownership of the builder — changes one field, and returns `self`. The `mut` lets the body reassign the field; it is invisible to the caller (03.05).
+- Each setter takes `mut self` — ownership of the builder — changes one field, and returns `self`. The `mut` lets the body reassign the field; it is invisible to the caller.
 - `build(self)` consumes the builder and returns the target. After `build`, the builder is gone.
 
 Because each setter returns `Self`, calls chain:
@@ -196,7 +193,8 @@ The first chain overrides two defaults and leaves `include_invalid` at its defau
 
 :::note Plain defaults cannot say "unset"
 
-This builder stores plain fields, so it cannot distinguish "the caller left this at the default" from "the caller explicitly chose the default value." Production builders usually hold `Option<T>` per field to record that difference, and decide at `build` time what an unset field means. `Option` arrives in 04.03.01, where one exercise upgrades this same builder to `Option<T>` fields. Until then, plain defaults are the honest, dependency-free shape.
+This builder stores plain fields, so it cannot distinguish "the caller left this at the default" from "the caller explicitly chose the default value."
+Production builders usually hold `Option<T>` per field to record that difference, and decide at `build` time what an unset field means.
 
 :::
 
@@ -259,7 +257,8 @@ A builder is ceremony: a second type, a setter per field, a `build` step. It pay
 2. **Validation or normalization at build time.** `build` is the one place that checks the assembled choices or fixes them up before producing the value.
 3. **Room to grow.** Adding a field later does not break existing callers, because they never named it.
 
-When a type has one or two required fields and no defaults, a struct literal or a single constructor is clearer and cheaper. Reaching for a builder there is over-engineering. The same judgment as 03.10 applies: choose the shape that matches the contract, not the most elaborate one available.
+When a type has one or two required fields and no defaults, a struct literal or a single constructor is clearer and cheaper. Reaching for a builder there is over-engineering.
+Choose the shape that matches the contract, not the most elaborate one available.
 
 Two naming conventions help readers recognize the shape: the constructor is `new`, setters are named for the field they set, and the finalizer is `build`. A consuming finalizer that turns one type into another is often named `into_*` instead. These are conventions from the API Guidelines, not language rules.
 
@@ -302,7 +301,7 @@ Builders are for multi-setting configuration, validation at build time, or futur
 - `Self` aliases the implementing type in signatures and bodies; `self` is the receiver value.
 - A consuming builder is `new` plus setters taking `mut self` and returning `Self`, plus `build(self)`. The chain moves the builder through each call; the original binding is moved, not copied.
 - Mutating setters keep the builder alive but force `build` to clone what it cannot move. Consuming chains avoid the clone and read fluently.
-- Use a builder for several optional settings, build-time validation, or growth; otherwise prefer a literal or a constructor. Plain defaults here cannot record "unset" — `Option` fields (04.03.01) add that.
+- Use a builder for several optional settings, build-time validation, or growth; otherwise prefer a literal or a constructor. Plain defaults here cannot record "unset".
 
 ### Self-check
 
@@ -341,7 +340,7 @@ Builders are for multi-setting configuration, validation at build time, or futur
 :::details Solution
 
 1. `build` borrows the builder through `&self`.
-2. You cannot move a field out of a shared reference (03.05).
+2. You cannot move a field out of a shared reference.
 3. So it clones the `String` to produce an owned target, paying an allocation.
 
 :::

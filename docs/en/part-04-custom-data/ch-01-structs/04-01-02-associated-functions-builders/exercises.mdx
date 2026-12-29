@@ -13,12 +13,6 @@ format: Code practice — write, predict, diagnose and refactor snippets in your
 
 Six problems, rising difficulty: reading associated items → writing constructors → tracing a builder chain → diagnosing refusals → refactoring to a builder → designing a normalizing builder.
 
-:::note How to work
-
-Place each snippet in your own project and run it with `cargo run`. Expected output is given where it matters; compare by eye. `Reading`, `ReportConfig`, and `Builder` are the shapes from the lesson.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Read the associated item (comprehension)
@@ -47,7 +41,7 @@ No `self` means an associated function, called on the type. `self` without `&` c
 4. `build`: on a value that is consumed. Returns the target `ReportConfig`; the builder is gone afterwards.
 5. `render`: on a value, read-only. Nothing consumed; returns a new `String`.
 
-Why it matters: the receiver and the return type predict the whole call before you write it — the same reading skill as 01.04 and 04.01.01.
+Why it matters: the receiver and the return type predict the whole call before you write it.
 
 :::
 
@@ -107,7 +101,8 @@ fn main() {
 Reading { value: 7.0, is_valid: true } Reading { value: -3.0, is_valid: false }
 ```
 
-4. Notes: `new` is a convention, not a requirement; `invalid` is an equally valid constructor name. A constructor that could fail (for example, parsing text) would return a `Result` — that is Part 05.
+4. Notes: `new` is a convention, not a requirement; `invalid` is an equally valid constructor name.
+A constructor that could fail (for example, parsing text) would return a `Result`.
 
 :::
 
@@ -146,7 +141,7 @@ Sensor 3 false
 ```
 
 2. Line X is refused. `builder.title(...)` takes `mut self`, moving `builder` at the first call. The binding is unusable afterwards.
-3. If `Builder` were `Copy`, the setter would copy instead of move, and line X would compile. But `Builder` holds a `String`, so it cannot be `Copy` (03.04).
+3. If `Builder` were `Copy`, the setter would copy instead of move, and line X would compile. But `Builder` holds a `String`, so it cannot be `Copy`.
 
 Why it matters: a consuming chain is a sequence of moves. The receiver told you the binding would not survive, before you ran anything.
 
@@ -196,8 +191,6 @@ Snippet 1 is about a moved binding, snippet 2 about mutability, snippet 3 about 
 1. Snippet 1: `title` consumes `b`, so `b.precision` afterwards uses a moved value. Fix: read the precision before the chain, or keep the builder with mutating setters, or read it from `config` after `build`.
 2. Snippet 2: `set_title` takes `&mut self`, needing a mutable borrow; `b` is not `mut`. Fix: `let mut b = Builder::new();`.
 3. Snippet 3: `build(&self)` tries to move `self.title` (a `String`) out of a shared reference, which is not allowed. Fix: clone it (`title: self.title.clone()`), or make `build` consume `self` so it can move the field.
-
-Why it matters: all three are Part 3 ownership rules surfacing through builder receivers. Reading the receiver predicts them.
 
 :::
 
@@ -335,7 +328,7 @@ Normalization belongs in `build`, the single place that produces the target, not
 
 :::details Solution
 
-1. Reasoning: put normalization in `build` so every path goes through it once, rather than repeating it in each setter. The builder stores what the caller gave; `build` fixes it up at the boundary. This mirrors the invalid-value policy of 02.08: one documented rule, applied in one place.
+1. Reasoning: put normalization in `build` so every path goes through it once, rather than repeating it in each setter. The builder stores what the caller gave; `build` fixes it up at the boundary.
 
 2. Code (one valid design):
 
@@ -422,7 +415,7 @@ Sensor 6 [end]
 Sensor: 21.5
 ```
 
-4. Notes: normalization in `build` is the cleanest single place; doing it in setters would also work but repeats the rule and can be bypassed by direct field access within the module. Clamping could also use `self.precision.min(6)`. A real builder might instead reject out-of-range precision with a `Result` at `build` time — that is Part 05's error decision, and this exercise normalizes rather than fails. The `Option`-based "unset versus default" refinement is 04.03.01.
+4. Notes: normalization in `build` is the cleanest single place; doing it in setters would also work but repeats the rule and can be bypassed by direct field access within the module. Clamping could also use `self.precision.min(6)`. A real builder might instead reject out-of-range precision with a `Result` at `build` time, and this exercise normalizes rather than fails.
 
 :::
 
