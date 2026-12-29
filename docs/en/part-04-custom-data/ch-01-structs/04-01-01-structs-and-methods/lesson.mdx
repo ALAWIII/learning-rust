@@ -11,9 +11,12 @@ format: Code and contracts — you define types, then read receivers as promises
 
 # Structs and Methods
 
-Part 3 taught you the rules that govern every value: one owner, checked moves, borrows that cannot outlive their owner. You applied those rules to types the language and the standard library handed you. Part 4 is where you start designing the types themselves.
+Part 3 taught you the rules that govern every value: one owner, checked moves, borrows that cannot outlive their owner.
+You applied those rules to types the language and the standard library handed you. Part 4 is where you start designing the types themselves.
 
-A struct bundles related values into one named type with one owner. An `impl` block attaches behavior to that type. The first parameter of each method — the receiver — states, in the signature, exactly what the method does with the caller's value. This page makes all three struct forms and all three receivers explicit, and discharges the struct and `impl` stopgaps Part 3 carried.
+A struct bundles related values into one named type with one owner. An `impl` block attaches behavior to that type.
+The first parameter of each method — the receiver — states, in the signature, exactly what the method does with the caller's value.
+This page makes all three struct forms and all three receivers explicit, and discharges the struct and `impl` stopgaps Part 3 carried.
 
 **Learning objectives. After this page and its exercises you can:**
 
@@ -26,7 +29,7 @@ A struct bundles related values into one named type with one owner. An `impl` bl
 
 :::note What you will run
 
-Snippets go in your own project's `main.rs` (or in functions it calls); run them with `cargo run`. Three types carry over from Part 3 unchanged: `Reading`, `Sample`, and `Excerpt<'a>`, with the derives they already have. Nothing here is re-derived or given new fields.
+Snippets go in your own project's `main.rs` (or in functions it calls); run them with `cargo run`.
 
 :::
 
@@ -34,21 +37,21 @@ Snippets go in your own project's `main.rs` (or in functions it calls); run them
 
 Through Part 2 you passed a reading as two loose values: an `f64` and a `bool` saying whether to trust it. That works, but nothing binds the pair together. A function can take them in the wrong order, forget the flag, or accept a value whose flag belongs to a different reading. The compiler sees two unrelated parameters, not one fact.
 
-You already met the fix in 02.06: `struct Reading { value: f64, is_valid: bool }`. The two fields travel as one value, move as one value, and — because every field is `Copy` — copy as one value. Part 3 used that shape to demonstrate ownership without introducing new struct syntax. Now the syntax itself is open.
+You already met the fix: `struct Reading { value: f64, is_valid: bool }`. The two fields travel as one value, move as one value, and — because every field is `Copy` — copy as one value. Part 3 used that shape to demonstrate ownership without introducing new struct syntax. Now the syntax itself is open.
 
-The shift in Part 4 is from obeying rules to designing with them. A well-chosen type makes correct use easy and misuse hard to write down. Structs are the first tool for that; enums (04.02) and the modeling patterns (04.05) extend it.
+The shift in Part 4 is from obeying rules to designing with them. A well-chosen type makes correct use easy and misuse hard to write down. Structs are the first tool for that; [enums](../../../part-04-custom-data/ch-02-enums/04-02-01-enums-and-adts/lesson.mdx) and the [modeling patterns](../../../part-04-custom-data/ch-05-type-modeling/04-05-01-modeling-with-types/lesson.mdx) extend it.
 
 ## 2. The mental model: a struct is an AND
 
 A struct value holds all of its fields at once. A `Reading` is a value AND a validity flag, both present, every time. That is the whole idea: a struct is a product of its field types — an AND.
 
-The complementary shape is the enum, which holds exactly one of several variants — an OR. You will meet it in 04.02. Keeping the two straight early prevents the most common modeling mistake, reaching for a struct with a "which kind is this?" flag when an enum is the honest shape.
+The complementary shape is the enum, which holds exactly one of several variants — an OR. Keeping the two straight early prevents the most common modeling mistake, reaching for a struct with a "which kind is this?" flag when an enum is the honest shape.
 
-| | Struct (AND) | Enum (OR, 04.02) |
+| | Struct (AND) | Enum (OR) |
 | --- | --- | --- |
 | A value contains | every field, simultaneously | exactly one variant |
 | You declare | named or positional fields | a list of variants |
-| You access | `.field` or `.0` | by matching the variant (04.04) |
+| You access | `.field` or `.0` | by matching the variant |
 | Grows by | adding a field | adding a variant |
 
 A struct does not choose between its fields; it carries them all. When your data is "this and this and this," a struct is the shape. When it is "this or this or this," wait for the enum.
@@ -85,21 +88,22 @@ println!("{:?}", m);          // unit value
 
 Three points that matter:
 
-1. **Each declaration is a distinct type.** `Celsius(f64)` and a hypothetical `Fahrenheit(f64)` are not interchangeable, even though both wrap one `f64`. The name is part of the type, not a label on a shared representation. This is what lets you give a plain number a meaning the compiler can check; the newtype pattern builds on it in 04.05.
+1. **Each declaration is a distinct type.** `Celsius(f64)` and a hypothetical `Fahrenheit(f64)` are not interchangeable, even though both wrap one `f64`. The name is part of the type, not a label on a shared representation. This is what lets you give a plain number a meaning the compiler can check.
 2. **A tuple struct's name is also a constructor.** `Celsius(36.6)` looks like a function call because the declaration introduces a constructor of that name in the value namespace. A unit struct's name works as both a type and a value.
 3. **A unit struct is a zero-sized type.** `Marker` carries no data; like `()`, it occupies no storage. Unit structs are useful as type-level markers when behavior, not data, is the point.
 
 :::note Layout is not declaration order
 
-Under the default representation the compiler may reorder fields in memory; declaration order is not a layout guarantee. Exact layout and the `repr` attributes that control it are covered in 13.03. For now, treat field order as a readability choice, not a memory promise.
+Under the default representation the compiler may reorder fields in memory; declaration order is not a layout guarantee. For now, treat field order as a readability choice, not a memory promise.
 
 :::
 
-Within a single module every field is reachable. Privacy across module boundaries — `pub`, private-by-default fields — arrives in 05.06; the snippets in this Part live in one file, so it does not bite here.
+Within a single module every field is reachable. Privacy across module boundaries — `pub`;
+the snippets in this Part live in one file, so it does not bite here.
 
 ## 4. Fields, mutability, and update syntax
 
-Field access is `.name` for named structs and `.0`, `.1`, … for tuple structs. You can also destructure, as with tuples (02.03):
+Field access is `.name` for named structs and `.0`, `.1`, … for tuple structs. You can also destructure, as with tuples:
 
 ```rust
 let Reading { value, is_valid } = r;   // binds both fields
@@ -122,7 +126,7 @@ r.value = 22.0;          // fine: r is mut
 r.is_valid = false;      // also fine
 ```
 
-Borrows of individual fields are still disjoint places (03.06): `&mut r.value` and `&r.is_valid` can coexist, because they name different locations.
+Borrows of individual fields are still disjoint places: `&mut r.value` and `&r.is_valid` can coexist, because they name different locations.
 
 **Struct update syntax** builds a new value from an existing one of the same type, filling the fields you did not list:
 
@@ -130,7 +134,7 @@ Borrows of individual fields are still disjoint places (03.06): `&mut r.value` a
 let corrected = Reading { value: 22.0, ..r };
 ```
 
-The base must be the same struct type, and the expression moves or copies each remaining field from it. Which one happens depends on the field's type, exactly as in 03.03–03.04:
+The base must be the same struct type, and the expression moves or copies each remaining field from it. Which one happens depends on the field's type:
 
 ```rust
 // Reading is Copy: every field is copied, r stays fully usable.
@@ -145,7 +149,8 @@ println!("{}", s.value);                 // fine: f64 is Copy
 // println!("{:?}", s);                  // refused: s is partially moved
 ```
 
-So update syntax is not a clone. For `Copy` fields it copies; for non-`Copy` fields it moves, and the base becomes partially moved — the same rule you already know for moving a field out of an owned value. Reassigning a moved-out field of a `mut` base restores the whole (03.03).
+So update syntax is not a clone. For `Copy` fields it copies; for non-`Copy` fields it moves, and the base becomes partially moved — the same rule you already know for moving a field out of an owned value.
+Reassigning a moved-out field of a `mut` base restores the whole.
 
 ## 5. impl blocks and the three receivers
 
@@ -195,7 +200,7 @@ A few rules worth stating plainly:
 - `Self` (capital S) inside an `impl` is an alias for the implementing type. `&self` is shorthand for `self: &Self`.
 - A type may have several `impl` blocks; they are equivalent to one combined block. Splitting is an organization choice.
 - Methods can call other methods on `self`, and can take additional parameters after the receiver, exactly like functions.
-- A function in an `impl` with no `self` parameter is an associated function, called on the type (`Reading::something()`). Constructors and the builder pattern are 04.01.02.
+- A function in an `impl` with no `self` parameter is an associated function, called on the type (`Reading::something()`).
 
 Here is the block in use:
 
@@ -245,11 +250,13 @@ fn main() {
 core
 ```
 
-`into_label` moves `self.label` out and returns it; the remaining `value` field, having no destructor, is dropped when the method ends. The caller's `s` is gone. This is the partial-move rule from 03.03 applied inside a consuming method.
+`into_label` moves `self.label` out and returns it; the remaining `value` field, having no destructor, is dropped when the method ends. The caller's `s` is gone.
+This is the partial-move rule applied inside a consuming method.
 
 :::important The receiver is part of the public contract
 
-Changing a method from `&self` to `self` changes what every caller may do afterwards. Choose the receiver the way you choose a parameter type in 03.10: by what the operation actually needs, not by habit.
+Changing a method from `&self` to `self` changes what every caller may do afterwards.
+Choose the receiver the way you choose a parameter type: by what the operation actually needs, not by habit.
 
 :::
 
@@ -269,9 +276,11 @@ This automatic referencing is why you never write `(&r).is_usable()` in ordinary
 Two consequences:
 
 1. A `&mut self` method called on a non-`mut` binding is refused — the compiler cannot create the mutable borrow it needs. The fix is at the binding, `let mut r = …`, not at the call.
-2. `mut` on a by-value `self` parameter is invisible to callers (03.05). `fn consume(mut self)` only lets the body reassign its own local; the contract with the caller is still "takes ownership."
+2. `mut` on a by-value `self` parameter is invisible to callers.
+`fn consume(mut self)` only lets the body reassign its own local; the contract with the caller is still "takes ownership."
 
-The explicit `Type::method(receiver, …)` form is also how you disambiguate when several methods share a name. You will not need that often; it is enough to know the dot form desugars to it.
+The explicit `Type::method(receiver, …)` form is also how you disambiguate when several methods share a name.
+You will not need that often; it is enough to know the dot form desugars to it.
 
 ## 7. Methods on a struct that borrows
 
@@ -301,7 +310,8 @@ impl<'a> Excerpt<'a> {
 }
 ```
 
-`tied` and `free` return the same field, but their signatures make different promises, and the difference is the elision rule from 03.08 at work:
+`tied` and `free` return the same field, but their signatures make different promises,
+and the difference is the elision rule at work:
 
 - `fn tied(&self) -> &str` has an elided output lifetime. With a `&self` receiver and no other input lifetime, elision assigns the output the lifetime of the `&self` borrow. The returned view is tied to the borrow of the `Excerpt`, not to the underlying text.
 - `fn free(&self) -> &'a str` names the struct's parameter explicitly. The returned view lives as long as the text the `Excerpt` points at, independent of the `Excerpt` value itself.
@@ -326,7 +336,7 @@ fn main() {
 héllo
 ```
 
-`len` counts bytes, not characters — `"héllo"` is six bytes and five scalar values (03.07; strings in depth in 06.02). Swap `free` for `tied` and the compiler refuses:
+`len` counts bytes, not characters — `"héllo"` is six bytes and five scalar values. Swap `free` for `tied` and the compiler refuses:
 
 ```rust
 let tied_outside;
@@ -337,7 +347,8 @@ let tied_outside;
 // println!("{tied_outside}");  // refused: excerpt does not live long enough
 ```
 
-`tied`'s output is tied to the borrow of `excerpt`, so it cannot outlive that value. This is the 03.09 lesson — a method returning the struct's borrowed view is looser with `&'a str` than with the elided `&self` tie — now visible as a design choice you make per method.
+`tied`'s output is tied to the borrow of `excerpt`, so it cannot outlive that value.
+A method returning the struct's borrowed view is looser with `&'a str` than with the elided `&self` tie — now visible as a design choice you make per method.
 
 When no method needs to name the lifetime, the header can use the anonymous shorthand:
 
@@ -364,27 +375,29 @@ The receiver is the first thing a caller reads and the first thing you should de
 | Does the method only read? | `&self` |
 | Does it change the value in place? | `&mut self` |
 | Does it transform or consume the value, so the caller should not keep using it? | `self` |
-| Does it need no instance at all? | no receiver — an associated function (04.01.02) |
+| Does it need no instance at all? | no receiver — an associated function |
 
-Three engineering notes follow from the ownership contract of 03.10:
+Three engineering notes follow from the ownership contract:
 
 1. **Prefer the weakest receiver that works.** A method that only reads should take `&self`, not `self`; consuming forces every caller to give up the value. A method that changes one field still takes `&mut self` — there is no finer-grained receiver.
-2. **Consuming receivers are for transformations.** `into_label(self) -> String` is honest: the `Sample` is gone, and you get its label. Returning `self` (possibly changed) from a `self` method is the seed of the builder pattern in 04.01.02.
-3. **Inherent impls live with the type.** An inherent `impl` must be in the same crate as the struct. You cannot add inherent methods to `String` or other foreign types; extending a foreign type is the job of traits (07.02).
+2. **Consuming receivers are for transformations.** `into_label(self) -> String` is honest: the `Sample` is gone, and you get its label. Returning `self` (possibly changed) from a `self` method is the seed of the builder pattern.
+3. **Inherent impls live with the type.** An inherent `impl` must be in the same crate as the struct. You cannot add inherent methods to `String` or other foreign types; extending a foreign type is the job of traits.
 
-A method that returns a view of its own data takes `&self` and returns a reference tied to that borrow; a method that builds something new returns an owned value. That is the same owned-versus-borrowed return decision you made for free functions in 03.10, now expressed through the receiver.
+A method that returns a view of its own data takes `&self` and returns a reference tied to that borrow; a method that builds something new returns an owned value.
+That is the same owned-versus-borrowed return decision you made for free functions, now expressed through the receiver.
 
 ## 9. Common misconceptions
 
 :::warning A struct is a class
 
-There is no inheritance and no `extends`. Structs hold data; `impl` blocks attach behavior; composition and traits (07.02) provide reuse. A method is not stored in each instance — see below.
+There is no inheritance and no `extends`. Structs hold data; `impl` blocks attach behavior; composition and traits provide reuse. A method is not stored in each instance — see below.
 
 :::
 
 :::warning I can mark one field mutable
 
-`mut` is a property of the binding, not of a field or of the type. A `mut` binding permits writing every field; a non-`mut` binding permits writing none. Disjoint field borrows are a separate mechanism (03.06), not per-field mutability.
+`mut` is a property of the binding, not of a field or of the type. A `mut` binding permits writing every field; a non-`mut` binding permits writing none.
+Disjoint field borrows are a separate mechanism, not per-field mutability.
 
 :::
 
@@ -443,7 +456,7 @@ It moves ownership into the method. The method may return the value, return a pa
 
 1. No. `Celsius` is a distinct nominal type; the name is part of the type.
 2. A function taking `Celsius` will not accept a bare `f64` or another wrapper.
-3. That lets the compiler check meaning, not just representation — the basis of the newtype pattern (04.05).
+3. That lets the compiler check meaning, not just representation — the basis of the [newtype pattern](../../../part-04-custom-data/ch-05-type-modeling/04-05-01-modeling-with-types/lesson.mdx).
 
 :::
 
@@ -463,7 +476,7 @@ It moves ownership into the method. The method may return the value, return a pa
 
 1. No. Methods are compile-time associations, not per-instance storage.
 2. An instance stores only its fields.
-3. Size is a property of the fields and their layout (13.03), not of the method count.
+3. Size is a property of the fields and their layout, not of the method count.
 
 :::
 

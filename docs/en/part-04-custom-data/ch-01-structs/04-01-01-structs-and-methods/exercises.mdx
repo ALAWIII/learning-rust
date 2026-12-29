@@ -19,12 +19,6 @@ Place each snippet in your own project and run it with `cargo run`. Expected out
 
 :::
 
-:::note One shape mentions a type you have not learned
-
-Exercise 1 reads a signature returning `Vec<u8>` (06.01). You are reading the receiver, not using that type; treat the return as "some owned value" for now.
-
-:::
-
 Difficulty: ★ recall → ★★★★ design. Try each problem before opening its solution.
 
 ## Exercise 1 ★ — Read the receiver (comprehension)
@@ -53,7 +47,7 @@ The first parameter is the receiver. No receiver means an associated function, c
 4. `new`: on the type, `String::new()`. No receiver, nothing consumed; returns a fresh `String`.
 5. `clear`: on a value that must be `mut`. Empties it in place, not consumed; the binding survives.
 
-Why it matters: the receiver predicts every one of these outcomes before you write the call — the same skill as 01.04, now applied to types you define yourself.
+Why it matters: the receiver predicts every one of these outcomes before you write the call, now applied to types you define yourself.
 
 :::
 
@@ -148,9 +142,10 @@ Update syntax moves non-`Copy` fields and copies `Copy` fields. A moved field le
 2. Line 2 compiles: `s2.label` received the moved `String`.
 3. Line 3 is refused: `s.label` was moved into `s2`.
 4. Line 4 is refused: `s` is partially moved, so the whole value cannot be used.
-5. If `Sample` were `Copy`, every field would be copied and all four lines would compile. A struct is `Copy` only when every field is (03.04), and `String` is not `Copy`, so the real `Sample` cannot be.
+5. If `Sample` were `Copy`, every field would be copied and all four lines would compile.
+A struct is `Copy` only when every type of every field is `Copy`, and `String` is not `Copy`, so the real `Sample` cannot be.
 
-Why it matters: update syntax is assignment, not cloning. The same move rules from 03.03 decide what survives.
+Why it matters: update syntax is assignment, not cloning.
 
 :::
 
@@ -195,7 +190,8 @@ Expected output:
 21.5 false
 ```
 
-6. If `Reading` were not `Copy`, `into_value(r)` would move `r`, and the last line would be refused. The receiver's effect depends on the type's `Copy` status, not on the receiver alone.
+6. If `Reading` were not `Copy`, `into_value(r)` would move `r`, and the last line would be refused.
+The receiver's effect depends on the type's `Copy` status, not on the receiver alone.
 
 :::
 
@@ -239,9 +235,10 @@ Snippet 1 is about the binding, snippet 2 about ownership after a consuming call
 
 1. Snippet 1: `invalidate` takes `&mut self`, so it needs a mutable borrow, which a non-`mut` binding cannot provide. Fix: `let mut r = …`. The call itself is correct.
 2. Snippet 2: `into_label` takes `self`, moving `s`; `Sample` is not `Copy`, so `s` is unusable afterwards. Fix: print before the move, or clone first (`let label = s.clone().into_label();`), or have the method borrow instead of consume if consuming is not intended.
-3. Snippet 3: the method returns a reference to `local`, which is dropped when the method ends. No annotation can extend a local's life (03.08). Fix: return an owned `String`, or return a view of the struct's own data, e.g. `fn label(&self) -> &str { &self.label }`, whose lifetime is tied to the `&self` borrow and is valid.
+3. Snippet 3: the method returns a reference to `local`, which is dropped when the method ends. No annotation can extend a local's life.
+Fix: return an owned `String`, or return a view of the struct's own data, e.g. `fn label(&self) -> &str { &self.label }`, whose lifetime is tied to the `&self` borrow and is valid.
 
-Why it matters: all three are the Part 3 rules surfacing through method signatures. Reading the receiver and the return lifetime predicts them before you compile.
+Why it matters: Reading the receiver and the return lifetime predicts them before you compile.
 
 :::
 
@@ -336,7 +333,7 @@ Acceptance: with `offset = 2.0`, `lo = -10.0`, `hi = 40.0`, a valid reading of `
 
 :::details Hint
 
-Decide whether `calibrate` mutates the stored reading or whether `report` applies the offset on the fly; both can satisfy the acceptance if you are consistent. `report` builds a new `String`, so it returns owned data (03.10). Use `format!("{:.1}", value)` for the formatted case.
+Decide whether `calibrate` mutates the stored reading or whether `report` applies the offset on the fly; both can satisfy the acceptance if you are consistent. `report` builds a new `String`, so it returns owned data. Use `format!("{:.1}", value)` for the formatted case.
 
 :::
 
@@ -402,7 +399,8 @@ out of range
 out of range
 ```
 
-4. Notes: `-15.0 + 2.0 = -13.0`, below `lo`, so out of range; the invalid flag forces `out of range` regardless. Alternative designs are legitimate: applying the offset inside `report` instead of storing it, or returning a borrowed `&'static str` for the fixed message and an owned `String` only for the formatted case (a borrowed-or-owned API, 08.06). The acceptance table, not the internal layout, is the contract.
+4. Notes: `-15.0 + 2.0 = -13.0`, below `lo`, so out of range; the invalid flag forces `out of range` regardless.
+Alternative designs are legitimate: applying the offset inside `report` instead of storing it, or returning a borrowed `&'static str` for the fixed message and an owned `String` only for the formatted case. The acceptance table, not the internal layout, is the contract.
 
 :::
 
