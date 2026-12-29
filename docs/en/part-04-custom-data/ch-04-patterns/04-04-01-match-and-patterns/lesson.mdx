@@ -13,7 +13,7 @@ format: Code and contracts — you test a value's shape, bind its parts, and pro
 
 An `if` chain asks questions one at a time and never checks whether you asked enough of them. A `match` does something stronger: it tests a value's shape, names the parts you care about, and refuses to compile until every possible case is handled.
 
-You have been using a deliberately narrow `match` since 04.02.01 — one arm per variant, plain bindings, nothing else. This page owns the whole feature: the pattern language, the exhaustiveness rule, guards, and the ownership consequences of binding by value versus by reference.
+You have been using a deliberately narrow `match` — one arm per variant, plain bindings, nothing else. This page owns the whole feature: the pattern language, the exhaustiveness rule, guards, and the ownership consequences of binding by value versus by reference.
 
 **Learning objectives. After this page and its exercises you can:**
 
@@ -22,13 +22,7 @@ You have been using a deliberately narrow `match` since 04.02.01 — one arm per
 3. State the exhaustiveness rule, and explain why guards do not satisfy it.
 4. Predict whether a match copies, moves, or borrows the matched value.
 5. Match a reference correctly using default binding modes, explicit `&` patterns, or `ref`.
-6. Choose between `match`, `matches!`, and the combinators from 04.03.01.
-
-:::note What you will run
-
-Snippets go in your own project; run them with `cargo run`. `Message`, `Measurement` and `Command` carry over from 04.02.01, and the P1 thresholds return in the exercises with their example values. Nothing earlier is re-derived or changed.
-
-:::
+6. Choose between `match`, `matches!`, and the combinators from previous lesson.
 
 ## 1. Why match
 
@@ -38,7 +32,7 @@ Consider what an `if` chain cannot do. It cannot tell you that you forgot a case
 
 `match` does all four. It is the construct where Rust's type information turns into a compile-time checklist. That is why the language checks it, and why the check is a rule rather than a lint you can ignore.
 
-The cost is that you must learn the pattern language. It is small, it is uniform — the same patterns work in `let`, in function parameters, and in the conveniences of 04.04.02 — and it is worth the hour.
+The cost is that you must learn the pattern language. It is small, it is uniform — the same patterns work in `let`, in function parameters and it is worth the hour.
 
 ## 2. The mental model: a pattern is a shape test plus bindings
 
@@ -55,7 +49,7 @@ Four rules govern the whole construct:
 
 1. **A pattern tests a shape and may bind parts of it.** `Message::Move(x, y)` tests "is this the `Move` variant with two fields?" and, if so, binds those fields to `x` and `y`.
 2. **Arms are tried top to bottom; the first match wins.** There is no fall-through. Order matters when patterns overlap.
-3. **The whole `match` is an expression.** Every arm's expression must produce the same type, and that type is the value of the `match`. An arm may be a block. An arm that diverges — `return`, `panic!`, `continue` — has the never type and fits anywhere (02.04).
+3. **The whole `match` is an expression.** Every arm's expression must produce the same type, and that type is the value of the `match`. An arm may be a block. An arm that diverges — `return`, `panic!`, `continue` — has the never type and fits anywhere.
 4. **The arms must be exhaustive.** The compiler proves that every possible value of the scrutinee's type is covered by some pattern. This is a language rule, not a warning.
 
 Compare with the switch-like construct you may know from C-family languages:
@@ -68,7 +62,7 @@ Compare with the switch-like construct you may know from C-family languages:
 | Missing cases | often a warning at most | a compile error |
 | Binds inner data | no | yes |
 
-The exhaustiveness row is the one that changes how you design. It is what makes adding an enum variant safe within your crate (04.02.01).
+The exhaustiveness row is the one that changes how you design. It is what makes adding an enum variant safe within your crate.
 
 ## 3. The pattern catalog
 
@@ -133,7 +127,7 @@ colour 255,128,0
 Three things to read:
 
 - `Message::Move(0, 0)` contains **literal sub-patterns**. It matches only that variant with both fields zero. Because it comes first, `Move(0, 0)` never reaches the general `Move(x, y)` arm.
-- `text.len()` counts bytes, so `"héllo"` reports 6 (03.07).
+- `text.len()` counts bytes, so `"héllo"` reports 6 .
 - The `Write` arm binds a `String` **by value**, which moves it out of `m`. That is the subject of §6.
 
 ## 4. Exhaustiveness
@@ -224,7 +218,7 @@ two digits 42
 out of range: 500
 ```
 
-`'é'` is a Unicode scalar value but not an ASCII letter, so it lands in `other` (02.02.02).
+`'é'` is a Unicode scalar value but not an ASCII letter, so it lands in `other`.
 
 Two rules worth stating:
 
@@ -233,7 +227,7 @@ Two rules worth stating:
 
 :::note Floats need guards, not literal patterns
 
-Floating-point types cannot be used in patterns. `match c { 0.0 => …, _ => … }` is refused. To branch on a float, bind it and use a guard — which, as §4 explained, means you still need a catch-all. This connects to 02.02.02: with `NaN` unordered against everything, a structural equality test on floats would not mean what a pattern implies.
+Floating-point types cannot be used in patterns. `match c { 0.0 => …, _ => … }` is refused. To branch on a float, bind it and use a guard — which, as §4 explained, means you still need a catch-all. With `NaN` unordered against everything, a structural equality test on floats would not mean what a pattern implies.
 
 :::
 
@@ -251,7 +245,7 @@ This is where most `match` errors live, and it follows rules you already know. T
 | `&value` | plain name | bound as a shared reference (default mode) |
 | `&mut value` | plain name | bound as a mutable reference (default mode) |
 
-Binding a non-`Copy` payload by value consumes the enum, exactly as in 04.02.01:
+Binding a non-`Copy` payload by value consumes the enum:
 
 ```rust
 #[derive(Debug)]
@@ -317,7 +311,7 @@ impl Measurement {
 Read the difference carefully:
 
 - `match self` — the scrutinee is `&Measurement`. The default binding mode makes `v` a `&f64`, so the body writes `*v`.
-- `match *self` — the scrutinee is the value itself, behind a borrow. Binding by value would move out of a borrow, which is refused (03.05) — **except** that `Measurement` is `Copy`, so it copies instead. With a non-`Copy` payload, this second form would not compile.
+- `match *self` — the scrutinee is the value itself, behind a borrow. Binding by value would move out of a borrow, which is refused — **except** that `Measurement` is `Copy`, so it copies instead. With a non-`Copy` payload, this second form would not compile.
 
 An explicit reference pattern does the dereference yourself: `match r { &Measurement::Good(v) => v, … }` with `r: &Measurement` binds `v` by value, again copying here. All three forms are correct; the default mode is the one you will write most.
 
@@ -365,7 +359,7 @@ elsewhere
 
 `combine` is worth studying: matching a **tuple of two options** turns a four-case truth table into four readable arms, and the or-pattern collapses the two symmetric cases. The compiler checks that all four combinations are covered — something an `if` chain on `is_some()` would leave to your discipline.
 
-The same patterns work in `let`, provided they are **irrefutable** — they cannot fail (02.04). `let (a, b) = pair;` is fine; `let Some(v) = opt;` is refused because it could fail. The constructs that accept a refutable pattern in a binding position are 04.04.02.
+The same patterns work in `let`, provided they are **irrefutable** — they cannot fail. `let (a, b) = pair;` is fine; `let Some(v) = opt;` is refused because it could fail.
 
 ## 8. matches! and choosing your tool
 
@@ -388,11 +382,11 @@ The wider choice, now that you have all three tools:
 | Need | Reach for |
 | --- | --- |
 | A boolean shape test | `matches!` |
-| One value out, with a fallback | `unwrap_or` / `unwrap_or_default` (04.03.01) |
-| Convert between `Option` and `Result` | `ok` / `err` / `ok_or` (04.03.01) |
-| Transform the inner value without extracting | `map` and friends — closures, 06.04 |
+| One value out, with a fallback | `unwrap_or` / `unwrap_or_default` |
+| Convert between `Option` and `Result` | `ok` / `err` / `ok_or` |
+| Transform the inner value without extracting | `map` and friends — closures |
 | Several cases, different shapes, bindings needed | `match` |
-| Only one case matters | `if let` and friends — 04.04.02 |
+| Only one case matters | `if let` and friends |
 
 A `match` with two arms that both call `unwrap_or`-shaped logic is usually a sign you wanted a combinator. A combinator chain that has grown three nested fallbacks is usually a sign you wanted a `match`.
 
@@ -446,7 +440,7 @@ Floating-point types cannot be used in patterns. Bind the value and use a guard,
 - Patterns test shapes and bind parts: literals, bindings, `_`, tuples, structs, variants, inclusive ranges, or-patterns, `..` rest, `@` bindings and reference patterns. They compose.
 - Exhaustiveness is a language rule. Guards do not count toward it, so guarded arms need a catch-all. `_` binds nothing; a named catch-all binds and may move.
 - Binding a non-`Copy` payload by value moves it out and consumes the scrutinee; `ref`, `_` and matching a reference do not. Default binding modes make matching `&self` borrow automatically.
-- The same patterns work in `let` when they are irrefutable. Refutable binding forms are 04.04.02.
+- The same patterns work in `let` when they are irrefutable.
 - Choose `matches!` for boolean shape tests, combinators for single-value extraction, and `match` for multi-case logic that needs bindings.
 
 ### Self-check
@@ -497,7 +491,7 @@ Floating-point types cannot be used in patterns. Bind the value and use a guard,
 
 1. `let` requires an irrefutable pattern — one that cannot fail.
 2. A tuple pattern of matching arity always succeeds.
-3. `Some(v)` can fail on `None`; the refutable binding forms are 04.04.02.
+3. `Some(v)` can fail on `None`.
 
 :::
 
