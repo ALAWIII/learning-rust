@@ -22,15 +22,11 @@ Learning objectives. After this page and its exercises you can:
 5. Choose a failure policy at the library/application boundary.
 6. Read a panic transcript and locate the failing call.
 
-:::note What you will run
-
-Type the snippets into your own project — a scratch binary from 01.03.01 or your P2 project — and run them with `cargo run`. Every helper this page uses is reprinted here, unchanged from Part 04, so the page is self-contained. Panic transcripts in this book are trimmed: compare the message and the location, not the exact decoration. This page deliberately uses no `?` — that operator is the next page (05.02.01), and everything here works with Part 04 vocabulary.
-
-:::
 
 ## 1. Why this page exists
 
-04.03.01 and 04.06.01 promised this page explicitly: when is a panic acceptable versus propagating a failure, and why should an `expect` message state an invariant rather than an emotion? Until now, `unwrap` was a mechanical tool. Mechanical use was fine where the value was provably present — but "provably" was doing quiet work, and it is time to make it loud.
+When is a panic acceptable versus propagating a failure, and why should an `expect` message state an invariant rather than an emotion? Until now, `unwrap` was a mechanical tool.
+Mechanical use was fine where the value was provably present — but "provably" was doing quiet work, and it is time to make it loud.
 
 Choosing the wrong channel has a cost in each direction:
 
@@ -49,7 +45,7 @@ A failure is information. The design question is who receives it and how:
 | 2 | `Option<T>` | The caller, explicitly, with no reason needed | An ordinary return value | Lookup miss, empty input to `mean` |
 | 3 | panic | Nobody — the current thread is done | Emergency exit: message, location, unwinding | Broken invariant, out-of-range index, impossible state |
 
-Absence versus failure is the 04.03.01 distinction: `Option` says "there is no value, and that is normal"; `Result` says "the operation failed, and here is why". Panic says neither — it says "continuing would be a bug".
+Absence versus failure: `Option` says "there is no value, and that is normal"; `Result` says "the operation failed, and here is why". Panic says neither — it says "continuing would be a bug".
 
 ```mermaid
 flowchart TD
@@ -65,7 +61,7 @@ P2 already follows this shape: `Store::find` returns `Option<&mut Item>` because
 
 ## 3. What panic! actually does
 
-`panic!` is a macro (01.03.01) that uses the `format!` grammar (02.06.01):
+`panic!` is a macro that uses the `format!` grammar:
 
 ```rust
 panic!("sold item restocked");
@@ -74,13 +70,13 @@ let n = 3;
 panic!("count {n} violates the invariant");
 ```
 
-It diverges: its type is `!` (02.04.01), which is why it is legal in the `else` block of a `let else` (04.04.02). When it runs, on the default configuration:
+It diverges: its type is `!`, which is why it is legal in the `else` block of a `let else`. When it runs, on the default configuration:
 
 1. The message is formatted and printed to stderr with the source location of the panic.
-2. The current thread **unwinds**: its live values are dropped and its stack frames are torn down (drop order is 08.03.01; this book still writes no `Drop` impls).
+2. The current thread **unwinds**: its live values are dropped and its stack frames are torn down.
 3. If the panicking thread is the main thread, the process exits with a non-zero status.
 
-Here is a complete program. `parse_reading` is reused unchanged from 04.03.01; paste the whole block into `src/main.rs`:
+Here is a complete program. Paste the whole block into `src/main.rs`:
 
 ```rust
 fn parse_reading(text: &str) -> Result<f64, &'static str> {
@@ -107,43 +103,44 @@ called `Result::unwrap()` on an `Err` value: "not a number"
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 ```
 
-Recent toolchains may also print a numeric thread id after the thread name; it varies per run. The `note:` line offers a backtrace — the full call chain behind the panic. Reading backtraces is 05.08.01.
+Recent toolchains may also print a numeric thread id after the thread name; it varies per run. The `note:` line offers a backtrace — the full call chain behind the panic.
 
 :::important What is a contract and what is a detail
 
 | # | Statement | Status |
 | --- | --- | --- |
-| 1 | `unwrap`/`expect` panic on `Err`/`None` | Documented library contract (the Panics sections, 01.04.01) |
+| 1 | `unwrap`/`expect` panic on `Err`/`None` | Documented library contract |
 | 2 | A panic prints a message and source location to stderr | Runtime behavior |
-| 3 | On the unwind path, the thread's live values are dropped | Language/runtime behavior (full treatment 08.03.01) |
+| 3 | On the unwind path, the thread's live values are dropped | Language/runtime behavior |
 | 4 | Exact message wording, thread-id decoration, the exit status value | Implementation details — commonly 101, but not a guarantee |
-| 5 | Backtrace availability and format | Implementation detail (05.08.01) |
+| 5 | Backtrace availability and format | Implementation detail |
 
 :::
 
 Two boundary facts, so the model is honest:
 
-1. **Unwinding is a build setting.** The default on most targets unwinds; release profiles can select abort, which terminates without running drops (profiles: 09.08.01). Code must not rely on unwinding for correctness.
-2. **A panic is thread-local.** It ends the *current thread*. In a single-threaded program that is the whole process; with spawned threads the blast radius is different (10.01.01). The library offers `std::panic::catch_unwind`, but it takes a closure (06.04.01) and is not a try/catch idiom — Rust has no exceptions, and `Result` is the handling mechanism.
+1. **Unwinding is a build setting.** The default on most targets unwinds; release profiles can select abort, which terminates without running drops. Code must not rely on unwinding for correctness.
+2. **A panic is thread-local.** It ends the *current thread*. In a single-threaded program that is the whole process; with spawned threads the blast radius is different. The library offers `std::panic::catch_unwind`, but it takes a closure and is not a try/catch idiom — Rust has no exceptions, and `Result` is the handling mechanism.
 
 ## 4. The unwrap/expect policy
 
-Mechanically, both methods consume the value (03.03.01) and return the payload or panic. With `parse_reading` from §3 in the same file:
+Mechanically, both methods consume the value and return the payload or panic. With `parse_reading` from §3 in the same file:
 
 ```rust
 let a = parse_reading("21.5").unwrap();               // 21.5
 let b = parse_reading(" 7 ").expect("literal parses"); // 7.0
 ```
 
-`Result::unwrap` and `Result::expect` require the error type to be `Debug`-printable, because the panic prints the `Err` payload with `{:?}` — one more reason every error enum in this book derives `Debug` (04.02.01). `expect` differs from `unwrap` only in the message: it prepends your text to the payload. It is not safer; it is more informative.
+`Result::unwrap` and `Result::expect` require the error type to be `Debug`-printable, because the panic prints the `Err` payload with `{:?}` — one more reason every error enum in this book derives `Debug`.
+`expect` differs from `unwrap` only in the message: it prepends your text to the payload. It is not safer; it is more informative.
 
 The policy, as numbered rules:
 
 1. **Provably present.** The input is a literal or a value you just constructed, and success is statically known: `unwrap` is acceptable; prefer `expect` naming the reason. The `std::error` docs endorse exactly this case — their example is parsing a literal IP address.
 2. **Guarded invariant.** Violation would be a bug in *your* code, not in the input: `expect` with a message stating the invariant. The panic is then a bug report, not a failure report.
-3. **Tests and prototypes.** Failing loudly is the point. `unwrap` is fine; tests get their own treatment in 05.04.01.
+3. **Tests and prototypes.** Failing loudly is the point. `unwrap` is fine.
 4. **Caller-controlled data.** User input, files, lookups, anything from outside: never `unwrap`/`expect` in library code. Return `Result` or `Option` and let the caller decide.
-5. **Just checked?** If you tested `is_some`/`is_ok` and then unwrapped, prefer the pattern that carries the value — `match`, `if let`, `let else` (04.04.01, 04.04.02). The check and the unwrap are two places that can drift apart; the pattern is one.
+5. **Just checked?** If you tested `is_some`/`is_ok` and then unwrapped, prefer the pattern that carries the value — `match`, `if let`, `let else`. The check and the unwrap are two places that can drift apart; the pattern is one.
 
 Audited against those rules, typical sites look like this:
 
@@ -172,7 +169,7 @@ This is also the answer to the question Part 04 left open. P2 built its roster f
 
 ## 5. Worked examples on P2
 
-**The boundary.** The same failure changes channel at the layer boundary. `Sku::new` is library code: blank input is an anticipated failure, so it returns `Result`. Here is P2's `Sku`, reused unchanged from 04.06.01:
+**The boundary.** The same failure changes channel at the layer boundary. `Sku::new` is library code: blank input is an anticipated failure, so it returns `Result`. Here is P2's `Sku`, reused unchanged:
 
 ```rust
 #[derive(Debug, Clone)]
@@ -227,17 +224,17 @@ let fourth = readings.get(3); // None — absence as a value
 // readings[3] would panic: an out-of-range index is a caller bug
 ```
 
-Indexing panics because a bad index is a bug in the calling code (02.03.01); `get` returns `Option` because "might not be there" is a normal question (04.03.01). Two APIs, two channels, one deliberate policy — and neither is "safer" in the abstract; they answer different questions.
+Indexing panics because a bad index is a bug in the calling code; `get` returns `Option` because "might not be there" is a normal question. Two APIs, two channels, one deliberate policy — and neither is "safer" in the abstract; they answer different questions.
 
 **Rejected events stay values.** In P2, `transition` returns `Err("sold is final")` or `Err("transition not allowed")` for rejected events. It would be wrong to panic there: a rejected event is the state machine working correctly, the domain saying no. `Item::apply` writes only on the `Ok` path — a rejection leaves the item untouched, which is exactly what a caller wants to be able to rely on.
 
 ## 6. Engineering notes
 
 1. **Libraries report; applications decide.** Library code almost never panics on input it did not create. Application code may legitimately panic at its own boundary — a violated startup invariant, a provably-present literal — after the policy rules are satisfied.
-2. **Document your panics.** If your function can panic, its documentation says when — the Panics section habit from 01.04.01. A documented panic is a contract; an undocumented one is a trap.
-3. **Panic text is diagnostics, not API.** Never match on a panic message to make decisions. The same warning applies to `Err` strings: 04.06.01 Ex 8 showed that comparing `"unknown sku"` breaks the moment a message is reworded. 05.03.01 replaces P2's strings with an error enum for exactly this reason.
+2. **Document your panics.** If your function can panic, its documentation says when. A documented panic is a contract; an undocumented one is a trap.
+3. **Panic text is diagnostics, not API.** Never match on a panic message to make decisions. The same warning applies to `Err` strings.
 4. **The policy relaxes deliberately, not accidentally.** Tests and prototypes opt out (rule 3); production paths do not inherit that relaxation when code is copied out of a prototype. Audit at the boundary.
-5. **Know the blast radius.** Unwind versus abort is a build setting (09.08.01); threads change what a panic kills (10.01.01). Neither is a reason to avoid panic for genuine bugs — they are reasons not to build control flow on it.
+5. **Know the blast radius.** Unwind versus abort is a build setting; threads change what a panic kills. Neither is a reason to avoid panic for genuine bugs — they are reasons not to build control flow on it.
 6. **Cost, fairly stated.** A `Result` is an ordinary value on the normal path; the panic path is cold. Unwinding support has a binary-size cost — an implementation detail, and not a reason to avoid `Result`.
 
 ## 7. Common misconceptions
@@ -268,7 +265,7 @@ Both panic on the failure case, identically. `expect` only improves the message.
 
 :::warning A panic always kills the whole process
 
-A panic ends the current thread. In a single-threaded program that is the process; with spawned threads it is not (10.01.01). And under the abort strategy there is no unwinding at all (09.08.01).
+A panic ends the current thread. In a single-threaded program that is the process; with spawned threads it is not. And under the abort strategy there is no unwinding at all.
 
 :::
 
@@ -285,7 +282,6 @@ A `Result` for a case that cannot happen forces dead handling code on every call
 3. `unwrap` and `expect` convert a failure value into a panic. Both consume; `expect` only adds your message.
 4. The policy: provably present, guarded invariant, tests/prototypes — acceptable; caller-controlled data — never, in library code. Just-checked values belong in patterns, not a second unwrap.
 5. `expect` messages state the precondition — what *should* hold — not an emotion and not a restatement of the payload.
-6. P2's rejections are domain values, its literal-based unwraps were justified, and its error strings are the next debt: `?` at 05.02.01, an error enum at 05.03.01.
 
 ### Self-check
 
@@ -325,7 +321,7 @@ The precondition — what should hold, phrased so a reader learns the assumption
 
 :::details Solution
 
-They are dropped as the thread's frames unwind (drop order: 08.03.01). Under the abort strategy they are not — which is why correctness must not depend on unwinding.
+They are dropped as the thread's frames unwind. Under the abort strategy they are not — which is why correctness must not depend on unwinding.
 
 :::
 

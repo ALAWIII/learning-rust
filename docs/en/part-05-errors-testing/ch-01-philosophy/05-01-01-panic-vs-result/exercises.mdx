@@ -98,7 +98,7 @@ Ask the two questions in order: is a missing value normal with no reason needed?
 | 2 | `Result` | The command layer owes the caller a reason: `ok_or("unknown sku")` is the bridge |
 | 3 | `Result` | Anticipated input failure; the caller reports and retries |
 | 4 | `Result` | A domain rejection: `"restock must be positive"` |
-| 5 | Panic | A bad index is a caller bug; std indexing panics (02.03.01) |
+| 5 | Panic | A bad index is a caller bug; std indexing panics |
 | 6 | `Option` | No readings, no mean — absence, not failure |
 | 7 | `Result` | `"sold is final"` is the state machine working correctly |
 | 8 | Panic | The empty case would violate a guarded invariant: `expect` stating it |
@@ -106,7 +106,8 @@ Ask the two questions in order: is a missing value normal with no reason needed?
 Notes:
 
 1. Rows 1 and 2 are the same event at different layers — the channel is a property of the boundary, not of the event.
-2. Row 8 has a second valid answer: restructure so the impossible case cannot be written at all (04.05.01's modeling direction). Several rows admit defensible alternatives if you state the policy.
+2. Row 8 has a second valid answer: restructure so the impossible case cannot be written at all.
+Several rows admit defensible alternatives if you state the policy.
 
 :::
 
@@ -149,17 +150,17 @@ Answer:
 
 :::details Hint
 
-The location is line 13, column 41 in this exact file — the `unwrap` call. The payload's quotes are a formatting clue you have seen since 02.06.01.
+The location is line 13, column 41 in this exact file — the `unwrap` call.
 
 :::
 
 :::details Solution
 
-1. `21.5` — the first iteration succeeds and prints before the second panics.
+1. `21.5` — the first iteration succeeds and prints before the `second panics`.
 2. The second: `"abc"` fails to parse, so `parse_reading` returns `Err("not a number")` and `unwrap` panics.
 3. The payload is the `&'static str` `"not a number"`, printed with `{:?}` — hence the quotes. `Result::unwrap` requires the error type to be `Debug`.
 4. The message names `Result::unwrap()`; an `Option` panic says `Option::unwrap()` on a `None` value.
-5. A backtrace of the calls behind the panic, via `RUST_BACKTRACE=1`; reading it is 05.08.01.
+5. A backtrace of the calls behind the panic, via `RUST_BACKTRACE=1`.
 
 :::
 
@@ -181,7 +182,7 @@ For each line, predict either the printed value or the panic message line (the l
 
 :::details Solution
 
-1. Prints `7` — trimming succeeds, and `f64` display prints `7.0` as `7` (02.02.02).
+1. Prints `7` — trimming succeeds, and `f64` display prints `7.0` as `7`.
 2. Panic message:
 
 ```text
@@ -265,7 +266,7 @@ fn main() {
 
 Notes:
 
-1. The repaired function is a pure delegation; that is fine. Its job is the honest signature, and 05.02.01 will make such plumbing shorter.
+1. The repaired function is a pure delegation; that is fine. Its job is the honest signature.
 2. The repair moves the decision to the layer that has the context — the application loop — exactly the library/application split from lesson §6.
 
 :::
@@ -325,7 +326,7 @@ B-2 7 rejected: not a number
 
 Notes:
 
-1. Falling back to `0.0` at site 3 would be a sentinel policy (02.05.01) — defensible only with a documented invalid-value rule; reporting is the safer default here.
+1. Falling back to `0.0` at site 3 would be a sentinel policy — defensible only with a documented invalid-value rule; reporting is the safer default here.
 2. The readings are Part 03's datum: sum `25.5`, mean `8.5` — unchanged.
 
 :::
@@ -342,7 +343,7 @@ Requirements:
 
 1. If `texts.len()` is not 3, return `Err("need exactly three readings")`.
 2. Parse each entry with `parse_reading`; on the first failure, return that failure's own reason — do not replace it with a new string.
-3. No `?` (05.02.01 owns it). Use `match` or `let else`.
+3. No `?`. Use `match` or `let else`.
 4. Predict the output of the three demo calls before running.
 
 :::details Hint
@@ -389,8 +390,8 @@ Err("need exactly three readings")
 
 Notes:
 
-1. The `Err(e) => return Err(e)` arm is exactly the hand-written form 04.04.02 told you to learn and then stop writing: "Learn this form so you know what `?` means; then stop writing it by hand." The next page delivers the one-character version.
-2. A `let else` variant compiles but replaces the reason with a fixed string — the `double` lesson from 04.04.02 again. Preserving the payload is the requirement.
+1. The `Err(e) => return Err(e)` arm is exactly the hand-written told you to learn and then stop writing: "Learn this form so you know what `?` means; then stop writing it by hand." The next page delivers the one-character version.
+2. A `let else` variant compiles but replaces the reason with a fixed string. Preserving the payload is the requirement.
 
 :::
 
@@ -405,7 +406,7 @@ For each, give the exact stdout (and stderr where used). Then argue when each po
 
 :::details Hint
 
-Both policies are correct; the difference is who the tool serves. stdout is the result channel, stderr the diagnostic channel (02.06.01). `break` exits the loop; `eprintln!` writes to stderr.
+Both policies are correct; the difference is who the tool serves. stdout is the result channel, stderr the diagnostic channel. `break` exits the loop; `eprintln!` writes to stderr.
 
 :::
 
@@ -464,13 +465,11 @@ Notes:
 
 1. Interactive fits a human at a terminal: every line gets an answer. Batch fits a pipeline: partial output after a known failure is worse than no output, so stop at the first bad record.
 2. A third defensible variant: a deliberate `expect` at the application boundary ("batch input is pre-validated"), accepting a panic as the fail-fast signal. Another: collect all failures and report them together at the end.
-3. The batch version here does not yet signal failure in its exit status; `main` returning `Result` arrives at 05.02.01–05.03.01. Whatever you choose, document it and apply it consistently — the invalid-value policy rule from 02.08.01.
+3. The batch version here does not yet signal failure in its exit status.
 
 :::
 
 ## Exercise 8 ★★★★ — Draft P3's failure policy (integrated)
-
-P3 (05.09.01) will be a multi-module CLI with errors and tests. Before any of that machinery, draft its failure policy and implement its two SKU boundaries:
 
 1. Write `build_roster() -> [Sku; 3]` for the literal roster `A-1`, `B-2`, `C-3`, using `expect` with invariant messages.
 2. Write `user_sku(text: &str) -> Result<Sku, &'static str>` for typed input.
@@ -532,7 +531,8 @@ Err("sku is blank")
 | 4 | State-machine event | Rejected transition | `Result` | Domain reason, e.g. "sold is final" |
 | 5 | Internal count | Guard violated | panic | Precondition naming the guard |
 
-4. `build_roster` owns its inputs: a blank literal would be a bug in this file, so a precondition panic is honest (rules 1–2). `user_sku` does not own its input: blank is an anticipated failure the caller must handle (rule 4). The strings become an error enum at 05.03.01; privacy makes `Sku`'s invariant enforced rather than conventional at 05.06.01; P3 assembles it all at 05.09.01.
+4. `build_roster` owns its inputs: a blank literal would be a bug in this file, so a precondition panic is honest (rules 1–2).
+`user_sku` does not own its input: blank is an anticipated failure the caller must handle (rule 4).
 
 :::
 
