@@ -11,7 +11,8 @@ format: Generation and strategy — you replace boilerplate with derives and add
 
 # thiserror and anyhow
 
-05.03.01 ended with a promise and a complaint. The promise: the uniform `source()` accessor arrives with generated implementations. The complaint: you wrote `Display`, `Error` and `From` by hand, and every new variant means editing three places. This page keeps both halves. `thiserror` generates exactly the impls you just learned to write — which is why you wrote them first. `anyhow` solves the other half of the problem, the one variants cannot: carrying *what you were trying to do* when a failure bubbles up through six layers.
+[Previous lesson](../../../part-05-errors-testing/ch-03-error-types/05-03-01-custom-error-types/lesson.mdx) ended with a promise and a complaint.
+The promise: the uniform `source()` accessor arrives with generated implementations. The complaint: you wrote `Display`, `Error` and `From` by hand, and every new variant means editing three places. This page keeps both halves. `thiserror` generates exactly the impls you just learned to write — which is why you wrote them first. `anyhow` solves the other half of the problem, the one variants cannot: carrying *what you were trying to do* when a failure bubbles up through six layers.
 
 Learning objectives. After this page and its exercises you can:
 
@@ -24,7 +25,7 @@ Learning objectives. After this page and its exercises you can:
 
 :::note What you will run
 
-Every example is a complete program. Add the two dependencies below to your own scratch project's `Cargo.toml`, paste a program into `src/main.rs`, and run it with `cargo run`. Nothing depends on a project from an earlier page. Two `use` lines appear as fixed shapes; path and import mechanics are 05.06.01. Transcripts that come from library formatting are trimmed and flagged.
+Every example is a complete program. Add the two dependencies below to your own scratch project's `Cargo.toml`, paste a program into `src/main.rs`, and run it with `cargo run`.
 
 :::
 
@@ -36,7 +37,7 @@ anyhow = "1"
 
 ## 1. Why this page exists
 
-Count what 05.03.01 cost for a two-variant enum: a `Display` impl with one arm per variant, an empty `Error` impl, and a `From` impl per source type. Add a variant and you touch the enum, the `Display` match, and possibly a new `From`. Three places, one concept, and the compiler only catches you if the `Display` match is non-exhaustive — forget a `From` and you find out at the `?` that needed it.
+Count what cost for a two-variant enum: a `Display` impl with one arm per variant, an empty `Error` impl, and a `From` impl per source type. Add a variant and you touch the enum, the `Display` match, and possibly a new `From`. Three places, one concept, and the compiler only catches you if the `Display` match is non-exhaustive — forget a `From` and you find out at the `?` that needed it.
 
 That boilerplate is mechanical, which makes it generatable. A derive macro reads the enum and writes the impls for you. The catch is that generated code is invisible: when a message comes out wrong or a `?` refuses to convert, you debug it by knowing what *should* have been generated. You have that knowledge now, and only now is the derive safe to hand you.
 
@@ -74,25 +75,25 @@ enum ReadingError {
 | 3 | `#[from]` on a field | `impl From<FieldType> for ReadingError`, **and** a `source()` override returning that field |
 | 4 | `#[source]` on a field | a `source()` override returning that field, **no** `From` |
 
-`Debug` is still derived separately — `thiserror` does not generate it, and `Error` requires it. The `#[error("…")]` strings are the `Display` messages, so the migration rule from 05.03.01 holds: keep them identical to what the hand-written impl printed.
+`Debug` is still derived separately — `thiserror` does not generate it, and `Error` requires it. The `#[error("…")]` strings are the `Display` messages, so the migration rule holds: keep them identical to what the hand-written impl printed.
 
 The derive can also interpolate fields: `#[error("bad line {line}")]` for a named field, `#[error("bad value {0}")]` for a tuple field. Use this sparingly during a migration — it changes the message, and interpolating the cause duplicates what `source()` already reports.
 
 :::note What the derive does not do
 
-It does not invent variants, decide your layering, or write your `From` impls for conversions that need context. `#[from]` works when the conversion is context-free: one source type, one target variant. When the wrapper needs a line number or a field name, construct the variant yourself at the call site, as 05.03.01 did.
+It does not invent variants, decide your layering, or write your `From` impls for conversions that need context. `#[from]` works when the conversion is context-free: one source type, one target variant. When the wrapper needs a line number or a field name, construct the variant yourself at the call site.
 
 :::
 
 ### Walking the chain through source()
 
-05.03.01 quoted `source()` but could not call it, because the hand-written impls defaulted to `None`. With a generated override there is a chain to walk. Calling a trait method requires the trait in scope, so one fixed `use` line is needed:
+`source()` was quoted in previous lesson and could not call it, because the hand-written impls defaulted to `None`. With a generated override there is a chain to walk. Calling a trait method requires the trait in scope, so one fixed `use` line is needed:
 
 ```rust
 use std::error::Error;
 ```
 
-Then the walk is a `while let` loop (04.04.02) over `Option`:
+Then the walk is a `while let` loop over `Option`:
 
 ```rust
 let mut cause = e.source();
@@ -102,7 +103,7 @@ while let Some(c) = cause {
 }
 ```
 
-The walked type is inferred; you never write it. The signature still contains `dyn` (07.07.01) — that has not changed, and you still do not write it.
+The walked type is inferred; you never write it. The signature still contains `dyn` — that has not changed, and you still do not write it.
 
 ### anyhow: an opaque error with context
 
@@ -116,19 +117,19 @@ The walked type is inferred; you never write it. The signature still contains `d
 | 4 | `.context("…")` | wraps a `Result`'s error with an additional message |
 | 5 | `.chain()` | iterates the error and its causes, outermost first |
 
-`.context()` is a method on the `Context` trait, so it needs `use anyhow::Context;`. The conversion that lets `?` turn *any* standard error into `anyhow::Error` is a library implementation; the blanket-impl mechanism behind it is 07.08.01.
+`.context()` is a method on the `Context` trait, so it needs `use anyhow::Context;`. The conversion that lets `?` turn *any* standard error into `anyhow::Error` is a library implementation.
 
 :::important What anyhow::Error is, and is not
 
-`anyhow::Error` is an opaque application error type. Internally it stores the error behind type erasure — an implementation detail, covered at 07.07.01 and 08.01.01. It is not `std::error::Error` itself, and this book does not write `Box<dyn Error>` anywhere in Part 05. You use it through its own API: `context`, `chain`, and the `?` conversions.
+`anyhow::Error` is an opaque application error type. Internally it stores the error behind type erasure — an implementation detail.
+It is not `std::error::Error` itself, and this book does not write `Box<dyn Error>` anywhere in Part 05.
+You use it through its own API: `context`, `chain`, and the `?` conversions.
 
 :::
 
 ## 4. Worked examples
 
 ### Program A — the derive replaces the boilerplate
-
-Complete. It is 05.03.01's Program B with the three hand-written impls replaced by attributes, and the cause now reachable through `source()`.
 
 ```rust
 use std::error::Error;
@@ -177,7 +178,7 @@ caused by: invalid float literal
 
 Three things happened without a hand-written impl: `{e}` printed the `Display` message, `?` converted the parse error through the generated `From`, and `source()` returned the cause instead of `None`. The last line's wording is the standard library's `Display` for its parse error — an implementation detail, stable in practice.
 
-Compare the line counts with 05.03.01's Program B. The behavior is identical; the difference is that the enum declaration is now the single place you edit.
+Compare the line counts with [Program B Custom Error types](../../../part-05-errors-testing/ch-03-error-types/05-03-01-custom-error-types/lesson.mdx). The behavior is identical; the difference is that the enum declaration is now the single place you edit.
 
 ### Program B — context at an application boundary
 
@@ -276,13 +277,13 @@ For `.context()` to apply, the error must satisfy the library's requirements —
 
 ## 5. Engineering notes
 
-1. **Typed errors in libraries, context in applications.** A public API returning `anyhow::Result` forces callers who want to distinguish cases into string inspection or downcasting — the 05.03.01 anti-pattern with extra steps. Give them variants.
+1. **Typed errors in libraries, context in applications.** A public API returning `anyhow::Result` forces callers who want to distinguish cases into string inspection or downcasting.
 2. **`thiserror` in an application is also fine.** If your top level wants to match — retry this, abort on that — a typed enum is the right tool even in a binary. The split is about consumers, not about crate type.
 3. **Context describes intent, not the failure.** `"reading the first sample"` is useful; `"error occurred"` is noise. Write the phrase you would want to see in a log line at 3 a.m.
 4. **Keep messages stable during migration.** Replacing hand-written impls with a derive should change zero output. Run the old and new programs and diff them; that is the whole acceptance test for this refactor.
-5. **Check the dependency's own requirements.** Both crates declare a minimum supported Rust version (01.02.02) and their own dependencies. Version selection and lockfiles are 05.07.01; supply-chain review is 09.06.01.
-6. **A derive is a procedural macro.** `thiserror::Error` is code that reads your enum and writes Rust. How such macros are built is 12.02.01; using one requires no macro knowledge, but debugging one requires knowing what it should produce.
-7. **Type erasure stays deferred.** The common `Box<dyn Error>` idiom is the manual version of what `anyhow::Error` does. `Box` is 08.01.01 and trait objects are 07.07.01; until then, concrete enums plus `anyhow` cover both strategies without writing `dyn`.
+5. **Check the dependency's own requirements.** Both crates declare a minimum supported Rust version and their own dependencies.
+6. **A derive is a procedural macro.** `thiserror::Error` is code that reads your enum and writes Rust.
+7. **Type erasure stays deferred.** The common `Box<dyn Error>` idiom is the manual version of what `anyhow::Error` does.
 
 ## 6. Common misconceptions
 
@@ -300,7 +301,7 @@ They solve different halves and compose. A library exposes `thiserror` enums; an
 
 :::warning anyhow is fine for a library's public API
 
-Callers who need to distinguish cases lose the ability to match. They end up inspecting strings or downcasting, which is fragile in exactly the way 05.03.01 demonstrated. Use typed errors where code decides.
+Callers who need to distinguish cases lose the ability to match. They end up inspecting strings or downcasting. Use typed errors where code decides.
 
 :::
 
@@ -390,4 +391,4 @@ Original explanations on this page; the sources below are references, not adapte
 3. [The `std::error::Error` trait](https://doc.rust-lang.org/std/error/trait.Error.html) — the `source()` contract the generated overrides implement.
 4. [The `std::error` module documentation](https://doc.rust-lang.org/std/error/) — the message-style guidance behind keeping messages stable.
 5. [The Book, ch. 9.2: Recoverable Errors with `Result`](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) — propagation and conversion, the mechanics both crates build on.
-6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — error design as part of public API design; full treatment at 09.01.01.
+6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — error design as part of public API design.
