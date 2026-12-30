@@ -11,7 +11,8 @@ format: Design and migration — you build error types and replace text comparis
 
 # Custom Error Types
 
-04.06.01 Ex 8 named the debt precisely: "with `&'static str` the only way to tell the two failures apart is to compare text, which breaks the moment a message is reworded." 05.02.01 gave you `?` and the `From` shape, and deliberately discarded the original parse error. This page pays both debts. You will design an error enum, write the two formatting contracts it needs, implement the standard error trait, keep the cause instead of throwing it away, and lay out the migration that replaces every string P2 has printed — without changing a single message.
+You will design an error enum, write the two formatting contracts it needs, implement the standard error trait,
+keep the cause instead of throwing it away, and lay out the migration that replaces every string P2 has printed — without changing a single message.
 
 Learning objectives. After this page and its exercises you can:
 
@@ -52,7 +53,7 @@ An error value is read by three different consumers, and Rust gives each its own
 | 2 | The end user | `Display` (`{}`) | a readable sentence | you, by hand |
 | 3 | The developer | `Debug` (`{:?}`) | the exact case and its payload | the compiler, via `derive` |
 
-This is the 02.06.01 split, now applied to errors. `Debug` is derived because it is mechanical: show the variant and its fields. `Display` is written by hand because it is a judgment: what should a person read? Deriving `Display` would be deriving an opinion.
+`Debug` is derived because it is mechanical: show the variant and its fields. `Display` is written by hand because it is a judgment: what should a person read? Deriving `Display` would be deriving an opinion.
 
 A fourth consumer exists — the ecosystem. Reporters, test helpers and error-handling libraries want to ask *any* error "what caused you?" without knowing its type. That uniform question is the `std::error::Error` trait, and §3 shows what implementing it costs.
 
@@ -63,7 +64,7 @@ A fourth consumer exists — the ecosystem. Reporters, test helpers and error-ha
 Three rules, in order of importance:
 
 1. **One variant per case a caller can act on.** If two failures would be handled identically, one variant may serve both. If they would be handled differently, they must be different variants — even if their messages are similar.
-2. **Carry the data the handler needs.** "Which line failed?" needs a line number. "What was the underlying parse failure?" needs the cause. A variant with no data is a unit variant; a variant with data is a tuple or struct variant (04.02.01).
+2. **Carry the data the handler needs.** "Which line failed?" needs a line number. "What was the underlying parse failure?" needs the cause. A variant with no data is a unit variant.
 3. **Derive `Debug`.** Everything downstream — `unwrap`, `expect`, `main`'s failure report, test assertions — prints it.
 
 ### The Display impl, as a fixed shape
@@ -79,11 +80,14 @@ impl std::fmt::Display for MyError {
 }
 ```
 
-Read the signature in the four passes from 01.04.01: `fmt` takes `&self` (it reads the error, does not consume it) and a mutable formatter; it returns `std::fmt::Result`, the formatting machinery's own result type. `write!` (02.06.01) formats into that formatter and produces exactly that result, so each arm's `write!` is the arm's value and the `match` is the function's tail expression. The `'_` is the anonymous lifetime shorthand from 03.09.01. You never construct a `Formatter`; the formatting macros call `fmt` for you when you write `{}`.
+Read the signature in the four passes: `fmt` takes `&self` (it reads the error, does not consume it) and a mutable formatter; it returns `std::fmt::Result`,
+the formatting machinery's own result type. `write!` formats into that formatter and produces exactly that result,
+so each arm's `write!` is the arm's value and the `match` is the function's tail expression.
+The `'_` is the anonymous lifetime shorthand. You never construct a `Formatter`; the formatting macros call `fmt` for you when you write `{}`.
 
 :::note The second of three fixed impl shapes
 
-`Display` and `std::error::Error` are the remaining two trait-implementation shapes Part 05 permits, alongside `From` from 05.02.01. What a trait *is*, how implementations are resolved, and the coherence rules are 07.02.01; the standard-trait contracts, including `Display`'s, are 07.04.01. Here they are recipes: match on `self`, write one message per variant.
+`Display` and `std::error::Error` are the remaining two trait-implementation shapes Part 05 permits, alongside `From`.
 
 :::
 
@@ -93,7 +97,7 @@ Read the signature in the four passes from 01.04.01: `fmt` takes `&self` (it rea
 impl std::error::Error for MyError {}
 ```
 
-That is the whole implementation. The trait requires `Debug` and `Display` to be implemented first — a requirement stated here as a rule; the mechanism behind it (supertraits) is 07.08.01. Every method has a default, so an empty body is valid.
+That is the whole implementation. The trait requires `Debug` and `Display` to be implemented first — a requirement stated here as a rule; Every method has a default, so an empty body is valid.
 
 What you get is membership in the ecosystem's error contract: libraries that accept "any error" accept yours, reporters can print it with its cause, and the crates on the next page can wrap it. It costs one line and it is the difference between "a type that happens to describe failures" and "an error type".
 
@@ -105,7 +109,7 @@ The trait's most useful method has this signature (read-only — you will not wr
 fn source(&self) -> Option<&(dyn std::error::Error + 'static)>
 ```
 
-It asks "what underlying error caused this one?" and defaults to `None`. The return type contains `dyn`, a trait object: "some value of any type implementing `Error`". Trait objects are 07.07.01 and `Box` is 08.01.01, so this page does not write that type. Overriding `source()` by hand therefore waits; 05.03.02 shows `thiserror` generating the override for you.
+It asks "what underlying error caused this one?" and defaults to `None`. The return type contains `dyn`, a trait object: "some value of any type implementing `Error`".
 
 Until then, keeping a cause is still valuable and needs no new machinery: put it in the variant, and read it by matching. The cause is ordinary data.
 
@@ -207,7 +211,7 @@ Add this to Program A's `main`, before the closing brace:
     }
 ```
 
-(`to_string()` is provided automatically for every `Display` type; the blanket-implementation mechanism behind that is 07.08.01. `matches!` is 04.04.01.)
+(`to_string()` is provided automatically for every `Display` type.)
 
 ```text
 fragile: matched by text
@@ -224,7 +228,6 @@ The text branch went silent. No compiler error, no warning, no test failure unle
 
 ### Program B — keeping the cause
 
-05.02.01's conversion discarded the parse error. Keeping it costs one payload field:
 
 ```rust
 #[derive(Debug)]
@@ -282,7 +285,7 @@ not a number
 cause: ParseFloatError { kind: Invalid }
 ```
 
-The user reads `not a number`; the developer can reach the underlying failure. The `From` impl is 05.02.01's shape with the cause preserved, so `?` still converts automatically. The last line's exact rendering is the standard library's `Debug` output — an implementation detail, stable in practice.
+The user reads `not a number`; the developer can reach the underlying failure. The last line's exact rendering is the standard library's `Debug` output — an implementation detail, stable in practice.
 
 This is source chaining at the data level: an error that holds its cause. Exposing it through the uniform `source()` accessor is the next page's generated implementation.
 
@@ -304,7 +307,7 @@ stdout is empty; stderr receives:
 Error: BlankSku
 ```
 
-The exit status is non-zero. Note which channel this is: `Termination` (05.02.01) reports the error with `Debug`, not `Display`. Your carefully written sentence is for users who see your own reporting; the entry point's built-in report is for developers. If you want the user-facing message at the top level, handle the error yourself and print it with `{}` — the policy from 05.01.01 still applies.
+The exit status is non-zero. Note which channel this is: `Termination` reports the error with `Debug`, not `Display`. Your carefully written sentence is for users who see your own reporting; the entry point's built-in report is for developers. If you want the user-facing message at the top level, handle the error yourself and print it with `{}`.
 
 ### The P2 migration plan
 
@@ -323,11 +326,11 @@ Every string P2 and its exercises have printed, mapped to a variant. `Display` r
 | 9 | `empty input` | `ReadingError::Empty` | readings |
 | 10 | `not a number` | `ReadingError::NotANumber` | readings |
 | 11 | `no readings` | `ReadingError::NoReadings` | readings |
-| 12 | `could not read a value` | retired at 05.02.01 | readings |
+| 12 | `could not read a value` | | readings |
 | 13 | `privileged port` | `PortError::PrivilegedPort` | validation |
 | 14 | `out of range` | `PortError::OutOfRange` | validation |
 
-Row 12 is the one deliberate retirement: 05.02.01's `double` refactor showed the old and new messages side by side. Every other row is a rename of the *representation*, not of the message.
+Row 12 is the one deliberate retirement: `double` refactor showed the old and new messages side by side. Every other row is a rename of the *representation*, not of the message.
 
 The change at the call site is mechanical. Where a caller once wrote:
 
@@ -347,10 +350,10 @@ Three domains, three enums — not one enum containing everything. That is a des
 
 1. **One enum per domain, not per program.** A single `AppError` with thirty variants forces every caller to consider cases that cannot occur in their layer. Keep the inventory's failures in `InventoryError` and the reader's in `ReadingError`; wrap one in the other where the layers meet, as Program B's `From` does.
 2. **Preserve messages when migrating.** A migration that also rewords messages is two changes at once, and the diff hides which one broke a caller. Change the representation first, keep every string, reword later if you want to.
-3. **Never match on error text.** Not `==`, not `contains`, not `starts_with`. The variant is the API; the message is a rendering. This applies to panic messages too (05.01.01).
+3. **Never match on error text.** Not `==`, not `contains`, not `starts_with`. The variant is the API; the message is a rendering.
 4. **Carry actionable data, not decoration.** A line number, a SKU, the underlying cause: things a handler will use. Avoid payloads that merely restate the variant name.
 5. **Implement `Error` for library error types.** It is one line and it is what makes your type usable by everything else. Applications with a single top-level error type may not need it; libraries do.
-6. **Type erasure is deferred, deliberately.** The common idiom `Box<dyn Error>` returns "any error" from `main`. `Box` is 08.01.01 and trait objects are 07.07.01, so this book uses concrete enums until then — and `main` returning `Result<(), E>` with a derived `Debug` already works, as shown above.
+6. **Type erasure is deferred, deliberately.** The common idiom `Box<dyn Error>` returns "any error" from `main`.
 7. **The boilerplate is real, and temporary.** You have now written `Display`, `Error` and `From` by hand. The next page generates all three from the enum declaration, which is why writing them once matters: you will know exactly what the derive produces.
 
 ## 6. Common misconceptions
@@ -459,4 +462,4 @@ Original explanations on this page; the sources below are references, not adapte
 3. [The `std::fmt` module](https://doc.rust-lang.org/std/fmt/) — `Display`, `Debug`, `Formatter` and the formatting machinery `write!` targets.
 4. [The Book, ch. 9.2: Recoverable Errors with `Result`](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html) — propagation and the conversion `?` performs.
 5. [`Result` API docs](https://doc.rust-lang.org/std/result/enum.Result.html) — the combinators used at the boundaries.
-6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — error design in the wider API-design context; full treatment at 09.01.01.
+6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — error design in the wider API-design context.
