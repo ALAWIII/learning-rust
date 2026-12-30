@@ -11,8 +11,6 @@ format: Refactoring and prediction — you replace hand-written propagation and 
 
 # The ? Operator
 
-04.04.02 made you write error propagation by hand and then told you: "Learn this form so you know what `?` means; then stop writing it by hand." 05.01.01's sixth exercise had you write `Err(e) => return Err(e)` again, on purpose. This page collects the debt. You will replace that boilerplate with one character, learn the conversion it performs on the way out, and refactor two of P2's methods — `double` and `Item::apply` — without changing what they promise.
-
 Learning objectives. After this page and its exercises you can:
 
 1. State what `?` does for `Result` and for `Option`, and expand it into the equivalent `match`.
@@ -21,12 +19,6 @@ Learning objectives. After this page and its exercises you can:
 4. Use `?` only where the enclosing function's return type permits it, including `main`.
 5. Bridge `Option` and `Result` with `ok_or` and `ok` before applying `?`.
 6. Refactor P2's `double` and `Item::apply` to `?`, preserving their contracts — and show any visible change.
-
-:::note What you will run
-
-Type the snippets into your own project and run them with `cargo run`. `parse_reading` is reprinted unchanged from 04.03.01; the typed-error stack is built on this page. The `main`-returning-`Result` demos are complete programs. Nothing here uses `cargo test` — that is 05.04.01. Transcripts that come from the standard library's reporting are trimmed and flagged.
-
-:::
 
 ## 1. Why this page exists
 
@@ -76,7 +68,7 @@ let value = match expr {
 };
 ```
 
-That is all `?` means. It never panics, never catches, and never handles the failure — it hands the failure to the caller, which is exactly the propagation decision 05.01.01 taught you to make deliberately.
+That is all `?` means. It never panics, never catches, and never handles the failure — it hands the failure to the caller.
 
 :::info The real desugaring is a library detail
 
@@ -88,7 +80,7 @@ The compiler's actual expansion goes through the `Try` and `FromResidual` librar
 
 ### Same error type: no conversion needed
 
-When the operand's error type already equals the function's error type, `From::from` is the identity. The standard library provides `From<T> for T` for every type, so `?` compiles with no conversion code from you. This is why 05.01.01 Ex 6's hand-written arm becomes a character. With `parse_reading` (reprinted unchanged from 04.03.01):
+When the operand's error type already equals the function's error type, `From::from` is the identity. The standard library provides `From<T> for T` for every type, so `?` compiles with no conversion code from you:
 
 ```rust
 fn parse_reading(text: &str) -> Result<f64, &'static str> {
@@ -101,7 +93,7 @@ fn parse_reading(text: &str) -> Result<f64, &'static str> {
 }
 ```
 
-the function you wrote by hand in 05.01.01 Ex 6 refactors to:
+the function you wrote by hand previously refactors to:
 
 ```rust
 fn parse_all(texts: &[&str]) -> Result<[f64; 3], &'static str> {
@@ -149,7 +141,7 @@ fn read_value(text: &str) -> Result<f64, ReadingError> {
 
 :::note One of three fixed impl shapes
 
-This `impl From<Source> for Target` is one of exactly three trait-implementation shapes Part 05 permits (`From` here; `Display` and `std::error::Error` at 05.03.01). The trait system — what a trait is, coherence, the orphan rule — is 07.02.01; standard-trait contracts are 07.04.01. You may implement `From<ForeignType> for YourType` because the target type is local to your crate. The impl is a fixed recipe: `fn from(source: Source) -> Self` builds the target. 05.03.01 will keep the original error as the *source* instead of discarding it.
+This `impl From<Source> for Target` is one of exactly three trait-implementation shapes Part 05 permits. You may implement `From<ForeignType> for YourType` because the target type is local to your crate. The impl is a fixed recipe: `fn from(source: Source) -> Self` builds the target.
 
 :::
 
@@ -180,7 +172,7 @@ fn mean_of(texts: &[&str]) -> Result<f64, ReportError> {
 }
 ```
 
-`read_value(text)?` produces a `ReadingError` on failure; `From<ReadingError> for ReportError` wraps it in `BadReading`, and `?` returns that. The cause survives inside the variant — the seed of 05.03.01's source chaining.
+`read_value(text)?` produces a `ReadingError` on failure; `From<ReadingError> for ReportError` wraps it in `BadReading`, and `?` returns that. The cause survives inside the variant.
 
 ### Where `?` is allowed
 
@@ -188,7 +180,7 @@ The enclosing function's return type must be compatible with the operand:
 
 1. `?` on a `Result` requires the function to return `Result` (with a matching error type, or a `From` conversion).
 2. `?` on an `Option` requires the function to return `Option`.
-3. You cannot mix them directly. Bridge first: `ok_or(reason)` turns `Option` into `Result`; `ok()` turns `Result` into `Option`. Both are 04.03.01 combinators.
+3. You cannot mix them directly. Bridge first: `ok_or(reason)` turns `Option` into `Result`; `ok()` turns `Result` into `Option`.
 
 `main` is the special case. It may return `Result<(), E>`; the standard library's `Termination` trait makes that a valid entry-point signature when `E` implements `Debug` — one more reason every error enum here derives `Debug`. On `Ok(())` the process exits zero; on `Err(e)` it prints the error to stderr and exits non-zero.
 
@@ -220,7 +212,6 @@ The exit contract — zero for success, non-zero for failure — is documented. 
 
 ### double: the refactor that changes a message
 
-04.04.02's `double` discarded the reason:
 
 ```rust
 fn double(text: &str) -> Result<f64, &'static str> {
@@ -248,7 +239,7 @@ This is a **visible contract change**, and it must be shown, not hidden:
 | 2 | `"abc"` | `Err("could not read a value")` | `Err("not a number")` |
 | 3 | `"  "` | `Err("could not read a value")` | `Err("empty input")` |
 
-The new behavior is better — the caller learns *why* — but any code that matched on the old string breaks. That is precisely the string-comparison fragility 05.03.01 removes. When you refactor, show the old and new outputs side by side.
+The new behavior is better — the caller learns *why* — but any code that matched on the old string breaks. When you refactor, show the old and new outputs side by side.
 
 ### Item::apply: the refactor that preserves an invariant
 
@@ -275,14 +266,14 @@ fn apply(&mut self, event: Event) -> Result<(), &'static str> {
 }
 ```
 
-The invariant survives, and the reason is evaluation order: the right-hand side `transition(self.stock, event)?` must produce a value before the assignment runs. On `Err`, `?` returns from `apply` *before* `self.stock` is touched. A rejected event still cannot change the item — exactly the guarantee 04.06.01 printed. The `?` version is shorter and keeps the guarantee; it does not weaken it.
+The invariant survives, and the reason is evaluation order: the right-hand side `transition(self.stock, event)?` must produce a value before the assignment runs. On `Err`, `?` returns from `apply` *before* `self.stock` is touched. A rejected event still cannot change the item. The `?` version is shorter and keeps the guarantee; it does not weaken it.
 
 ## 5. Engineering notes
 
-1. **Propagation is a contract.** A function full of `?` is telling callers "I report failures; you decide". Document that. `?` does not make a failure disappear — it moves the decision up one layer, which is the 05.01.01 boundary principle.
+1. **Propagation is a contract.** A function full of `?` is telling callers "I report failures; you decide". Document that. `?` does not make a failure disappear — it moves the decision up one layer.
 2. **Conversion runs only on the failure path.** The `From` code exists but is not executed on success. `?` is not slower than the `match` it replaces; it is the same control flow with less text.
-3. **Implement `From`, get `Into` free.** The library provides the reverse conversion automatically when `From` exists. The full conversion-trait story (`From`/`Into`/`TryFrom`) is 07.05.01; here you only write `From`.
-4. **Keep error enums small and meaningful.** One variant per distinct failure the caller can act on. `ReadingError` and `ReportError` are seeds; 05.03.01 owns the design and the full P2 migration.
+3. **Implement `From`, get `Into` free.** The library provides the reverse conversion automatically when `From` exists.
+4. **Keep error enums small and meaningful.** One variant per distinct failure the caller can act on. `ReadingError` and `ReportError` are seeds.
 5. **Derive `Debug` on every error type.** `unwrap`, `expect`, and `main`'s `Termination` reporting all print it. An error type without `Debug` cannot be reported.
 6. **Show visible changes.** The `double` refactor changed a message callers could see. That is legitimate and desirable — but it is a change, and the page that makes it owes the reader the old and new outputs.
 
@@ -290,7 +281,7 @@ The invariant survives, and the reason is evaluation order: the right-hand side 
 
 :::warning ? is try/catch
 
-`?` propagates; it does not handle. There is no catch block, no exception object, no unwinding. The failure becomes the function's return value, and the caller decides. Handling is `match`, `unwrap_or`, or a deliberate panic — 05.01.01's channels.
+`?` propagates; it does not handle. There is no catch block, no exception object, no unwinding. The failure becomes the function's return value, and the caller decides. Handling is `match`, `unwrap_or`, or a deliberate panic.
 
 :::
 
@@ -308,7 +299,7 @@ It does not. `None` carries no reason, so there is nothing to convert into an er
 
 :::warning ? panics on error like unwrap
 
-`?` never panics. `unwrap` and `expect` convert a failure into a panic (05.01.01); `?` converts a failure into an early return. They are opposite responses to the same `Err`.
+`?` never panics. `unwrap` and `expect` convert a failure into a panic; `?` converts a failure into an early return. They are opposite responses to the same `Err`.
 
 :::
 

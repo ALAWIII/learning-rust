@@ -13,12 +13,6 @@ format: Refactoring, prediction and design — snippets run in your own project
 
 Ten problems, rising difficulty: expand `?` → legal return types → predict transcripts → refactor `double` → diagnose a missing conversion → write a `From` impl → bridge `Option` and `Result` → the `apply` invariant → design a two-layer error API → upgrade P2's `apply_to`.
 
-:::note How to work
-
-Type each solution into your own project and run it with `cargo run`. The helpers below are reused unchanged from the lesson; paste them once above your solutions. Exercises 8 and 10 are methods for your P2 project from 04.06.01, whose types are unchanged. Expected output is given in `text` blocks; compare by eye.
-
-:::
-
 :::info Helpers from the lesson
 
 ```rust
@@ -210,7 +204,6 @@ Notes:
 
 ## Exercise 4 ★★ — Refactor double (refactoring)
 
-04.04.02's `double` is:
 
 ```rust
 fn double(text: &str) -> Result<f64, &'static str> {
@@ -250,7 +243,7 @@ fn double(text: &str) -> Result<f64, &'static str> {
 | 2 | `"abc"` | `Err("could not read a value")` | `Err("not a number")` |
 | 3 | `"  "` | `Err("could not read a value")` | `Err("empty input")` |
 
-3. The new behavior preserves the reason, so callers can distinguish empty from invalid. It is still a visible contract change: code that matched the old string breaks. Showing both columns is the discipline 05.03.01 will make unnecessary by replacing strings with an enum.
+3. The new behavior preserves the reason, so callers can distinguish empty from invalid. It is still a visible contract change: code that matched the old string breaks.
 
 :::
 
@@ -362,7 +355,7 @@ Err(NoSteps)
 Notes:
 
 1. `step` itself uses same-type `?` (no conversion); `run` uses cross-type `?` (your `From` impl).
-2. Wrapping the source in `Step(err)` keeps the cause — the pattern 05.03.01 names *source*.
+2. Wrapping the source in `Step(err)` keeps the cause.
 
 :::
 
@@ -411,7 +404,7 @@ Err("not a number")
 
 Notes:
 
-1. `let &text = ...` binds `text: &str` from the `&&str` that `get` yields, avoiding a deref coercion (08.02.01).
+1. `let &text = ...` binds `text: &str` from the `&&str` that `get` yields, avoiding a [deref coercion](../../../part-08-smart-pointers-and-resource-management/ch-02-deref/08-02-01-deref/lesson.mdx).
 2. `parse_reading` already returns `&'static str`, so its `?` is same-type — no `From` needed.
 
 :::
@@ -454,10 +447,7 @@ An assignment runs only after its right-hand side produces a value. `?` on `Err`
 2. In A, `transition(self.stock, event)?` must yield a `Stock` before the assignment executes. On `Err`, `?` returns from `apply` first, so `self.stock` is never written. In B, the first statement writes `Available(0)` unconditionally, before any check — a rejected event has already corrupted the item.
 3. The caller receives the `Err` reason from `transition` (for example `"sold is final"`), and `self.stock` is exactly what it was before the call.
 
-Notes:
-
-1. This is the 04.06.01 guarantee, unchanged by the refactor.
-2. The lesson's `?` version is shorter than the original `match` and keeps the same invariant — brevity did not cost correctness.
+Notes: The lesson's `?` version is shorter than the original `match` and keeps the same invariant — brevity did not cost correctness.
 
 :::
 
@@ -551,13 +541,13 @@ Err(EmptyBatch)
 Notes:
 
 1. Alternatives are valid: validation could live in the upper layer, or `Negative` could carry the offending value. The requirement is that `?` works across the layers via `From`, and that each variant is actionable.
-2. Wrapping the lower error keeps the cause; 05.03.01 will expose it through `std::error::Error::source`.
+2. Wrapping the lower error keeps the cause.
 
 :::
 
 ## Exercise 10 ★★★★ — Upgrade P2's apply_to (integrated)
 
-04.06.01 Ex 8's `Store::apply_to` was written with a `match`:
+[`Store::apply_to`](../../../part-04-custom-data/ch-06-mini-project/04-06-01-inventory/exercises#exercise-8---design-a-store-level-api-integrated-open-ended) was written with a `match`:
 
 ```rust
 fn apply_to(&mut self, sku: &str, event: Event) -> Result<(), &'static str> {
@@ -572,7 +562,6 @@ fn apply_to(&mut self, sku: &str, event: Event) -> Result<(), &'static str> {
 1. Refactor it to `?`, bridging the `Option` from `find` with `ok_or`.
 2. Explain why the final line needs no `?`.
 3. In your P2 project (roster A-1 `Available(3)`, B-2 `Available(2)`, C-3 `Sold(1)`), predict `{:?}` output for: `apply_to("B-2", Event::Restock(10))`, `apply_to("Z-9", Event::Sell)`, `apply_to("C-3", Event::Sell)`.
-4. Name the page that will replace these strings with an enum, and the fragility this refactor still leaves.
 
 :::details Hint
 
@@ -599,8 +588,6 @@ Ok(())
 Err("unknown sku")
 Err("sold is final")
 ```
-
-4. 05.03.01 replaces the strings with an error enum. The remaining fragility: a caller that distinguishes failures by comparing `"unknown sku"` text breaks the moment a message is reworded — exactly the debt 04.06.01 Ex 8 named.
 
 Notes:
 
