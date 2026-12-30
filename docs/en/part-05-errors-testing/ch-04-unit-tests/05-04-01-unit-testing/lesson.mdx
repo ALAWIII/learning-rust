@@ -11,7 +11,7 @@ format: Verification — you write tests, predict failures, and read the runner'
 
 # Unit Testing
 
-04.06.01 §7 said the quiet part out loud: the nine acceptance checks "run inside `main` and stop at the first failure." That is a demonstration, not a test suite. If row three breaks, rows four through nine never execute, and you learn nothing about them. This page fixes exactly that. Every row becomes its own function, the runner executes all of them, and a failure is a report rather than a stop sign.
+[Part 4 project](../../../part-04-custom-data/ch-06-mini-project/04-06-01-inventory/lesson.mdx) said the quiet part out loud: the nine acceptance checks "run inside `main` and stop at the first failure." That is a demonstration, not a test suite. If row three breaks, rows four through nine never execute, and you learn nothing about them. This page fixes exactly that. Every row becomes its own function, the runner executes all of them, and a failure is a report rather than a stop sign.
 
 Learning objectives. After this page and its exercises you can:
 
@@ -35,7 +35,7 @@ thiserror = "2"
 
 ## 1. Why this page exists
 
-You have been writing acceptance tables since 02.08.01: input, required output, decided before the code. P2 turned one into nine assertions. That was the right instinct and the wrong mechanism, for three reasons:
+Input, required output, decided before the code. P2 turned one into nine assertions. That was the right instinct and the wrong mechanism, for three reasons:
 
 1. **First failure hides the rest.** A panic in row three ends the process. You fix it, rerun, and discover row seven was also broken. Each iteration costs a full cycle.
 2. **The checks ship in the binary.** They live in `main`, so every user runs your verification code, and removing it means editing the program.
@@ -60,11 +60,11 @@ A test is an ordinary function marked `#[test]`. It takes no parameters and retu
 Two consequences of row 4 deserve emphasis before you write anything:
 
 1. **Tests must not depend on each other.** No test may assume another has run, or has run first. Each builds its own data. Shared mutable state between tests is a defect, not an optimization.
-2. **Tests run in parallel threads by default.** Output from `println!` interleaves, and the runner captures it unless you ask otherwise. Threads are 10.01.01; here you only need the rule that tests are independent.
+2. **Tests run in parallel threads by default.** Output from `println!` interleaves, and the runner captures it unless you ask otherwise.
 
 :::important What cargo test builds
 
-`cargo test` compiles your crate into a **test binary** with a harness that calls the test functions. Your `main` is not run. The normal build is separate: test functions are not part of it. The attribute that controls this conditional build is shown at 05.06.01, when the conventional test-module layout arrives; the mechanics of conditional compilation are 12.03.01.
+`cargo test` compiles your crate into a **test binary** with a harness that calls the test functions. Your `main` is not run. The normal build is separate: test functions are not part of it.
 
 :::
 
@@ -87,7 +87,7 @@ fn adds_two_numbers() {
 
 `assert_eq!` and `assert_ne!` require both operands to implement `PartialEq` (for the comparison) and `Debug` (to print them on failure). This is why error enums in this book derive `Debug`, and why an error enum you want to compare in tests also derives `PartialEq`. `Display` is not needed by the runner — it is for your users, not your assertions.
 
-All three accept a custom message with the `format!` grammar (02.06.01):
+All three accept a custom message with the `format!` grammar:
 
 ```rust
 assert_eq!(actual, expected, "row {row}: restock must add to the count");
@@ -97,33 +97,82 @@ Write the message you would want to read at 3 a.m. The default already prints bo
 
 ### Testing a documented panic
 
-`#[should_panic]` inverts the contract: the test passes only if the body panics.
+`#[should_panic]` inverts the test's contract: the test passes only if its body panics at runtime.
+
+Consider indexing an array past its end:
 
 ```rust
 #[test]
 #[should_panic]
 fn indexing_past_the_end_panics() {
+    let x = 3;
     let readings = [7.0, 21.5, -3.0];
-    let _ = readings[3];
+    let _ = readings[x];
 }
 ```
 
-Bare `#[should_panic]` passes on *any* panic, including one from a typo. Add `expected` to match a substring of the panic message:
+run with:
+
+```sh
+cargo test
+```
+
+Expected output:
+
+```sh
+6 |     let _ = readings[x];
+  |             ^^^^^^^^^^^ index out of bounds: the length is 3 but the index is 3
+```
+
+However, this example does not compile with Rust's default lint settings. Even though the index is stored in a variable, the compiler can determine that `x` is always `3` and that the array contains only three elements. It therefore triggers the `unconditional_panic` lint, which is denied by default.
+
+To allow this intentional panic, add the following crate-level attribute at the **top of the test file**:
 
 ```rust
+#![allow(unconditional_panic)]
+```
+
+The `#![...]` syntax is an inner attribute. Unlike `#[...]`, which applies to the item immediately following it, an inner attribute applies to the enclosing crate or module. At the top of an integration test file, it configures the entire test crate.
+
+The complete example becomes:
+
+```rust
+#![allow(unconditional_panic)]
+
+#[test]
+#[should_panic]
+fn indexing_past_the_end_panics() {
+    let x = 3;
+    let readings = [7.0, 21.5, -3.0];
+    let _ = readings[x];
+}
+```
+
+Allowing the lint lets compilation proceed. The indexing operation still performs its normal runtime bounds check and panics because index `3` is outside the array's valid range (`0..3`).
+
+You can make the test more precise by specifying an expected substring:
+
+```rust
+#![allow(unconditional_panic)]
+
 #[test]
 #[should_panic(expected = "index out of bounds")]
 fn indexing_past_the_end_panics() {
+    let x = 3;
     let readings = [7.0, 21.5, -3.0];
-    let _ = readings[3];
+    let _ = readings[x];
 }
 ```
 
-The substring is matched against the message the panic actually produces — which, for `unwrap` on a `Result`, is the error's `Debug` rendering, not its `Display` message (05.01.01, 05.03.01). Getting this wrong is Exercise 5.
+Bare `#[should_panic]` passes on *any* panic, including one caused by an unrelated bug. Adding `expected` requires the panic message to contain the specified substring.
+
+The substring is matched against the message the panic actually produces. For example, when `unwrap()` panics on an `Err` value, the message includes the error's `Debug` representation, not its `Display` message.
+
+**Important:** `#![allow(unconditional_panic)]` suppresses the compile-time lint; it does not remove runtime bounds checking or make out-of-bounds indexing safe. Use it narrowly in test crates where intentional unconditional panics are being tested.
 
 ### Result-returning tests
 
-A test may return `Result<(), E>` where `E` implements `Debug`. Returning `Err` fails the test; returning `Ok(())` passes it. Inside, `?` works exactly as in any other function (05.02.01):
+A test may return `Result<(), E>` where `E` implements `Debug`. Returning `Err` fails the test; returning `Ok(())` passes it. Inside, `?` works exactly as in any other function:
 
 ```rust
 #[test]
@@ -159,15 +208,13 @@ The reminder at the top of this page is `cargo test`. These variants are referen
 | 3 | `cargo test -- --nocapture` | show output printed by passing tests |
 | 4 | `cargo test -- --ignored` | run only the ignored tests |
 | 5 | `cargo test -- --test-threads=1` | run tests one at a time, in a single thread |
-| 6 | `cargo test --doc` | run doc tests only (05.05.01) |
+| 6 | `cargo test --doc` | run doc tests only |
 
 The `--` separates Cargo's own arguments from those passed to the test binary. Everything after it belongs to the harness, which is why `--nocapture` and `--test-threads` are written there.
 
 ## 4. Worked examples
 
 ### Program A — the smallest useful suite
-
-Complete. `mean` is reused unchanged from 04.03.01 Ex 8.
 
 ```rust
 fn mean(readings: &[f64]) -> Option<f64> {
@@ -208,11 +255,11 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 `main` never ran. The order of the two lines is not guaranteed, and the timing varies.
 
-The data is chosen so the arithmetic is exact: `7.0 + 21.5 - 3.0` is `25.5`, and `25.5 / 3` is `8.5`, all exactly representable (02.02.02). `assert_eq!` on floats is exact equality — see §5 before using it on arbitrary measurements.
+The data is chosen so the arithmetic is exact: `7.0 + 21.5 - 3.0` is `25.5`, and `25.5 / 3` is `8.5`, all exactly representable. `assert_eq!` on floats is exact equality.
 
 ### Program B — nine rows, nine tests
 
-Complete and self-contained: P2's pure core, restated in full so this page runs on its own, with the string errors replaced by the typed enum from 05.03. Every printed message is preserved.
+Complete and self-contained: P2's pure core, restated in full so this page runs on its own, with the string errors replaced by the typed enum. Every printed message is preserved.
 
 ```rust
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -373,7 +420,7 @@ test reserving_reserved_stock_is_rejected ... ok
 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-Two details worth noticing. The tests call `transition` even though it is not `pub`: items in the same module can see each other, and the privacy rules that make this precise are 05.06.01. And `assert_eq!` compares whole `Result` values, which requires `PartialEq` on both `Stock` and `StockError` — that derive is the only new thing this page adds to the error type.
+Two details worth noticing. The tests call `transition` even though it is not `pub`: items in the same module can see each other. And `assert_eq!` compares whole `Result` values, which requires `PartialEq` on both `Stock` and `StockError` — that derive is the only new thing this page adds to the error type.
 
 ### The payoff: one failure, eight reports
 
@@ -395,7 +442,7 @@ failures:
 test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-Eight rows still ran and still passed. That is the whole page in one transcript: the failure is isolated, named, and shown with both values, and the rest of the specification is still verified. `cargo test` also exits non-zero, which is what makes it usable as a CI gate (02.07.01).
+Eight rows still ran and still passed. That is the whole page in one transcript: the failure is isolated, named, and shown with both values, and the rest of the specification is still verified. `cargo test` also exits non-zero, which is what makes it usable as a CI gate.
 
 ### The other two test forms, on the same core
 
@@ -415,7 +462,7 @@ fn expect_reports_the_invariant() {
 }
 ```
 
-The first matches the variant name, because `unwrap` prints the error with `Debug`. The second matches your own `expect` text, which is the precondition style from 05.01.01. Both are legitimate; the second tells a reader *why* the panic was expected.
+The first matches the variant name, because `unwrap` prints the error with `Debug`. The second matches your own `expect` text, which is the precondition style. Both are legitimate; the second tells a reader *why* the panic was expected.
 
 Second, the same row as a `Result` test:
 
@@ -435,11 +482,11 @@ No `unwrap`, no panic on failure: `?` returns the error and the harness reports 
 1. **One behaviour per test.** Nine rows, nine functions. A test named `transitions_work` that checks nine things tells you only that something broke; nine named tests tell you which requirement failed.
 2. **Name the expectation, not the action.** `restock_zero_is_rejected` states the rule. `test_restock_2` states the setup. The name is the first thing you read in a failure report.
 3. **Arrange, act, assert.** Build the data, perform one operation, check the outcome. If a test needs comments to separate its phases, it is probably testing more than one thing.
-4. **Floats need tolerance, not equality.** `assert_eq!` on `f64` is exact. Use exactly representable data (dyadic rationals, 02.02.02) or compare with an explicit tolerance. Never paper over a real difference by rounding inside the assertion.
+4. **Floats need tolerance, not equality.** `assert_eq!` on `f64` is exact. Use exactly representable data or compare with an explicit tolerance. Never paper over a real difference by rounding inside the assertion.
 5. **No shared mutable state.** Each test constructs its own values. A suite that only passes with `--test-threads=1` has a dependency between tests, and the flag is hiding it rather than fixing it.
 6. **Weak assertions pass for the wrong reason.** `assert!(result.is_ok())` accepts any success, including the wrong value. Assert the value, not just the variant, unless the variant is the whole requirement.
 7. **Tests are code.** They need the same readability and maintenance as the program. A test with logic that itself needs testing verifies nothing you can trust.
-8. **Know what tests cannot prove.** They check the cases you wrote. Exhaustiveness, memory safety and type invariants are the compiler's job; property-based and fuzz testing (14.02.01) attack the cases you did not think of.
+8. **Know what tests cannot prove.** They check the cases you wrote. Exhaustiveness, memory safety and type invariants are the compiler's job.
 
 ## 6. Common misconceptions
 
