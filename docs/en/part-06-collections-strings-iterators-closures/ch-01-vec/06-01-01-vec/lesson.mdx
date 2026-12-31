@@ -12,8 +12,7 @@ format: Code and traces — you run programs and predict growth before observing
 # Vec
 
 P3 stores its roster in `[Item; 3]`. That was a deliberate ceiling: the array's length is
-part of its type, `Vec` had not been taught, and Part 05 kept printing 06.01.01 as the page
-that would lift it. This is that page. `Vec<T>` is Rust's growable array — the first
+part of its type, `Vec` had not been taught. This is that page. `Vec<T>` is Rust's growable array — the first
 collection in the book, and the one every later collection is compared against. Nothing
 about ownership changes here: a `Vec` is an owned value like `String`, and the rules you
 already know are exactly what make its growth safe.
@@ -23,8 +22,8 @@ Learning objectives. After this page and its exercises you can:
 1. Explain what `Vec<T>` adds over `[T; N]` and what it costs.
 2. Distinguish length from capacity and predict which pushes reallocate.
 3. Choose between indexing and `get` at a call site, and justify the choice.
-4. Explain why the borrow checker rejects holding an element borrow across `push` — the iterator-invalidation promise from 03.01.01, discharged concretely.
-5. Pass a `Vec` to functions as `&[T]`, following the ownership contracts of 03.10.01.
+4. Explain why the borrow checker rejects holding an element borrow across `push`.
+5. Pass a `Vec` to functions as `&[T]`, following the ownership contracts.
 6. Upgrade P3's `Store` from `[Item; 3]` to `Vec<Item>` without changing a single printed message.
 
 :::note What you will run
@@ -33,19 +32,16 @@ Every program on this page is complete. Type it into your own project and run it
 `cargo run` — that is the only command reminder on this page. Where a program prints
 capacity numbers, the page flags which columns are guaranteed and which are implementation
 details; check the guarantees exactly and treat the rest as an observation to verify on
-your toolchain. One deliberate restriction: the idiomatic helpers `retain` and `sort_by_key`
-take closures, and closures are 06.04.01. Until then we write those loops by hand — so that
-06.04.01 can show you what you were writing.
+your toolchain.
 
 :::
 
 ## 1. Why the array had to go
 
-An array `[T; N]` fixes `N` in the type (02.03.01). Three readings fit in `[f64; 3]`; a
+An array `[T; N]` fixes `N` in the type. Three readings fit in `[f64; 3]`; a
 fourth cannot, because "four readings" is a different type. P3 hit this wall from the other
 side: the roster is exactly three items because the type says so, not because the domain
-says so. The batch function in 05.09.01 Ex 8 already used `Vec` under an explicit
-forward-reference label; that label is now paid off.
+says so.
 
 What the domain actually needs:
 
@@ -60,9 +56,8 @@ the library manages the buffer, and the borrow checker — not the programmer, n
 collector — proves that no reference survives a relocation. You will see that proof reject
 a program in §4.
 
-`Vec<T>` is generic over its element type, exactly like `Option<T>` and `Result<T, E>`
-(04.03.01): one type constructor, many element types. Generics in full are 07.01.01; here
-you read and use the shape, as you have since Part 04.
+`Vec<T>` is generic over its element type, exactly like `Option<T>` and `Result<T, E>`:
+one type constructor, many element types.
 
 ## 2. Mental model: a header that owns a buffer
 
@@ -87,12 +82,11 @@ Two counts, two meanings:
 1. **Length** (`len()`) — how many initialized elements the vector holds. Slots `0..len`.
 2. **Capacity** (`capacity()`) — how many elements fit in the current buffer before it must
    be reallocated. Slots `len..capacity` are allocated but uninitialized; safe Rust never
-   lets you read them (uninitialized memory is 13.05.01).
+   lets you read them.
 
-Ownership behaves exactly like `String` (03.02.01, 03.03.01): assigning or passing a `Vec`
+Ownership behaves exactly like `String`: assigning or passing a `Vec`
 moves the header — the buffer is not copied; `clone()` duplicates the buffer and every
-element (03.04.01); dropping the `Vec` drops its elements and frees the buffer. That drop
-is library code — you write no `Drop` impls before 08.03.01.
+element; dropping the `Vec` drops its elements and frees the buffer.
 
 The std docs separate promises from choices explicitly. This table is the contract you can
 build on:
@@ -152,10 +146,10 @@ None
 ```
 
 `push` needs `mut` because it takes `&mut self`; `pop` returns `Option<f64>` — `None` on an
-empty vector, never a panic (04.03.01). The type annotation on `Vec::new()` is needed only
+empty vector, never a panic. The type annotation on `Vec::new()` is needed only
 when nothing else fixes the element type; after the first `push(7.0)` inference knows
 `f64`. The `vec!` macro builds the same vector from a list: `vec![7.0, 21.5, -3.0]`;
-`vec![x; n]` repeats a value `n` times, cloning it (macros intro 01.03.01, full Part 12).
+`vec![x; n]` repeats a value `n` times, cloning it.
 
 Now watch growth. Program B pushes nine values and asserts the two invariants that always
 hold — capacity never drops below length, and never decreases across a push:
@@ -198,8 +192,7 @@ Once the first allocation gives capacity 4, the guarantees force the rest of the
 pushes 2–4 cannot reallocate, push 5 must, and so on. The growth strategy itself is
 deliberately unspecified — the std docs say any strategy must give O(1) amortized `push`,
 and the Nomicon's teaching implementation starts at capacity 1 and doubles, which is not
-std's current first-allocation size. Both are implementation choices (Nomicon: advanced,
-13.05.02 builds a `Vec` from scratch).
+std's current first-allocation size. Both are implementation choices.
 
 import AnimatedSvg from '../../../../../components/AnimatedSvg.tsx';
 
@@ -236,7 +229,7 @@ len 9 same-buffer true
 beyond the current length, and like growth it may over-allocate. Use it before a bulk
 `push` loop or `extend` when you can estimate the incoming count.
 
-Access has two doors, and the choice is a policy decision (05.01.01):
+Access has two doors, and the choice is a policy decision:
 
 ```rust
 fn main() {
@@ -261,8 +254,8 @@ no reading at 3
 ```
 
 Indexing `readings[i]` is bounds-checked and panics when `i >= len` — the same rule as
-arrays (02.03.01). The index must be a `usize` (02.02.01). `get` returns `Option<&f64>`
-instead (04.03.01). Here is the panic, so you have seen it before it surprises you:
+arrays. The index must be a `usize`. `get` returns `Option<&f64>`
+instead. Here is the panic, so you have seen it before it surprises you:
 
 ```rust
 fn main() {
@@ -304,7 +297,7 @@ Expected output:
 `insert` shifts everything right of the index; `remove` shifts everything left, preserving
 order; `swap_remove` moves the last element into the hole — O(1), but order is not
 preserved. All three panic on an out-of-range index (`insert` accepts `i == len`, appending).
-Read the Panics section before calling unfamiliar methods — the habit from 01.04.01.
+Read the Panics section before calling unfamiliar methods.
 
 Reference tables. Build and grow:
 
@@ -336,15 +329,13 @@ Read and shape:
 | 9 | `clear()` | `&mut self` | drop all elements, keep capacity | O(n) |
 | 10 | `shrink_to_fit()` | `&mut self` | ask to release unused capacity | may reallocate |
 
-Iteration is what you already know from 04.06.01: `for item in &v` yields `&T`,
+Iteration is what you already know: `for item in &v` yields `&T`,
 `for item in &mut v` yields `&mut T`, `for item in v` consumes the vector and yields `T`.
-`.iter()` and `.iter_mut()` are the explicit spellings of the first two. The protocol behind
-`for` — the `Iterator` trait and `into_iter` — is formalised at 06.05.01; adaptors and
-`collect` at 06.05.02. Sorting and searching wait for 06.06.01.
+`.iter()` and `.iter_mut()` are the explicit spellings of the first two
 
 ## 4. Growth meets the borrow checker
 
-03.01.01 named iterator invalidation and promised the concrete story here. It is one
+Here is one of the iterator invalidation:
 compile error away:
 
 ```rust
@@ -364,17 +355,17 @@ error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immuta
 ```
 
 The rule in prose: `first` is a shared borrow of a place inside `v`'s buffer. `push` takes
-`&mut self` — an exclusive borrow of the whole vector. Aliasing XOR mutability (03.05.01)
+`&mut self` — an exclusive borrow of the whole vector. Aliasing XOR mutability
 forbids both being live at once, and `println!` uses `first` after the push, so the shared
-borrow is still live there (NLL, 03.06.01). The reason the rule exists is §3's trace: push
+borrow is still live there. The reason the rule exists is §3's trace: push
 may allocate a new buffer, move the elements, and free the old one — `first` would point
-into freed memory. This is exactly the use-after-free class from 01.01.01, caught at
+into freed memory. This is exactly the use-after-free class, caught at
 compile time.
 
 Note what the checker does not do: it does not inspect today's capacity. Even if this
 particular push would fit without reallocating, the program is rejected, because `push`'s
-contract permits relocation. The analysis is conservative — sound, not complete
-(03.01.01). Two repairs, both ordinary Rust:
+contract permits relocation. The analysis is conservative — sound, not complete.
+Two repairs, both ordinary Rust:
 
 ```rust
 fn main() {
@@ -419,15 +410,14 @@ access inside it. In C++, the analogous `push_back` inside a range-for over a `v
 compiles and then misbehaves at runtime if growth relocates — the hazard is real in both
 languages; Rust moves the report to compile time. When you genuinely need to mutate while
 walking, restructure: walk by index over a length you re-check, or build a second vector
-and swap it in. Exercise 7 practices exactly that; `retain`, the closure-taking idiom,
-arrives at 06.04.01.
+and swap it in. Exercise 7 practices exactly that; `retain`, the closure-taking idiom.
 
 ## 5. Upgrading P3: from `[Item; 3]` to `Vec<Item>`
 
-The upgrade is surgical. P3's validation (`Sku`'s smart constructor, 05.06.01), its error
-enums (05.03.01), and every printed message stay as they are. Only the storage changes:
+The upgrade is surgical. P3's validation (`Sku`'s smart constructor), its error
+enums, and every printed message stay as they are. Only the storage changes:
 
-| # | P3 element (05.09.01) | After the upgrade | Effect |
+| # | P3 element | After the upgrade | Effect |
 | --- | --- | --- | --- |
 | 1 | `items: [Item; 3]` | `items: Vec<Item>` | the length leaves the type |
 | 2 | `Store::new` builds a three-element array | `Vec::new` plus `push`, or `vec![...]` | the roster can grow at runtime |
@@ -437,7 +427,7 @@ enums (05.03.01), and every printed message stay as they are. Only the storage c
 | 6 | `report` and its renderings | unchanged | every message preserved |
 
 The key observation: the loop bodies do not change, because `for item in &array` and
-`for item in &vec` both yield `&Item` (04.06.01). `apply_to`'s `for item in &mut self.items`
+`for item in &vec` both yield `&Item`. `apply_to`'s `for item in &mut self.items`
 is likewise untouched. This is the payoff of borrowing contracts: code written against
 borrows survives a change of owner.
 
@@ -528,8 +518,8 @@ duplicate-sku rejection with P3's exact message.
 ## 6. Engineering notes
 
 **Borrow, don't own, at function boundaries.** A function that only reads elements should
-take `&[T]`, not `&Vec<T>` and not `Vec<T>` (03.10.01: over-narrow parameters, round-trip
-ownership). One signature then serves arrays, vectors and sub-slices:
+take `&[T]`, not `&Vec<T>` and not `Vec<T>`.
+One signature then serves arrays, vectors and sub-slices:
 
 ```rust
 fn total(readings: &[f64]) -> f64 {
@@ -561,9 +551,9 @@ Expected output:
 
 `total(&owned)` passes a `&Vec<f64>` where `&[f64]` is expected, and it compiles: the
 compiler converts the reference automatically. This is deref coercion — a fixed reading
-shape for now, mechanism at 08.02.01. In our own code we prefer the explicit
-`as_slice()` (and `as_str()` for strings, 06.02.01); the full-range slice `&owned[..]`
-(03.07.01) works too. Arrays borrow as slices the same way (03.07.01).
+shape for now. In our own code we prefer the explicit
+`as_slice()` (and `as_str()` for strings); the full-range slice `&owned[..]`
+works too. Arrays borrow as slices the same way.
 
 :::
 
@@ -591,7 +581,7 @@ Expected output:
 
 A function that changes the *length* — pushing or removing — needs `&mut Vec<T>`, because a
 slice cannot change its own length. That is an API decision, not a limitation to work
-around (03.10.01).
+around.
 
 Four more habits worth keeping:
 
@@ -599,18 +589,17 @@ Four more habits worth keeping:
    loop, `reserve` before a bulk append. The docs recommend it explicitly; it turns a
    logarithmic number of reallocations into zero or one.
 2. **Index when provably in range; `get` when input-driven.** `for i in 0..v.len()` makes
-   `v[i]` provably safe; an index parsed from user input is a `get` plus a `match`
-   (05.01.01's recoverability axis).
+   `v[i]` provably safe; an index parsed from user input is a `get` plus a `match`.
 3. **Never plan around "this push won't reallocate."** The checker reasons from the
    contract (§4). Restructure the loop instead.
 4. **Capacity is not a leak, and clearing is not freeing.** `clear` drops the elements but
    keeps the buffer — guaranteed, because a `Vec` never shrinks on its own. That is a
    feature for reuse loops; when you truly want the memory back, `shrink_to_fit` asks for
    it. Two related caveats from the docs: element drop order is unspecified, and removed
-   elements' bytes are not erased — do not rely on `Vec` for secret zeroing (14.05.01).
+   elements' bytes are not erased — do not rely on `Vec` for secret zeroing.
 
 Contiguous storage is also why `Vec` is the default collection: iteration walks memory in
-order, which caches reward. The full performance treatment is 14.01.01; the honest summary
+order, which caches reward. The honest summary
 now is "contiguous and cache-friendly, with occasional relocation costs you can control."
 
 ## 7. Common misconceptions
@@ -642,7 +631,7 @@ the cost per push is constant. If a single worst-case pause matters, preallocate
 :::warning If this push will not reallocate, holding the borrow is fine
 
 The checker rejects the program regardless of today's capacity, because `push`'s contract
-permits relocation. It is sound, not complete (03.01.01). Copy the value out, end the
+permits relocation. It is sound, not complete. Copy the value out, end the
 borrow before the push, or restructure the loop.
 
 :::
@@ -650,7 +639,7 @@ borrow before the push, or restructure the loop.
 :::warning Indexing a Vec returns an Option
 
 `v[i]` is bounds-checked and panics; `v.get(i)` returns `Option<&T>`. Two doors, two
-policies (05.01.01). If you want the failure as a value, ask for the value-shaped door.
+policies. If you want the failure as a value, ask for the value-shaped door.
 
 :::
 
@@ -676,7 +665,7 @@ give memory back, and even it is best-effort.
    compile error, and the checker reasons from the method contract, not the current
    capacity.
 5. Functions that read take `&[T]`; functions that change length take `&mut Vec<T>`.
-   `as_slice()` is the explicit bridge; `&Vec<T>` coerces automatically (08.02.01).
+   `as_slice()` is the explicit bridge; `&Vec<T>` coerces automatically.
 6. P3's `Store` upgrades by changing one field and its constructors — the loops, the
    errors and every printed message survive, because they were written against borrows.
 
@@ -753,4 +742,4 @@ Original explanations on this page; the sources below are references, not adapte
 1. [std: Vec](https://doc.rust-lang.org/std/vec/struct.Vec.html) — the primary source: the Capacity and reallocation and Guarantees sections back every contract claim on this page.
 2. [std: slice](https://doc.rust-lang.org/std/primitive.slice.html) — the `&[T]` view your functions should take; iteration yields references.
 3. [The Book, ch. 8.1: Vectors](https://doc.rust-lang.org/book/ch08-01-vectors.html) — tutorial framing, including the same E0502 example.
-4. [Nomicon: Implementing Vec](https://doc.rust-lang.org/nomicon/vec/vec.html) — advanced: the [layout](https://doc.rust-lang.org/nomicon/vec/vec-layout.html), [allocation and growth](https://doc.rust-lang.org/nomicon/vec/vec-alloc.html) and [push/pop](https://doc.rust-lang.org/nomicon/vec/vec-push-pop.html) chapters show the machinery this page treats as a contract. Full rebuild at 13.05.02.
+4. [Nomicon: Implementing Vec](https://doc.rust-lang.org/nomicon/vec/vec.html) — advanced: the [layout](https://doc.rust-lang.org/nomicon/vec/vec-layout.html), [allocation and growth](https://doc.rust-lang.org/nomicon/vec/vec-alloc.html) and [push/pop](https://doc.rust-lang.org/nomicon/vec/vec-push-pop.html) chapters show the machinery this page treats as a contract.

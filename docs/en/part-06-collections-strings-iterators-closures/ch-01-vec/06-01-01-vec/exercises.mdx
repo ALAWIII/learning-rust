@@ -21,7 +21,7 @@ upgrade with duplicate rejection.
 Type each program into your own project and run it with `cargo run`. Expected output is
 given in `text` blocks; compare by eye. Where a capacity value is an implementation detail,
 the exercise says so — check the guaranteed parts exactly. No closures anywhere: the
-hand-written loops here are deliberate, and 06.04.01 replaces them.
+hand-written loops here are deliberate.
 
 :::
 
@@ -174,7 +174,7 @@ fn main() {
 
 :::details Hint
 
-`{}` is Display, `{:?}` is Debug (02.06.01) — they render `7.0` differently. `len` is
+`{}` is Display, `{:?}` is Debug — they render `7.0` differently. `len` is
 never a valid index.
 
 :::
@@ -219,7 +219,7 @@ fn main() {
 
 :::details Hint
 
-Aliasing XOR mutability (03.05.01), plus borrow liveness (03.06.01). One repair removes
+Aliasing XOR mutability, plus borrow liveness. One repair removes
 the borrow; the other shortens its life.
 
 :::
@@ -232,7 +232,7 @@ the borrow; the other shortens its life.
    buffer, which would leave `first` dangling.
 2. The checker reasons from `push`'s contract, which permits reallocation on any push at
    `len == capacity`. It does not track today's capacity; the analysis is conservative —
-   sound, not complete (03.01.01).
+   sound, not complete.
 3. Repairs — copy the value (i32 is Copy), or end the borrow before the push:
 
 ```rust
@@ -263,7 +263,7 @@ Both print:
 ```
 
 Notes: for a non-Copy element (say `String`), the copy repair becomes `clone()` — a real
-cost (03.04.01) — or restructure so the borrow ends first.
+cost — or restructure so the borrow ends first.
 
 :::
 
@@ -285,7 +285,7 @@ fn main() {
 
 :::details Hint
 
-Valid indices are `0..len` — half-open (02.05.01). What is the last value of `i` the
+Valid indices are `0..len` — half-open. What is the last value of `i` the
 condition admits?
 
 :::
@@ -398,8 +398,7 @@ Expected output:
    most elements are removed. If order does not matter, `swap_remove(i)` is O(1) per
    removal (and still do not advance `i` after a swap — the swapped-in element is
    unexamined). The parameter is `&mut Vec<f64>`, not `&mut [f64]`: changing length needs
-   the vector (03.10.01). The idiomatic one-liner `retain` takes a closure and arrives at
-   06.04.01 — this loop is what it replaces.
+   the vector. The idiomatic one-liner `retain` takes a closure, this loop is what it replaces.
 
 :::
 
@@ -477,9 +476,9 @@ Expected output:
 
 3. Notes: `remove(0)` shifts two elements — trivial at this size, O(n) in general.
    Alternatives: `insert(0, value)` plus `truncate(3)` (same shifting, different order of
-   operations); a fixed `[f64; 3]` plus a cursor (02.03.01 — no allocation at all, more
-   bookkeeping); `VecDeque`, the ring-buffer collection built for eviction at both ends,
-   at 06.03.02. Exposing `&[f64]` keeps callers borrow-based, so the storage could change
+   operations); a fixed `[f64; 3]` plus a cursor (no allocation at all, more
+   bookkeeping); `VecDeque`, the ring-buffer collection built for eviction at both ends.
+   Exposing `&[f64]` keeps callers borrow-based, so the storage could change
    again without touching them — the §5 lesson in miniature.
 
 :::
@@ -547,8 +546,8 @@ Expected output:
 ```
 
 3. Notes: O(a + b) time, one allocation, indexing provably in range on both sides. The
-   parameters are `&[i32]`, so arrays and vectors both work (03.10.01). An iterator
-   version — `zip` plus a tail — arrives at 06.05.02; it expresses the same algorithm
+   parameters are `&[i32]`, so arrays and vectors both work. An iterator
+   version — `zip` plus a tail; it expresses the same algorithm
    without cursors. Both are valid; the indexed form is the one you can write today.
 
 :::
@@ -556,7 +555,7 @@ Expected output:
 ## Exercise 10 ★★★★ — The roster rejects duplicates (integrated, open-ended)
 
 Extend the §5 store idea: `add` must reject a sku that is already present, returning
-`Result<(), &'static str>` with exactly P3's message `duplicate sku` (05.09.01). Counts
+`Result<(), &'static str>` with exactly P3's message `duplicate sku`. Counts
 stand in for P3's `Stock` to keep the program standalone. Acceptance — this program:
 
 ```rust
@@ -594,7 +593,7 @@ borrow that ends before the mutation, so §4 is satisfied.
 
 1. Reasoning: the invariant "no duplicate skus" belongs at the boundary that admits
    items — inside `add`, before the push — so no caller can forget it (boundary
-   validation, 04.05.01). The scan borrows `self.items` shared; the borrow ends when the
+   validation). The scan borrows `self.items` shared; the borrow ends when the
    loop ends; the push then takes `&mut self` legally.
 2. Code:
 
@@ -645,9 +644,9 @@ fn main() {
 
 3. Notes: the rejected `A-1` never enters the vector — total stays 5, len stays 2, and
    the message is byte-for-byte P3's. The scan is O(n) per add, so bulk loading is O(n²);
-   a `HashSet` of skus makes the membership test O(1) on average — 06.03.01. Valid
+   a `HashSet` of skus makes the membership test O(1) on average. Valid
    variants: a separate `try_add` keeping an infallible `add` for trusted paths; returning
-   P3's typed `InventoryError` instead of `&'static str` (05.03.01 — the right move inside
+   P3's typed `InventoryError` instead of `&'static str` (the right move inside
    P3 itself); checking with a `find`-style helper to share the scan. What is not valid:
    pushing first and checking later — the invariant would be broken between the two
    steps, and §4's borrow rule would reject the naive version anyway.
