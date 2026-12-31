@@ -13,12 +13,6 @@ format: Diagnosis and repair — every exercise is a complete program
 
 Eight problems, rising difficulty: choose the tool → read `dbg!` output → read a transcript → predict an overflow → localize a defect → choose assertion strength → triage a backtrace → run the whole loop.
 
-:::note How to work
-
-Every exercise is a complete program: paste it into `src/main.rs` of a scratch project, add your solution, and run it with `RUST_BACKTRACE=1 cargo run`. Suites run as in 05.04.01. Expected output is given in `text` blocks; stderr and stdout are labelled separately because their interleaving is not guaranteed.
-
-:::
-
 :::important Transcripts are trimmed
 
 Panic wording, `dbg!` formatting, backtrace symbols and frame numbers are implementation details and vary by toolchain and profile. Backtrace listings here are explicitly schematic. Nothing on this page was compiled in the authoring environment.
@@ -55,7 +49,7 @@ Sort by the question: value, path, state over time, or permanence. The cheapest 
 | 3 | `dbg!` inside the loop, or a test on a minimal input | Cheap observation beats re-reading code you already misread |
 | 4 | Debugger — attach and read the stack | No panic will arrive; you need the current state, not a transcript |
 | 5 | `debug_assert!` | Checked in dev and test builds, compiled out in release |
-| 6 | A logging or tracing layer (09.03.01) | `dbg!` is unconditional scaffolding, not a permanent record |
+| 6 | A logging or tracing layer | `dbg!` is unconditional scaffolding, not a permanent record |
 
 Notes:
 
@@ -114,7 +108,7 @@ A-1
 
 Notes:
 
-1. `28.5 / 3` is exactly `9.5`, so the printed value is exact (02.02.02).
+1. `28.5 / 3` is exactly `9.5`, so the printed value is exact.
 2. The relative order of the two streams is not guaranteed when they are redirected to the same place; compare each stream separately.
 
 :::
@@ -169,10 +163,7 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 4. No. The panic site is where you asserted presence. The defect is the caller's assumption that the batch is non-empty — `first` behaved exactly as documented by returning `None`.
 5. A backtrace of the call stack at the panic. It would show `main` → `report` → the panic machinery, but it would not tell you *why* the slice was empty; that is a value question for `dbg!` or a test.
 
-Notes:
-
-1. The message is a precondition claim in the 05.01.01 style — and it is false here, which is precisely what the transcript exposes.
-2. `Display` never appears in this transcript. The developer rendering is what the panic machinery prints.
+Note: `Display` never appears in this transcript. The developer rendering is what the panic machinery prints.
 
 :::
 
@@ -231,7 +222,7 @@ No index arithmetic exists, so nothing can underflow, and every element is visit
 Notes:
 
 1. One bound produced two distinct symptoms — a wrong value and a panic. Boundary cases belong in the reproduction for exactly this reason.
-2. This is the 02.02.01 overflow policy in the wild: the dev check turned a silent wrap into an immediate, located failure.
+2. This is the overflow policy in the wild: the dev check turned a silent wrap into an immediate, located failure.
 
 :::
 
@@ -346,7 +337,7 @@ fn mean_counts_only_positive_readings() {
 Notes:
 
 1. `28.5 / 2` is exactly `14.25`, so `assert_eq!` is correct without a tolerance.
-2. `NaN` is the reason the specification says `None`: `Some(NaN)` is a value that compares unequal to everything, including itself (02.02.02). Returning it would push the failure into every caller.
+2. `NaN` is the reason the specification says `None`: `Some(NaN)` is a value that compares unequal to everything, including itself. Returning it would push the failure into every caller.
 3. A fix that introduces a new edge case is normal. The reproduction should grow to cover it — which is what the third assertion does.
 
 :::
@@ -440,13 +431,11 @@ fn is_sorted(values: &[f64]) -> bool {
 }
 ```
 
-`cfg` mechanics are 12.03.01; here it is the fixed shape that keeps helper and check together.
-
 5. If a wrong answer would corrupt stored data rather than merely mislead a caller — for example, the index is used to write into an inventory record — the check is a contract, not a development aid, and must run in release: use `assert!`, or better, return a `Result` so the caller can handle it (05.01.01). Cost is then a deliberate price for correctness.
 
 Notes:
 
-1. The scan is linear because binary search is 06.06.01. The precondition discussion is independent of the search strategy.
+1. The scan is linear because binary search. The precondition discussion is independent of the search strategy.
 2. `debug_assert!` is not a weaker `assert!`; it is a different decision about *when* the check runs. Choose by consequence, not by habit.
 
 :::
@@ -500,7 +489,7 @@ Then rerun with the same input. If it prints `None`, the question moves one leve
 Notes:
 
 1. The panic site and the bug site are routinely different frames. Triaging means finding the first *editable* frame, then asking which of its inputs was wrong.
-2. In an optimized build frames may be inlined away or merged, so this tidy listing is a dev-profile artefact (09.08.01).
+2. In an optimized build frames may be inlined away or merged, so this tidy listing is a dev-profile artefact.
 
 :::
 

@@ -11,8 +11,6 @@ format: Diagnosis — you localize a real defect, read a panic, and keep the reg
 
 # Debugging
 
-05.04 and 05.05 gave you a suite that says *that* something is wrong: `left: Ok(Available(12))`, `right: Ok(Available(11))`. That is a verdict, not an explanation. This page is about the next ten minutes — the ones between a failing test and a fix you can defend. It also collects a debt from 05.01.01, which showed a panic transcript and said "reading backtraces is 05.08.01".
-
 Learning objectives. After this page and its exercises you can:
 
 1. Choose between `dbg!`, a backtrace, an assertion and a debugger by the question you are asking.
@@ -36,7 +34,7 @@ Three habits make those bugs expensive:
 
 1. **Reading the code instead of observing it.** Staring at a function you already misread once is a poor way to find the misreading. Observation beats inspection.
 2. **Misreading the panic.** The transcript names a location, and the location is where the program *gave up*, not necessarily where it went wrong. Treating the panic site as the bug site sends you to the wrong file.
-3. **Fixing without a reproduction.** A fix you cannot demonstrate is a guess. The reproduction is also the regression test, so writing it is not overhead — it is the last step of 05.04.01 arriving early.
+3. **Fixing without a reproduction.** A fix you cannot demonstrate is a guess. The reproduction is also the regression test, so writing it is not overhead.
 
 The tools on this page are cheap. `dbg!` is one macro. A backtrace is one environment variable. The expensive part is choosing which question to ask.
 
@@ -64,10 +62,10 @@ let sum = dbg!(total(&readings));
 
 Four properties decide how you use it:
 
-1. **It writes to stderr**, not stdout. Your program's results and your diagnostics stay on separate channels (02.06.01). Under `cargo test` the harness captures both and shows them for failing tests, or with the flag from 05.04.01.
+1. **It writes to stderr**, not stdout. Your program's results and your diagnostics stay on separate channels. Under `cargo test` the harness captures both and shows them for failing tests.
 2. **It evaluates its argument exactly once** and gives it back, so it can wrap a subexpression inline without changing behaviour.
 3. **It takes ownership.** `dbg!(x)` moves `x` in and returns it. As a `let` initializer that is harmless. As a bare statement with a non-`Copy` value, the returned value is dropped at the end of the statement — and your binding is gone.
-4. **It is unconditional.** Unlike `debug_assert!`, `dbg!` runs in release builds too. It is a temporary instrument, not a logging layer (09.03.01).
+4. **It is unconditional.** Unlike `debug_assert!`, `dbg!` runs in release builds too. It is a temporary instrument, not a logging layer.
 
 Variants: `dbg!()` with no argument prints just the location; `dbg!(a, b)` prints both and returns a tuple.
 
@@ -96,8 +94,8 @@ called `Option::unwrap()` on a `None` value
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 ```
 
-1. **Which thread.** `main` here. A panic ends the current thread; in a single-threaded program that is the process (05.01.01).
-2. **Where.** File, line, column. For `unwrap` the column points at the method name in *your* file, not inside the standard library. That is not an accident: `unwrap` is marked `#[track_caller]`, an attribute that makes the reported location the caller's. Attribute mechanics are 12.03.01; here it explains why the transcript is useful.
+1. **Which thread.** `main` here. A panic ends the current thread; in a single-threaded program that is the process.
+2. **Where.** File, line, column. For `unwrap` the column points at the method name in *your* file, not inside the standard library. That is not an accident: `unwrap` is marked `#[track_caller]`, an attribute that makes the reported location the caller's.
 3. **What.** The message. Its wording is a library implementation detail; the fact of panicking is the documented contract.
 4. **The note line.** An offer, printed when a backtrace is not already enabled.
 
@@ -114,7 +112,7 @@ Where the message comes from:
 | 7 | `unreachable!()` | `internal error: entered unreachable code` |
 | 8 | `todo!()` | `not yet implemented` |
 
-Rows 2 and 4 are why 05.03.01 insisted on `Debug` for error types and on `Display` being a separate audience: the transcript shows the developer rendering, never your user-facing sentence.
+Rows 2 and 4 are insisted on `Debug` for error types and on `Display` being a separate audience: the transcript shows the developer rendering, never your user-facing sentence.
 
 ### Backtraces
 
@@ -129,9 +127,9 @@ A backtrace is the **call stack at the moment of the panic**. Frame 0 is innermo
 Two limits worth stating plainly:
 
 1. **It is a snapshot, not a history.** It tells you how control arrived, never what values travelled along the way. If the question is "why was this `None`?", the backtrace points at where to ask; `dbg!` answers.
-2. **It depends on debug information.** The dev profile keeps it; optimized builds inline and reorder, so frames may be missing or merged. Profiles are 09.08.01.
+2. **It depends on debug information.** The dev profile keeps it; optimized builds inline and reorder, so frames may be missing or merged.
 
-For programmatic capture, `std::backtrace::Backtrace` records one on demand; error-reporting and logging crates build on that (09.03.01).
+For programmatic capture, `std::backtrace::Backtrace` records one on demand; error-reporting and logging crates build on that.
 
 ### debug_assert! and the intent macros
 
@@ -139,7 +137,7 @@ For programmatic capture, `std::backtrace::Backtrace` records one on demand; err
 debug_assert!(sum.is_finite(), "total must stay finite");
 ```
 
-`debug_assert!`, `debug_assert_eq!` and `debug_assert_ne!` behave like their plain counterparts when debug assertions are enabled — the dev and test profiles — and are **compiled out** when they are off, which is the release default. This is the same profile switch that controls overflow checks (02.02.01). Use them for invariants that are expensive to verify and that you want checked continuously during development.
+`debug_assert!`, `debug_assert_eq!` and `debug_assert_ne!` behave like their plain counterparts when debug assertions are enabled — the dev and test profiles — and are **compiled out** when they are off, which is the release default. This is the same profile switch that controls overflow checks. Use them for invariants that are expensive to verify and that you want checked continuously during development.
 
 Three macros state intent rather than a message:
 
@@ -147,7 +145,7 @@ Three macros state intent rather than a message:
 2. `unimplemented!("…")` — this path is deliberately not supported.
 3. `unreachable!()` — this path cannot be reached; reaching it is a bug.
 
-All three panic. `unreachable!()` is a *claim*, not a proof: the compiler does not verify it. Prefer a `match` the compiler can check for exhaustiveness (04.04.01) and reserve `unreachable!()` for genuinely proven-impossible branches.
+All three panic. `unreachable!()` is a *claim*, not a proof: the compiler does not verify it. Prefer a `match` the compiler can check for exhaustiveness and reserve `unreachable!()` for genuinely proven-impossible branches.
 
 ### Debugger basics
 
@@ -337,10 +335,10 @@ The two tests are the deliverable. The first would have caught the original bug;
 2. **Remove `dbg!` before committing.** It is unconditional, writes to stderr, and prints internal state. Clippy has an opt-in lint for it (`clippy::dbg_macro`, in the restriction group, allow by default) if your team wants it enforced.
 3. **`debug_assert!` for expensive invariants, `assert!` for contracts.** A sortedness precondition checked on every call is a development aid; a check whose absence would corrupt data is a contract and must run in release too.
 4. **A panic site is not a bug site.** `unwrap` reports where you asserted presence; the defect is usually wherever the value became absent. Read the transcript for the path, then ask about the value.
-5. **Debug the dev profile.** Optimized builds inline, reorder and eliminate; breakpoints land in surprising places and values may be unavailable. Profile control is 09.08.01.
-6. **Diagnostics have a permanent home.** `dbg!` is scaffolding. Output you intend to keep belongs in a logging or tracing layer with levels and structure (09.03.01), not in scattered macros.
-7. **Tests capture output.** A passing test hides your `dbg!` lines; a failing one shows them. That is a feature — it keeps the suite's output readable — and 05.04.01's flag overrides it when you need to see everything.
-8. **A hang is not a panic.** No transcript will arrive. Attach a debugger and read the stack, or add a bounded loop and an assertion. Concurrency-specific hangs are 10.05.01.
+5. **Debug the dev profile.** Optimized builds inline, reorder and eliminate; breakpoints land in surprising places and values may be unavailable.
+6. **Diagnostics have a permanent home.** `dbg!` is scaffolding. Output you intend to keep belongs in a logging or tracing layer with levels and structure, not in scattered macros.
+7. **Tests capture output.** A passing test hides your `dbg!` lines; a failing one shows them. That is a feature — it keeps the suite's output readable.
+8. **A hang is not a panic.** No transcript will arrive. Attach a debugger and read the stack, or add a bounded loop and an assertion.
 
 ## 6. Common misconceptions
 
