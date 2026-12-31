@@ -13,12 +13,6 @@ format: Structure, diagnosis and design — every exercise is a complete program
 
 Eight problems, rising difficulty: read the tree → minimal `pub` → predict privacy errors → resolve paths → enforce the invariant → variants and `pub(crate)` → upgrade the test layout → split P2.
 
-:::note How to work
-
-Every exercise is a complete program: paste it into `src/main.rs` of a scratch project, add your solution, and run it with `cargo run`. Where a suite is involved, it runs exactly as in 05.04.01. Expected output is given in `text` blocks; test order and timing vary.
-
-:::
-
 :::important Diagnostics are described, not quoted
 
 Privacy rejections are explained in prose rather than reproduced as compiler text. Nothing on this page was compiled in the authoring environment.
@@ -272,7 +266,7 @@ Notes:
 
 ## Exercise 5 ★★★ — Enforce the invariant (implementation)
 
-04.05.01's `Label` has an unenforced invariant:
+`Label` has an unenforced invariant:
 
 ```rust
 #[derive(Debug, Clone)]
@@ -420,10 +414,7 @@ match err {
 
 Adding a variant later does not break this caller, because `_` absorbs it. That is a trade: resilience now, silence later. A caller who enumerates every variant instead gets a compile error on the addition — which is often what you want (04.04.01).
 
-Notes:
-
-1. Design 2 is the "sealed" direction; the full pattern needs traits (07.02.01) and belongs to API design (09.01.01).
-2. The `_` arm is exactly why 05.03.01 preferred variant matching over text comparison — but it also opt out of the exhaustiveness signal. Choose per call site.
+Note: Design 2 is the "sealed" direction; the full pattern needs [traits](../../../part-07-generics-and-traits/ch-02-traits/07-02-01-defining-traits/lesson.mdx) and belongs to API design.
 
 :::
 
@@ -548,10 +539,7 @@ fn main() {
 }
 ```
 
-Notes:
-
-1. Placement is not cosmetic. A test module at the crate root is a *sibling* of `ports`, not a descendant, so it loses access to private items.
-2. This is the same viewpoint distinction as 05.05.01: inside sees everything, `tests/` sees only the public API.
+Note: Placement is not cosmetic. A test module at the crate root is a *sibling* of `ports`, not a descendant, so it loses access to private items.
 
 :::
 
@@ -650,7 +638,7 @@ true
 
 Suite:
 
-```text
+```sh
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
@@ -665,11 +653,11 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 | 5 | `needs_restock` | `pub(crate)` | shared policy across modules, still internal |
 | 6 | `tests` | private, `#[cfg(test)]` | verification only; descendant access to private items |
 
-4. A later promotion: `needs_restock` to `pub`, if a downstream crate needs to render the same low-stock badge. That is a real API decision — the threshold semantics become a promise — and it belongs with semver (09.01.01), not with a refactor.
+4. A later promotion: `needs_restock` to `pub`, if a downstream crate needs to render the same low-stock badge.
 
 Notes:
 
-1. `inventory` itself is private at the crate root, which is fine: `main` is in the defining module. If the module later moves to its own file and another crate uses it, `inventory` becomes `pub` (05.06.02).
+1. `inventory` itself is private at the crate root, which is fine: `main` is in the defining module. If the module later moves to its own file and another crate uses it, `inventory` becomes `pub`.
 2. A valid alternative splits `sku` and `stock` into sibling submodules. That is cleaner at scale but adds path noise now; defend whichever you choose by asking where the invariants live.
 3. The third test is not a violation of the invariant — it is the implementation checking its own machinery from inside the boundary that enforces it.
 
