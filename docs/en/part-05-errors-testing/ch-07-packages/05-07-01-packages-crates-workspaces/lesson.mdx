@@ -11,8 +11,6 @@ format: Structure and dependency design — you assemble packages and read what 
 
 # Packages, Crates, Workspaces
 
-05.06 gave you a module tree and a public API, and left the outer questions open: what exactly is versioned, where dependencies come from, and how several packages live in one repository. This page answers them. It also fixes a vocabulary problem the book has been carrying since 01.02.01, where "crate" was defined provisionally as "a compilation unit / package". Those are two different things, and the difference matters every time you read a manifest.
-
 Learning objectives. After this page and its exercises you can:
 
 1. Distinguish package, crate, module and workspace, and say what each is the unit of.
@@ -22,19 +20,14 @@ Learning objectives. After this page and its exercises you can:
 5. Use features correctly — additive, unified across the graph — and gate code with them.
 6. Assemble a workspace with a path dependency and inherited fields.
 
-:::note What you will run
-
-Create the packages and files shown (01.03.01); every file of each worked example is printed on this page. Run programs with `cargo run` — in a workspace, run it from the member directory whose binary you want. The other Cargo commands you meet are collected in one reference table in §3; they are lookup material, not steps to repeat per exercise. Conditional-compilation mechanics are 12.03.01; profiles are 09.08.01; dependency auditing and publishing are 09.06.01 and 14.06.01.
-
-:::
 
 ## 1. Why this page exists
 
 Three questions have been deferred, and they arrive together the moment your program stops being one directory:
 
-1. **Where does code I did not write come from?** 05.03.02 added two dependencies with a two-line manifest edit and moved on. What that edit means — which versions are acceptable, what gets recorded, what a downstream user inherits — is this page.
+1. **Where does code I did not write come from?** [thiserror lesson](../../../part-05-errors-testing/ch-03-error-types/05-03-02-thiserror-and-anyhow/lesson.mdx) added two dependencies with a two-line manifest edit and moved on. What that edit means — which versions are acceptable, what gets recorded, what a downstream user inherits — is this page.
 2. **What exactly do I version?** A module is not published. A crate is not published. A *package* is published, with one version covering everything inside it. Confusing those levels produces API promises you did not intend.
-3. **How do several packages cooperate?** P3 (05.09.01) is a CLI with a core library. Splitting them into packages is the professional shape, and it needs a workspace, a path dependency, and shared settings.
+3. **How do several packages cooperate?** [P3](../../../part-05-errors-testing/ch-09-mini-project/05-09-01-cli-tool/lesson.mdx) is a CLI with a core library. Splitting them into packages is the professional shape, and it needs a workspace, a path dependency, and shared settings.
 
 There is also a fourth, quieter reason. Rust's structure vocabulary is unusually precise, and casual usage — "crate" for everything — makes the documentation hard to read. Fixing the vocabulary now makes every later Cargo question easier.
 
@@ -50,7 +43,7 @@ There is also a fourth, quieter reason. Rust's structure vocabulary is unusually
 The counts are the part people get wrong:
 
 1. A package contains **at most one library crate** and **any number of binary crates**.
-2. A crate contains any number of modules. Modules are not crates; `tests/` files are crates (05.05.01).
+2. A crate contains any number of modules. Modules are not crates; `tests/` files are crates.
 3. A workspace contains any number of packages and is **not itself a package** unless its manifest also has a `[package]` table.
 
 ```mermaid
@@ -66,13 +59,13 @@ flowchart TD
     C2 --> M3["items: main"]
 ```
 
-Read the arrows as containment except the labelled one. `inventory-cli` does not *contain* `inventory-core`; it depends on it, and Cargo builds both. The library crate is what a dependency links; a binary crate cannot be linked by another crate (05.06.02).
+Read the arrows as containment except the labelled one. `inventory-cli` does not *contain* `inventory-core`; it depends on it, and Cargo builds both. The library crate is what a dependency links; a binary crate cannot be linked by another crate.
 
 ## 3. Mechanics
 
 ### The manifest
 
-`Cargo.toml` is the manifest (01.03.01). The identity block is what a registry and your users see:
+`Cargo.toml` is the manifest. The identity block is what a registry and your users see:
 
 ```toml
 [package]
@@ -87,9 +80,9 @@ description = "Inventory core types and policy."
 ```
 
 1. `version` is the **package's** version, in three components. It covers every crate and module inside.
-2. `edition` is per crate and opt-in (01.02.02); this book uses 2024 only.
+2. `edition` is per crate and opt-in; this book uses 2024 only.
 3. `rust-version` declares the MSRV — a promise, not a check the compiler performs for you.
-4. `license` and `description` matter for publishing and for the crate-judgement habits of 01.04.01.
+4. `license` and `description` matter for publishing and for the crate-judgement habits.
 
 ### Targets and crate names
 
@@ -100,11 +93,13 @@ Cargo discovers targets by convention:
 | 1 | `src/lib.rs` | the library crate |
 | 2 | `src/main.rs` | a binary crate named after the package |
 | 3 | `src/bin/name.rs` | an additional binary crate named `name` |
-| 4 | `tests/*.rs` | one integration-test crate per file (05.05.01) |
+| 4 | `tests/*.rs` | one integration-test crate per file |
 | 5 | `examples/*.rs` | one example crate per file |
 | 6 | `benches/*.rs` | one benchmark crate per file |
 
-The library's *identifier* is the package name with hyphens as underscores (05.05.01). Binary target names keep their hyphens; they are file names, not identifiers. When a package has more than one binary, `cargo run` cannot guess which you meant — set `default-run = "name"` in `[package]` to choose one.
+The library's *identifier* is the package name with hyphens as underscores.
+Binary target names keep their hyphens; they are file names, not identifiers.
+When a package has more than one binary, `cargo run` cannot guess which you meant — set `default-run = "name"` in `[package]` to choose one.
 
 ### Dependencies and version requirements
 
@@ -120,7 +115,7 @@ inventory-core = { path = "../core" }
 
 1. `[dependencies]` applies to the library and binaries.
 2. `[dev-dependencies]` applies only to tests, examples and benches — it is **not** inherited by downstream users.
-3. `[build-dependencies]` applies to a build script; build scripts are 12.03.01.
+3. `[build-dependencies]` applies to a build script.
 4. A `path` dependency is resolved from the filesystem, which is how packages in one repository use each other.
 
 A version string is a **requirement**, not a pin. The default is a caret requirement:
@@ -145,7 +140,7 @@ Rows 2 and 3 are the trap: before `1.0.0`, Cargo treats the leftmost non-zero co
 | 2 | add a `pub` item, add a feature, widen what is accepted | MINOR |
 | 3 | fix behaviour without changing the API | PATCH |
 
-This is why 05.06.02 insisted on facades: every `pub` path is a promise, and a `pub use` list is the cheapest way to keep the promise while reorganizing internals. Full API-design semver, including the subtle cases, is 09.01.01.
+Every `pub` path is a promise, and a `pub use` list is the cheapest way to keep the promise while reorganizing internals.
 
 ### Cargo.lock and the resolver
 
@@ -184,7 +179,7 @@ thiserror = { version = "2", optional = true }
 2. Features **unify** across the graph: if any package enables a feature, every use of that package in the build gets it.
 3. `default` is enabled unless a dependent writes `default-features = false`.
 4. An `optional` dependency is not built unless something enables it; `dep:name` refers to it without also creating a feature named after it.
-5. Code is gated with `#[cfg(feature = "…")]` — on an item, a module declaration, or a statement. The attribute mechanics are 12.03.01; here it is a fixed shape.
+5. Code is gated with `#[cfg(feature = "…")]` — on an item, a module declaration, or a statement.
 
 ### Workspaces
 
@@ -295,13 +290,13 @@ fn main() {
 A-1
 ```
 
-One package, one version, two crates. The binary links the library by its identifier `inventory_core`; it declares no modules of its own (05.06.02). The suite reports one unit test, from the library. The binary contributes none.
+One package, one version, two crates. The binary links the library by its identifier `inventory_core`; it declares no modules of its own. The suite reports one unit test, from the library. The binary contributes none.
 
 ### Program B — a workspace with a path dependency
 
 Two packages, shared settings, one optional capability. Every file is printed.
 
-```text
+```sh
 inventory-workspace/
 ├── Cargo.toml          workspace manifest, no [package]
 ├── Cargo.lock          generated; one for the whole workspace
@@ -450,7 +445,7 @@ Five things this demonstrates at once:
 1. **Inheritance.** Version, edition, MSRV and licence are stated once in `[workspace.package]`. Members cannot drift.
 2. **A path dependency.** `inventory-core = { path = "core" }` is declared once in `[workspace.dependencies]`; the member inherits it and adds `features`.
 3. **Feature unification.** `core`'s `default` does not include `report`. The CLI enables it, so building the CLI builds `core` with `report` on. Build `core` alone and the feature is off.
-4. **A gated module.** `core/src/report.rs` exists on disk in both cases, but `pub mod report;` is only declared when the feature is enabled — so with the feature off, that file is not compiled at all (05.06.02's orphan rule, now deliberate).
+4. **A gated module.** `core/src/report.rs` exists on disk in both cases, but `pub mod report;` is only declared when the feature is enabled — so with the feature off.
 5. **A registry dependency.** `thiserror` comes from the registry, resolved once for the whole workspace and recorded in the shared lockfile.
 
 ### Program C — what the lock records
@@ -489,15 +484,15 @@ Row 5 is why deleting a lockfile to "fix" a build problem is a diagnosis mistake
 
 ## 5. Engineering notes
 
-1. **Version the package, publish the facade.** One version covers every crate inside. The `pub use` list from 05.06.02 is what you are promising to keep.
+1. **Version the package, publish the facade.** One version covers every crate inside.
 2. **One library, many binaries.** Put logic in the library so binaries, tests, examples and other packages can all link it.
 3. **Requirements are ranges; the lock is the pin.** Say what you accept in the manifest, and record what you tested in the lock. Commit the lock for applications.
 4. **Features add, never subtract.** A feature that disables a check, or two features that cannot coexist, will break someone as soon as two dependents unify them.
 5. **`default-features = false` is a downstream decision.** As a library author, do not assume your defaults are active; as an application author, turn off what you do not need.
 6. **Set the workspace resolver explicitly.** Members' editions do not configure the workspace root.
 7. **Inherit shared fields.** Repeating version, edition and MSRV in five manifests is five chances to disagree.
-8. **A path dependency is a development tool.** Published packages resolve from the registry; supply-chain review, auditing and publishing are 09.06.01 and 14.06.01.
-9. **`rust-version` is a promise you must test.** MSRV-aware resolution helps you avoid incompatible dependencies; only CI running that toolchain proves it (14.06.01).
+8. **A path dependency is a development tool.** Published packages resolve from the registry.
+9. **`rust-version` is a promise you must test.** MSRV-aware resolution helps you avoid incompatible dependencies; only CI running that toolchain proves it.
 10. **A shared `target/` is a real speedup.** One workspace means one build cache for all members, and one directory to clean.
 
 ## 6. Common misconceptions
