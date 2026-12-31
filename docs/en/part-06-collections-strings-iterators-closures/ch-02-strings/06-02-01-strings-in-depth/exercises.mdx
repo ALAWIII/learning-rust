@@ -101,7 +101,7 @@ fn main() {
 ```
 
 3. Notes: `String::new()` does not allocate; the first `push` does, under the same capacity
-   contract as `Vec` (06.01.01). `chars().count()` is O(n) — it walks the text. Calling it
+   contract as `Vec`. `chars().count()` is O(n) — it walks the text. Calling it
    twice on a long string in a hot loop is a real cost, not a free accessor.
 
 :::
@@ -122,7 +122,7 @@ fn main() {
 ```
 
 Then answer: what does `is_char_boundary(7)` return, and why is the loop condition `<=`
-correct here when it was a bug in 06.01.01 Exercise 6?
+correct here when it was a bug in [Exercise 6](../../../part-06-collections-strings-iterators-closures/ch-01-vec/06-01-01-vec/exercises.mdx?
 
 :::details Hint
 
@@ -195,7 +195,7 @@ Some("héllo")
 3. Notes: line 4 (`get(1..2)`) fails on a boundary; line 6 (`get(0..7)`) fails on range.
    Both would panic if written as slicing — with different messages. `get(..)` is the whole
    text and always succeeds. When the range comes from user input, `get` plus `match` is the
-   policy choice from 05.01.01.
+   policy choice.
 
 :::
 
@@ -251,7 +251,7 @@ range is not on a character boundary
 é
 ```
 
-Notes: this is the same two-door policy as `Vec` indexing versus `get` (06.01.01), with an
+Notes: this is the same two-door policy as `Vec` indexing versus `get`, with an
 extra failure cause. A range can be in bounds and still be invalid for text.
 
 :::
@@ -358,14 +358,14 @@ fn trimmed(s: &String) -> String {
 :::details Hint
 
 `trim` already returns a view. Returning it directly ties the output lifetime to the input
-by elision (03.08.01) — no `to_string` needed.
+by elision — no `to_string` needed.
 
 :::
 
 :::details Solution
 
 1. Reasoning: `&String` accepts only a borrow of an owner; `&str` accepts strictly more at
-   the same cost (03.10.01). `shout` genuinely builds new bytes, so it keeps `String`;
+   the same cost. `shout` genuinely builds new bytes, so it keeps `String`;
    `trimmed` only narrows a range, so it should return a view.
 2. Code:
 
@@ -398,10 +398,9 @@ WORLD!
 [a b]
 ```
 
-3. Notes: `shout(&owned)` would also compile through the coercion named at 06.01.01; the
+3. Notes: `shout(&owned)` would also compile through the coercion; the
    explicit `as_str()` is this book's preference. Removing `to_string` removes one
-   allocation per call — the borrowed-or-owned contract from 03.10.01 paying off. `Cow`
-   (08.06.01) is the type for helpers that sometimes build and sometimes only narrow.
+   allocation per call — the borrowed-or-owned contract paying off.
 
 :::
 
@@ -415,7 +414,7 @@ going to the earliest word. Acceptance for `"  restock  B-2  10 "`: 3 words, fir
 
 :::details Hint
 
-The vector holds `&'a str`, so the struct needs a lifetime parameter (03.09.01). Inside
+The vector holds `&'a str`, so the struct needs a lifetime parameter. Inside
 `for word in &self.items`, `word` is a reference to a reference — dereference once to get
 the `&'a str` you want to return.
 
@@ -490,8 +489,8 @@ Some("restock")
 ```
 
 3. Notes: `words` holds shared borrows of `line`, so printing `line` afterwards is fine, but
-   `line.push_str(...)` or dropping it while `words` is live would be rejected — 06.01.01's
-   growth rule in string form. Using `>` rather than `>=` gives ties to the earliest word.
+   `line.push_str(...)` or dropping it while `words` is live would be rejected.
+   Using `>` rather than `>=` gives ties to the earliest word.
    Measuring "longest" in scalar values is a stated choice; bytes would rank `é`-heavy words
    differently, and graphemes would need a crate. Valid alternative designs: store
    `(usize, usize)` byte ranges instead of views, or store owned `String`s and drop the
@@ -560,8 +559,8 @@ true
 
 ## Exercise 10 ★★★★ — Tally log levels (integrated, open-ended)
 
-P4 (06.07.01) will count log lines by level. Build the core of that now, with the tools you
-have: no maps yet (06.03.01), no closures, no `collect`.
+P4 will count log lines by level. Build the core of that now, with the tools you
+have: no maps yet, no closures, no `collect`.
 
 Write `fn tally<'a>(lines: &[&'a str]) -> Vec<(&'a str, usize)>` that takes the first
 whitespace-separated word of each line as its level, skips empty lines, and returns
@@ -604,8 +603,8 @@ Keep a vector of pairs and scan it for the level before pushing a new pair. Upda
 :::details Solution
 
 1. Reasoning: without a map, membership is a linear scan over the pairs collected so far.
-   First-seen order falls out of push order — a property a hash map would not give you
-   (06.03.01). The views must keep the caller's lifetime, not the slice borrow's.
+   First-seen order falls out of push order — a property a hash map would not give you.
+   The views must keep the caller's lifetime, not the slice borrow's.
 2. Code:
 
 ```rust
@@ -653,11 +652,11 @@ fn main() {
 
 3. Notes: the explicit `'a` is required because the signature has two input lifetimes — the
    slice borrow and the element views — so elision cannot decide which one the output
-   belongs to (03.08.01). Passing `line` instead of `*line` would tie the result to the
+   belongs to. Passing `line` instead of `*line` would tie the result to the
    slice borrow and fail to compile. Cost: O(n · k) for n lines and k distinct levels; a
-   `HashMap<&str, usize>` makes the lookup O(1) on average (06.03.01), and `entry` removes
+   `HashMap<&str, usize>` makes the lookup O(1) on average, and `entry` removes
    the `found` flag entirely. Valid variants: return owned `String` keys and drop the
-   lifetime; sort the pairs afterwards (06.06.01) if alphabetical order is wanted instead
+   lifetime; sort the pairs afterwards if alphabetical order is wanted instead
    of first-seen. What is not valid is comparing levels by scanning the whole line — the
    level is the first word, and the boundary belongs in one place.
 
