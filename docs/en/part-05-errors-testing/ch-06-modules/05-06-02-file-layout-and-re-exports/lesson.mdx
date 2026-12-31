@@ -11,8 +11,6 @@ format: Layout and API design — you split a crate into files and flatten its p
 
 # File Layout and Re-exports
 
-05.06.01 drew the module tree inline, closed the invariant hole with a private field, and left two promises: modules move into files, and `pub use` publishes a name. Both are here. The first is mostly mechanical once you know that **declarations create modules, not files**. The second is a design decision: your public API and your internal structure are allowed to disagree, and keeping them separate is what lets you refactor without breaking users.
-
 Learning objectives. After this page and its exercises you can:
 
 1. Resolve a `mod name;` declaration to the file or files the compiler will load.
@@ -24,7 +22,7 @@ Learning objectives. After this page and its exercises you can:
 
 :::note What you will run
 
-Create a fresh scratch package (01.03.01) and add the files shown. Every file of each worked package is printed on this page, so nothing depends on an earlier project. Run programs with `cargo run`; test suites run exactly as in 05.04.01. Package and target theory — what a package is, how many targets it may hold, workspaces — is 05.07.01.
+Create a new fresh rust project  and add the files shown. Every file of each worked package is printed on this page, so nothing depends on an earlier project. Run programs with `cargo run`.
 
 :::
 
@@ -40,7 +38,7 @@ The fix for the first two is knowing the resolution rules exactly. The fix for t
 
 ## 2. The mental model: the tree is declared, the files are loaded
 
-05.06.01's rule stands: the module tree is a tree of *declarations*. A file module is just an inline module whose body was moved to another file:
+The module tree is a tree of *declarations*. A file module is just an inline module whose body was moved to another file:
 
 ```rust
 mod readings;
@@ -74,7 +72,7 @@ Providing **both** candidates for the same module is an error: the compiler will
 
 Both of these express the identical tree:
 
-```text
+```sh
 modern layout            mod.rs layout
 src/                     src/
 ├── lib.rs               ├── lib.rs
@@ -106,7 +104,7 @@ Row 5 is the facade, and it is the reason this page exists. The item being re-ex
 ### What re-exports carry
 
 1. Re-exporting a type also publishes its inherent methods and its public fields — whatever the type itself exposes.
-2. Re-exporting an enum publishes every variant, because variants inherit the enum's visibility (05.06.01).
+2. Re-exporting an enum publishes every variant, because variants inherit the enum's visibility.
 3. `pub use p::X as Y;` republishes under a different name, useful for avoiding collisions or for a nicer public spelling.
 4. `pub use p::*;` republishes every public name. It is convenient and fragile: an upstream addition silently changes your API.
 
@@ -201,9 +199,9 @@ That asymmetry is the facade. You may later split `readings.rs` into three files
 
 ### Program B — the inventory split, nested and flattened
 
-The P2 module plan from 05.06.01, expressed in files. Package `inventory-tools`.
+Package `inventory-tools` expressed in files:
 
-```text
+```sh
 inventory-tools/
 ├── Cargo.toml
 ├── src/
@@ -418,9 +416,9 @@ The fix is one deletion: remove `mod inventory;` from `src/main.rs` and use the 
 2. **Publish names, not structure.** `pub use` at the crate root lets you reorganize files freely. Every `pub mod` you expose is a path you have promised to keep.
 3. **Keep the tree shallow.** Paths four levels deep are usually a sign that a facade is missing, not that the domain is deep.
 4. **One declaration per module.** Library and binary are separate crates; the binary consumes the library rather than rebuilding it.
-5. **Re-exporting a dependency's type is a promise.** If your API returns a type from another crate, that crate's breaking release becomes yours. Versioning consequences are 09.01.01; dependency selection is 05.07.01.
+5. **Re-exporting a dependency's type is a promise.** If your API returns a type from another crate, that crate's breaking release becomes yours.
 6. **Prefer explicit re-exports to globs.** `pub use p::*;` changes your public API whenever upstream adds a name, without any edit from you.
-7. **Move tests with their module.** `#[cfg(test)] mod tests;` beside the implementation keeps private access and keeps the implementation file readable. Integration tests stay in `tests/` and see only the facade (05.05.01).
+7. **Move tests with their module.** `#[cfg(test)] mod tests;` beside the implementation keeps private access and keeps the implementation file readable.
 8. **Consistency beats choice.** Both folder layouts are fine. Mixing them within one crate makes files hard to find for no benefit.
 
 ## 6. Common misconceptions
@@ -530,4 +528,4 @@ Original explanations on this page; the sources below are references, not adapte
 3. [The Rust Reference — visibility and privacy](https://doc.rust-lang.org/reference/visibility-and-privacy.html) — why a re-export from a private module is legal.
 4. [The Book, ch. 7.5: Separating Modules into Different Files](https://doc.rust-lang.org/book/ch07-05-separating-modules-into-different-files.html) — the tutorial treatment of the split.
 5. [The Cargo Book — package layout](https://doc.rust-lang.org/cargo/guide/project-layout.html) — where `src/lib.rs`, `src/main.rs`, `src/bin/` and `tests/` live.
-6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — public-surface design; full treatment at 09.01.01.
+6. [The Rust API Guidelines](https://rust-lang.github.io/api-guidelines/) — public-surface design.
