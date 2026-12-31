@@ -11,7 +11,7 @@ format: Verification and layout — you build a three-layer test suite for one s
 
 # Integration and Doc Tests
 
-05.04.01 gave you nine independent tests, all living inside the crate, all able to see private items. That is the right place for checking a state machine's rows. It is the wrong place for answering a different question: *can someone actually use this library?* A test that calls a private function proves nothing about the API your users meet. This page adds the two outer layers — integration tests that link your library as a stranger would, and doc tests that compile and run every example you publish.
+[Unit test lesson](../../../part-05-errors-testing/ch-04-unit-tests/05-04-01-unit-testing/lesson.mdx) gave you nine independent tests, all living inside the crate, all able to see private items. That is the right place for checking a state machine's rows. It is the wrong place for answering a different question: *can someone actually use this library?* A test that calls a private function proves nothing about the API your users meet. This page adds the two outer layers — integration tests that link your library as a stranger would, and doc tests that compile and run every example you publish.
 
 Learning objectives. After this page and its exercises you can:
 
@@ -24,7 +24,7 @@ Learning objectives. After this page and its exercises you can:
 
 :::note What you will run
 
-Create a fresh scratch package (01.03.01) and add the files shown below — every file of the worked example is printed on this page, so nothing depends on an earlier project. Run everything with `cargo test`. Three shapes appear here before their owning pages: `pub`, `use`, and a file module. Each is flagged where it appears; visibility is 05.06.01, file layout 05.06.02, package and target theory 05.07.01.
+Create a fresh rust project named `reading_tools` and add the files shown below — every file of the worked example is printed on this page, so nothing depends on an earlier project. Run everything with `cargo test`.
 
 :::
 
@@ -63,7 +63,7 @@ A package may contain one library target and any number of binary targets. The l
 
 :::note Two fixed shapes ahead of their pages
 
-`pub` marks an item as reachable from outside its module. Everything not marked `pub` is private. That is the whole rule you need here; the full visibility system — module trees, paths, re-exports — is 05.06.01. `use` brings names into scope so you can write `mean` instead of `reading_tools::mean`; its path mechanics are also 05.06.01.
+`pub` marks an item as reachable from outside its module. Everything not marked `pub` is private. That is the whole rule you need here. `use` brings(import) names into scope so you can write `mean` instead of `reading_tools::mean`.
 
 :::
 
@@ -82,7 +82,7 @@ fn mean_of_three_readings() {
 }
 ```
 
-Everything 05.04.01 taught still applies inside: `#[test]`, the assertion macros, `#[should_panic]`, `Result` tests, `#[ignore]`. Only the viewpoint changes.
+`#[test]`, the assertion macros, `#[should_panic]`, `Result` tests, `#[ignore]`. Only the viewpoint changes.
 
 ### Doc tests
 
@@ -112,7 +112,7 @@ The reminder at the top of this page is `cargo test`, which runs all three. Thes
 | 4 | `cargo test --doc` | doc tests only |
 | 5 | `cargo test -- --nocapture` | all of the above, showing captured output |
 
-`--lib`, `--test` and `--doc` are Cargo's target selectors and come before `--`; harness flags come after it (05.04.01).
+`--lib`, `--test` and `--doc` are Cargo's target selectors and come before `--`; harness flags come after it.
 
 ## 4. Worked examples
 
@@ -226,7 +226,7 @@ fn parse_trims_and_reports() {
 
 The layout, in full:
 
-```text
+```sh
 reading-tools/
 ├── Cargo.toml
 ├── src/
@@ -324,7 +324,7 @@ pub fn first(readings: &[f64]) -> f64 {
 }
 ```
 
-The `# Panics` section is the documentation habit from 01.04.01, and the `should_panic` example makes it enforceable. A doc comment that promises a panic and an example that proves it are one artifact, not two.
+The `# Panics` section is the documentation habit, and the `should_panic` example makes it enforceable. A doc comment that promises a panic and an example that proves it are one artifact, not two.
 
 A guarantee about what the API rejects:
 
@@ -357,11 +357,11 @@ After Program B the doc-test section reports six tests: two for `mean`, two for 
 
 ### Program C — a fixture, shared correctly
 
-A **fixture** is the known starting state a test arranges before it acts. Here it is data; a fixture can also be a file or a temporary directory, which arrives with I/O at 09.05.01.
+A **fixture** is the known starting state a test arranges before it acts. Here it is data; a fixture can also be a file or a temporary directory.
 
 The trap first. A plain helper file dropped into `tests/` is not a helper — it is another test crate:
 
-```text
+```sh
 tests/
 ├── api.rs        2 tests
 └── helpers.rs    compiled as its own test crate: running 0 tests
@@ -405,11 +405,11 @@ fn mean_uses_the_fixture() {
 
 :::note The third fixed shape
 
-`mod common;` declares a module whose body lives in another file — here `tests/common/mod.rs`. File-and-folder module layout is 05.06.02. The rule to remember now: a file directly in `tests/` is a test target; a file inside a subdirectory module is not.
+`mod common;` declares a module whose body lives in another file — here `tests/common/mod.rs`. The rule to remember now: a file directly in `tests/` is a test target; a file inside a subdirectory module is not.
 
 :::
 
-Each test file that wants the fixture declares `mod common;` itself, because each file is a separate crate and gets its own copy. If one file uses only part of the helper module, the unused helpers trigger `dead_code` in that crate; a scoped `#[allow(dead_code)]` with a documented reason (02.07.01) is the honest remedy, not deleting the shared helper.
+Each test file that wants the fixture declares `mod common;` itself, because each file is a separate crate and gets its own copy. If one file uses only part of the helper module, the unused helpers trigger `dead_code` in that crate; a scoped `#[allow(dead_code)]` with a documented reason is the honest remedy, not deleting the shared helper.
 
 With Program C in place the full suite reports **2 unit, 3 integration, 6 doc** tests.
 
@@ -421,8 +421,8 @@ With Program C in place the full suite reports **2 unit, 3 integration, 6 doc** 
 4. **Keep doc tests short and true.** One idea per example, real assertions, no pseudo-code. A long example is a maintenance burden that will silently rot; `no_run` is a last resort for examples that need a network or a filesystem.
 5. **`compile_fail` proves less than it looks.** It asserts "this does not compile", not "this fails for the reason I intended". Keep the block minimal so the intended reason is the only plausible one.
 6. **Each `tests/` file costs a compile.** Group related tests in one file; split only when a file becomes hard to navigate or needs a different fixture.
-7. **Fixtures must be explicit and independent.** A fixture function returning fresh data keeps 05.04.01's independence rule. Shared mutable state between test files is as unsafe as between tests.
-8. **All three layers are one CI gate.** `cargo test` exits non-zero if any layer fails (02.07.01), which is what makes the doc examples non-optional in practice.
+7. **Fixtures must be explicit and independent.** A fixture function returning fresh data keeps as independence rule. Shared mutable state between test files is as unsafe as between tests.
+8. **All three layers are one CI gate.** `cargo test` exits non-zero if any layer fails, which is what makes the doc examples non-optional in practice.
 
 ## 6. Common misconceptions
 
@@ -440,7 +440,7 @@ It does not. Integration tests link the library target, and a binary is not impo
 
 :::warning Doc tests are documentation, not tests
 
-They are compiled and executed with the suite. An example that stops being true fails the build — which is precisely why Rust's own API examples are trustworthy (01.04.01).
+They are compiled and executed with the suite. An example that stops being true fails the build — which is precisely why Rust's own API examples are trustworthy.
 
 :::
 
