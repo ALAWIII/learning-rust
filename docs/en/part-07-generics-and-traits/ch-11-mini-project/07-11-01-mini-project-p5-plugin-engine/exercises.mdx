@@ -183,6 +183,29 @@ Walk the batch stage by stage, tracking both the values and the count. The total
 :::
 
 :::details Solution
+you need to replace the above `report` implementation against `Engine::report` and maybe you need to comment out some unit/integration tests.
+
+Using the main code:
+
+```rust
+use p5_plugin_engine::{DropNegatives, Engine, Plugin, Scale};
+
+fn main() {
+    let scale = Scale { factor: 2.0 };
+    let drop = DropNegatives;
+    let with_filter = true;
+
+    let mut registry: Vec<&dyn Plugin> = Vec::new();
+    registry.push(&scale);
+    if with_filter {
+        registry.push(&drop);
+    }
+
+    let readings = [7.0, 21.5, -3.0];
+    let engine = Engine::report(&registry, &readings);
+    println!("{engine}");
+}
+```
 
 1. Trace: scale gives `[14.0, 43.0, -6.0]`, count 3 to 3. Drop gives `[14.0, 43.0]`, count 3 to 2. Reject at 50 passes both, count 2 to 2. Total `57`.
 2. Report:
@@ -324,6 +347,33 @@ Notes: repair 1 keeps the generic pairing but makes it concrete-only. Repair 2 l
 This function is rejected. Find the cause and give two distinct fixes.
 
 ```rust
+trait Named {
+    fn name(&self) -> &str;
+}
+
+trait Plugin: Named {
+    fn apply(&self, readings: &[f64]) -> Vec<f64>;
+    fn combine<T: Plugin>(&self, other: &T) -> String
+    where
+        Self: Sized,
+    {
+        format!("{}+{}", self.name(), other.name())
+    }
+}
+
+struct Scale;
+
+impl Named for Scale {
+    fn name(&self) -> &str {
+        "scale"
+    }
+}
+impl Plugin for Scale {
+    fn apply(&self, readings: &[f64]) -> Vec<f64> {
+        readings.to_vec()
+    }
+}
+
 struct Engine<'a> {
     plugins: &'a [&'a dyn Plugin],
 }
@@ -339,6 +389,8 @@ fn build() -> Engine<'static> {
     let registry: [&dyn Plugin; 1] = [&scale];
     Engine::new(&registry)
 }
+fn main() {}
+
 ```
 
 :::details Hint
@@ -350,7 +402,7 @@ Both the plugin and the array are local to `build`. What does the returned engin
 :::details Solution
 
 1. Cause: `registry` and `scale` are locals of `build`, dropped when it returns. The engine borrows the registry, which borrows the plugin, so returning it would leave both borrows dangling. The `'static` annotation makes the demand explicit, but even an inferred lifetime could not outlive the function body.
-2. Fix 1 — the caller owns both, and the engine borrows them:
+2. Fix 1 — the caller owns both, and the engine borrows them (remove `build` function and rewrite `main`):
 
 ```rust
 fn main() {
@@ -361,7 +413,7 @@ fn main() {
 }
 ```
 
-3. Fix 2 — return the owned pieces and let the caller assemble the engine:
+3. Fix 2 — return the owned pieces and let the caller assemble the engine (remove `build` function and rewrite `main`):
 
 ```rust
 fn build_plugins() -> Vec<Scale> {
