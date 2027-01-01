@@ -408,17 +408,31 @@ Notes: five instantiations — `String`, `str`, `Vec<f64>`, `[f64]` and `dyn Deb
 
 ## Exercise 7 ★★★ — A marker-gated hierarchy (abstraction)
 
-Build a small publishing API.
+Build a small publishing API using supertraits, marker traits, default methods, and trait objects.
 
-Requirements:
+### Requirements
 
-1. `trait Named` with a required `name`.
-2. `trait Publish: Named` with a required `render` and a default `headline` combining name and render.
-3. A marker `trait Audited`.
-4. `fn publish<T: Publish + Audited + ?Sized>(value: &T) -> String` returning the headline.
-5. Two implementors, only one of them audited; demonstrate that the audited one publishes and that the function also accepts an erased reference.
+1. Define a `trait Named` with a required `name` method.
+2. Define a `trait Publish: Named` with:
+   - A required `render` method.
+   - A default `headline` method combining `name` and `render`.
+3. Define a marker `trait Audited` with no methods.
+4. Implement `Named` and `Publish` for two types. Make only one of them implement `Audited`.
+5. Implement the following function:
 
-Acceptance:
+   ```rust
+   fn publish<T: Publish + Audited + ?Sized>(value: &T) -> String
+   ```
+
+   It must return the value's headline.
+6. Demonstrate that:
+   - The audited type can publish through a normal reference.
+   - The same type can publish through a trait object.
+   - The unaudited type cannot be passed to `publish`.
+
+**Important:** The trait object must preserve both the `Publish` and `Audited` guarantees. A `&dyn Publish` alone is insufficient.
+
+### Acceptance
 
 ```text
 celsius: 21.5 C
@@ -427,14 +441,49 @@ celsius: 21.5 C
 
 :::details Hint
 
-The marker adds a bound with no methods. The `?Sized` is what lets the same function take `&dyn Publish`.
+The marker adds a bound without adding any methods.
+
+The `?Sized` bound allows `T` to be an unsized type, such as a trait object. However, it does not remove the other trait bounds.
+
+A trait object must retain all the required non-auto traits. Consider introducing a composite trait that inherits from both `Publish` and `Audited`.
 
 :::
 
 :::details Solution
 
-1. Reasoning: `Publish` needs names, so `Named` is a supertrait. The marker restricts which types reach `publish` without adding any method. `?Sized` lets the erased caller through.
-2. Complete program:
+**1. Reasoning**
+
+`Publish` extends `Named` because every publishable value must have a name.
+
+`Audited` is a marker trait. It restricts publishing to types that explicitly implement it, without requiring additional methods.
+
+The function uses `?Sized` to accept both concrete types and dynamically sized types such as trait objects.
+
+However, this introduces an important distinction:
+
+```rust
+let erased: &dyn Publish = &celsius;
+```
+
+This trait object only guarantees that its underlying type implements `Publish`. It does not preserve the `Audited` requirement.
+
+Consequently, passing it to `publish` fails because `dyn Publish` does not implement `Audited`.
+
+We solve this by introducing a composite trait:
+
+```rust
+trait AuditedPublish: Publish + Audited {}
+```
+
+This trait guarantees both capabilities. We then provide a blanket implementation for every type that implements both traits:
+
+```rust
+impl<T: Publish + Audited + ?Sized> AuditedPublish for T {}
+```
+
+Now `dyn AuditedPublish` preserves both guarantees and satisfies the bounds required by `publish`.
+
+**2. Complete program**
 
 ```rust
 trait Named {
@@ -443,12 +492,18 @@ trait Named {
 
 trait Publish: Named {
     fn render(&self) -> String;
+
     fn headline(&self) -> String {
         format!("{}: {}", self.name(), self.render())
     }
 }
 
 trait Audited {}
+
+// A composite trait that preserves both guarantees.
+trait AuditedPublish: Publish + Audited {}
+
+impl<T: Publish + Audited + ?Sized> AuditedPublish for T {}
 
 #[derive(Debug, Clone, Copy)]
 struct Celsius(f64);
@@ -487,24 +542,37 @@ fn publish<T: Publish + Audited + ?Sized>(value: &T) -> String {
 }
 
 fn main() {
-    let c = Celsius(21.5);
-    println!("{}", publish(&c));
+    let celsius = Celsius(21.5);
 
-    let erased: &dyn Publish = &c;
+    // Publishing through a concrete reference.
+    println!("{}", publish(&celsius));
+
+    // Publishing through an erased reference.
+    let erased: &dyn AuditedPublish = &celsius;
     println!("{}", publish(erased));
+
+    // This does not compile because RawReading is not Audited:
+    // publish(&RawReading(7.0));
 }
 ```
 
-3. Output:
+**3. Output**
 
 ```text
 celsius: 21.5 C
 celsius: 21.5 C
 ```
 
-Notes: `publish(&RawReading(7.0))` is rejected — no `Audited` impl. The erased call works only because of `?Sized`; note that `dyn Publish` does not carry `Audited`, so the bound is satisfied by the *reference's* target type only when the compiler can see it — here `T` is `dyn Publish`, which does not implement `Audited`, so this exact erased call is rejected unless `Audited` is a supertrait of `Publish` or the marker is added to the object type. The honest repair is to make `Audited` a supertrait of `Publish` for the audited family, or to drop the marker from the erased path. See the variant note below.
+**4. Important observations**
 
-Valid variants: make `Audited` a supertrait of `Publish` so every `dyn Publish` is audited; keep the marker only on the concrete-facing function and provide a separate erased entry point; or replace the marker with a validating constructor and drop it entirely. What is not valid: assuming a marker bound is carried by `dyn Publish` — trait objects carry only their base trait, auto traits and explicit bounds.
+- `Publish: Named` is a supertrait relationship. Implementors of `Publish` must also implement `Named`.
+- `Audited` is a marker trait. Its implementation determines whether a type satisfies the additional publishing restriction.
+- `?Sized` relaxes the implicit `Sized` requirement, allowing the function to accept trait objects.
+- `dyn Publish` does not automatically implement `Audited`. Trait objects preserve the guarantees of their declared trait and its supertraits.
+- `AuditedPublish` combines both requirements, making it possible to use a trait object that satisfies the function's bounds.
+- `RawReading` implements `Named` and `Publish`, but not `Audited`. Therefore, `publish(&RawReading(7.0))` is rejected at compile time.
+
+**Key takeaway:** Trait bounds determine which types can use a generic function. Trait objects determine which capabilities remain available after type erasure. When both concepts are needed together, composite traits provide a useful solution.
 
 :::
 
